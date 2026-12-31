@@ -275,20 +275,29 @@ func (g *sourceGeneration) snapshotReader() func(string) (string, bool) {
 	return reader
 }
 
-// releaseSourceSnapshots drops only the raw source-text snapshots pinned by
-// this generation's ParseCache and cached SnapshotReader without rotating
+// releaseSourceSnapshots drops all raw source-text snapshots pinned by this
+// generation's ParseCache and cached SnapshotReader without rotating
 // programMetadataFS, parallelFS, or the Session's generation epoch.
 func (g *sourceGeneration) releaseSourceSnapshots() {
+	g.retainOnlySourceSnapshots(nil)
+}
+
+// retainOnlySourceSnapshots drops all raw source-text snapshots pinned by this
+// generation except paths in keep, returning the subset of paths that were
+// actually retained. It does not rotate programMetadataFS, parallelFS, or the
+// Session's generation epoch.
+func (g *sourceGeneration) retainOnlySourceSnapshots(keep map[string]struct{}) map[string]struct{} {
 	if g == nil {
-		return
+		return nil
 	}
 	g.readMu.Lock()
+	defer g.readMu.Unlock()
 	g.read.Store(nil)
-	g.sources.InvalidateSourceSnapshots()
+	retained := g.sources.RetainOnlySourceSnapshots(keep)
 	if g.root == nil && g.baseSources != nil && g.baseSources != g.sources {
 		g.baseSources.InvalidateSourceSnapshots()
 	}
-	g.readMu.Unlock()
+	return retained
 }
 
 func (g *sourceGeneration) fs() vfs.FS {
@@ -582,6 +591,14 @@ func (c *buildContext) parsePlanConfig(cwd, tsconfigPath string, deps *configDep
 	return config, nil
 }
 
+type unboundSnapshotMode uint8
+
+const (
+	unboundSnapshotsNone unboundSnapshotMode = iota
+	unboundSnapshotsReadWrite
+	unboundSnapshotsReadOnly
+)
+
 // createCompatibilityProgram creates a source-only compiler Program using the
 // same source/metadata view as configured projects. The loader adapts it to the
 // same rslint Program facade before returning a result.
@@ -591,7 +608,7 @@ func (c *buildContext) createCompatibilityProgram(
 	compilerOptions *core.CompilerOptions,
 	rootFileNames []string,
 ) (*compiler.Program, error) {
-	return c.createCompatibilityProgramWithSnapshots(singleThreaded, cwd, compilerOptions, rootFileNames, true)
+	return c.createCompatibilityProgramWithSnapshots(singleThreaded, cwd, compilerOptions, rootFileNames, unboundSnapshotsReadWrite)
 }
 
 func (c *buildContext) createCompatibilityProgramWithSnapshots(
@@ -599,12 +616,15 @@ func (c *buildContext) createCompatibilityProgramWithSnapshots(
 	cwd string,
 	compilerOptions *core.CompilerOptions,
 	rootFileNames []string,
-	cacheSnapshots bool,
+	snapshotMode unboundSnapshotMode,
 ) (*compiler.Program, error) {
 	host, sources := c.compilerHost(cwd)
-	if cacheSnapshots {
+	switch snapshotMode {
+	case unboundSnapshotsReadWrite:
 		host = hostfs.WithCompilerCaches(host, c.parseCache, sources)
-	} else {
+	case unboundSnapshotsReadOnly:
+		host = hostfs.WithReadOnlyCompilerCaches(host, c.parseCache, sources)
+	default:
 		host = hostfs.WithASTCache(host, c.parseCache)
 	}
 	return hostfs.CreateProgramFromOptionsLenient(

@@ -6,9 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -1693,5 +1695,126 @@ func TestWithReadThroughASTCacheReadsSharedWithoutMutating(t *testing.T) {
 	}
 	if got := countEntries(shared); got != 1 {
 		t.Fatalf("shared cache was mutated without local cache: entries = %d, want 1", got)
+	}
+}
+
+func TestParseCacheRetainOnlySourceSnapshotsAndReadOnlyHost(t *testing.T) {
+	const (
+		keptPath    = "/repo/kept.ts"
+		droppedPath = "/repo/dropped.ts"
+		freshPath   = "/repo/fresh.ts"
+	)
+	keptV1 := "export const kept = 1;\n"
+	keptV2 := "export const kept = 2;\n"
+	freshV1 := "export const fresh = 1;\n"
+	freshV2 := "export const fresh = 2;\n"
+
+	fs := newMemoryReadFS(map[string]string{
+		keptPath:    keptV1,
+		droppedPath: "export const dropped = \"" + strings.Repeat("p", 64*1024) + "\";\n",
+		freshPath:   freshV1,
+	})
+	cache := NewParseCache()
+	rwHost := WithSourceSnapshots(CreateCompilerHost("/repo", fs), cache)
+
+	// Populate both kept.ts and dropped.ts into cache.
+	if sf := rwHost.GetSourceFile(testParseOpts(keptPath, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != keptV1 {
+		t.Fatalf("initial kept.ts = %v", sf)
+	}
+	droppedTextRef := func() weak.Pointer[byte] {
+		sf := rwHost.GetSourceFile(testParseOpts(droppedPath, ast.ExternalModuleIndicatorOptions{}))
+		if sf == nil || len(sf.Text()) < 64*1024 {
+			t.Fatalf("initial dropped.ts = %v", sf)
+		}
+		return weak.Make(unsafe.StringData(sf.Text()))
+	}()
+
+	// Retain only kept.ts (and an unseen path fresh.ts that was never captured).
+	retained := cache.RetainOnlySourceSnapshots(map[string]struct{}{
+		keptPath:  {},
+		freshPath: {},
+	})
+	if len(retained) != 1 {
+		t.Fatalf("retained len = %d, want 1 (%v)", len(retained), retained)
+	}
+	if _, ok := retained[keptPath]; !ok {
+		t.Fatalf("retained missing %q: %v", keptPath, retained)
+	}
+
+	// Mutate both kept.ts and dropped.ts on disk so only ParseCache could pin the 64 KiB buffer.
+	fs.mu.Lock()
+	fs.contents[keptPath] = keptV2
+	fs.contents[droppedPath] = "export const dropped = 2;\n"
+	fs.mu.Unlock()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for droppedTextRef.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("RetainOnlySourceSnapshots did not release non-retained raw source buffer")
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+
+	// Read-only snapshot host serves kept.ts from retained snapshot via both
+	// GetSourceFile and ReadSourceText, while misses (fresh.ts) read live FS
+	// without inserting into cache.
+	roHost := WithReadOnlySourceSnapshots(CreateCompilerHost("/repo", fs), cache)
+	textReader, ok := roHost.(interface {
+		ReadSourceText(path tspath.RootedFilePath) (string, bool)
+	})
+	if !ok {
+		t.Fatal("WithReadOnlySourceSnapshots host does not implement ReadSourceText")
+	}
+	if text, ok := textReader.ReadSourceText(tspath.RootedFilePathFromAbsolute(keptPath)); !ok || text != keptV1 {
+		t.Fatalf("ReadSourceText(kept.ts) = (%q, %v), want (%q, true)", text, ok, keptV1)
+	}
+	if sf := roHost.GetSourceFile(testParseOpts(keptPath, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != keptV1 {
+		t.Fatalf("GetSourceFile(kept.ts) = %v, want %q", sf, keptV1)
+	}
+	if sf := roHost.GetSourceFile(testParseOpts(freshPath, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != freshV1 {
+		t.Fatalf("GetSourceFile(fresh.ts) = %v, want %q", sf, freshV1)
+	}
+	// Because roHost did not insert fresh.ts into cache, editing fresh.ts on FS is observed immediately.
+	fs.mu.Lock()
+	fs.contents[freshPath] = freshV2
+	fs.mu.Unlock()
+	if text, ok := textReader.ReadSourceText(tspath.RootedFilePathFromAbsolute(freshPath)); !ok || text != freshV2 {
+		t.Fatalf("read-only host cached miss for fresh.ts: got (%q, %v), want (%q, true)", text, ok, freshV2)
+	}
+	if sf := roHost.GetSourceFile(testParseOpts(freshPath, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != freshV2 {
+		t.Fatalf("read-only host GetSourceFile(fresh.ts) = %v, want %q", sf, freshV2)
+	}
+
+	// OverlaySources retains matching base and virtual snapshots without mutating parent base cache.
+	baseCache := NewParseCache()
+	baseFS := newMemoryReadFS(map[string]string{
+		keptPath:    keptV1,
+		droppedPath: "export const baseDrop = 1;\n",
+	})
+	if text, ok := baseCache.ReadSourceText(baseFS, keptPath); !ok || text != keptV1 {
+		t.Fatalf("base ReadSourceText(kept) = (%q, %v)", text, ok)
+	}
+	if _, ok := baseCache.ReadSourceText(baseFS, droppedPath); !ok {
+		t.Fatalf("base ReadSourceText(dropped) failed")
+	}
+	ov := NewTypedOverlayVFS(baseFS, map[string]string{freshPath: "export const ov = 1;\n"})
+	ovCache := baseCache.OverlaySources(ov)
+	if text, ok := ovCache.ReadSourceText(ov, freshPath); !ok || text != "export const ov = 1;\n" {
+		t.Fatalf("overlay ReadSourceText(fresh) = (%q, %v)", text, ok)
+	}
+	ovRetained := ovCache.RetainOnlySourceSnapshots(map[string]struct{}{
+		keptPath:  {},
+		freshPath: {},
+	})
+	if len(ovRetained) != 2 {
+		t.Fatalf("overlay retained = %v, want both kept and fresh", ovRetained)
+	}
+	// Parent base cache still retains droppedPath untouched.
+	baseFS.mu.Lock()
+	baseFS.contents[droppedPath] = "export const baseDrop = 2;\n"
+	baseFS.mu.Unlock()
+	if text, ok := baseCache.ReadSourceText(baseFS, droppedPath); !ok || text != "export const baseDrop = 1;\n" {
+		t.Fatalf("overlay RetainOnlySourceSnapshots mutated parent base cache: (%q, %v)", text, ok)
 	}
 }

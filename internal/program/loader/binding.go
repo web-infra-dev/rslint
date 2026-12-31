@@ -519,17 +519,16 @@ func orderedProgramIndexesForConfig(set ProjectSet, configDir string) []int {
 
 func (s *Session) appendCompatibilityProgramsWithOptions(
 	binding *LoadResult,
-	targets []target.File,
+	groups [][]target.File,
 	currentDirectory string,
 	singleThreaded bool,
-	cacheSnapshots bool,
+	snapshotMode unboundSnapshotMode,
 	sharedFSCaches *sharedFSCacheState,
 ) error {
-	if len(targets) == 0 {
+	if len(groups) == 0 {
 		return nil
 	}
-	cs := hostfs.VFSCaseSensitivity(s.FS())
-	for _, group := range groupUnboundTargets(targets, currentDirectory, cs) {
+	for _, group := range groups {
 		rootFileNames := make([]string, 0, len(group))
 		for _, target := range group {
 			rootFileNames = append(rootFileNames, target.Path)
@@ -555,7 +554,7 @@ func (s *Session) appendCompatibilityProgramsWithOptions(
 			currentDirectory,
 			lintprogram.SourceOnlyCompilerOptions(),
 			rootFileNames,
-			cacheSnapshots,
+			snapshotMode,
 		)
 		if sharedFS != nil {
 			afterGen := s.refreshSnapshots()
@@ -621,9 +620,10 @@ func (s *Session) LoadAPI(
 	}
 	binding, unbound := s.bindTargetsToProjects(set, plan, singleThreaded)
 	cs := hostfs.VFSCaseSensitivity(s.FS())
-	sharedFSCaches := s.sharedFSCacheForProjectSet(set, len(groupUnboundTargets(unbound, currentDirectory, cs)))
+	groups := groupUnboundTargets(unbound, currentDirectory, cs)
+	sharedFSCaches := s.sharedFSCacheForProjectSet(set, len(groups))
 	defer sharedFSCaches.release()
-	if err := s.appendCompatibilityProgramsWithOptions(&binding, unbound, currentDirectory, singleThreaded, true, sharedFSCaches); err != nil {
+	if err := s.appendCompatibilityProgramsWithOptions(&binding, groups, currentDirectory, singleThreaded, unboundSnapshotsReadWrite, sharedFSCaches); err != nil {
 		return LoadResult{}, err
 	}
 	if s.reuseASTsEnabled() {
@@ -905,15 +905,20 @@ func (s *Session) sharedFSCacheForProjectSet(set ProjectSet, unboundGroupCount i
 
 func (s *Session) rootBatchCompilerHost(
 	cwd string,
-	cacheBatchSnapshots bool,
+	snapshotMode unboundSnapshotMode,
 	cacheASTs bool,
 ) (*sourceGeneration, compiler.CompilerHost, batchResolverVersion, bool) {
 	g := s.refreshSnapshots()
 	host := s.context.compilerHostForGeneration(g, cwd)
 	if cacheASTs {
 		host = hostfs.WithCompilerCaches(host, s.context.parseCache, g.sources)
-	} else if cacheBatchSnapshots {
-		host = hostfs.WithSourceSnapshots(host, g.sources)
+	} else {
+		switch snapshotMode {
+		case unboundSnapshotsReadWrite:
+			host = hostfs.WithSourceSnapshots(host, g.sources)
+		case unboundSnapshotsReadOnly:
+			host = hostfs.WithReadOnlySourceSnapshots(host, g.sources)
+		}
 	}
 	return g, host, g.resolverVersion(), g.tracksWrites()
 }
@@ -924,7 +929,7 @@ func (s *Session) appendRootPrograms(
 	currentDirectory string,
 	singleThreaded bool,
 ) error {
-	return s.appendRootProgramsWithOptions(binding, groups, currentDirectory, singleThreaded, true, false, nil)
+	return s.appendRootProgramsWithOptions(binding, groups, currentDirectory, singleThreaded, unboundSnapshotsReadWrite, false, nil)
 }
 
 func (s *Session) appendRootProgramsWithOptions(
@@ -932,7 +937,7 @@ func (s *Session) appendRootProgramsWithOptions(
 	groups [][]target.File,
 	currentDirectory string,
 	singleThreaded bool,
-	cacheBatchSnapshots bool,
+	snapshotMode unboundSnapshotMode,
 	lazyModuleResolution bool,
 	sharedFSCaches *sharedFSCacheState,
 ) error {
@@ -943,7 +948,7 @@ func (s *Session) appendRootProgramsWithOptions(
 		sort.Slice(group, func(left, right int) bool {
 			return group[left].Path < group[right].Path
 		})
-		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, nil, sharedFSCaches, nil, currentDirectory, singleThreaded, cacheBatchSnapshots, cacheASTs, lazyModuleResolution); err != nil {
+		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, sharedFSCaches, nil, currentDirectory, singleThreaded, snapshotMode, cacheASTs, lazyModuleResolution); err != nil {
 			return err
 		}
 	}
@@ -951,35 +956,34 @@ func (s *Session) appendRootProgramsWithOptions(
 }
 
 // appendSortedRootGroup constructs one source-only root Program from an already
-// sorted, case-collision-free slice of targets. When cacheBatchSnapshots is
-// true (reusable Sessions or mixed plans with pending configured projects), raw
-// source bytes are shared through g.sources without retaining bound ASTs; on
-// OneShot plans once no configured projects remain pending, cacheBatchSnapshots
-// is false so completed batches release raw source text along with their ASTs.
+// sorted, case-collision-free slice of targets. Under unboundSnapshotsReadWrite
+// (reusable Sessions or mixed plans with pending configured projects), raw
+// source bytes are shared through g.sources without retaining bound ASTs; under
+// unboundSnapshotsReadOnly, already-captured overlapping snapshots are read
+// without inserting new files; under unboundSnapshotsNone, completed batches
+// release raw source text along with their ASTs.
 func (s *Session) appendSortedRootGroup(
 	binding *LoadResult,
 	group []target.File,
 	universe *lintprogram.RootUniverse,
-	universeFSCache *lintprogram.SharedFSCache,
 	sharedResolvers *batchResolverCache,
 	sharedFSCaches *sharedFSCacheState,
 	knownRootPaths map[tspath.PathKey]string,
 	currentDirectory string,
 	singleThreaded bool,
-	cacheBatchSnapshots bool,
+	snapshotMode unboundSnapshotMode,
 	lazyModuleResolution bool,
 ) error {
 	return s.appendSortedRootGroupWithCache(
 		binding,
 		group,
 		universe,
-		universeFSCache,
 		sharedResolvers,
 		sharedFSCaches,
 		knownRootPaths,
 		currentDirectory,
 		singleThreaded,
-		cacheBatchSnapshots,
+		snapshotMode,
 		false,
 		lazyModuleResolution,
 	)
@@ -989,13 +993,12 @@ func (s *Session) appendSortedRootGroupWithCache(
 	binding *LoadResult,
 	group []target.File,
 	universe *lintprogram.RootUniverse,
-	universeFSCache *lintprogram.SharedFSCache,
 	sharedResolvers *batchResolverCache,
 	sharedFSCaches *sharedFSCacheState,
 	knownRootPaths map[tspath.PathKey]string,
 	currentDirectory string,
 	singleThreaded bool,
-	cacheBatchSnapshots bool,
+	snapshotMode unboundSnapshotMode,
 	cacheASTs bool,
 	lazyModuleResolution bool,
 ) error {
@@ -1009,7 +1012,7 @@ func (s *Session) appendSortedRootGroupWithCache(
 	var versionBefore batchResolverVersion
 	var tracksWrites bool
 	if universe == nil || cacheASTs {
-		gen, host, versionBefore, tracksWrites = s.rootBatchCompilerHost(currentDirectory, cacheBatchSnapshots, cacheASTs)
+		gen, host, versionBefore, tracksWrites = s.rootBatchCompilerHost(currentDirectory, snapshotMode, cacheASTs)
 	}
 	var sharedResolver *lintprogram.SharedResolver
 	var sharedFS *lintprogram.SharedFSCache
@@ -1025,8 +1028,6 @@ func (s *Session) appendSortedRootGroupWithCache(
 				sharedFS = sharedFSCaches.get(host.FS(), versionBefore)
 			}
 		}
-	} else {
-		sharedFS = universeFSCache
 	}
 	// Resolve imports eagerly during batch construction by default so published
 	// Programs stay frozen after Load() returns unless the caller opted into
@@ -1034,7 +1035,8 @@ func (s *Session) appendSortedRootGroupWithCache(
 	// Session.FS() write or InvalidateSourceSnapshots() overlaps construction,
 	// evict the shared resolver and FS cache immediately so stale or mixed
 	// entries never leak into sibling batches; callers needing an immutable
-	// cross-file snapshot use RootUniverse.
+	// cross-file snapshot use RootUniverse (whose batches isolate CachedByFS
+	// inside universe.cache scoped to rootUniverseSnapshotFS).
 	rootProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:        rootFileNames,
 		Host:                 host,
@@ -1089,23 +1091,21 @@ func (s *Session) LoadCLI(
 	}
 	binding, unbound := s.bindTargetsToProjects(set, plan, singleThreaded)
 	cs := hostfs.VFSCaseSensitivity(s.FS())
+	groups := groupUnboundTargets(unbound, currentDirectory, cs)
+	sharedFSCaches := s.sharedFSCacheForProjectSet(set, len(groups))
+	defer sharedFSCaches.release()
 	if !allRootsSupportedByParser(unbound, cs) {
-		sharedFSCaches := s.sharedFSCacheForProjectSet(set, len(groupUnboundTargets(unbound, currentDirectory, cs)))
-		defer sharedFSCaches.release()
-		if err := s.appendCompatibilityProgramsWithOptions(&binding, unbound, currentDirectory, singleThreaded, true, sharedFSCaches); err != nil {
+		if err := s.appendCompatibilityProgramsWithOptions(&binding, groups, currentDirectory, singleThreaded, unboundSnapshotsReadWrite, sharedFSCaches); err != nil {
 			return LoadResult{}, err
 		}
 	} else {
-		groups := groupUnboundTargets(unbound, currentDirectory, cs)
-		sharedFSCaches := s.sharedFSCacheForProjectSet(set, len(groups))
-		defer sharedFSCaches.release()
 		if !s.reuseASTsEnabled() {
 			// Project ASTs that were parsed while building broad tsconfigs but retained
 			// by no current compiler Program are evicted before root parsing. The root
 			// backend shares source snapshots, not bound compiler AST objects.
 			s.retainCompilerPrograms(binding.compilerPrograms)
 		}
-		if err := s.appendRootProgramsWithOptions(&binding, groups, currentDirectory, singleThreaded, true, set.lazyModuleResolution, sharedFSCaches); err != nil {
+		if err := s.appendRootProgramsWithOptions(&binding, groups, currentDirectory, singleThreaded, unboundSnapshotsReadWrite, set.lazyModuleResolution, sharedFSCaches); err != nil {
 			return LoadResult{}, err
 		}
 		if s.reuseASTsEnabled() {

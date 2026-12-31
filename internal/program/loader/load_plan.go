@@ -218,46 +218,103 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			s.ReleaseBuildCache()
 		}
 	}
+	type unboundSnapshotSlot struct {
+		files []target.File
+		done  bool
+	}
 	var (
-		snapshotMu            sync.Mutex
-		remainingConfigured   int
-		activeSnapshotUnbound int
-		snapshotsReleased     bool
+		snapshotMu             sync.Mutex
+		remainingConfigured    int
+		activeReadWriteUnbound int
+		snapshotsPruned        bool
+		retainedByPath         map[string]struct{}
+		unboundSlots           []unboundSnapshotSlot
 	)
+	var cwdDir tspath.RootedDirectoryPath
+	if rootedCwd, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+		cwdDir = tspath.RootedDirectoryPathFromPath(rootedCwd)
+	}
+	normalizeSnapshotPath := func(path string) string {
+		if cwdDir != "" {
+			return tspath.GetNormalizedAbsolutePath(path, cwdDir)
+		}
+		return tspath.ResolvePath(cwd, path)
+	}
 	initialGen := s.context.current.Load()
-	releaseConfiguredSourceSnapshots := func() {
-		if initialGen != nil {
+	pruneSourceSnapshotsLocked := func() {
+		var keep map[string]struct{}
+		for i := range unboundSlots {
+			if unboundSlots[i].done {
+				continue
+			}
+			for _, file := range unboundSlots[i].files {
+				if keep == nil {
+					keep = make(map[string]struct{}, len(unboundSlots[i].files))
+				}
+				keep[normalizeSnapshotPath(file.Path)] = struct{}{}
+				if file.CanonicalPath != "" && file.CanonicalPath != file.Path {
+					keep[normalizeSnapshotPath(file.CanonicalPath)] = struct{}{}
+				}
+			}
+		}
+		cur := s.context.current.Load()
+		if initialGen != nil && initialGen != cur {
 			initialGen.releaseSourceSnapshots()
 		}
-		if cur := s.context.current.Load(); cur != nil && cur != initialGen {
-			cur.releaseSourceSnapshots()
-		}
+		retainedByPath = cur.retainOnlySourceSnapshots(keep)
+		snapshotsPruned = true
 	}
-	beginUnboundSnapshotUse := func() bool {
+	beginUnboundSnapshotUse := func() unboundSnapshotMode {
 		if !request.OneShot {
-			return true
+			return unboundSnapshotsReadWrite
 		}
 		snapshotMu.Lock()
-		useSnapshots := remainingConfigured > 0
-		if useSnapshots {
-			activeSnapshotUnbound++
+		defer snapshotMu.Unlock()
+		if remainingConfigured > 0 {
+			activeReadWriteUnbound++
+			return unboundSnapshotsReadWrite
 		}
-		snapshotMu.Unlock()
-		return useSnapshots
+		if !snapshotsPruned || len(retainedByPath) > 0 {
+			return unboundSnapshotsReadOnly
+		}
+		return unboundSnapshotsNone
 	}
-	endUnboundSnapshotUse := func(usedSnapshots bool) {
-		if !request.OneShot || !usedSnapshots {
+	endUnboundSnapshotUse := func(slotIdx int, mode unboundSnapshotMode) {
+		if !request.OneShot {
 			return
 		}
 		snapshotMu.Lock()
-		activeSnapshotUnbound--
-		shouldRelease := remainingConfigured == 0 && activeSnapshotUnbound == 0 && !snapshotsReleased
-		if shouldRelease {
-			snapshotsReleased = true
+		defer snapshotMu.Unlock()
+		if slotIdx >= 0 && slotIdx < len(unboundSlots) {
+			unboundSlots[slotIdx].done = true
 		}
-		snapshotMu.Unlock()
-		if shouldRelease {
-			releaseConfiguredSourceSnapshots()
+		if mode == unboundSnapshotsReadWrite {
+			activeReadWriteUnbound--
+		}
+		if remainingConfigured > 0 || activeReadWriteUnbound > 0 {
+			return
+		}
+		if !snapshotsPruned {
+			pruneSourceSnapshotsLocked()
+			return
+		}
+		if len(retainedByPath) > 0 && slotIdx >= 0 && slotIdx < len(unboundSlots) {
+			touchesRetained := false
+			for _, file := range unboundSlots[slotIdx].files {
+				if _, ok := retainedByPath[normalizeSnapshotPath(file.Path)]; ok {
+					touchesRetained = true
+					break
+				}
+				if file.CanonicalPath != "" && file.CanonicalPath != file.Path {
+					if _, ok := retainedByPath[normalizeSnapshotPath(file.CanonicalPath)]; ok {
+						touchesRetained = true
+						break
+					}
+				}
+			}
+			if touchesRetained {
+				pruneSourceSnapshotsLocked()
+			}
 		}
 	}
 	endConfiguredLoad := func() {
@@ -265,14 +322,10 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			return
 		}
 		snapshotMu.Lock()
+		defer snapshotMu.Unlock()
 		remainingConfigured--
-		shouldRelease := remainingConfigured == 0 && activeSnapshotUnbound == 0 && !snapshotsReleased
-		if shouldRelease {
-			snapshotsReleased = true
-		}
-		snapshotMu.Unlock()
-		if shouldRelease {
-			releaseConfiguredSourceSnapshots()
+		if remainingConfigured == 0 && activeReadWriteUnbound == 0 && !snapshotsPruned {
+			pruneSourceSnapshotsLocked()
 		}
 	}
 	configuredLoads := 0
@@ -289,20 +342,24 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					return request.Policies[file].RequiresCrossFileAST
 				})
 				var (
-					knownUnboundPaths  map[tspath.PathKey]string
-					sharedResolvers    *batchResolverCache
-					universeOnce       sync.Once
-					universePtr        atomic.Pointer[lintprogram.RootUniverse]
-					universeFSCachePtr atomic.Pointer[lintprogram.SharedFSCache]
-					universeErr        error
-					remainingUnbound   atomic.Int32
+					knownUnboundPaths map[tspath.PathKey]string
+					sharedResolvers   *batchResolverCache
+					universeOnce      sync.Once
+					universePtr       atomic.Pointer[lintprogram.RootUniverse]
+					universeErr       error
+					remainingUnbound  atomic.Int32
 				)
 				remainingUnbound.Store(int32(len(unboundBatches)))
 				var allRootNames []string
+				universeSlotIdx := -1
 				if hasCrossFilePolicy {
 					allRootNames = make([]string, len(unboundAllSorted))
 					for i, file := range unboundAllSorted {
 						allRootNames[i] = file.Path
+					}
+					if request.OneShot {
+						universeSlotIdx = len(unboundSlots)
+						unboundSlots = append(unboundSlots, unboundSnapshotSlot{files: unboundAllSorted})
 					}
 				} else {
 					knownUnboundPaths = buildKnownRootPaths(unboundAllSorted, cwd, cs)
@@ -312,18 +369,25 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					}
 				}
 				for _, batch := range unboundBatches {
+					batchSlotIdx := -1
+					if !hasCrossFilePolicy && request.OneShot {
+						batchSlotIdx = len(unboundSlots)
+						unboundSlots = append(unboundSlots, unboundSnapshotSlot{files: batch})
+					}
 					var released atomic.Bool
 					loads = append(loads, ProgramLoad{
 						TargetCount:   len(batch),
 						RootFileCount: len(batch),
 						Load: func() (LoadResult, error) {
-							useSnapshots := beginUnboundSnapshotUse()
+							var snapshotMode unboundSnapshotMode
+							if !hasCrossFilePolicy {
+								snapshotMode = beginUnboundSnapshotUse()
+							}
 							defer func() {
 								if !released.Swap(true) {
 									if remainingUnbound.Add(-1) == 0 {
 										if hasCrossFilePolicy {
 											universePtr.Store(nil)
-											universeFSCachePtr.Store(nil)
 										} else {
 											sharedResolvers.release()
 										}
@@ -331,33 +395,27 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 									releaseWhenComplete()
 								}
 							}()
-							defer endUnboundSnapshotUse(useSnapshots)
+							if !hasCrossFilePolicy {
+								defer endUnboundSnapshotUse(batchSlotIdx, snapshotMode)
+							}
 							binding := LoadResult{
 								LintTargetBySourcePath: make(map[string]target.File, len(batch)*2),
 							}
 							for _, file := range batch {
 								storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
 							}
-							var (
-								universe        *lintprogram.RootUniverse
-								universeFSCache *lintprogram.SharedFSCache
-							)
+							var universe *lintprogram.RootUniverse
 							if hasCrossFilePolicy {
 								universeOnce.Do(func() {
+									uMode := beginUnboundSnapshotUse()
+									defer endUnboundSnapshotUse(universeSlotIdx, uMode)
 									g := s.refreshSnapshots()
-									versionBefore := g.resolverVersion()
-									tracksWrites := g.tracksWrites()
 									universeHost := s.context.compilerHostForGeneration(g, cwd)
-									var uFS *lintprogram.SharedFSCache
-									if tracksWrites {
-										if versionBefore.writeInFlight() {
-											sharedFSCaches.evict(nil, versionBefore)
-										} else {
-											uFS = sharedFSCaches.get(universeHost.FS(), versionBefore)
-										}
-									}
-									if useSnapshots {
+									switch uMode {
+									case unboundSnapshotsReadWrite:
 										universeHost = hostfs.WithSourceSnapshots(universeHost, g.sources)
+									case unboundSnapshotsReadOnly:
+										universeHost = hostfs.WithReadOnlySourceSnapshots(universeHost, g.sources)
 									}
 									var built *lintprogram.RootUniverse
 									built, universeErr = lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
@@ -367,15 +425,6 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 										CompilerOptions:  lintprogram.SourceOnlyCompilerOptions(),
 										SingleThreaded:   request.SingleThreaded,
 									})
-									if uFS != nil {
-										afterGen := s.refreshSnapshots()
-										afterVersion := afterGen.resolverVersion()
-										if afterGen != g || afterVersion != versionBefore || !sameComparableFS(afterGen.compilerFS(), g.compilerFS()) {
-											sharedFSCaches.evict(uFS, afterVersion)
-											uFS = nil
-										}
-									}
-									universeFSCachePtr.Store(uFS)
 									universePtr.Store(built)
 								})
 								if universeErr != nil {
@@ -385,19 +434,17 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								if universe == nil {
 									return binding, errors.New("loader: shared root universe is no longer available")
 								}
-								universeFSCache = universeFSCachePtr.Load()
 							}
 							err := s.appendSortedRootGroup(
 								&binding,
 								batch,
 								universe,
-								universeFSCache,
 								sharedResolvers,
 								sharedFSCaches,
 								knownUnboundPaths,
 								cwd,
 								request.SingleThreaded,
-								useSnapshots,
+								snapshotMode,
 								request.LazyModuleResolution,
 							)
 							finalizeResult(&binding)
@@ -409,35 +456,42 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			}
 			// Keep all unmatched roots together when compiler-backed API roots
 			// or case-collision partitions apply.
+			singleSlotIdx := -1
+			if request.OneShot {
+				singleSlotIdx = len(unboundSlots)
+				unboundSlots = append(unboundSlots, unboundSnapshotSlot{files: files})
+			}
 			var released atomic.Bool
 			loads = append(loads, ProgramLoad{
 				TargetCount:   len(files),
 				RootFileCount: len(files),
 				Load: func() (LoadResult, error) {
-					useSnapshots := beginUnboundSnapshotUse()
+					snapshotMode := beginUnboundSnapshotUse()
 					defer func() {
 						if !released.Swap(true) {
 							releaseWhenComplete()
 						}
 					}()
-					defer endUnboundSnapshotUse(useSnapshots)
+					defer endUnboundSnapshotUse(singleSlotIdx, snapshotMode)
 					var err error
 					binding := LoadResult{LintTargetBySourcePath: make(map[string]target.File)}
 					for _, file := range files {
 						storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
 					}
-					if !compilerRoots && allRootsSupportedByParser(files, hostfs.VFSCaseSensitivity(s.FS())) {
+					cs := hostfs.VFSCaseSensitivity(s.FS())
+					groups := groupUnboundTargets(files, cwd, cs)
+					if !compilerRoots && allRootsSupportedByParser(files, cs) {
 						err = s.appendRootProgramsWithOptions(
 							&binding,
-							groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())),
+							groups,
 							cwd,
 							request.SingleThreaded,
-							useSnapshots,
+							snapshotMode,
 							request.LazyModuleResolution,
 							sharedFSCaches,
 						)
 					} else {
-						err = s.appendCompatibilityProgramsWithOptions(&binding, files, cwd, request.SingleThreaded, useSnapshots, sharedFSCaches)
+						err = s.appendCompatibilityProgramsWithOptions(&binding, groups, cwd, request.SingleThreaded, snapshotMode, sharedFSCaches)
 					}
 					finalizeResult(&binding)
 					return binding, err
@@ -577,6 +631,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		})
 	}
 	remainingConfigured = configuredLoads
+	snapshotsPruned = configuredLoads == 0
 	remainingLoads.Store(int32(len(loads)))
 	return loads, nil
 }

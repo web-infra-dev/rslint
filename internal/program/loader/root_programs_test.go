@@ -45,6 +45,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 	"github.com/web-infra-dev/rslint/internal/utils/tsconfig"
@@ -4262,11 +4263,11 @@ func TestSharedFSCachePlanLoadsAndLoadCLISharingAndSoundness(t *testing.T) {
 		}
 	})
 
-	t.Run("plan_loads_shares_across_configured_projects_and_root_universe_batches", func(t *testing.T) {
+	t.Run("plan_loads_isolates_root_universe_batches_from_configured_projects", func(t *testing.T) {
 		const unboundCount = unboundRootBatchSize + 4
 		dir := tspath.NormalizePath(t.TempDir())
 		diskFiles := map[string]string{
-			"package.json":    `{"name":"univ-shared-fs","version":"1.0.0"}`,
+			"package.json":    `{"name":"univ-isolated-fs","version":"1.0.0"}`,
 			"a/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
 			"a/a.ts":          "export const a = 1;\n",
 		}
@@ -4323,14 +4324,19 @@ func TestSharedFSCachePlanLoadsAndLoadCLISharingAndSoundness(t *testing.T) {
 			t.Fatal(lErr)
 		}
 
-		pkg0 := packagejson.Read(progs[0], dir)
-		if pkg0 == nil {
-			t.Fatal("configured prog packagejson.Read returned nil")
+		// Sibling RootUniverse batches still share CachedByFS through universeCache,
+		// while remaining isolated from the configured project's live-FS SharedFSCache.
+		pkgConfigured := packagejson.Read(progs[0], dir)
+		pkgBatch0 := packagejson.Read(progs[1], dir)
+		pkgBatch1 := packagejson.Read(progs[2], dir)
+		if pkgConfigured == nil || pkgBatch0 == nil || pkgBatch1 == nil {
+			t.Fatalf("unexpected nil package.json: configured=%v batch0=%v batch1=%v", pkgConfigured, pkgBatch0, pkgBatch1)
 		}
-		for i := 1; i < len(progs); i++ {
-			if got := packagejson.Read(progs[i], dir); got != pkg0 {
-				t.Fatalf("RootUniverse batch %d did not share SharedFSCache with configured project", i)
-			}
+		if pkgBatch0 != pkgBatch1 {
+			t.Fatal("sibling RootUniverse batches did not share CachedByFS via universeCache")
+		}
+		if pkgBatch0 == pkgConfigured {
+			t.Fatal("RootUniverse batch shared live-FS SharedFSCache with configured project")
 		}
 	})
 
@@ -4672,6 +4678,150 @@ func TestSharedFSCachePlanLoadsAndLoadCLISharingAndSoundness(t *testing.T) {
 		}
 		if pkg := packagejson.Read(finalRes.Programs[0], concDir); pkg == nil || pkg.Field("name") != "conc-v2" {
 			t.Fatalf("post-concurrent-write load observed stale manifest %#v, want conc-v2", pkg)
+		}
+	})
+}
+
+func TestOneShotMixedPlanSharedTargetCoherenceAndUniverseFSIsolation(t *testing.T) {
+	planMixed := func(t *testing.T, crossFile bool, typedBody string) (string, *Session, []ProgramLoad) {
+		t.Helper()
+		tmp, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := tspath.NormalizePath(tmp)
+		files := map[string]string{
+			"tsconfig.json": `{"files":["typed.ts"],"compilerOptions":{"noLib":true}}`,
+			"typed.ts":      typedBody,
+			"shared.ts":     "export const x: number = 1;",
+		}
+		names := []string{"typed.ts", "shared.ts"}
+		for i := range unboundRootBatchSize {
+			name := fmt.Sprintf("u%03d.ts", i)
+			files[name] = "export {};"
+			names = append(names, name)
+		}
+		writeProgramTestFiles(t, dir, files)
+		fs := hostfs.NewCachedDiskFS()
+		plan := target.Plan{}
+		policies := make(map[target.File]rslintconfig.ProjectPolicy)
+		for _, name := range names {
+			f := testLintTarget(fs, dir, tspath.ResolvePath(dir, name))
+			plan.Files = append(plan.Files, f)
+			policies[f] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: crossFile}
+		}
+		policies[plan.Files[0]] = rslintconfig.ProjectPolicy{
+			ExplicitProject: &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"tsconfig.json"}},
+		}
+		frozen, err := WithFrozenIO(fs, plan.PathSpaces(), plan.Files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session := NewSession(frozen)
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope: ActiveOwners, Targets: plan, Policies: policies, OneShot: true, SingleThreaded: true,
+		}, dir, false)
+		if err != nil || len(loads) != 3 {
+			t.Fatalf("expected one project and two batches, got %d loads, err=%v", len(loads), err)
+		}
+		return dir, session, loads
+	}
+
+	loadProgram := func(t *testing.T, load ProgramLoad) *lintprogram.Program {
+		t.Helper()
+		result, err := load.Load()
+		if err != nil || len(result.Programs) != 1 {
+			t.Fatalf("expected one Program, got %d, err=%v", len(result.Programs), err)
+		}
+		return result.Programs[0]
+	}
+
+	// Regression 1: configured project transitively imports shared.ts which is
+	// also an unbound lint target in a later batch. After configured projects
+	// complete, non-overlapping configured raw texts (typed.ts) must still be
+	// reclaimed immediately, while shared.ts stays coherent across disk edits
+	// for both crossFile=false and crossFile=true, and is released once its
+	// consuming batch completes.
+	for _, crossFile := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shared_target_coherence_crossFile=%v", crossFile), func(t *testing.T) {
+			padding := strings.Repeat("p", 64*1024)
+			typedBody := fmt.Sprintf("import { x } from \"./shared\";\nexport const y: number = x;\nexport const pad = %q;\n", padding)
+			dir, session, loads := planMixed(t, crossFile, typedBody)
+			typedPath := tspath.ResolvePath(dir, "typed.ts")
+			sharedPath := tspath.ResolvePath(dir, "shared.ts")
+
+			var originalShared string
+			typedTextRef := func() weak.Pointer[byte] {
+				project := loadProgram(t, loads[0])
+				imported := project.GetSourceFile(sharedPath)
+				if imported == nil || imported.Text() != "export const x: number = 1;" {
+					t.Fatal("missing original import")
+				}
+				originalShared = strings.Clone(imported.Text())
+				typedSF := project.GetSourceFile(typedPath)
+				if typedSF == nil {
+					t.Fatal("missing typed.ts")
+				}
+				return weak.Make(unsafe.StringData(typedSF.Text()))
+			}()
+
+			// Non-overlapping configured project raw source text must already be
+			// released from g.sources before unbound batches load.
+			deadline := time.Now().Add(5 * time.Second)
+			for typedTextRef.Value() != nil {
+				if time.Now().After(deadline) {
+					t.Fatal("non-overlapping configured project typed.ts remained pinned in g.sources")
+				}
+				runtime.GC()
+				runtime.Gosched()
+			}
+
+			if err := os.WriteFile(filepath.FromSlash(sharedPath), []byte("export const x: string = 'edit';"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			batch0 := loadProgram(t, loads[1])
+			root := batch0.GetSourceFile(sharedPath)
+			if root == nil {
+				t.Fatal("missing unbound target shared.ts")
+			}
+			if root.Text() != originalShared {
+				t.Fatalf("same load plan read two versions of shared.ts, project=%q batch=%q", originalShared, root.Text())
+			}
+			loadProgram(t, loads[2])
+			runtime.KeepAlive(session)
+		})
+	}
+
+	// Regression 2: RootUniverse snapshot FS hides files created after capture
+	// (late.js). Configured projects observing the live FS must never pollute
+	// RootUniverse batches via SharedFSCache.
+	t.Run("root_universe_fs_isolated_from_configured_project_shared_fs_cache", func(t *testing.T) {
+		dir, _, loads := planMixed(t, true, `import { x } from "./shared"; export const y: number = x;`)
+		project := loadProgram(t, loads[0])
+		batch0 := loadProgram(t, loads[1])
+		latePath := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(dir, "late.js"))
+		if err := os.WriteFile(filepath.FromSlash(latePath.AsString()), []byte("export {};"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if batch0.FS().FileExists(latePath) || !project.FS().FileExists(latePath) {
+			t.Fatal("expected late.js to be visible only to the configured project")
+		}
+		resolve := func(p *lintprogram.Program, from string) string {
+			return moduleresolver.ResolveModule(p, "./late.js", tspath.ResolvePath(dir, from), moduleresolver.Options{})
+		}
+		isolated := batch0.WithSharedFSCache(lintprogram.NewSharedFSCache())
+		if got := resolve(isolated, "shared.ts"); got != "" {
+			t.Fatalf("expected an isolated miss, got %q", got)
+		}
+		if got := resolve(project, "typed.ts"); got != latePath.AsString() {
+			t.Fatalf("configured lookup got %q, want %q", got, latePath)
+		}
+		if got := resolve(batch0, "shared.ts"); got != "" {
+			t.Fatalf("batch FS and isolated lookup both miss, shared lookup resolved %q", got)
+		}
+		batch1 := loadProgram(t, loads[2])
+		if got := resolve(batch1, "u191.ts"); got != "" {
+			t.Fatalf("second RootUniverse batch unexpectedly resolved late.js: %q", got)
 		}
 	})
 }
