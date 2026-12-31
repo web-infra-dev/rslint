@@ -4798,6 +4798,55 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 				t.Fatalf("after releaseSyntaxSession: drop=%d credit=%d, want 68 and %d", syntaxDrop, afterSyntaxCredit, projDrop+68)
 			}
 		})
+
+		t.Run("closing unit excludes retained response ASTs from GC credit while freeing full budget", func(t *testing.T) {
+			var sampleMu sync.Mutex
+			cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+			sampler := func() heapSample {
+				sampleMu.Lock()
+				defer sampleMu.Unlock()
+				return cur
+			}
+			var calls atomic.Int32
+			adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 256*mib)
+			adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
+			adm.mu.Lock()
+			adm.tracksPending = true
+			adm.pendingUnits = 1
+			hold := adm.reserveLocked(1, 300, false, false)
+			u := adm.reserveLocked(1, 200, false, false)
+			adm.mu.Unlock()
+			defer hold.close()
+
+			// 1200 response ASTs = 600 weight units; plugin floor = 60.
+			// Total prevMemUsed = 300 + 60 + 600 = 960 >= 900 (memBudget*3/4).
+			responseASTs := make([]*ast.SourceFile, 1200)
+			for i := range responseASTs {
+				responseASTs[i] = &ast.SourceFile{}
+			}
+			u.downgradeAfterNativeWithRetainedASTs(1, 60, responseASTs)
+
+			sampleMu.Lock()
+			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 2}
+			sampleMu.Unlock()
+
+			u.close()
+			adm.waitBackgroundGC()
+			adm.mu.Lock()
+			remaining := adm.memUsedLocked()
+			credited := adm.releasedWeightSinceGC
+			adm.mu.Unlock()
+			if got := calls.Load(); got != 0 {
+				t.Fatalf("closing unit with 1200 retained response ASTs triggered %d GCs, want 0", got)
+			}
+			if credited != 60 {
+				t.Fatalf("releasedWeightSinceGC = %d, want 60 (response ASTs excluded)", credited)
+			}
+			if remaining != 300 {
+				t.Fatalf("memUsedLocked() after close = %d, want 300 (full reservation returned)", remaining)
+			}
+			runtime.KeepAlive(responseASTs)
+		})
 	})
 
 	t.Run("two 35 MiB close-only releases after same GC preserve cumulative checker threshold", func(t *testing.T) {

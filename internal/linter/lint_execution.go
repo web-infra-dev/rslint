@@ -2199,6 +2199,10 @@ func (r *programReservation) close() {
 	justReleasedChecker := r.releaseCheckerMemoryBytesDeltaLocked(r.checkerMemBytes)
 	r.releasePluginASTsLocked()
 	r.releaseProgramASTsLocked()
+	// Measure the GC credit before releasing response AST borrows that remain
+	// owned by the completed API result, while still returning the full
+	// reservation to the admission budget before notifying waiters.
+	justReleasedWeight := max(0, prevMemUsed-a.memUsedLocked())
 	r.releaseRetainedASTsLocked()
 	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
@@ -2207,7 +2211,6 @@ func (r *programReservation) close() {
 		a.untypedUnits--
 	}
 	a.activeUnits--
-	justReleasedWeight := max(0, prevMemUsed-a.memUsedLocked())
 	a.onUnitReleasedLocked(prevMemUsed, prevCheckerUsed, justReleasedChecker, justReleasedWeight)
 	a.notify()
 }
