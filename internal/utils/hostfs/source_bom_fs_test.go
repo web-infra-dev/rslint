@@ -2271,3 +2271,86 @@ func TestCachedBOMSourceFSRealpathUnsearchable0400Dir(t *testing.T) {
 		})
 	}
 }
+
+func TestCachedBOMSourceFSRealpathLongExpandedPathFallsBack(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX relative directory symlink exceeding PATH_MAX on expansion")
+	}
+
+	root := t.TempDir()
+	baseline := osvfs.FS()
+	realRoot := baseline.Realpath(tspath.RootedPath(tspath.NormalizePath(root))).AsString()
+	limit := hierarchicalRealpathMaxBytes()
+
+	// Build a deeply nested physical directory close to PATH_MAX so realDeep
+	// itself is reachable, while realDeep + "/" + longName exceeds PATH_MAX.
+	deepDir := root
+	realDeepLen := len(realRoot)
+	segment := strings.Repeat("d", 50)
+	for i := 0; realDeepLen+1+len(segment) <= limit-30; i++ {
+		seg := fmt.Sprintf("d%02d_%s", i, segment[:46])
+		deepDir = filepath.Join(deepDir, seg)
+		realDeepLen += 1 + len(seg)
+	}
+	if err := os.MkdirAll(deepDir, 0o755); err != nil {
+		t.Fatalf("mkdir deepDir (real len=%d): %v", realDeepLen, err)
+	}
+
+	relTarget, err := filepath.Rel(root, deepDir)
+	if err != nil {
+		t.Fatalf("rel path to deepDir: %v", err)
+	}
+	aliasDir := filepath.Join(root, "s")
+	if err := os.Symlink(relTarget, aliasDir); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	longName := strings.Repeat("x", 72) + ".ts"
+	aliasChildHost := filepath.Join(aliasDir, longName)
+	const fileContent = "export const longPathOk = 1;\n"
+	if err := os.WriteFile(aliasChildHost, []byte(fileContent), 0o644); err != nil {
+		t.Fatalf("write via short symlink alias (%d bytes): %v", len(aliasChildHost), err)
+	}
+	// Remove the long leaf through the short alias before t.TempDir cleanup
+	// walks deepDir, which would otherwise hit ENAMETOOLONG on the expanded path.
+	t.Cleanup(func() { _ = os.Remove(aliasChildHost) })
+
+	aliasChild := tspath.RootedPath(tspath.NormalizePath(aliasChildHost))
+	aliasChildFile := tspath.RootedFilePathFromPath(aliasChild)
+	if !baseline.FileExists(aliasChildFile) {
+		t.Fatalf("baseline osvfs.FileExists(%q) = false, want true", aliasChild)
+	}
+	wantRealpath := baseline.Realpath(aliasChild)
+	if wantRealpath != aliasChild {
+		t.Skipf("host OS accepted expanded path beyond %d bytes (%q -> %q)", limit, aliasChild, wantRealpath)
+	}
+
+	for _, preReadDir := range []bool{false, true} {
+		label := "cold"
+		if preReadDir {
+			label = "prewarmed-entries"
+		}
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			disk := NewCachedDiskFS()
+			if preReadDir {
+				_ = disk.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(aliasDir)))
+			}
+			for pass := range 2 {
+				got := disk.Realpath(aliasChild)
+				if got != wantRealpath {
+					t.Fatalf("pass=%d Realpath(%q) = %q (len=%d), want %q (len=%d)",
+						pass, aliasChild, got, len(got), wantRealpath, len(wantRealpath))
+				}
+				gotFile := tspath.RootedFilePathFromPath(got)
+				if !disk.FileExists(gotFile) {
+					t.Fatalf("pass=%d FileExists(%q) = false, want true", pass, gotFile)
+				}
+				if text, ok := disk.ReadFile(gotFile); !ok || text != fileContent {
+					t.Fatalf("pass=%d ReadFile(%q) = (%q, %v), want (%q, true)", pass, gotFile, text, ok, fileContent)
+				}
+			}
+		})
+	}
+}

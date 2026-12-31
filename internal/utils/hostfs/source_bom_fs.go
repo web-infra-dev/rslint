@@ -827,15 +827,44 @@ func isExactNonSymlinkEntry(base string, entries AccessibleDirectoryEntries) boo
 	return found
 }
 
+// hierarchicalRealpathMaxBytes returns the platform path length limit (including
+// NUL) at or above which joining realDir + "/" + base must decline the shortcut
+// and fall back to f.FS.Realpath. Otherwise expanding a short readable symlink
+// alias past PATH_MAX / MAX_PATH can turn a readable alias into ENAMETOOLONG
+// whereas osvfs.Realpath fails EvalSymlinks and preserves the readable alias.
+func hierarchicalRealpathMaxBytes() int {
+	switch runtime.GOOS {
+	case "darwin", "freebsd", "netbsd", "openbsd", "dragonfly":
+		return 1024
+	case "linux":
+		return 4096
+	case "windows":
+		return 260
+	default:
+		return 1024
+	}
+}
+
 func joinVerifiedChild(realDir, origDir, origPath tspath.RootedPath, base string) (tspath.RootedPath, bool) {
 	if !isUsableRealDir(realDir) {
 		return "", false
 	}
+	maxBytes := hierarchicalRealpathMaxBytes()
 	if realDir == origDir {
+		if len(origPath) >= maxBytes {
+			return "", false
+		}
 		return origPath, true
 	}
 	realStr := realDir.AsString()
+	sepLen := 1
 	if realStr[len(realStr)-1] == '/' {
+		sepLen = 0
+	}
+	if len(realStr)+sepLen+len(base) >= maxBytes {
+		return "", false
+	}
+	if sepLen == 0 {
 		return tspath.RootedPath(realStr + base), true
 	}
 	return tspath.RootedPath(realStr + "/" + base), true
