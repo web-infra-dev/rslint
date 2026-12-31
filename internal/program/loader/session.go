@@ -118,11 +118,12 @@ func (s *Session) reuseASTsEnabled() bool {
 }
 
 func (s *Session) wrapCompilerPrograms(programs []*compiler.Program) []*lintprogram.Program {
-	return s.wrapCompilerProgramsWithSharedFSCache(programs, nil)
+	return s.wrapCompilerProgramsWithSharedFSCache(programs, nil, nil)
 }
 
 func (s *Session) wrapCompilerProgramsWithSharedFSCache(
 	programs []*compiler.Program,
+	expectedGen *sourceGeneration,
 	sharedFSCache *lintprogram.SharedFSCache,
 ) []*lintprogram.Program {
 	// A plan reuses its parsed command lines only across overlay generations
@@ -130,9 +131,11 @@ func (s *Session) wrapCompilerProgramsWithSharedFSCache(
 	// with identical syntax trees and an unchanged project plan.
 	view := s.context.current.Load()
 	var generation *byte
-	if s.reuseASTsEnabled() && view.metadata != nil &&
-		!view.probe.addsNewFileOrPackageJSON() && view.metadata.validateProjectInputs() {
-		generation = s.reuseState.metadataToken
+	if expectedGen == nil || (view == expectedGen && view.epoch == s.context.request.epoch.Load()) {
+		if s.reuseASTsEnabled() && view.metadata != nil &&
+			!view.probe.addsNewFileOrPackageJSON() && view.metadata.validateProjectInputs() {
+			generation = s.reuseState.metadataToken
+		}
 	}
 	return lintprogram.NewOwnedFromProjectPlanWithSharedFSCache(programs, generation, sharedFSCache)
 }

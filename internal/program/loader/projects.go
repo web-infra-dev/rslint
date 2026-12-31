@@ -458,7 +458,7 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 	fsCache, targetFS, fsCacheVersion := s.resolveProjectSetFSCache(compilerPrograms, genBefore, versionBefore, tracksWrites)
 	set := ProjectSet{
 		compilerPrograms: compilerPrograms,
-		programs:         s.wrapCompilerProgramsWithSharedFSCache(compilerPrograms, fsCache),
+		programs:         s.wrapCompilerProgramsWithSharedFSCache(compilerPrograms, genBefore, fsCache),
 		configOrders:     orders,
 		targetProjects:   plan.targetProjects,
 		fsCache:          fsCache,

@@ -362,7 +362,7 @@ func (execution *targetedProjectExecution) projectSet(
 		projectSetIndexByPlanIndex[index] = len(set.compilerPrograms) - 1
 	}
 	fsCache, targetFS, fsCacheVersion := execution.session.resolveProjectSetFSCache(set.compilerPrograms, genBefore, versionBefore, tracksWrites)
-	set.programs = execution.session.wrapCompilerProgramsWithSharedFSCache(set.compilerPrograms, fsCache)
+	set.programs = execution.session.wrapCompilerProgramsWithSharedFSCache(set.compilerPrograms, genBefore, fsCache)
 	set.fsCache = fsCache
 	set.fsCacheFS = targetFS
 	set.fsCacheVersion = fsCacheVersion

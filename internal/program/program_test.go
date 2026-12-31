@@ -6368,12 +6368,21 @@ func TestCachedByFSSharingAndIsolation(t *testing.T) {
 	}); got != "shared-fs-v1" || !dt1.ObservedExternalFS() {
 		t.Fatalf("singleDirect CachedByFS = %q ext=%v", got, dt1.ObservedExternalFS())
 	}
-	pairDirect := lintprogram.NewOwnedFromProjectPlanWithSharedFSCache([]*compiler.Program{rawB}, gen, directCache)[0]
-	if got := lintprogram.CachedByFS(pairDirect.WithExternalReadTracker(&dt2), directKey{}, func() string {
-		directBuilds.Add(1)
-		return "rebuilt"
-	}); got != "shared-fs-v1" || !dt2.ObservedExternalFS() {
-		t.Fatalf("pairDirect CachedByFS = %q ext=%v", got, dt2.ObservedExternalFS())
+	pairDirect := lintprogram.NewOwnedFromProjectPlanWithSharedFSCache([]*compiler.Program{rawA, rawB}, gen, directCache)
+	var dtB lintprogram.ExternalReadTracker
+	for i, tc := range []struct {
+		prog    *lintprogram.Program
+		tracker *lintprogram.ExternalReadTracker
+	}{
+		{pairDirect[0], &dt2},
+		{pairDirect[1], &dtB},
+	} {
+		if got := lintprogram.CachedByFS(tc.prog.WithExternalReadTracker(tc.tracker), directKey{}, func() string {
+			directBuilds.Add(1)
+			return "rebuilt"
+		}); got != "shared-fs-v1" || !tc.tracker.ObservedExternalFS() {
+			t.Fatalf("pairDirect[%d] CachedByFS = %q ext=%v", i, got, tc.tracker.ObservedExternalFS())
+		}
 	}
 	if directBuilds.Load() != 1 {
 		t.Fatalf("directBuilds = %d, want 1", directBuilds.Load())

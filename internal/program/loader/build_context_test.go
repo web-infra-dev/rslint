@@ -4457,3 +4457,87 @@ func TestConfigDepTrackingFSHasOverlayPackageJSON(t *testing.T) {
 		t.Fatal("cyclic configDepTrackingFS must return false for HasVirtualOverlayEntries")
 	}
 }
+
+func TestProjectKeyClearedOnMidBuildSnapshotRotation(t *testing.T) {
+	for _, sc := range []struct {
+		name  string
+		scope ProjectScope
+	}{
+		{name: "AllDeclared", scope: AllDeclared},
+		{name: "ActiveOwners", scope: ActiveOwners},
+	} {
+		t.Run(sc.name, func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			app := tspath.ResolvePath(root, "app.ts")
+			pkg := tspath.ResolvePath(root, "package.json")
+			writeProgramBuildFixture(t, root, map[string]string{
+				"tsconfig.json": `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true,"types":[]},"files":["str.ts","num.ts","app.ts"]}`,
+				"str.ts":        "export const v = 'ok';",
+				"num.ts":        "export const v = 42;",
+				"app.ts":        "import { v } from '#value'; export const s: string = v;",
+				"package.json":  `{"name":"remap-test","imports":{"#value":"./str.ts"}}`,
+			})
+			disk := bundled.WrapFS(osvfs.FS())
+			fs := &parallelProgramTestFS{FS: disk}
+			parent := NewSession(fs)
+			parent.EnableASTReuse()
+			child := parent.WithOverlay(hostfs.NewTypedOverlayVFS(fs, nil))
+			file := testLintTarget(fs, root, app)
+			req := ProjectBuildRequest{
+				Configs:  map[string]rslintconfig.RslintConfig{root: projectConfig("./tsconfig.json")},
+				Targets:  target.Plan{Files: []target.File{file}},
+				Policies: map[target.File]rslintconfig.ProjectPolicy{file: {ExplicitProject: &rslintconfig.ProjectDeclaration{BaseDirectory: root, Patterns: rslintconfig.ProjectPaths{"./tsconfig.json"}}}},
+				Scope:    sc.scope, SingleThreaded: true,
+			}
+			sawApp, sawManifest, rotated := false, false, false
+			fs.readFile = func(path tspath.RootedFilePath) (string, bool) {
+				txt, ok := disk.ReadFile(path)
+				if path.AsString() == app {
+					sawApp = true
+				}
+				if path.AsString() == pkg {
+					sawManifest = true
+				}
+				if sawApp && sawManifest && !rotated {
+					rotated = true
+					if err := os.WriteFile(filepath.FromSlash(pkg), []byte(`{"name":"remap-test","imports":{"#value":"./num.ts"}}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					parent.InvalidateSourceSnapshots()
+				}
+				return txt, ok
+			}
+
+			beforeSet, err := child.BuildProjects(req)
+			if err != nil || beforeSet.Len() != 1 {
+				t.Fatalf("first BuildProjects: len=%d err=%v", beforeSet.Len(), err)
+			}
+			if !rotated {
+				t.Fatal("mid-build snapshot rotation did not trigger")
+			}
+			before := beforeSet.Programs()[0]
+			if beforeSet.fsCache != nil {
+				t.Fatal("expected SharedFSCache to be rejected after mid-build snapshot rotation")
+			}
+			if before.ProjectKey() != (lintprogram.ProjectKey{}) {
+				t.Fatalf("stale program unexpectedly received ProjectKey %v after mid-build snapshot rotation", before.ProjectKey())
+			}
+
+			afterSet, err := child.BuildProjects(req)
+			if err != nil || afterSet.Len() != 1 {
+				t.Fatalf("second BuildProjects: len=%d err=%v", afterSet.Len(), err)
+			}
+			after := afterSet.Programs()[0]
+			if before.ProjectKey() == after.ProjectKey() && before.ProjectKey() != (lintprogram.ProjectKey{}) {
+				t.Fatal("rotated builds shared a nonzero ProjectKey")
+			}
+			var codes []int
+			for _, d := range after.NoEmitDiagnostics(t.Context()) {
+				codes = append(codes, int(d.Code()))
+			}
+			if !slices.Contains(codes, 2322) {
+				t.Fatalf("second build diagnostics = %v, want TS2322", codes)
+			}
+		})
+	}
+}
