@@ -68,6 +68,53 @@ function takeTransferableTaskFrame(task: LintTask): ArrayBuffer | undefined {
   return takeTransferableFrameBuffer(desc.value);
 }
 
+/**
+ * Read a data property without invoking getters (walks own and inherited
+ * descriptors up to `Object.prototype`, returning `undefined` for accessors).
+ */
+function readDataProperty(obj: object, key: string): unknown {
+  let cur: object | null = obj;
+  while (cur !== null && cur !== Object.prototype) {
+    const desc = Object.getOwnPropertyDescriptor(cur, key);
+    if (desc !== undefined) {
+      return 'value' in desc ? desc.value : undefined;
+    }
+    cur = Object.getPrototypeOf(cur) as object | null;
+  }
+  return undefined;
+}
+
+function readOwnStringProperty(obj: object, key: string): string | undefined {
+  const value = readDataProperty(obj, key);
+  return typeof value === 'string' ? value : undefined;
+}
+
+function readTaskFilePathSafely(
+  task: LintTask | undefined,
+  cached?: string,
+): string {
+  if (cached !== undefined) return cached;
+  if (!task) return '';
+  try {
+    return typeof task.filePath === 'string' ? task.filePath : '';
+  } catch {
+    return '';
+  }
+}
+
+function readTaskTypeSession(task: LintTask): string | undefined {
+  const raw = readDataProperty(task, 'typeServices');
+  if (raw === null || typeof raw !== 'object') return undefined;
+  return readOwnStringProperty(raw, 'session');
+}
+
+function readTaskCheckerSession(task: LintTask): string | undefined {
+  const raw = readDataProperty(task, 'typeServices');
+  if (raw === null || typeof raw !== 'object') return undefined;
+  if (readDataProperty(raw, 'syntaxOnly') === true) return undefined;
+  return readOwnStringProperty(raw, 'session');
+}
+
 // ─── Configuration ─────────────────────────────────────────────────────
 
 export interface WorkerPoolOptions {
@@ -215,7 +262,11 @@ interface WorkerSlot {
 
 interface PendingTask {
   taskId: number;
-  filePath: string;
+  filePath: string | undefined;
+  /** Retained only when `filePath` is accessor-backed (not a data string), so
+   *  failure paths can perform a guarded fallback without invoking getters on
+   *  dispatch or retaining `task` / `frame` for normal tasks. */
+  fallbackTask?: LintTask;
   cancelSlot: number;
   resolve: (r: LintFileResult) => void;
   /** Monotonic `performance.now()` deadline when this task times out. */
@@ -1394,7 +1445,7 @@ export class WorkerPool {
         // misconfigured caller doesn't crash. Each task gets a fully
         // populated empty result so downstream merge code is unchanged.
         return tasks.map((t) => ({
-          filePath: t.filePath,
+          filePath: readTaskFilePathSafely(t),
           diagnostics: [],
           fixes: [],
           suggestionsCount: 0,
@@ -1441,7 +1492,7 @@ export class WorkerPool {
             // later tasks to a closed pool with no worker left to settle them.
             if (pool.closed) {
               resolve({
-                filePath: task.filePath,
+                filePath: readTaskFilePathSafely(task),
                 diagnostics: [],
                 fixes: [],
                 suggestionsCount: 0,
@@ -1718,7 +1769,7 @@ export class WorkerPool {
         this.releaseWave(head, false);
         this.cancelPool.release(head.cancelSlot);
         head.resolve({
-          filePath: head.task.filePath,
+          filePath: readTaskFilePathSafely(head.task),
           diagnostics: [],
           fixes: [],
           suggestionsCount: 0,
@@ -1727,10 +1778,7 @@ export class WorkerPool {
         continue;
       }
 
-      const headSession =
-        head.task.typeServices && !head.task.typeServices.syntaxOnly
-          ? head.task.typeServices.session
-          : undefined;
+      const headSession = readTaskCheckerSession(head.task);
       if (!headSession || this.pendingQueue.length === 1) {
         const q = this.pendingQueue.shift()!;
         if (this.adaptiveGrowth && q.measureEpoch === this.congestionEpoch) {
@@ -1786,10 +1834,7 @@ export class WorkerPool {
       for (let i = 1; i < scanLimit; i++) {
         const cand = this.pendingQueue.at(i)!;
         if (cand.cancelled) continue;
-        const candSession =
-          cand.task.typeServices && !cand.task.typeServices.syntaxOnly
-            ? cand.task.typeServices.session
-            : undefined;
+        const candSession = readTaskCheckerSession(cand.task);
         const candInflight = !candSession
           ? 0
           : candSession === headSession
@@ -1815,6 +1860,67 @@ export class WorkerPool {
     return undefined;
   }
 
+  private hasIdleWorker(excludedSlots?: ReadonlySet<WorkerSlot>): boolean {
+    for (const slot of this.workers) {
+      if (slot.ready && slot.inflight.size === 0 && !excludedSlots?.has(slot)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private findIdleWorkerForTask(
+    task: LintTask,
+    excludedSlots?: ReadonlySet<WorkerSlot>,
+  ): WorkerSlot | undefined {
+    const preferLoadedConfig = this.opts.configs.length > 1;
+    const taskConfigKey = preferLoadedConfig
+      ? (readOwnStringProperty(task, 'configKey') ?? '')
+      : '';
+    const checkLoadedConfig =
+      preferLoadedConfig && this.declaredConfigKeys.has(taskConfigKey);
+
+    let firstIdle: WorkerSlot | undefined;
+    for (const slot of this.workers) {
+      if (!slot.ready || slot.inflight.size > 0) continue;
+      if (excludedSlots?.has(slot)) continue;
+      if (!checkLoadedConfig) return slot;
+      if (
+        slot.lazyConfigs !== true ||
+        (slot.loadedConfigKeys?.has(taskConfigKey) ?? false)
+      ) {
+        return slot;
+      }
+      firstIdle ??= slot;
+    }
+    return firstIdle;
+  }
+
+  private adoptWorkerSlot(slot: WorkerSlot): void {
+    // Keep eager warmup workers ahead of lazy expansion workers (and preserve
+    // ascending slot.id within each tier) so an expansion worker that finishes
+    // fingerprint-only init early never jumps ahead of an eager worker that
+    // already imported all configs.
+    const slotLazy = slot.lazyConfigs === true;
+    let insertAt = this.workers.length;
+    for (let i = 0; i < this.workers.length; i++) {
+      const existing = this.workers[i];
+      const existingLazy = existing.lazyConfigs === true;
+      if (
+        (!slotLazy && existingLazy) ||
+        (slotLazy === existingLazy && slot.id < existing.id)
+      ) {
+        insertAt = i;
+        break;
+      }
+    }
+    if (insertAt === this.workers.length) {
+      this.workers.push(slot);
+    } else {
+      this.workers.splice(insertAt, 0, slot);
+    }
+  }
+
   private kickQueue(arrivalWave?: number, fromBatchEnqueue = false): void {
     if (this.closed) return;
     if (this.pendingQueue.length === 0) {
@@ -1822,14 +1928,25 @@ export class WorkerPool {
       if (this.inflightCount === 0) this.stopTimeoutSweep();
       return;
     }
-    const measureCursor = this.adaptiveGrowth ? this.congestionTracker.size : 0;
+    let idleBudget = 0;
     for (const slot of this.workers) {
-      if (this.pendingQueue.length === 0) break;
-      if (!slot.ready) continue;
-      if (slot.inflight.size > 0) continue;
-      const q = this.selectNextQueuedTask(measureCursor);
-      if (q) {
-        this.dispatchToWorker(slot, q);
+      if (slot.ready && slot.inflight.size === 0) idleBudget++;
+    }
+    if (idleBudget > 0) {
+      const measureCursor = this.adaptiveGrowth
+        ? this.congestionTracker.size
+        : 0;
+      let failedSlots: Set<WorkerSlot> | undefined;
+      while (!this.closed && idleBudget > 0 && this.pendingQueue.length > 0) {
+        if (!this.hasIdleWorker(failedSlots)) break;
+        const q = this.selectNextQueuedTask(measureCursor);
+        if (!q) break;
+        const slot = this.findIdleWorkerForTask(q.task, failedSlots);
+        if (!slot) break;
+        idleBudget--;
+        if (!this.dispatchToWorker(slot, q)) {
+          (failedSlots ??= new Set()).add(slot);
+        }
       }
     }
     this.resetCongestedArrivalsIfQuiescent();
@@ -1849,7 +1966,7 @@ export class WorkerPool {
           await terminateWorker(slot.worker).catch(() => undefined);
           return;
         }
-        this.workers.push(slot);
+        this.adoptWorkerSlot(slot);
       })
       .finally(() => this.startingWorkers.delete(start));
     this.startingWorkers.add(start);
@@ -2117,7 +2234,7 @@ export class WorkerPool {
     this.releaseWave(q, false);
     this.cancelPool.release(q.cancelSlot);
     q.resolve({
-      filePath: q.task.filePath,
+      filePath: readTaskFilePathSafely(q.task),
       diagnostics: [],
       fixes: [],
       suggestionsCount: 0,
@@ -2160,10 +2277,8 @@ export class WorkerPool {
     try {
       if (this.pendingQueue.length > 0) {
         const cancelled = this.pendingQueue.extractMatching((queued) => {
-          if (
-            queued.task.typeServices &&
-            retired.has(queued.task.typeServices.session)
-          ) {
+          const session = readTaskTypeSession(queued.task);
+          if (session !== undefined && retired.has(session)) {
             queued.cancelled = true;
             return true;
           }
@@ -2264,7 +2379,7 @@ export class WorkerPool {
         // shutdown failure — host strict-runner counters and LSP
         // result categorisation distinguish the two.
         q.resolve({
-          filePath: q.task.filePath,
+          filePath: readTaskFilePathSafely(q.task),
           diagnostics: [],
           fixes: [],
           suggestionsCount: 0,
@@ -2272,7 +2387,7 @@ export class WorkerPool {
         });
       } else {
         q.resolve({
-          filePath: q.task.filePath,
+          filePath: readTaskFilePathSafely(q.task),
           diagnostics: [],
           fixes: [],
           suggestionsCount: 0,
@@ -2563,16 +2678,28 @@ export class WorkerPool {
         return;
       }
       if (msg.kind === 'config-loaded') {
-        if (typeof msg.configKey === 'string') {
-          slot.loadedConfigKeys.add(msg.configKey);
-        }
         const taskId = msg.taskId as number;
         const p = slot.inflight.get(taskId);
-        if (p && p.awaitingConfigLoad) {
-          p.awaitingConfigLoad = false;
-          p.timeoutPhase = 'task';
-          p.timeoutMs = this.opts.taskTimeoutMs;
-          p.deadline = performance.now() + this.opts.taskTimeoutMs;
+        if (p) {
+          const now = performance.now();
+          // Enforce an elapsed deadline even if the periodic sweep timer has
+          // not fired yet so a late `config-loaded` cannot reset an expired
+          // import deadline into a fresh task deadline.
+          if (now >= p.deadline) {
+            this.handleTaskTimeout(slot, p);
+            return;
+          }
+          if (typeof msg.configKey === 'string') {
+            slot.loadedConfigKeys?.add(msg.configKey);
+          }
+          if (p.awaitingConfigLoad) {
+            p.awaitingConfigLoad = false;
+            p.timeoutPhase = 'task';
+            p.timeoutMs = this.opts.taskTimeoutMs;
+            p.deadline = now + this.opts.taskTimeoutMs;
+          }
+        } else if (typeof msg.configKey === 'string') {
+          slot.loadedConfigKeys?.add(msg.configKey);
         }
         return;
       }
@@ -2591,6 +2718,12 @@ export class WorkerPool {
         // (still-pending) PendingTask or undefined — never some other
         // task that happens to share the id.
         if (!p) return;
+        // Enforce an elapsed deadline before accepting a late result that
+        // arrived between periodic sweep ticks.
+        if (performance.now() >= p.deadline) {
+          this.handleTaskTimeout(slot, p);
+          return;
+        }
         slot.inflight.delete(taskId);
         this.onInflightRemoved();
         slot.typeBridge?.resetCancelledTask();
@@ -2825,7 +2958,7 @@ export class WorkerPool {
       this.releaseWave(q, !q.cancelled);
       this.cancelPool.release(q.cancelSlot);
       q.resolve({
-        filePath: q.task.filePath,
+        filePath: readTaskFilePathSafely(q.task),
         diagnostics: [],
         fixes: [],
         suggestionsCount: 0,
@@ -2849,7 +2982,7 @@ export class WorkerPool {
     const parseError =
       kind === 'shutdown' ? 'shutdown' : `worker_crashed: ${err.message}`;
     pending.resolve({
-      filePath: pending.filePath,
+      filePath: readTaskFilePathSafely(pending.fallbackTask, pending.filePath),
       diagnostics: [],
       fixes: [],
       suggestionsCount: 0,
@@ -2970,7 +3103,7 @@ export class WorkerPool {
     });
     // Reject this task with a "plugin-lint-failed"-shaped result.
     pending.resolve({
-      filePath: pending.filePath,
+      filePath: readTaskFilePathSafely(pending.fallbackTask, pending.filePath),
       diagnostics: [],
       fixes: [],
       suggestionsCount: 0,
@@ -2991,15 +3124,36 @@ export class WorkerPool {
    * takes the task off the queue — not at enqueue time. A single shared
    * periodic sweep checks `slot.inflight` deadlines while tasks are active,
    * avoiding per-file `setTimeout`/`clearTimeout` churn.
+   *
+   * Returns `true` when the message was posted to the worker, or `false`
+   * when `postMessage` threw synchronously (so `kickQueue` does not reuse
+   * the same slot within the same synchronous pass).
    */
-  private dispatchToWorker(slot: WorkerSlot, q: QueuedTask): void {
+  private dispatchToWorker(slot: WorkerSlot, q: QueuedTask): boolean {
     const { task, taskId, cancelSlot, resolve: resolveOk } = q;
 
-    const taskConfigKey = task.configKey ?? '';
+    // Inspect data descriptors without invoking caller-defined getters on
+    // public tasks, so accessor-backed fields execute at most once during
+    // structured clone in `postMessage`.
+    const cachedFilePath = readOwnStringProperty(task, 'filePath');
+    const taskConfigKey = readOwnStringProperty(task, 'configKey') ?? '';
+    let typeSession: string | undefined;
+    let checkerSession: string | undefined;
+    const rawTypeServices = readDataProperty(task, 'typeServices');
+    if (rawTypeServices !== null && typeof rawTypeServices === 'object') {
+      typeSession = readOwnStringProperty(rawTypeServices, 'session');
+      if (
+        typeSession !== undefined &&
+        readDataProperty(rawTypeServices, 'syntaxOnly') !== true
+      ) {
+        checkerSession = typeSession;
+      }
+    }
+
     const awaitingConfigLoad =
       slot.lazyConfigs === true &&
       this.declaredConfigKeys.has(taskConfigKey) &&
-      !slot.loadedConfigKeys.has(taskConfigKey);
+      !(slot.loadedConfigKeys?.has(taskConfigKey) ?? false);
 
     const timeoutPhase: 'init' | 'task' = awaitingConfigLoad ? 'init' : 'task';
     const timeoutMs = awaitingConfigLoad
@@ -3008,7 +3162,8 @@ export class WorkerPool {
 
     const pending: PendingTask = {
       taskId,
-      filePath: task.filePath,
+      filePath: cachedFilePath,
+      fallbackTask: cachedFilePath === undefined ? task : undefined,
       cancelSlot,
       cancelled: false,
       awaitingConfigLoad,
@@ -3016,11 +3171,8 @@ export class WorkerPool {
       timeoutMs,
       deadline: performance.now() + timeoutMs,
       typeServices: q.typeServices,
-      typeSession: task.typeServices?.session,
-      checkerSession:
-        task.typeServices && !task.typeServices.syntaxOnly
-          ? task.typeServices.session
-          : undefined,
+      typeSession,
+      checkerSession,
       wave: q.wave,
       measureEpoch: q.measureEpoch,
       measureStart: q.measureStart,
@@ -3136,8 +3288,8 @@ export class WorkerPool {
           slot.internedSettings = settingsCache;
         }
       }
-      if (pending.typeSession && !task.typeServices?.syntaxOnly)
-        slot.typeSessions.add(pending.typeSession);
+      if (pending.checkerSession) slot.typeSessions.add(pending.checkerSession);
+      return true;
     } catch (err) {
       if (slot.inflight.delete(taskId)) {
         this.onInflightRemoved();
@@ -3167,7 +3319,13 @@ export class WorkerPool {
       //      next round-robin pass would be mis-tagged
       //      `postMessage_failed` instead of `worker_crashed` (which
       //      is what the eventual 'exit' handler stamps).
-      const errName = (err as Error).name;
+      const errName =
+        err instanceof Error
+          ? err.name
+          : typeof err === 'object' && err !== null && 'name' in err
+            ? String((err as { name: unknown }).name)
+            : '';
+      const errMessage = err instanceof Error ? err.message : String(err);
       if (errName !== 'DataCloneError') {
         slot.ready = false;
         if (!slot.exited) {
@@ -3179,12 +3337,12 @@ export class WorkerPool {
         }
       }
       resolveOk({
-        filePath: task.filePath,
+        filePath: readTaskFilePathSafely(task, cachedFilePath),
         diagnostics: [],
         fixes: [],
         suggestionsCount: 0,
         cancelled: false,
-        parseError: `postMessage_failed: ${(err as Error).message}`,
+        parseError: `postMessage_failed: ${errMessage}`,
       });
       // Re-drain the queue, DEFERRED via `queueMicrotask` rather than a
       // direct call (#2). For DataCloneError the slot stays ready and
@@ -3199,6 +3357,7 @@ export class WorkerPool {
       queueMicrotask(() => {
         this.kickQueue();
       });
+      return false;
     }
   }
 }

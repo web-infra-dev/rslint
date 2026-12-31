@@ -808,14 +808,19 @@ describe('SourceCode lazy comments, backward cursors, padded slices, and scope c
     );
   });
 
-  test('class-based SourceCode shares prototype methods across instances and isolates engine directive state privately', () => {
+  test('class-based SourceCode shares prototype methods and own lazy descriptors across instances and isolates engine directive state privately', () => {
     const text1 =
       '/* global Foo:writable */\n/* eslint-disable-next-line no-console */\nFoo();';
     const text2 = 'const bar = 2;';
+    let scope1Calls = 0;
+    const scope1 = { type: 'global', variables: [] };
     const sc1 = createSourceCode({
       text: text1,
       ast: mkSpanNode('Program', 0, text1.length, { body: [] }),
-      scopeManagerFactory: () => ({}),
+      scopeManagerFactory: () => {
+        scope1Calls++;
+        return scope1;
+      },
       parsedComments: [
         { type: 'Block', value: ' global Foo:writable ', start: 0, end: 25 },
         {
@@ -832,34 +837,76 @@ describe('SourceCode lazy comments, backward cursors, padded slices, and scope c
       scopeManagerFactory: () => ({}),
     });
 
-    // Prototype methods and getters are shared across instances (no per-file closures).
+    // Prototype methods are shared across instances (no per-file closures).
     expect(Object.getPrototypeOf(sc1)).toBe(Object.getPrototypeOf(sc2));
     expect(Object.getPrototypeOf(sc1)).not.toBe(Object.prototype);
     expect(sc1.getText).toBe(sc2.getText);
     expect(sc1.getFirstToken).toBe(sc2.getFirstToken);
     expect(sc1.getScope).toBe(sc2.getScope);
     expect(Object.hasOwn(sc1, 'getText')).toBe(false);
-    expect(Object.hasOwn(sc1, 'lines')).toBe(false);
+
+    // ESLint v10 exposes `lines`, `scopeManager`, and `tokensAndComments` as
+    // own enumerable properties so shallow copies (`{ ...sourceCode }`) retain
+    // them; rslint shares one module-level getter function per field and keeps
+    // them lazy until accessed.
+    expect(scope1Calls).toBe(0);
+    for (const key of ['lines', 'scopeManager', 'tokensAndComments'] as const) {
+      const desc1 = Object.getOwnPropertyDescriptor(sc1, key);
+      const desc2 = Object.getOwnPropertyDescriptor(sc2, key);
+      expect(desc1?.enumerable, key).toBe(true);
+      expect(desc1?.configurable, key).toBe(true);
+      expect(typeof desc1?.get, key).toBe('function');
+      expect(desc1?.get, key).toBe(desc2?.get);
+    }
+    expect(scope1Calls).toBe(0);
     expect(Object.keys(sc1).sort()).toEqual([
       'ast',
       'hasBOM',
       'isESTree',
+      'lines',
       'parserServices',
+      'scopeManager',
       'text',
+      'tokensAndComments',
       'visitorKeys',
     ]);
     expect(Object.getOwnPropertyNames(sc1).sort()).toEqual([
       'ast',
       'hasBOM',
       'isESTree',
+      'lines',
       'parserServices',
+      'scopeManager',
       'text',
+      'tokensAndComments',
       'visitorKeys',
     ]);
-    expect(Object.getOwnPropertySymbols({ ...sc1 })).toEqual([]);
+    expect(scope1Calls).toBe(0);
     expect(Object.getOwnPropertySymbols(Object.getPrototypeOf(sc1))).toEqual(
       [],
     );
+
+    // Shallow object spread retains all public ESLint own fields while keeping
+    // the private Symbol state non-enumerable.
+    const spreadCopy = { ...sc1 };
+    expect(scope1Calls).toBe(1);
+    expect(spreadCopy.text).toBe(text1);
+    expect(spreadCopy.ast).toBe(sc1.ast);
+    expect(spreadCopy.hasBOM).toBe(false);
+    expect(spreadCopy.isESTree).toBe(true);
+    expect(spreadCopy.visitorKeys).toBe(sc1.visitorKeys);
+    expect(spreadCopy.parserServices).toBe(sc1.parserServices);
+    expect(spreadCopy.lines).toEqual([
+      '/* global Foo:writable */',
+      '/* eslint-disable-next-line no-console */',
+      'Foo();',
+    ]);
+    expect(spreadCopy.scopeManager).toBe(scope1);
+    expect(spreadCopy.tokensAndComments.map((t) => t.value)).toEqual([
+      ' global Foo:writable ',
+      ' eslint-disable-next-line no-console ',
+    ]);
+    expect(Object.getOwnPropertySymbols(spreadCopy)).toEqual([]);
 
     // Mutating public getAllComments() output cannot corrupt private engine directives/scope.
     const publicComments = sc1.getAllComments();

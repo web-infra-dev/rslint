@@ -1905,4 +1905,568 @@ describe('Worker rule contexts', () => {
       await cleanupTempDir(dir);
     }
   });
+
+  test('late config-loaded and result messages enforce expired deadlines before the next sweep tick', async () => {
+    const cfgA = {
+      configPath: '/cfg-a/rslint.config.ts',
+      configDirectory: '/cfg-a',
+    };
+    const cfgB = {
+      configPath: '/cfg-b/rslint.config.ts',
+      configDirectory: '/cfg-b',
+    };
+
+    // 1. Late `config-loaded` arriving after the import deadline elapsed must
+    //    trigger `task_timeout` instead of resetting into a fresh task deadline.
+    {
+      const pool = new WorkerPool({
+        configs: [cfgA, cfgB],
+        workerCount: 1,
+        warmupWorkerCount: 1,
+        workerInitTimeoutMs: 5_000,
+        taskTimeoutMs: 5_000,
+        retryCap: 0,
+      });
+      const worker = new FakeWorker([]);
+      const slot = {
+        ...makeSlot(worker, 0),
+        lazyConfigs: true,
+        loadedConfigKeys: new Set<string>(),
+      };
+      const internals = pool as any;
+      internals.workers = [slot];
+      internals.attachOngoingHandlers(slot);
+
+      const batch = pool.lintBatch([
+        {
+          filePath: 'lazy-import.ts',
+          frame: new Uint8Array(),
+          configKey: cfgA.configDirectory,
+          rules: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(slot.inflight.size).toBe(1);
+      const [taskId, pending] = [
+        ...(slot.inflight as Map<number, any>).entries(),
+      ][0];
+      expect(pending.awaitingConfigLoad).toBe(true);
+      expect(pending.timeoutPhase).toBe('init');
+
+      // Backdate the deadline before the periodic sweep fires.
+      pending.deadline = performance.now() - 1;
+      worker.emit('message', {
+        kind: 'config-loaded',
+        taskId,
+        configKey: cfgA.configDirectory,
+      });
+
+      const results = await batch;
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        filePath: 'lazy-import.ts',
+        parseError: 'task_timeout',
+        cancelled: false,
+      });
+      expect(slot.inflight.size).toBe(0);
+      expect(slot.ready).toBe(false);
+      expect(worker.terminateCalls).toBe(1);
+      expect(slot.loadedConfigKeys.has(cfgA.configDirectory)).toBe(false);
+
+      worker.emit('exit', 1);
+      await pool.shutdown();
+    }
+
+    // 2. Late `result` arriving after the task deadline elapsed must trigger
+    //    `task_timeout` instead of resolving as a late success.
+    {
+      const pool = new WorkerPool({
+        configs: [cfgA],
+        workerCount: 1,
+        warmupWorkerCount: 1,
+        taskTimeoutMs: 5_000,
+        retryCap: 0,
+      });
+      const worker = new FakeWorker([]);
+      const slot = {
+        ...makeSlot(worker, 0),
+        lazyConfigs: false,
+        loadedConfigKeys: new Set([cfgA.configDirectory]),
+      };
+      const internals = pool as any;
+      internals.workers = [slot];
+      internals.attachOngoingHandlers(slot);
+
+      const batch = pool.lintBatch([
+        {
+          filePath: 'late-result.ts',
+          frame: new Uint8Array(),
+          configKey: cfgA.configDirectory,
+          rules: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(slot.inflight.size).toBe(1);
+      const [taskId, pending] = [
+        ...(slot.inflight as Map<number, any>).entries(),
+      ][0];
+      expect(pending.timeoutPhase).toBe('task');
+
+      // Backdate the deadline before the periodic sweep fires.
+      pending.deadline = performance.now() - 1;
+      worker.emit('message', {
+        kind: 'result',
+        taskId,
+        result: {
+          filePath: 'late-result.ts',
+          diagnostics: [],
+          fixes: [],
+          suggestionsCount: 0,
+          cancelled: false,
+        },
+      });
+
+      const results = await batch;
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        filePath: 'late-result.ts',
+        parseError: 'task_timeout',
+        cancelled: false,
+      });
+      expect(slot.inflight.size).toBe(0);
+      expect(slot.ready).toBe(false);
+      expect(worker.terminateCalls).toBe(1);
+
+      worker.emit('exit', 1);
+      await pool.shutdown();
+    }
+  });
+
+  test('accessor-backed filePath on queued tasks is read once during postMessage and throwing getters never crash the host', async () => {
+    class CloningFakeWorker extends FakeWorker {
+      override postMessage(
+        message: unknown,
+        transferList?: readonly unknown[],
+      ): void {
+        this.events.push('postMessage');
+        if (this.throwOnPost) throw new Error('postMessage failed');
+        // Mirror worker_threads.Worker.postMessage structured cloning so
+        // getter invocations and throws match real runtime behavior.
+        const cloned = structuredClone(message);
+        this.posted.push(cloned);
+        this.postedTransfers.push(transferList);
+        this.onPostMessage?.();
+      }
+    }
+
+    const baseTask = {
+      frame: new Uint8Array(),
+      configKey: '/cfg',
+      rules: {},
+      collectFixes: false,
+      suggestionsMode: 'off' as const,
+    };
+
+    // 1. Stateful getters on queued tasks execute exactly once (during
+    //    structured clone) and deliver their first-read value to the worker.
+    {
+      const worker = new CloningFakeWorker([]);
+      const { pool, state } = makePool(worker);
+      const internals = pool as any;
+      internals.attachOngoingHandlers(state.workers[0]);
+
+      let statefulReads = 0;
+      const secondTask: LintTask = {
+        ...baseTask,
+        get filePath(): string {
+          statefulReads++;
+          return statefulReads === 1 ? 'first-read.js' : 'second-read.js';
+        },
+      };
+      let oneShotReads = 0;
+      const thirdTask: LintTask = {
+        ...baseTask,
+        get filePath(): string {
+          oneShotReads++;
+          if (oneShotReads === 1) return 'third-only-read.js';
+          throw new Error('unexpected second read');
+        },
+      };
+
+      const batch = pool.lintBatch([
+        { ...baseTask, filePath: 'first.js' },
+        secondTask,
+        thirdTask,
+      ]);
+
+      // Complete task 1 -> kicks queued secondTask inside worker 'message' handler.
+      const msg1 = worker.posted[0] as {
+        taskId: number;
+        request: { filePath: string };
+      };
+      expect(msg1.request.filePath).toBe('first.js');
+      expect(statefulReads).toBe(0);
+      expect(oneShotReads).toBe(0);
+
+      worker.emit('message', {
+        kind: 'result',
+        taskId: msg1.taskId,
+        result: {
+          filePath: msg1.request.filePath,
+          diagnostics: [],
+          fixes: [],
+          suggestionsCount: 0,
+          cancelled: false,
+        },
+      });
+
+      const msg2 = worker.posted[1] as {
+        taskId: number;
+        request: { filePath: string };
+      };
+      expect(statefulReads).toBe(1);
+      expect(msg2.request.filePath).toBe('first-read.js');
+      worker.emit('message', {
+        kind: 'result',
+        taskId: msg2.taskId,
+        result: {
+          filePath: msg2.request.filePath,
+          diagnostics: [],
+          fixes: [],
+          suggestionsCount: 0,
+          cancelled: false,
+        },
+      });
+
+      const msg3 = worker.posted[2] as {
+        taskId: number;
+        request: { filePath: string };
+      };
+      expect(oneShotReads).toBe(1);
+      expect(msg3.request.filePath).toBe('third-only-read.js');
+      worker.emit('message', {
+        kind: 'result',
+        taskId: msg3.taskId,
+        result: {
+          filePath: msg3.request.filePath,
+          diagnostics: [],
+          fixes: [],
+          suggestionsCount: 0,
+          cancelled: false,
+        },
+      });
+
+      const results = await batch;
+      expect(results.map((r) => r.filePath)).toEqual([
+        'first.js',
+        'first-read.js',
+        'third-only-read.js',
+      ]);
+      expect(results.every((r) => r.parseError === undefined)).toBe(true);
+      expect(statefulReads).toBe(1);
+      expect(oneShotReads).toBe(1);
+
+      worker.emit('exit', 0);
+      await pool.shutdown();
+    }
+
+    // 2. Throwing getters on queued tasks during postMessage AND during
+    //    timeout/error settlement never throw out of the message listener.
+    {
+      const worker = new CloningFakeWorker([]);
+      const { pool, state } = makePool(worker);
+      const internals = pool as any;
+      internals.opts.retryCap = 0;
+      internals.attachOngoingHandlers(state.workers[0]);
+
+      const throwingOnPost: LintTask = {
+        ...baseTask,
+        get filePath(): string {
+          throw new Error('getter boom');
+        },
+      };
+
+      const batch = pool.lintBatch([
+        { ...baseTask, filePath: 'first.js' },
+        throwingOnPost,
+      ]);
+
+      const msg1 = worker.posted[0] as { taskId: number };
+      expect(() => {
+        worker.emit('message', {
+          kind: 'result',
+          taskId: msg1.taskId,
+          result: {
+            filePath: 'first.js',
+            diagnostics: [],
+            fixes: [],
+            suggestionsCount: 0,
+            cancelled: false,
+          },
+        });
+      }).not.toThrow();
+
+      const results = await batch;
+      expect(results[0].filePath).toBe('first.js');
+      expect(results[0].parseError).toBeUndefined();
+      expect(results[1]).toMatchObject({
+        filePath: '',
+        cancelled: false,
+        parseError: 'postMessage_failed: getter boom',
+      });
+
+      worker.emit('exit', 1);
+      await pool.shutdown();
+    }
+
+    // 3. A getter that succeeds on read 1 (during postMessage) and throws on
+    //    read 2 settles cleanly on timeout without leaking an uncaught error.
+    {
+      const worker = new CloningFakeWorker([]);
+      const { pool, state } = makePool(worker);
+      const internals = pool as any;
+      internals.opts.retryCap = 0;
+      internals.attachOngoingHandlers(state.workers[0]);
+
+      let reads = 0;
+      const throwOnSecondRead: LintTask = {
+        ...baseTask,
+        get filePath(): string {
+          reads++;
+          if (reads === 1) return 'timed-out.js';
+          throw new Error('second read boom');
+        },
+      };
+
+      const batch = pool.lintBatch([throwOnSecondRead]);
+      expect(reads).toBe(1);
+      const pending = [
+        ...(state.workers[0].inflight as Map<number, any>).values(),
+      ][0];
+      pending.deadline = performance.now() - 1;
+      expect(() => {
+        internals.sweepTimeouts();
+      }).not.toThrow();
+
+      const results = await batch;
+      expect(results[0]).toMatchObject({
+        filePath: '',
+        parseError: 'task_timeout',
+        cancelled: false,
+      });
+
+      worker.emit('exit', 1);
+      await pool.shutdown();
+    }
+
+    // 4. End-to-end against a real 1-worker WorkerPool: a queued task whose
+    //    `filePath` getter succeeds on read 1 and throws on read 2 succeeds on
+    //    its single structured-clone read, and a queued task whose getter
+    //    throws on read 1 settles cleanly without crashing the host.
+    {
+      const { dir, config } = probeProject();
+      const pool = new WorkerPool({
+        configs: config,
+        workerCount: 1,
+        warmupWorkerCount: 1,
+      });
+      await pool.init();
+      try {
+        const frameBytes = makeMinimalProgramFrame(
+          Buffer.from('1;', 'utf8'),
+          2,
+        );
+        let secondReads = 0;
+        const secondPath = path.join(dir, 'second.js');
+        const second: LintTask = {
+          frame: frameBytes,
+          configKey: dir,
+          cwd: dir,
+          rules: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+          get filePath(): string {
+            secondReads++;
+            if (secondReads === 1) return secondPath;
+            throw new Error('boom on second read');
+          },
+        };
+        const thirdThrowing: LintTask = {
+          frame: frameBytes,
+          configKey: dir,
+          cwd: dir,
+          rules: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+          get filePath(): string {
+            throw new Error('boom on first read');
+          },
+        };
+
+        const results = await pool.lintBatch([
+          {
+            filePath: path.join(dir, 'first.js'),
+            frame: frameBytes,
+            configKey: dir,
+            cwd: dir,
+            rules: {},
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          second,
+          thirdThrowing,
+        ]);
+
+        expect(secondReads).toBe(1);
+        expect(results[0].filePath).toBe(path.join(dir, 'first.js'));
+        expect(results[0].parseError).toBeUndefined();
+        expect(results[1].filePath).toBe(secondPath);
+        expect(results[1].parseError).toBeUndefined();
+        expect(results[2]).toMatchObject({
+          filePath: '',
+          cancelled: false,
+          parseError: 'postMessage_failed: boom on first read',
+        });
+      } finally {
+        await pool.shutdown();
+        await cleanupTempDir(dir);
+      }
+    }
+  });
+
+  test('parallel prewarm keeps eager worker ahead of faster lazy expansion workers and prefers workers with config already loaded', async () => {
+    const cfgA = {
+      configPath: '/repo/a/rslint.config.ts',
+      configDirectory: '/repo/a',
+    };
+    const cfgB = {
+      configPath: '/repo/b/rslint.config.ts',
+      configDirectory: '/repo/b',
+    };
+    const pool = new WorkerPool({ configs: [cfgA, cfgB] });
+    const internals = pool as any;
+    internals.opts.workerCount = 3;
+
+    const slotsById = new Map<number, any>();
+    const workersById = new Map<number, FakeWorker>();
+    const resolveSpawns = new Map<number, () => void>();
+
+    internals.spawnWorker = (id: number, lazyConfigs = false) =>
+      new Promise((resolve) => {
+        resolveSpawns.set(id, () => {
+          const worker = new FakeWorker([]);
+          worker.onPostMessage = () => {
+            const last = worker.posted.at(-1) as { kind?: string } | undefined;
+            if (last?.kind === 'shutdown') worker.emit('exit', 0);
+          };
+          const slot = {
+            ...makeSlot(worker, id),
+            lazyConfigs,
+            loadedConfigKeys: lazyConfigs
+              ? new Set<string>()
+              : new Set([cfgA.configDirectory, cfgB.configDirectory]),
+          };
+          slotsById.set(id, slot);
+          workersById.set(id, worker);
+          internals.attachOngoingHandlers(slot);
+          resolve(slot);
+        });
+      });
+
+    // Start eager worker 0, then trigger parallel prewarm for lazy expansion
+    // workers 1 and 2 while worker 0 is still importing configs.
+    const initPromise = pool.init();
+    pool.prewarm(160);
+    expect([...resolveSpawns.keys()]).toEqual([0, 1, 2]);
+
+    // Lazy expansion workers 1 and 2 finish fingerprint verification BEFORE
+    // eager worker 0 finishes importing configs A & B.
+    resolveSpawns.get(2)!();
+    resolveSpawns.get(1)!();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(internals.workers.map((s: { id: number }) => s.id)).toEqual([1, 2]);
+
+    // Now eager worker 0 finishes and must be placed ahead of lazy workers.
+    resolveSpawns.get(0)!();
+    await initPromise;
+    expect(internals.workers.map((s: { id: number }) => s.id)).toEqual([
+      0, 1, 2,
+    ]);
+
+    const w0 = workersById.get(0)!;
+    const w1 = workersById.get(1)!;
+    const w2 = workersById.get(2)!;
+    const slot0 = slotsById.get(0)!;
+    const slot2 = slotsById.get(2)!;
+
+    // 1. First cfgA task dispatches to eager worker 0 (already loaded cfgA),
+    //    NOT to either lazy expansion worker (zero duplicate config-A import).
+    const firstBatch = pool.lintBatch([
+      {
+        filePath: '/repo/a/one.ts',
+        frame: new Uint8Array(),
+        configKey: cfgA.configDirectory,
+        rules: {},
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+    ]);
+    expect(w0.posted).toHaveLength(1);
+    expect(w1.posted).toHaveLength(0);
+    expect(w2.posted).toHaveLength(0);
+    const pending0 = [...(slot0.inflight as Map<number, any>).values()][0];
+    expect(pending0.awaitingConfigLoad).toBe(false);
+
+    // 2. While eager worker 0 is busy, mark lazy worker 2 (slot index 2) as
+    //    already having cfgB loaded while lazy worker 1 (slot index 1) does
+    //    not. The next cfgB task must prefer worker 2 over worker 1.
+    slot2.loadedConfigKeys.add(cfgB.configDirectory);
+    const secondBatch = pool.lintBatch([
+      {
+        filePath: '/repo/b/one.ts',
+        frame: new Uint8Array(),
+        configKey: cfgB.configDirectory,
+        rules: {},
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+    ]);
+    expect(w1.posted).toHaveLength(0);
+    expect(w2.posted).toHaveLength(1);
+    const pending2 = [...(slot2.inflight as Map<number, any>).values()][0];
+    expect(pending2.awaitingConfigLoad).toBe(false);
+
+    // Complete both in-flight tasks and shut down cleanly.
+    const msg0 = w0.posted[0] as { taskId: number };
+    w0.emit('message', {
+      kind: 'result',
+      taskId: msg0.taskId,
+      result: {
+        filePath: '/repo/a/one.ts',
+        diagnostics: [],
+        fixes: [],
+        suggestionsCount: 0,
+        cancelled: false,
+      },
+    });
+    const msg2 = w2.posted[0] as { taskId: number };
+    w2.emit('message', {
+      kind: 'result',
+      taskId: msg2.taskId,
+      result: {
+        filePath: '/repo/b/one.ts',
+        diagnostics: [],
+        fixes: [],
+        suggestionsCount: 0,
+        cancelled: false,
+      },
+    });
+
+    const [res1, res2] = await Promise.all([firstBatch, secondBatch]);
+    expect(res1[0].filePath).toBe('/repo/a/one.ts');
+    expect(res2[0].filePath).toBe('/repo/b/one.ts');
+    await pool.shutdown();
+  });
 });

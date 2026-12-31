@@ -1098,13 +1098,63 @@ class SourceCodeState {
   }
 }
 
+function getSourceCodeLines(this: SourceCodeWithState): string[] {
+  // ESLint splits on ALL ECMAScript line terminators (LF, CR, CRLF,
+  // U+2028, U+2029) — see `LINE_TERMINATOR_RE`. Splitting on `\n`
+  // only would miss legacy CR-terminated files and the Unicode
+  // separators, leaving the array shorter than the file actually has.
+  // Cached: ESLint v10 computes this once per SourceCode; rules
+  // read `sourceCode.lines` many times across line/column work.
+  return this[SOURCE_CODE_STATE].getLines();
+}
+
+function getSourceCodeScopeManager(this: SourceCodeWithState): unknown {
+  return this[SOURCE_CODE_STATE].getScopeManager();
+}
+
+// ESLint's `SourceCode#tokensAndComments`: the code-token stream merged
+// with comments, sorted by `range[0]`. Reuses the lazy/cached `fullStreamFor`
+// merge (same array `getTokens(..., {includeComments:true})` uses).
+function getSourceCodeTokensAndComments(
+  this: SourceCodeWithState,
+): readonly Token[] {
+  return this[SOURCE_CODE_STATE].fullStreamFor(true);
+}
+
+/**
+ * Shared own-property descriptors for lazy public `SourceCode` fields.
+ *
+ * ESLint exposes `lines`, `scopeManager`, and `tokensAndComments` as
+ * enumerable own properties so shallow copies (`{ ...context.sourceCode }`)
+ * retain them. Applying one frozen descriptor map with module-level shared
+ * getter functions preserves full ESLint parity with zero per-file closure
+ * allocations while keeping all three fields lazy until accessed.
+ */
+const SOURCE_CODE_OWN_DESCRIPTORS: PropertyDescriptorMap = Object.freeze({
+  lines: Object.freeze({
+    get: getSourceCodeLines,
+    enumerable: true,
+    configurable: true,
+  }),
+  scopeManager: Object.freeze({
+    get: getSourceCodeScopeManager,
+    enumerable: true,
+    configurable: true,
+  }),
+  tokensAndComments: Object.freeze({
+    get: getSourceCodeTokensAndComments,
+    enumerable: true,
+    configurable: true,
+  }),
+});
+
 /**
  * Prototype-backed ESLint-compatible `SourceCode` implementation.
  *
- * Uses class prototype methods/getters and a single non-enumerable Symbol
+ * Uses class prototype methods and a single non-enumerable Symbol
  * reference to `SourceCodeState` so every file avoids ~70 per-file closures
- * while remaining 100% compatible with `Proxy` and `Object.create` wrappers
- * used by ESLint plugins and compatibility shims.
+ * while remaining 100% compatible with `Proxy`, `Object.create`, and shallow
+ * spread (`{ ...sourceCode }`) patterns used by ESLint plugins and shims.
  */
 class SourceCodeImpl implements SourceCode, SourceCodeWithState {
   text: string;
@@ -1113,6 +1163,9 @@ class SourceCodeImpl implements SourceCode, SourceCodeWithState {
   hasBOM: boolean;
   visitorKeys: Record<string, readonly string[]>;
   parserServices: Record<string, unknown>;
+  declare lines: string[];
+  declare scopeManager: unknown;
+  declare readonly tokensAndComments: readonly Token[];
   declare readonly [SOURCE_CODE_STATE]: SourceCodeState;
 
   constructor(input: SourceCodeBuildInput) {
@@ -1136,29 +1189,7 @@ class SourceCodeImpl implements SourceCode, SourceCodeWithState {
       writable: false,
       configurable: false,
     });
-  }
-
-  // ── public getters (prototype, lazy) ──
-
-  get lines(): string[] {
-    // ESLint splits on ALL ECMAScript line terminators (LF, CR, CRLF,
-    // U+2028, U+2029) — see `LINE_TERMINATOR_RE`. Splitting on `\n`
-    // only would miss legacy CR-terminated files and the Unicode
-    // separators, leaving the array shorter than the file actually has.
-    // Cached: ESLint v10 computes this once per SourceCode; rules
-    // read `sourceCode.lines` many times across line/column work.
-    return this[SOURCE_CODE_STATE].getLines();
-  }
-
-  get scopeManager(): unknown {
-    return this[SOURCE_CODE_STATE].getScopeManager();
-  }
-
-  // ESLint's `SourceCode#tokensAndComments`: the code-token stream merged
-  // with comments, sorted by `range[0]`. Reuses the lazy/cached `fullStreamFor`
-  // merge (same array `getTokens(..., {includeComments:true})` uses).
-  get tokensAndComments(): readonly Token[] {
-    return this[SOURCE_CODE_STATE].fullStreamFor(true);
+    Object.defineProperties(this, SOURCE_CODE_OWN_DESCRIPTORS);
   }
 
   // ── public text / location / AST methods ──
