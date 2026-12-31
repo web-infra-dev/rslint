@@ -4208,4 +4208,162 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 	if usedAfterRun != 0 || resBytes != 0 {
 		t.Fatalf("checker memory after active shard reclaimed (before close): used=%d res=%d, want 0/0", usedAfterRun, resBytes)
 	}
+
+	// planActiveTypedFileUpperBound must bound eligible typed files without
+	// initializing or partitioning a cold reclaimable checker pool.
+	coldRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false,
+		cfg,
+		host,
+		false,
+		program.NewReclaimableCheckerPoolFactory(len(names), names),
+	)
+	if err != nil {
+		t.Fatalf("cold CreateProgram: %v", err)
+	}
+	coldProg := program.NewFromCompiler(coldRaw)
+	viewProbe, ok := coldRaw.GetCheckerPool().(interface{ HasInitializedView() bool })
+	if !ok {
+		t.Fatalf("expected checker pool implementing HasInitializedView, got %T", coldRaw.GetCheckerPool())
+	}
+	coldPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         []*program.Program{coldProg},
+		TargetsByProgram: [][]string{names[:6]},
+		GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+			if sf.FileName().AsString() == names[5] {
+				return nil
+			}
+			return []rule.ConfiguredRule{typedRule}
+		},
+	})
+	coldPlan.programs[0].files[4].hasTypeChecker = false
+	if got := planActiveTypedFileUpperBound(nil, nil, 4); got != 0 {
+		t.Fatalf("planActiveTypedFileUpperBound(nil) = %d, want 0", got)
+	}
+	if got := planActiveTypedFileUpperBound(&coldPlan.programs[0], nil, 0); got != 0 {
+		t.Fatalf("planActiveTypedFileUpperBound(maxCount=0) = %d, want 0", got)
+	}
+	if got := planActiveTypedFileUpperBound(&coldPlan.programs[0], nil, 4); got != 4 {
+		t.Fatalf("planActiveTypedFileUpperBound(4 eligible) = %d, want 4", got)
+	}
+	coldReuse := &autofixProgramSlot{
+		record: &autofixProgramRecord{files: make([]autofixFileRecord, 6)},
+		reusableFiles: []*autofixPureFileRecord{
+			nil,
+			{},
+			{},
+			nil,
+			nil,
+			nil,
+		},
+	}
+	if got := planActiveTypedFileUpperBound(&coldPlan.programs[0], coldReuse, 4); got != 2 {
+		t.Fatalf("planActiveTypedFileUpperBound(2 eligible after reuse/non-typed/zero-native) = %d, want 2", got)
+	}
+	if viewProbe.HasInitializedView() {
+		t.Fatal("planActiveTypedFileUpperBound unexpectedly initialized checker pool view")
+	}
+}
+
+func TestMultiProgramPreAdmissionDefersQueuedCheckerPartitioning(t *testing.T) {
+	// Constrain GOMAXPROCS to 2 and host memory to 4 GiB (maxPrograms=2,
+	// budget=2 shards). Each 4-slot project estimates 4 shards (> budget 2), so
+	// admission admits only 1 project at a time and queues the other 3.
+	prevGOMAXPROCS := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+	prevHostLimit := hostMemoryLimit
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}
+	}
+	t.Cleanup(func() { hostMemoryLimit = prevHostLimit })
+
+	const projectCount = 4
+	const filesPerProject = 16
+	four := 4
+
+	type viewChecker interface{ HasInitializedView() bool }
+	rawViews := make([]viewChecker, projectCount)
+	progs := make([]*program.Program, projectCount)
+	targets := make([][]string, projectCount)
+
+	for pIdx := range projectCount {
+		root := fmt.Sprintf("/linter-deferred-partition-%d", pIdx)
+		files := make(map[string]string, filesPerProject)
+		names := make([]string, 0, filesPerProject)
+		for fIdx := range filesPerProject {
+			p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", fIdx))
+			files[p] = fmt.Sprintf("export const v%d_%d: number = %d;\n", pIdx, fIdx, fIdx)
+			names = append(names, p)
+		}
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+			Module:   core.ModuleKindESNext,
+			NoLib:    core.TSTrue,
+			Checkers: &four,
+		}, names, host)
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			cfg,
+			host,
+			false,
+			program.NewReclaimableCheckerPoolFactory(len(names), names),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram %d: %v", pIdx, err)
+		}
+		vc, ok := raw.GetCheckerPool().(viewChecker)
+		if !ok {
+			t.Fatalf("project %d checker pool %T does not implement HasInitializedView", pIdx, raw.GetCheckerPool())
+		}
+		if vc.HasInitializedView() {
+			t.Fatalf("project %d started with initialized view before RunLinter", pIdx)
+		}
+		rawViews[pIdx] = vc
+		progs[pIdx] = program.NewFromCompiler(raw)
+		targets[pIdx] = names
+	}
+
+	var firstObservedOnce sync.Once
+	var unpartitionedAtFirstCallback atomic.Int32
+	var initializedAtFirstCallback atomic.Int32
+
+	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         progs,
+		TargetsByProgram: targets,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             "test/observe-queued-views",
+				RequiresTypeInfo: true,
+				Run: func(rule.RuleContext) rule.RuleListeners {
+					firstObservedOnce.Do(func() {
+						var cold, warm int32
+						for _, vc := range rawViews {
+							if vc.HasInitializedView() {
+								warm++
+							} else {
+								cold++
+							}
+						}
+						unpartitionedAtFirstCallback.Store(cold)
+						initializedAtFirstCallback.Store(warm)
+					})
+					return nil
+				},
+			}}
+		},
+	})
+
+	if _, err := RunLinter(RunLinterOptions{LintPlan: plan}); err != nil {
+		t.Fatalf("RunLinter: %v", err)
+	}
+	if gotCold, gotWarm := unpartitionedAtFirstCallback.Load(), initializedAtFirstCallback.Load(); gotCold != projectCount-1 || gotWarm != 1 {
+		t.Fatalf("at first admitted rule callback: unpartitioned=%d initialized=%d, want %d/%d (queued projects must stay unpartitioned until admitted)",
+			gotCold, gotWarm, projectCount-1, 1)
+	}
+	for pIdx, vc := range rawViews {
+		if !vc.HasInitializedView() {
+			t.Fatalf("project %d still had uninitialized view after RunLinter finished", pIdx)
+		}
+	}
 }

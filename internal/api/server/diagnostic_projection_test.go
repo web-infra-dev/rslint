@@ -27,6 +27,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	configLint "github.com/web-infra-dev/rslint/internal/config/lint"
 	"github.com/web-infra-dev/rslint/internal/config/target"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/program/loader"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rules"
@@ -3443,23 +3444,28 @@ func TestHandleLint_FixFalseMultiProjectLocalReconciliationPreservesSnapshotAndR
 			t.Fatal(err)
 		}
 		writeProgramTestFiles(t, root, map[string]string{
-			"shared.ts":       "export declare function read(): Promise<void>;\n",
-			"q/tsconfig.json": `{"compilerOptions":{"target":"ES2022","strict":true},"files":["main.ts","extra1.ts","extra2.ts","extra3.ts"]}`,
-			"q/main.ts":       "import { read } from '../shared';\nread();\n",
-			"q/extra1.ts":     "export const extra1 = 1;\n",
-			"q/extra2.ts":     "export const extra2 = 2;\n",
-			"q/extra3.ts":     "export const extra3 = 3;\n",
-			"p/tsconfig.json": `{"compilerOptions":{"target":"ES2022","strict":true},"files":["main.ts","real.ts","chosen.ts"]}`,
-			"p/main.ts":       "import { read } from '../shared';\nread();\n",
-			"p/real.ts":       "export const disk = 0;\n",
+			"shared.ts":            "export declare function read(): Promise<void>;\n",
+			"q/tsconfig.json":      `{"compilerOptions":{"target":"ES2022","strict":true},"files":["main.ts","extra1.ts","extra2.ts","extra3.ts"]}`,
+			"q/main.ts":            "import { read } from '../shared';\nread();\n",
+			"q/extra1.ts":          "export const extra1 = 1;\n",
+			"q/extra2.ts":          "export const extra2 = 2;\n",
+			"q/extra3.ts":          "export const extra3 = 3;\n",
+			"p/tsconfig.json":      `{"compilerOptions":{"target":"ES2022","strict":true,"module":"ESNext","moduleResolution":"Bundler","preserveSymlinks":true},"files":["main.ts","pkg_b/index.ts"]}`,
+			"p/main.ts":            "import './pkg_a/entry';\nimport './pkg_b/entry';\nimport { read } from '../shared';\nread();\n",
+			"p/pkg_a/package.json": `{"name":"same-pkg","version":"1.0.0","exports":{".":"./index.ts"}}`,
+			"p/pkg_a/entry.ts":     "import 'same-pkg';\n",
+			"p/pkg_a/index.ts":     "export const disk = 0;\n",
+			"p/pkg_b/package.json": `{"name":"same-pkg","version":"1.0.0","exports":{".":"./index.ts"}}`,
+			"p/pkg_b/entry.ts":     "import 'same-pkg';\n",
 		})
-		pReal := filepath.Join(pDir, "real.ts")
-		pChosen := filepath.Join(pDir, "chosen.ts")
-		if err := os.Symlink(pReal, pChosen); err != nil {
+		pRealPkgIndex := filepath.Join(pDir, "pkg_a", "index.ts")
+		pSubPkgIndex := filepath.Join(pDir, "pkg_b", "index.ts")
+		if err := os.Symlink(pRealPkgIndex, pSubPkgIndex); err != nil {
 			t.Skipf("symlink unavailable: %v", err)
 		}
 
 		sharedPath := filepath.Join(root, "shared.ts")
+		qExtra1Path := filepath.Join(qDir, "extra1.ts")
 		config := json.RawMessage(`[{
 			"files":["**/*.ts"],
 			"plugins":["@typescript-eslint"],
@@ -3470,21 +3476,35 @@ func TestHandleLint_FixFalseMultiProjectLocalReconciliationPreservesSnapshotAndR
 		}]`)
 
 		var (
-			mu            sync.Mutex
-			programCounts []int
-			hookCalls     atomic.Int32
+			mu                sync.Mutex
+			programCounts     []int
+			rebuiltProg       *lintprogram.Program
+			hookCalls         atomic.Int32
+			reconcileRebuilds atomic.Int32
 		)
 		// Under GOMAXPROCS(1), q (4 roots) loads and completes first, then p
-		// (3 roots, with direct root symlink chosen.ts -> real.ts) finishes its
-		// loadFn—triggering oneShotSnapshotTracker to prune configured
-		// snapshots—immediately before p's beforeReconcileLoad runs. Mutating
-		// shared.ts here ensures p's local alias reconciliation would read
-		// post-save disk if its SnapshotReader were not pinned before loads
-		// started.
+		// (2 roots, with pkg_b/index.ts redirected via package.json self-export
+		// packageId deduplication onto pkg_a/index.ts while preserving the same
+		// symlink canonical path) finishes its loadFn—triggering
+		// oneShotSnapshotTracker to prune configured snapshots—immediately
+		// before p's beforeReconcileLoad runs. Mutating shared.ts and
+		// q/extra1.ts here verifies that:
+		//  (a) p's local alias rebuild actually runs and reads the frozen
+		//      pre-load shared.ts snapshot rather than post-save disk, and
+		//  (b) the rebuilt Program detaches the request-wide snapshot reader
+		//      after building, keeping its own dependency (shared.ts) frozen
+		//      while no longer pinning unrelated sibling q/extra1.ts.
 		handler := &Handler{
 			onGenerationBinding: func(programCount int) {
 				mu.Lock()
 				programCounts = append(programCounts, programCount)
+				mu.Unlock()
+			},
+			onGenerationPrograms: func(programs []*lintprogram.Program) {
+				mu.Lock()
+				if len(programs) == 1 && reconcileRebuilds.Load() > 0 {
+					rebuiltProg = programs[0]
+				}
 				mu.Unlock()
 			},
 			beforeReconcileLoad: func() {
@@ -3492,18 +3512,24 @@ func TestHandleLint_FixFalseMultiProjectLocalReconciliationPreservesSnapshotAndR
 					if err := os.WriteFile(sharedPath, []byte("export declare function read(): void;\n"), 0o644); err != nil {
 						t.Errorf("WriteFile(shared.ts): %v", err)
 					}
+					if err := os.WriteFile(qExtra1Path, []byte("export const extra1 = 42;\n"), 0o644); err != nil {
+						t.Errorf("WriteFile(q/extra1.ts): %v", err)
+					}
 				}
+			},
+			onReconcileRebuild: func() {
+				reconcileRebuilds.Add(1)
 			},
 		}
 
 		response, err := handler.HandleLintWithContext(t.Context(), api.LintRequest{
-			Files:            []string{pChosen, filepath.Join(pDir, "main.ts"), filepath.Join(qDir, "main.ts")},
+			Files:            []string{pSubPkgIndex, filepath.Join(pDir, "main.ts"), filepath.Join(qDir, "main.ts")},
 			WorkingDirectory: root,
 			ConfigDirectory:  root,
 			Config:           config,
 			FileContents: map[string]string{
-				pChosen: "import { read } from '../shared';\nread();\n",
-				pReal:   "export const sibling = 'B';\n",
+				pSubPkgIndex:  "import { read } from '../../shared';\nread();\n",
+				pRealPkgIndex: "export const sibling = 'B';\n",
 			},
 			Fix: false,
 		}, nil)
@@ -3513,8 +3539,12 @@ func TestHandleLint_FixFalseMultiProjectLocalReconciliationPreservesSnapshotAndR
 		if got := hookCalls.Load(); got != 2 {
 			t.Fatalf("beforeReconcileLoad calls = %d, want 2", got)
 		}
+		if got := reconcileRebuilds.Load(); got != 1 {
+			t.Fatalf("onReconcileRebuild calls = %d, want 1 (local reconciliation rebuild must execute)", got)
+		}
 		mu.Lock()
 		gotCounts := append([]int(nil), programCounts...)
+		retainedRebuilt := rebuiltProg
 		mu.Unlock()
 		if len(gotCounts) != 2 || gotCounts[0] != 1 || gotCounts[1] != 1 {
 			t.Fatalf("onGenerationBinding program counts = %v, want [1 1] via provider.loads", gotCounts)
@@ -3525,8 +3555,20 @@ func TestHandleLint_FixFalseMultiProjectLocalReconciliationPreservesSnapshotAndR
 				floatingFiles[diag.FilePath] = true
 			}
 		}
-		if !floatingFiles["p/chosen.ts"] || !floatingFiles["p/main.ts"] || !floatingFiles["q/main.ts"] {
-			t.Fatalf("floating-promises files = %v (diagnostics=%+v), want p/chosen.ts, p/main.ts, and q/main.ts to observe the frozen pre-load snapshot", floatingFiles, response.Diagnostics)
+		if !floatingFiles["p/pkg_b/index.ts"] || !floatingFiles["p/main.ts"] || !floatingFiles["q/main.ts"] {
+			t.Fatalf("floating-promises files = %v (diagnostics=%+v), want p/pkg_b/index.ts, p/main.ts, and q/main.ts to observe the frozen pre-load snapshot", floatingFiles, response.Diagnostics)
+		}
+		if retainedRebuilt == nil {
+			t.Fatal("expected rebuilt Program to be captured via onGenerationPrograms")
+		}
+		runtime.GC()
+		sharedText, sharedOK := retainedRebuilt.FS().ReadFile(tspath.RootedFilePathFromAbsolute(tspath.NormalizePath(sharedPath)))
+		if !sharedOK || sharedText != "export declare function read(): Promise<void>;\n" {
+			t.Fatalf("rebuiltProg.FS().ReadFile(shared.ts) = (%q, %v), want frozen pre-load dependency snapshot", sharedText, sharedOK)
+		}
+		qExtra1Text, qExtra1OK := retainedRebuilt.FS().ReadFile(tspath.RootedFilePathFromAbsolute(tspath.NormalizePath(qExtra1Path)))
+		if !qExtra1OK || qExtra1Text != "export const extra1 = 42;\n" {
+			t.Fatalf("rebuiltProg.FS().ReadFile(q/extra1.ts) = (%q, %v), want updated disk content (rebuilt Program must not pin unrelated sibling snapshots)", qExtra1Text, qExtra1OK)
 		}
 	})
 

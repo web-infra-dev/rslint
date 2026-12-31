@@ -740,7 +740,13 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			subPlan.Files = programTargets
 			subReq := projectRequest
 			subReq.Targets = subPlan
-			reconciled, reconcileErr := buildBindingFor(localSession, subReq, subPlan, false, true)
+			if h != nil && h.onReconcileRebuild != nil {
+				h.onReconcileRebuild()
+			}
+			reconciled, reconcileErr := func() (loader.LoadResult, error) {
+				defer localFS.detachSnapshotReader(sessionFS)
+				return buildBindingFor(localSession, subReq, subPlan, false, true)
+			}()
 			if reconcileErr != nil {
 				return loader.LoadResult{}, nil, reconcileErr
 			}

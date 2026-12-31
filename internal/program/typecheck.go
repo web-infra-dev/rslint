@@ -49,7 +49,7 @@ func collectNoEmitDiagnostics(ctx context.Context, b *compilerBackend) []*ast.Di
 
 	if !raw.SingleThreaded() {
 		if pool, ok := raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
-			pool.PrewarmNoEmitCheckers(ctx, noEmitOptions)
+			pool.PrewarmNoEmitCheckers(ctx)
 		}
 	}
 

@@ -305,7 +305,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 						perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(task.program)
 						reserveCount := configuredCount
 						if preceding == 0 {
-							reserveCount = planActiveCheckerSlotCount(task, slot, configuredCount)
+							reserveCount = planActiveTypedFileUpperBound(task, slot, configuredCount)
 						}
 						if reserveCount > 0 && perChecker > 0 {
 							cost := perChecker * uint64(reserveCount)
@@ -366,6 +366,31 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 	// The caller publishes type diagnostics after every native report and
 	// chooses dedupe survivors in this original Program order.
 	return result, typeResults
+}
+
+// planActiveTypedFileUpperBound returns an upper bound in [0, maxCount] on the
+// number of checker slots plan can use without initializing or partitioning
+// plan.program's checker pool. Used by the serial pre-admission check so queued
+// cold projects defer FENNEL graph partitioning until they are admitted.
+func planActiveTypedFileUpperBound(plan *programLintPlan, slot *autofixProgramSlot, maxCount int) int {
+	if plan == nil || !plan.program.CanProvideProgramDiagnostics() || maxCount <= 0 {
+		return 0
+	}
+	activeFiles := 0
+	for fileIndex := range plan.files {
+		filePlan := &plan.files[fileIndex]
+		if !filePlan.hasTypeChecker || filePlan.rules == nil || len(filePlan.rules.native) == 0 {
+			continue
+		}
+		if slot != nil && fileIndex < len(slot.reusableFiles) && slot.reusableFiles[fileIndex] != nil {
+			continue
+		}
+		activeFiles++
+		if activeFiles >= maxCount {
+			return maxCount
+		}
+	}
+	return activeFiles
 }
 
 func planActiveCheckerSlotCount(plan *programLintPlan, slot *autofixProgramSlot, maxCount int) int {

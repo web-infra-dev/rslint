@@ -26,6 +26,9 @@ type Handler struct {
 	// after each planned unit's Load completes and immediately before
 	// per-program target reconciliation.
 	beforeReconcileLoad func()
+	// onReconcileRebuild is an optional test hook invoked whenever
+	// reconcileBinding rebuilds a Program locally to resolve target mismatches.
+	onReconcileRebuild func()
 }
 
 func (h *Handler) HandlePluginTypeServices(ctx context.Context, msg *ipc.Message) (any, error) {
