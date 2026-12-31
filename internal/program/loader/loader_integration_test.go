@@ -7388,12 +7388,19 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 		`{"compilerOptions":{"strict":true,"declaration":true,"lib":["es2022"],"skipLibCheck":true},"files":[%s]}`,
 		strings.Join(largeRoots, ","),
 	)
-	// Thin-root project: 1 direct root importing 64 local files.
+	// Thin-root project: 1 direct root importing 64 local files. Give each
+	// transitive dependency enough declarations so the 64 dependencies carry
+	// the bulk of the workload rather than being overshadowed by entry.ts.
 	var thinImports strings.Builder
 	thinPaths := []string{tspath.ResolvePath(dir, "thin/entry.ts")}
 	for i := range 64 {
 		rel := fmt.Sprintf("dep_%02d.ts", i)
-		files["thin/"+rel] = fmt.Sprintf("export const d%d: number = %d;\n", i, i)
+		var depBody strings.Builder
+		fmt.Fprintf(&depBody, "export const d%d: number = %d;\n", i, i)
+		for k := range 12 {
+			fmt.Fprintf(&depBody, "export const d%d_extra_%d: number = %d;\n", i, k, k)
+		}
+		files["thin/"+rel] = depBody.String()
 		fmt.Fprintf(&thinImports, "import { d%d } from './dep_%02d';\nexport const out%d = d%d;\n", i, i, i, i)
 		thinPaths = append(thinPaths, tspath.ResolvePath(dir, "thin/"+rel))
 	}

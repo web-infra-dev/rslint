@@ -28,18 +28,19 @@ const (
 	syntaxTextWeightDivisor          = 100
 	checkerSyntaxWeightPerFileUnit   = 2_000
 	skewCapPeakLoadTolerancePct      = 5
+	skewCapTopK                      = 32
 	checkerBaseMemoryBytes           = 32 << 20 // 32 MiB baseline per checker
 	checkerMemoryBytesPerGraphUnit   = 48 << 10 // 48 KiB per graph unit (incl. GC headroom)
 	checkerDefaultMemoryBytes        = 8 << 30
 	checkerConstrainedMemoryBytes    = 4 << 30
 )
 
-// topFileWeights tracks the top defaultMaxCheckers individual file weights
-// alongside total weight and file count in O(1) stack space with zero
-// allocations, enabling exact dominant-file LPT peak-load skew capping in
-// plannedCheckerCountLazy.
+// topFileWeights tracks the top skewCapTopK individual file weights alongside
+// total weight and file count in O(1) stack space with zero heap allocations,
+// enabling exact discrete Graham LPT peak-load simulation for small file sets
+// and tight water-fill lower bounds for larger sets in plannedCheckerCountLazy.
 type topFileWeights struct {
-	top   [defaultMaxCheckers]int64
+	top   [skewCapTopK]int64
 	total int64
 	count int
 }
@@ -50,10 +51,10 @@ func (s *topFileWeights) add(weight int64) {
 	}
 	s.total += weight
 	s.count++
-	if weight <= s.top[defaultMaxCheckers-1] {
+	if weight <= s.top[skewCapTopK-1] {
 		return
 	}
-	i := defaultMaxCheckers - 1
+	i := skewCapTopK - 1
 	for i > 0 && weight > s.top[i-1] {
 		s.top[i] = s.top[i-1]
 		i--
@@ -61,15 +62,16 @@ func (s *topFileWeights) add(weight int64) {
 	s.top[i] = weight
 }
 
-// estimatedLPTPeakLoad returns the exact continuous water-fill lower bound on
-// Graham LPT peak load for placing stats.count files (total weight stats.total,
-// top weights descending in stats.top) across checkers bins:
+// estimatedLPTPeakLoad simulates exact discrete Graham LPT across the top
+// min(stats.count, skewCapTopK) files onto checkers bins, then applies the
+// continuous water-fill lower bound for any tail beyond skewCapTopK:
 //
 //	M(c) = max(B_max(c), ceil(total / c))
 //
-// where B_max(c) is the exact LPT peak load of placing the top
-// min(count, len(top)) files onto c bins, and remaining weight water-fills
-// beneath B_max(c) before raising all c bins uniformly to ceil(total / c).
+// For projects with at most skewCapTopK files, B_max(c) equals the exact
+// discrete Graham LPT peak load (preserving multi-file packing collisions).
+// For larger projects, any remaining weight beyond the top skewCapTopK files
+// water-fills beneath B_max(c) before raising all c bins uniformly to ceil(total / c).
 func estimatedLPTPeakLoad(checkers int, stats topFileWeights) int64 {
 	if checkers <= 1 {
 		return stats.total
@@ -98,6 +100,9 @@ func estimatedLPTPeakLoad(checkers int, stats topFileWeights) int64 {
 		if bins[j] > peak {
 			peak = bins[j]
 		}
+	}
+	if stats.count <= len(stats.top) {
+		return peak
 	}
 	avgCeil := (stats.total + int64(checkers) - 1) / int64(checkers)
 	return max(peak, avgCeil)
@@ -598,6 +603,7 @@ func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 		checkedFiles := 0
 		var checkedWeight int64
 		var checkedStats topFileWeights
+		hasCheckedDefaultLibs := false
 		var graphWeight int64
 		hasGraphWeight := false
 		if !raw.SingleThreaded() && (opts == nil || opts.Checkers == nil) && gomaxprocs > 1 && len(files) > 1 {
@@ -608,8 +614,13 @@ func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 				}
 				w := fileSyntaxWeight(sf)
 				graphWeight += w
-				if !raw.IsSourceFileDefaultLibrary(sf.PathKey()) &&
-					(!raw.SkipTypeChecking(sf, false) || (emitDeclarations && isDeclarationDiagnosticEligible(raw, sf))) {
+				if raw.IsSourceFileDefaultLibrary(sf.PathKey()) {
+					if !raw.SkipTypeChecking(sf, false) {
+						hasCheckedDefaultLibs = true
+					}
+					continue
+				}
+				if !raw.SkipTypeChecking(sf, false) || (emitDeclarations && isDeclarationDiagnosticEligible(raw, sf)) {
 					checkedFiles++
 					checkedWeight += w
 					checkedStats.add(w)
@@ -618,7 +629,10 @@ func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 			demand = max(demand, checkedFiles)
 		}
 		var effectiveStats topFileWeights
-		if checkedFiles >= demand && checkedStats.count > 0 {
+		// Skip skew capping when checked default libraries participate in
+		// semantic checking outside checkedFiles: checkedStats would omit
+		// part of the semantic pass and could under-cap skewed source sets.
+		if !hasCheckedDefaultLibs && checkedFiles >= demand && checkedStats.count > 0 {
 			effectiveStats = checkedStats
 		}
 		if memCache == nil {
@@ -767,6 +781,24 @@ func (p *reclaimableCheckerPool) CheckerCount() int {
 		return len(v.slots)
 	}
 	return p.configuredCount
+}
+
+// CheckerSlotForFile returns the precomputed checker slot index for file
+// without acquiring any slot mutex or lazily materializing a checker instance.
+// Callers use this to group files by shard ahead of launching parallel worker
+// goroutines so each active shard initializes its checker concurrently on first
+// exclusive borrow while untouched shards stay cold.
+func (p *reclaimableCheckerPool) CheckerSlotForFile(file *ast.SourceFile) int {
+	v := p.view.Load()
+	if v == nil {
+		v = p.initOrLoadView()
+	}
+	if file != nil && len(v.slots) > 1 && v.fileAssociations != nil {
+		if mapped, ok := v.fileAssociations[file]; ok && mapped >= 0 && mapped < len(v.slots) {
+			return mapped
+		}
+	}
+	return 0
 }
 
 func (p *reclaimableCheckerPool) GetChecker(_ context.Context, file *ast.SourceFile) (*checker.Checker, func()) {
@@ -1045,6 +1077,9 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 	if v := p.view.Load(); v != nil {
 		return v
 	}
+	// Ensure all source files are bound in parallel before shard workers enter
+	// lazy checker construction (a fast no-op when already bound).
+	p.program.BindSourceFiles()
 	files := p.program.SourceFiles()
 	checkerCount := max(1, min(p.configuredCount, max(1, len(files)), maxExplicitCheckers))
 	if p.program.SingleThreaded() {
@@ -1157,7 +1192,7 @@ func sumFileSyntaxWeight(files []*ast.SourceFile) int64 {
 }
 
 // collectDirectTargetSyntaxWeight sums syntax weight and tracks the top
-// defaultMaxCheckers weights for targetPaths using only direct SourceFile path
+// skewCapTopK weights for targetPaths using only direct SourceFile path
 // lookups, avoiding canonical Realpath scans over unselected program
 // dependencies during pool sizing. Non-empty topFileWeights are returned only
 // when targetPaths accounts for all targetCount targets with zero unresolved

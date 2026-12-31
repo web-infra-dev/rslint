@@ -5574,6 +5574,119 @@ func TestReclaimableCheckerPoolLazySlotMaterialization(t *testing.T) {
 			t.Fatalf("after post-shrink borrow: materialized = %d, want 1", got)
 		}
 	})
+
+	t.Run("CheckerSlotForFile resolves all four slots without materializing checkers", func(t *testing.T) {
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false, cfg, host, false,
+			lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(raw)
+
+		seenSlots := make(map[int]int, 4)
+		for _, name := range names {
+			sf := prog.GetSourceFile(name)
+			slotIdx, ok := prog.CheckerSlotForFile(sf)
+			if !ok {
+				t.Fatalf("CheckerSlotForFile(%q) ok = false, want true on reclaimable pool", name)
+			}
+			seenSlots[slotIdx]++
+		}
+		if len(seenSlots) != 4 {
+			t.Fatalf("CheckerSlotForFile covered %d distinct slots (%v), want 4", len(seenSlots), seenSlots)
+		}
+		if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 0 {
+			t.Fatalf("CheckerSlotForFile materialized %d checkers, want 0", got)
+		}
+
+		// Default compiler pools and source-only Programs report ok == false.
+		defaultRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
+		if err != nil {
+			t.Fatalf("default CreateProgram: %v", err)
+		}
+		defaultProg := lintprogram.NewFromCompiler(defaultRaw)
+		if _, ok := defaultProg.CheckerSlotForFile(defaultProg.GetSourceFile(names[0])); ok {
+			t.Fatal("default compiler pool unexpectedly reported CheckerSlotForFile ok == true")
+		}
+		sourceOnly := lintprogram.NewSourceOnlyFromCompiler(raw)
+		if _, ok := sourceOnly.CheckerSlotForFile(sourceOnly.GetSourceFile(names[0])); ok {
+			t.Fatal("source-only Program unexpectedly reported CheckerSlotForFile ok == true")
+		}
+	})
+}
+
+func TestFullProgramSkewCapSkipsWhenDefaultLibsChecked(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+	lintprogram.SetCheckerPoolMemoryLimitForTest(t, sysmem.MemoryLimit{Bytes: 16 << 30, Known: true})
+
+	const root = "/full-program-skew-checked-default-libs"
+	entries := make(map[string]string, 64)
+	roots := make([]string, 0, 64)
+	var giant strings.Builder
+	for j := range 2000 {
+		fmt.Fprintf(&giant, "export const g%d: number = %d;\n", j, j)
+	}
+	for i := range 64 {
+		p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+		if i == 0 {
+			entries[p] = giant.String()
+		} else {
+			entries[p] = "export const s = 1;\n"
+		}
+		roots = append(roots, p)
+	}
+
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+	host := hostfs.CreateCompilerHost(root, fsys)
+
+	// With skipLibCheck=false and skipDefaultLibCheck=false, bundled ES libs
+	// participate in semantic checking alongside the source files, so full-program
+	// skew capping must NOT under-cap to 1 checker based solely on skewed sources.
+	checkedLibCfg := testParsedCommandLine(&core.CompilerOptions{
+		Strict: core.TSTrue,
+		Module: core.ModuleKindESNext,
+		Lib:    []string{"lib.es2022.d.ts"},
+	}, roots, host)
+	checkedLibRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false,
+		checkedLibCfg,
+		host,
+		false,
+		lintprogram.NewFullProgramReclaimableCheckerPoolFactory(len(roots)),
+	)
+	if err != nil {
+		t.Fatalf("CreateProgram(checked libs): %v", err)
+	}
+	checkedLibProg := lintprogram.NewFromCompiler(checkedLibRaw)
+	if got := checkedLibProg.ConfiguredCheckerCount(); got != 4 {
+		t.Fatalf("checked default libs ConfiguredCheckerCount = %d, want 4 (must not under-cap to 1)", got)
+	}
+
+	// With skipLibCheck=true, default libs are skipped and the single giant source
+	// file accounts for >95% of checked syntax weight, so skew cap right-sizes to 1.
+	skippedLibCfg := testParsedCommandLine(&core.CompilerOptions{
+		Strict:       core.TSTrue,
+		Module:       core.ModuleKindESNext,
+		Lib:          []string{"lib.es2022.d.ts"},
+		SkipLibCheck: core.TSTrue,
+	}, roots, host)
+	skippedLibRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false,
+		skippedLibCfg,
+		host,
+		false,
+		lintprogram.NewFullProgramReclaimableCheckerPoolFactory(len(roots)),
+	)
+	if err != nil {
+		t.Fatalf("CreateProgram(skipLibCheck): %v", err)
+	}
+	skippedLibProg := lintprogram.NewFromCompiler(skippedLibRaw)
+	if got := skippedLibProg.ConfiguredCheckerCount(); got != 1 {
+		t.Fatalf("skipLibCheck ultra-skew ConfiguredCheckerCount = %d, want 1", got)
+	}
 }
 
 func TestReclaimableCheckerPoolFENNELLocalityParity(t *testing.T) {

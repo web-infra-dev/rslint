@@ -6779,11 +6779,13 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 			}
 			projectRoot := fmt.Sprintf("/checker-budget-%s-%d", slug, idx)
 			files := make(map[string]string, totalGraphFiles+1)
-			var imports strings.Builder
+			// Spread external declaration imports evenly across target roots so
+			// target syntax weights stay balanced rather than skewing root_00.ts.
+			importsByTarget := make([]strings.Builder, max(1, spec.targetCount))
 			for i := range spec.extDTSCount {
 				rel := fmt.Sprintf("node_modules/ext-pkg/d_%04d.d.ts", i)
 				files[tspath.ResolvePath(projectRoot, rel)] = fmt.Sprintf("export declare const d%d: number;\n", i)
-				fmt.Fprintf(&imports, "import { d%d } from 'ext-pkg/d_%04d';\n", i, i)
+				fmt.Fprintf(&importsByTarget[i%len(importsByTarget)], "import { d%d } from 'ext-pkg/d_%04d';\n", i, i)
 			}
 			files[tspath.ResolvePath(projectRoot, "node_modules/ext-pkg/package.json")] = `{"name":"ext-pkg","version":"1.0.0"}`
 			var rootBody string
@@ -6802,8 +6804,8 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 				if body == "" {
 					body = fmt.Sprintf("export const r%d: number = %d;\n", i, i)
 				}
-				if i == 0 {
-					files[p] = imports.String() + body
+				if i < len(importsByTarget) && importsByTarget[i].Len() > 0 {
+					files[p] = importsByTarget[i].String() + body
 				} else {
 					files[p] = body
 				}

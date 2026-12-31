@@ -175,15 +175,18 @@ func countActiveBucketEdges(graph *importAdjacencyGraph, associations []int, buc
 	return doubleInternal/2 + cross
 }
 
-// computeBucketImportFanoutWeights computes per-vertex weights into out (indexed
-// by global vertex index) by combining local syntax weight (with optional
-// sourceMultiplier on non-declaration files) and normalized syntactic import
-// fanout (one import unit = totalBaseWeight / totalImports, calibrated so
-// imports collectively contribute roughly equal weight to syntax).
-func computeBucketImportFanoutWeights(
+// computeBucketVertexWeights computes per-vertex weights into out (indexed by
+// global vertex index). When includeImportFanout is true (the bucket has
+// active in-program import edges), weights combine local syntax weight (with
+// optional sourceMultiplier on non-declaration files) and normalized syntactic
+// import fanout (one import unit = totalBaseWeight / totalImports). When
+// includeImportFanout is false (zero active edges), pure local syntax weights
+// are written so a lone ambient/unresolved import cannot dominate the bucket.
+func computeBucketVertexWeights(
 	files []*ast.SourceFile,
 	indices []int,
 	sourceMultiplier int64,
+	includeImportFanout bool,
 	out []int64,
 ) {
 	if len(indices) == 0 {
@@ -198,10 +201,12 @@ func computeBucketImportFanoutWeights(
 			w *= sourceMultiplier
 		}
 		out[idx] = w
-		totalBase += w
-		totalImports += int64(len(sf.Imports()))
+		if includeImportFanout {
+			totalBase += w
+			totalImports += int64(len(sf.Imports()))
+		}
 	}
-	if totalImports == 0 {
+	if !includeImportFanout || totalImports == 0 {
 		return
 	}
 	importWeight := max(totalBase/totalImports, 1)
@@ -300,7 +305,7 @@ func partitionFilesWithFENNEL(
 	primaryEdges := countActiveBucketEdges(&graph, associations, bucketID, primaryBucket, bidPrimary)
 	primaryTotalBase, primaryDeclBase := bucketBaseWeightTotals(ordered, primaryBucket)
 	primaryPolicy := selectFennelPolicy(primaryTotalBase, primaryDeclBase, checkerCount, primaryEdges)
-	computeBucketImportFanoutWeights(ordered, primaryBucket, primaryPolicy.sourceFileWeightMultiplier, vertexWeights)
+	computeBucketVertexWeights(ordered, primaryBucket, primaryPolicy.sourceFileWeightMultiplier, primaryEdges > 0, vertexWeights)
 	primarySlotWeights := make([]int64, checkerCount)
 	assignFennelBucket(
 		ordered,
@@ -321,7 +326,7 @@ func partitionFilesWithFENNEL(
 		restEdges := countActiveBucketEdges(&graph, associations, bucketID, restBucket, bidRest)
 		restTotalBase, restDeclBase := bucketBaseWeightTotals(ordered, restBucket)
 		restPolicy := selectFennelPolicy(restTotalBase, restDeclBase, checkerCount, restEdges)
-		computeBucketImportFanoutWeights(ordered, restBucket, restPolicy.sourceFileWeightMultiplier, vertexWeights)
+		computeBucketVertexWeights(ordered, restBucket, restPolicy.sourceFileWeightMultiplier, restEdges > 0, vertexWeights)
 		restSlotWeights := make([]int64, checkerCount)
 		assignFennelBucket(
 			ordered,
@@ -483,7 +488,7 @@ func partitionFullProgramFilesWithFENNEL(
 		}
 		semTotalBase, semDeclBase := bucketBaseWeightTotals(ordered, allCheckedIndices)
 		semPolicy = selectFennelPolicy(semTotalBase, semDeclBase, checkerCount, semActiveEdges)
-		computeBucketImportFanoutWeights(ordered, allCheckedIndices, semPolicy.sourceFileWeightMultiplier, semVertexWeights)
+		computeBucketVertexWeights(ordered, allCheckedIndices, semPolicy.sourceFileWeightMultiplier, semActiveEdges > 0, semVertexWeights)
 	}
 
 	lintWeights := make([]int64, checkerCount)
@@ -496,7 +501,7 @@ func partitionFullProgramFilesWithFENNEL(
 		targetTotalBase, targetDeclBase := bucketBaseWeightTotals(ordered, targetBucket)
 		targetPolicy := selectFennelPolicy(targetTotalBase, targetDeclBase, checkerCount, targetEdges)
 		lintVertexWeights := make([]int64, n)
-		computeBucketImportFanoutWeights(ordered, targetBucket, targetPolicy.sourceFileWeightMultiplier, lintVertexWeights)
+		computeBucketVertexWeights(ordered, targetBucket, targetPolicy.sourceFileWeightMultiplier, targetEdges > 0, lintVertexWeights)
 		assignFennelBucket(
 			ordered,
 			&graph,

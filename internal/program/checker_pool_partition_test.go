@@ -130,7 +130,7 @@ func TestComputeBucketImportFanoutWeights(t *testing.T) {
 	}
 
 	out := make([]int64, len(files))
-	computeBucketImportFanoutWeights(files, indices, 1, out)
+	computeBucketVertexWeights(files, indices, 1, true, out)
 	var idxA, idxB, idxC, idxD int
 	for i, sf := range files {
 		switch sf.FileName().AsString() {
@@ -151,9 +151,19 @@ func TestComputeBucketImportFanoutWeights(t *testing.T) {
 		t.Fatalf("expected import-fanout weights c(%d) > b(%d) > a(%d)", out[idxC], out[idxB], out[idxA])
 	}
 
+	// Verify includeImportFanout=false preserves pure local syntax weights even
+	// when files carry import declarations (zero active edges).
+	outSyntaxOnly := make([]int64, len(files))
+	computeBucketVertexWeights(files, indices, 1, false, outSyntaxOnly)
+	for i, sf := range files {
+		if want := fileSyntaxWeight(sf); outSyntaxOnly[i] != want {
+			t.Fatalf("syntax-only weight[%d] = %d, want %d", i, outSyntaxOnly[i], want)
+		}
+	}
+
 	// Verify sourceMultiplier applies to non-declaration files before import normalization.
 	outScaled := make([]int64, len(files))
-	computeBucketImportFanoutWeights(files, indices, fennelSourceFileWeightMultiplier, outScaled)
+	computeBucketVertexWeights(files, indices, fennelSourceFileWeightMultiplier, true, outScaled)
 	if outScaled[idxD] != fileSyntaxWeight(files[idxD]) {
 		t.Fatalf("declaration file weight should not be multiplied: got %d, want %d", outScaled[idxD], fileSyntaxWeight(files[idxD]))
 	}
@@ -402,4 +412,82 @@ func TestPartitionFullProgramFilesWithFENNELLocalityAndDualPassBalance(t *testin
 	if totalEdges == 0 || cutEdges*10 > totalEdges {
 		t.Fatalf("full-program dual-pass FENNEL cut %d / %d edges, want <= 10%%", cutEdges, totalEdges)
 	}
+}
+
+func TestPartitionAmbientImportWithoutResolvedEdgesStaysBalanced(t *testing.T) {
+	t.Parallel()
+
+	const root = "/fennel-ambient-zero-edges"
+	const fileCount = 32
+	entries := make(map[string]string, fileCount+1)
+	roots := make([]string, 0, fileCount+1)
+	ambientDecl := tspath.ResolvePath(root, "ambient.d.ts")
+	entries[ambientDecl] = "declare module 'virtual-ambient' { export const flag: number; }\n"
+	roots = append(roots, ambientDecl)
+	tsPaths := make([]string, 0, fileCount)
+	for i := range fileCount {
+		p := tspath.ResolvePath(root, fmt.Sprintf("m_%02d.ts", i))
+		if i == 0 {
+			entries[p] = "import { flag } from 'virtual-ambient';\nexport const v0: number = flag;\n"
+		} else {
+			entries[p] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+		}
+		roots = append(roots, p)
+		tsPaths = append(tsPaths, p)
+	}
+
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	raw, err := hostfs.CreateProgramFromOptionsLenient(
+		false,
+		&core.CompilerOptions{
+			Module:       core.ModuleKindESNext,
+			SkipLibCheck: core.TSTrue,
+			NoLib:        core.TSTrue,
+		},
+		roots,
+		host,
+	)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	files := raw.SourceFiles()
+	targetFiles := make(map[*ast.SourceFile]struct{}, fileCount)
+	for _, p := range tsPaths {
+		sf := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(p))
+		if sf == nil {
+			t.Fatalf("missing source file %q", p)
+		}
+		targetFiles[sf] = struct{}{}
+	}
+
+	checkBalanced := func(label string, assoc map[*ast.SourceFile]int) {
+		t.Helper()
+		counts := make([]int, 2)
+		for sf := range targetFiles {
+			counts[assoc[sf]]++
+		}
+		slices.Sort(counts)
+		if counts[0] < 14 || counts[1] > 18 {
+			t.Fatalf("%s ambient-import 2-checker split = %v, want balanced around [16 16] (not [1 31])", label, counts)
+		}
+	}
+
+	checkBalanced("targeted", partitionFilesWithFENNEL(raw, files, 2, targetFiles))
+	checkBalanced("full-program", partitionFullProgramFilesWithFENNEL(
+		raw,
+		files,
+		2,
+		nil,
+		func(sf *ast.SourceFile) bool { return sf != nil && !raw.SkipTypeChecking(sf, false) },
+		nil,
+	))
+	checkBalanced("full-program-bound-targets", partitionFullProgramFilesWithFENNEL(
+		raw,
+		files,
+		2,
+		targetFiles,
+		func(sf *ast.SourceFile) bool { return sf != nil && !raw.SkipTypeChecking(sf, false) },
+		nil,
+	))
 }

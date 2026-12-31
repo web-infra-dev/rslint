@@ -102,9 +102,9 @@ type checkerFreeStealPool struct {
 }
 
 type lintShard struct {
-	checker   *checker.Checker
-	files     []int
-	stealPool *checkerFreeStealPool
+	hasChecker bool
+	files      []int
+	stealPool  *checkerFreeStealPool
 }
 
 type programLintResult struct {
@@ -727,7 +727,11 @@ func runLintRulesInProgramWithAutofix(
 	// Correctness never depends on the grouping: each task only uses the
 	// checker it acquired exclusively for its own shard.
 	ctx := context.Background()
-	checkerGroups := make(map[*checker.Checker][]int)
+	var (
+		slotGroups    [][]int
+		checkerGroups map[*checker.Checker][]int
+		plainTasks    []int
+	)
 	checkerFreeGeneration := true
 	reusedBuf := shardDiagnosticBuffer{collector: opts.diagnosticCollector}
 	var lastInitEnv *rule.RuleEnvironment
@@ -775,67 +779,90 @@ func runLintRulesInProgramWithAutofix(
 			}
 		}
 		if !filePlan.hasTypeChecker {
-			checkerGroups[nil] = append(checkerGroups[nil], fileIndex)
+			plainTasks = append(plainTasks, fileIndex)
+			continue
+		}
+		// Prefer lock-free slot lookup so lazy reclaimable checker pools do not
+		// materialize checker instances serially on the grouping goroutine;
+		// active shards materialize their checkers concurrently inside workers
+		// while untouched slots remain cold.
+		if slotIdx, ok := sourceProgram.CheckerSlotForFile(file); ok {
+			if slotIdx >= len(slotGroups) {
+				grown := make([][]int, slotIdx+1)
+				copy(grown, slotGroups)
+				slotGroups = grown
+			}
+			slotGroups[slotIdx] = append(slotGroups[slotIdx], fileIndex)
 			continue
 		}
 		chk, release := sourceProgram.TypeCheckerForFile(ctx, file)
 		release()
+		if checkerGroups == nil {
+			checkerGroups = make(map[*checker.Checker][]int)
+		}
 		checkerGroups[chk] = append(checkerGroups[chk], fileIndex)
 	}
 	reusedBuf.flush()
 
-	shards := make([]lintShard, 0, len(checkerGroups))
+	shards := make([]lintShard, 0, len(slotGroups)+len(checkerGroups)+1)
 	var stealPools []*checkerFreeStealPool
-	for chk, tasks := range checkerGroups {
+	if len(plainTasks) > 0 {
 		// A source generation with no checker capability has no checker-owned
 		// shard topology. Its files are independent, so sort by descending AST
 		// syntax weight and steal dynamically via atomic.Int64 to eliminate
 		// stragglers on skewed repos while preserving deterministic output order.
-		if chk == nil && checkerFreeGeneration && !opts.SingleThreaded && len(tasks) > 1 {
-			ordered := make([]weightedLintTask, len(tasks))
+		if checkerFreeGeneration && !opts.SingleThreaded && len(plainTasks) > 1 {
+			ordered := make([]weightedLintTask, len(plainTasks))
 			var totalWeight int64
-			for origPos, fileIndex := range tasks {
+			for origPos, fileIndex := range plainTasks {
 				w := checkerFreeFileSyntaxWeight(filesToLint[fileIndex].file)
 				ordered[origPos] = weightedLintTask{fileIndex: fileIndex, origPos: origPos, weight: w}
 				totalWeight += w
 			}
-			workerCount := checkerFreeLintWorkerCountByWeight(len(tasks), totalWeight, runtime.GOMAXPROCS(0))
+			workerCount := checkerFreeLintWorkerCountByWeight(len(plainTasks), totalWeight, runtime.GOMAXPROCS(0))
 			if opts.checkerFreeWorkers > 0 {
 				desired := min(workerCount, opts.checkerFreeWorkers)
-				workerCount = opts.reservation.claimShards(min(len(tasks), desired))
+				workerCount = opts.reservation.claimShards(min(len(plainTasks), desired))
 			}
 			if workerCount < 2 {
-				shards = append(shards, lintShard{files: tasks})
-				continue
-			}
-			slices.SortFunc(ordered, func(a, b weightedLintTask) int {
-				if c := cmp.Compare(b.weight, a.weight); c != 0 {
-					return c
+				shards = append(shards, lintShard{files: plainTasks})
+			} else {
+				slices.SortFunc(ordered, func(a, b weightedLintTask) int {
+					if c := cmp.Compare(b.weight, a.weight); c != 0 {
+						return c
+					}
+					return cmp.Compare(a.origPos, b.origPos)
+				})
+				pool := &checkerFreeStealPool{
+					ordered: ordered,
+					collect: opts.diagnosticCollector != nil,
 				}
-				return cmp.Compare(a.origPos, b.origPos)
-			})
-			pool := &checkerFreeStealPool{
-				ordered: ordered,
-				collect: opts.diagnosticCollector != nil,
+				if pool.collect {
+					pool.perTask = make([][]rule.RuleDiagnostic, len(plainTasks))
+				}
+				stealPools = append(stealPools, pool)
+				for range workerCount {
+					shards = append(shards, lintShard{stealPool: pool})
+				}
 			}
-			if pool.collect {
-				pool.perTask = make([][]rule.RuleDiagnostic, len(tasks))
-			}
-			stealPools = append(stealPools, pool)
-			for range workerCount {
-				shards = append(shards, lintShard{stealPool: pool})
-			}
-			continue
+		} else {
+			shards = append(shards, lintShard{files: plainTasks})
 		}
-		shards = append(shards, lintShard{checker: chk, files: tasks})
+	}
+	for _, tasks := range slotGroups {
+		if len(tasks) > 0 {
+			shards = append(shards, lintShard{hasChecker: true, files: tasks})
+		}
+	}
+	for chk, tasks := range checkerGroups {
+		shards = append(shards, lintShard{hasChecker: chk != nil, files: tasks})
 	}
 	clear(checkerGroups)
 	opts.reservation.ready(len(shards))
 	wg := newLintWorkGroup(opts.SingleThreaded)
 	for i := range shards {
 		shard := shards[i]
-		hasChecker := shard.checker != nil
-		shard.checker = nil
+		hasChecker := shard.hasChecker
 		shards[i] = lintShard{}
 		wg.Queue(func() {
 			defer opts.reservation.done()
