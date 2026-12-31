@@ -102,9 +102,23 @@ function resolveTableEntry<T>(
   return table[index];
 }
 
+export interface ResolvePluginAttachmentsOptions {
+  /**
+   * Promote uniquely referenced transport-decoded `{ bytes }` IPC Buffers to
+   * zero-copy `Worker.postMessage` transfer.
+   *
+   * Only enable in private single-use native IPC hosts where callers never
+   * retain or reuse `attachments` after `lint()`. Public callers may inspect
+   * or reuse attachment Buffers across multiple calls, so this defaults to
+   * `false`.
+   */
+  readonly transferOwnedAttachments?: boolean;
+}
+
 export function resolvePluginAttachments(
   input: EslintPluginLintRequest | NativeEslintPluginLintRequest,
   attachments: readonly ByteInput[] = [],
+  options?: ResolvePluginAttachmentsOptions,
 ): ResolvedEslintPluginLintRequest {
   const native = input as NativeEslintPluginLintRequest;
   const {
@@ -117,13 +131,18 @@ export function resolvePluginAttachments(
   registerTableKeys(languageOptionsTable, languageOptionsIds, 'l');
   registerTableKeys(settingsTable, settingsIds, 's');
 
-  // When non-SHM IPC `{ bytes }` fallback buffers are active, count both index
-  // references and backing ArrayBuffer references across this request so only
-  // uniquely referenced transport-owned Buffers are promoted to zero-copy
-  // Worker.postMessage transfer.
+  // Only when explicitly opted in by the private native IPC host and non-SHM
+  // IPC `{ bytes }` fallback buffers are active, count both index references
+  // and backing ArrayBuffer references across this request so only uniquely
+  // referenced transport-owned Buffers are promoted to zero-copy transfer.
+  const allowTransferOwned = options?.transferOwnedAttachments === true;
   let attachmentIndexCounts: Uint32Array | undefined;
   let attachmentBufferCounts: Map<ArrayBufferLike, number> | undefined;
-  if (attachments.length > 0 && hasOwnedIpcAttachmentBuffers()) {
+  if (
+    allowTransferOwned &&
+    attachments.length > 0 &&
+    hasOwnedIpcAttachmentBuffers()
+  ) {
     for (let i = 0; i < native.files.length; i++) {
       const idx = native.files[i].frameAttachment;
       if (
@@ -177,6 +196,7 @@ export function resolvePluginAttachments(
           resolvedFrame = attachments[frameAttachment] as
             Uint8Array | SharedBytes;
           if (
+            allowTransferOwned &&
             resolvedFrame instanceof Uint8Array &&
             consumeOwnedIpcAttachmentBuffer(resolvedFrame) &&
             attachmentIndexCounts !== undefined &&

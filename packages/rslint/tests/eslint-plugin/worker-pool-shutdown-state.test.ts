@@ -15,7 +15,10 @@ import {
   markOwnedFrameBuffer,
   resolvePluginAttachments,
 } from '../../src/eslint-plugin/plugin/attachments.js';
-import { receiveAttachments } from '../../src/ipc/memory-transport.js';
+import {
+  readAttachmentBytes,
+  receiveAttachments,
+} from '../../src/ipc/memory-transport.js';
 import {
   WorkerPool,
   enqueueLintBatch,
@@ -1550,6 +1553,65 @@ describe('Worker rule contexts', () => {
     } finally {
       sent.mockRestore();
       await host.shutdown();
+      await cleanupTempDir(dir);
+    }
+  });
+
+  test('public createPluginLintHost never detaches IPC { bytes } attachments held or reused by callers', async () => {
+    const { dir, config } = probeProject();
+    const publicHost = await createPluginLintHost(config, undefined, true);
+    const sent = rs.spyOn(Worker.prototype, 'postMessage');
+    try {
+      const standaloneSrc = ' '.repeat(Buffer.poolSize);
+      const standaloneFrame = makeMinimalProgramFrame(
+        Buffer.from(standaloneSrc, 'utf8'),
+        standaloneSrc.length,
+      );
+      const b64 = Buffer.from(standaloneFrame).toString('base64');
+
+      const received = receiveAttachments([{ bytes: b64 }], undefined);
+      const saved = readAttachmentBytes(received.values![0]);
+      const req = {
+        cwd: dir,
+        collectFixes: false,
+        rules: { 'plug/probe': { options: [{ items: ['pub', 'ok'] }] } },
+        files: [
+          {
+            path: path.join(dir, 'reuse.js'),
+            frameAttachment: 0,
+            configKey: dir,
+            settings: { label: 'reuse' },
+            languageOptions: {
+              sourceType: 'script',
+              globals: { One: 'readonly' },
+            },
+          },
+        ],
+      };
+
+      const first = await publicHost.lint(req, undefined, received.values);
+      expect(first.results[0].parseError).toBeUndefined();
+      expect(first.results[0].diagnostics[0]).toMatchObject({
+        message: 'pub,ok|reuse|true',
+      });
+      // Saved Buffer from readAttachmentBytes must remain intact (not detached).
+      expect(saved.byteLength).toBe(standaloneFrame.byteLength);
+      expect(saved.equals(standaloneFrame)).toBe(true);
+
+      // Reusing the same attachments array in a second publicHost.lint() call must succeed.
+      const second = await publicHost.lint(req, undefined, received.values);
+      expect(second.results[0].parseError).toBeUndefined();
+      expect(second.results[0].diagnostics[0]).toMatchObject({
+        message: 'pub,ok|reuse|true',
+      });
+      expect(saved.byteLength).toBe(standaloneFrame.byteLength);
+
+      for (const [, transferList] of sent.mock.calls) {
+        expect(transferList).toBeUndefined();
+      }
+    } finally {
+      sent.mockRestore();
+      await publicHost.shutdown();
       await cleanupTempDir(dir);
     }
   });

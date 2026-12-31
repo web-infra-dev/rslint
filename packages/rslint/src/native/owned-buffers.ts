@@ -17,16 +17,27 @@ interface OwnedIpcRegistry {
   hasMarked: boolean;
 }
 
+function isOwnedIpcRegistry(value: unknown): value is OwnedIpcRegistry {
+  if (typeof value !== 'object' || value === null) return false;
+  if (!('buffers' in value) || !('hasMarked' in value)) return false;
+  return (
+    value.buffers instanceof WeakSet && typeof value.hasMarked === 'boolean'
+  );
+}
+
+function readOwnedIpcRegistry(): OwnedIpcRegistry | undefined {
+  const existing: unknown = Reflect.get(globalThis, OWNED_IPC_ATTACHMENTS_KEY);
+  return isOwnedIpcRegistry(existing) ? existing : undefined;
+}
+
 function getOwnedIpcRegistry(): OwnedIpcRegistry {
-  const host = globalThis as Record<PropertyKey, unknown>;
-  const existing = host[OWNED_IPC_ATTACHMENTS_KEY] as
-    OwnedIpcRegistry | undefined;
+  const existing = readOwnedIpcRegistry();
   if (existing !== undefined) return existing;
   const created: OwnedIpcRegistry = {
     buffers: new WeakSet<Uint8Array>(),
     hasMarked: false,
   };
-  host[OWNED_IPC_ATTACHMENTS_KEY] = created;
+  Reflect.set(globalThis, OWNED_IPC_ATTACHMENTS_KEY, created);
   return created;
 }
 
@@ -62,9 +73,7 @@ export function markOwnedIpcAttachmentBuffer(buf: Uint8Array): void {
 }
 
 export function hasOwnedIpcAttachmentBuffers(): boolean {
-  const host = globalThis as Record<PropertyKey, unknown>;
-  const existing = host[OWNED_IPC_ATTACHMENTS_KEY] as
-    OwnedIpcRegistry | undefined;
+  const existing = readOwnedIpcRegistry();
   return existing !== undefined && existing.hasMarked;
 }
 
@@ -73,9 +82,7 @@ export function hasOwnedIpcAttachmentBuffers(): boolean {
  * once per decoded buffer, and always returns false for caller-supplied buffers.
  */
 export function consumeOwnedIpcAttachmentBuffer(buf: Uint8Array): boolean {
-  const host = globalThis as Record<PropertyKey, unknown>;
-  const existing = host[OWNED_IPC_ATTACHMENTS_KEY] as
-    OwnedIpcRegistry | undefined;
+  const existing = readOwnedIpcRegistry();
   if (existing === undefined || !existing.hasMarked) return false;
   return existing.buffers.delete(buf);
 }

@@ -96,12 +96,28 @@ describe('binary plugin frame boundary', () => {
     ).toThrow(/invalid plugin settings table index/);
   });
 
-  test('promotes uniquely referenced non-SHM IPC { bytes } Buffers to zero-copy transfer while skipping shared, pooled, and caller-owned attachments', () => {
+  test('promotes uniquely referenced non-SHM IPC { bytes } Buffers to zero-copy transfer only when opted in, while skipping shared, pooled, and caller-owned attachments', () => {
     const standaloneRaw = Buffer.alloc(Buffer.poolSize, 0x2a);
     const standaloneB64 = standaloneRaw.toString('base64');
     const smallB64 = Buffer.from([1, 2, 3, 4]).toString('base64');
 
-    // 1. Unique reference to freshly decoded standalone IPC `{ bytes }` Buffer -> transferred once.
+    // 0. Default (public path, transferOwnedAttachments omitted / false) -> NEVER transferred.
+    const receivedDefault = receiveAttachments(
+      [{ bytes: standaloneB64 }],
+      undefined,
+    );
+    const resolvedDefault = resolvePluginAttachments(
+      {
+        collectFixes: false,
+        files: [{ path: 'public-default.ts', frameAttachment: 0 }],
+      },
+      receivedDefault.values,
+    );
+    expect(
+      takeTransferableFrameBuffer(resolvedDefault.files[0].frame),
+    ).toBeUndefined();
+
+    // 1. Unique reference to freshly decoded standalone IPC `{ bytes }` Buffer with opt-in -> transferred once.
     const receivedUnique = receiveAttachments(
       [{ bytes: standaloneB64 }, { bytes: smallB64 }],
       undefined,
@@ -115,6 +131,7 @@ describe('binary plugin frame boundary', () => {
         ],
       },
       receivedUnique.values,
+      { transferOwnedAttachments: true },
     );
     const largeFrame = resolvedUnique.files[0].frame as Uint8Array;
     const smallFrame = resolvedUnique.files[1].frame as Uint8Array;
@@ -140,6 +157,7 @@ describe('binary plugin frame boundary', () => {
         ],
       },
       receivedSharedIdx.values,
+      { transferOwnedAttachments: true },
     );
     expect(resolvedSharedIdx.files[0].frame).toBe(
       resolvedSharedIdx.files[1].frame,
@@ -166,6 +184,7 @@ describe('binary plugin frame boundary', () => {
         ],
       },
       [aliasedBuf, aliasedBuf],
+      { transferOwnedAttachments: true },
     );
     expect(
       takeTransferableFrameBuffer(resolvedAliased.files[0].frame),
@@ -186,6 +205,7 @@ describe('binary plugin frame boundary', () => {
         files: [{ path: 'caller.ts', frameAttachment: 0 }],
       },
       [callerStandalone],
+      { transferOwnedAttachments: true },
     );
     expect(
       takeTransferableFrameBuffer(resolvedCaller.files[0].frame),
@@ -208,6 +228,7 @@ describe('binary plugin frame boundary', () => {
         ],
       },
       [...receivedMixed.values!, shmCap],
+      { transferOwnedAttachments: true },
     );
     const mUnique = resolvedMixed.files[0].frame as Uint8Array;
     expect(takeTransferableFrameBuffer(mUnique)).toBe(mUnique.buffer);
