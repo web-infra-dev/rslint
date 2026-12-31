@@ -3455,3 +3455,105 @@ func TestImportResolverPerFileCacheAndExternalReadTracker(t *testing.T) {
 		t.Fatalf("nil-FileCache ResolveTypeScript(dual, ESM) = (%q, %v), want (%q, true)", got, ok, dualESM)
 	}
 }
+
+func TestResolveImportsPureFSCachesSharedAcrossPrograms(t *testing.T) {
+	t.Parallel()
+
+	root := tspath.NormalizePath(t.TempDir())
+	pkgJSONPath := tspath.ResolvePath(root, "package.json")
+	depPkgJSONPath := tspath.ResolvePath(root, "node_modules/ext-pkg/package.json")
+	depFilePath := tspath.ResolvePath(root, "node_modules/ext-pkg/index.js")
+	srcPath := tspath.ResolvePath(root, "src/index.ts")
+	targetPath := tspath.ResolvePath(root, "src/local.ts")
+
+	overlay := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+		pkgJSONPath:    `{"name":"app","type":"module","imports":{"#local":"./src/local.ts"}}`,
+		depPkgJSONPath: `{"name":"ext-pkg","exports":{"./index":"./index.js"}}`,
+		depFilePath:    `export const x = 1;`,
+		srcPath:        `import "#local";`,
+		targetPath:     `export const local = 1;`,
+	})
+	fs := &countingFS{FS: overlay}
+
+	newProg := func(cwd string) *program.Program {
+		p, err := program.NewFromRoots(program.RootOptions{
+			Host:            hostfs.CreateCompilerHost(cwd, fs),
+			CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+			RootFileNames:   []string{srcPath},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	sharedFS := program.NewSharedFSCache()
+	var t1, t2 program.ExternalReadTracker
+	p1 := newProg(root).WithSharedFSCache(sharedFS).WithExternalReadTracker(&t1)
+	p2 := newProg("/other-cwd").WithSharedFSCache(sharedFS).WithExternalReadTracker(&t2)
+
+	// 1. packageImportsKey: nearestPackageImports parses once and shares across Programs.
+	ctx1 := program.BindContext(rule.RuleContext{SourceFile: p1.GetSourceFile(srcPath)}, p1)
+	dir1, _, parsed1 := nearestPackageImports(ctx1, p1, nil, srcPath, p1.Options())
+	if dir1 != root || parsed1 == nil || parsed1.pkgType != "module" {
+		t.Fatalf("p1 nearestPackageImports = (%q, %+v), want (%q, module)", dir1, parsed1, root)
+	}
+	if !t1.ObservedExternalFS() {
+		t.Fatal("p1 nearestPackageImports did not record external FS read")
+	}
+
+	readsAfterFirst := fs.readCount.Load()
+	ctx2 := program.BindContext(rule.RuleContext{SourceFile: p2.GetSourceFile(srcPath)}, p2)
+	dir2, _, parsed2 := nearestPackageImports(ctx2, p2, nil, srcPath, p2.Options())
+	if dir2 != root || parsed2 != parsed1 {
+		t.Fatalf("p2 nearestPackageImports did not reuse shared *parsedPackageImports (%p vs %p)", parsed2, parsed1)
+	}
+	if !t2.ObservedExternalFS() {
+		t.Fatal("p2 nearestPackageImports did not record external FS read")
+	}
+	if got := fs.readCount.Load(); got != readsAfterFirst {
+		t.Fatalf("p2 nearestPackageImports re-read package.json: %d -> %d", readsAfterFirst, got)
+	}
+
+	// 2. packageHasExportsKey: shared across sibling Programs with different CWDs.
+	depRoot := tspath.ResolvePath(root, "node_modules/ext-pkg")
+	var expT1, expT2 program.ExternalReadTracker
+	ep1 := newProg(root).WithSharedFSCache(sharedFS).WithExternalReadTracker(&expT1)
+	ep2 := newProg("/another-cwd").WithSharedFSCache(sharedFS).WithExternalReadTracker(&expT2)
+
+	if !packageHasExports(ep1, depRoot) {
+		t.Fatal("ep1 packageHasExports = false, want true")
+	}
+	if !expT1.ObservedExternalFS() {
+		t.Fatal("ep1 packageHasExports did not record external FS read")
+	}
+	readsBeforeSecondExports := fs.readCount.Load()
+	if !packageHasExports(ep2, depRoot) {
+		t.Fatal("ep2 packageHasExports = false, want true")
+	}
+	if !expT2.ObservedExternalFS() {
+		t.Fatal("ep2 packageHasExports warm hit did not propagate ObservedExternalFS")
+	}
+	if got := fs.readCount.Load(); got != readsBeforeSecondExports {
+		t.Fatalf("ep2 packageHasExports re-read package.json: %d -> %d", readsBeforeSecondExports, got)
+	}
+
+	// 3. Separate Program without SharedFSCache sees an isolated VFS generation.
+	otherOverlay := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+		depPkgJSONPath: `{"name":"ext-pkg"}`,
+		srcPath:        `export {};`,
+	})
+	isolated, err := program.NewFromRoots(program.RootOptions{
+		Host:            hostfs.CreateCompilerHost(root, otherOverlay),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		RootFileNames:   []string{srcPath},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if packageHasExports(isolated, depRoot) {
+		t.Fatal("isolated Program observed stale CachedByFS exports result")
+	}
+}

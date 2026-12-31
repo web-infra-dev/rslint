@@ -5,14 +5,22 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/fstest"
+	"time"
+	"unsafe"
+	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -411,4 +419,134 @@ func TestFileExtensionInImportResourceSuffixes(t *testing.T) {
 		}
 	}
 	rule_tester.RunRuleTester(root, "tsconfig.json", t, &FileExtensionInImportRule, valid, invalid)
+}
+
+type countingEntriesFS struct {
+	vfs.FS
+	entriesCalls atomic.Int64
+}
+
+func (f *countingEntriesFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	f.entriesCalls.Add(1)
+	return f.FS.GetAccessibleEntries(path)
+}
+
+func TestFileExtensionInImportSharedFSCache(t *testing.T) {
+	t.Parallel()
+
+	const root = "/shared-ext"
+	const targetFile = root + "/utils.client.ts"
+	const entryFile = root + "/index.ts"
+	overlay := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+		targetFile: "export const ok = 1;\n",
+		entryFile:  "import './utils.client';\n",
+	})
+	fs := &countingEntriesFS{FS: overlay}
+
+	newProg := func(cwd string) *lintprogram.Program {
+		p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			Host:            hostfs.CreateCompilerHost(cwd, fs),
+			CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+			RootFileNames:   []string{entryFile, targetFile},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	sharedFS := lintprogram.NewSharedFSCache()
+	var t1, t2 lintprogram.ExternalReadTracker
+	p1 := newProg(root).WithSharedFSCache(sharedFS).WithExternalReadTracker(&t1)
+	p2 := newProg("/other-cwd").WithSharedFSCache(sharedFS).WithExternalReadTracker(&t2)
+
+	ext1 := existingExtensions(p1, root+"/utils.client", "utils.client")
+	if !reflect.DeepEqual(ext1, []string{".ts"}) {
+		t.Fatalf("p1 existingExtensions = %v, want [.ts]", ext1)
+	}
+	if !t1.ObservedExternalFS() {
+		t.Fatal("p1 existingExtensions did not record external FS read")
+	}
+	if got := fs.entriesCalls.Load(); got != 1 {
+		t.Fatalf("GetAccessibleEntries calls after p1 = %d, want 1", got)
+	}
+
+	ext2 := existingExtensions(p2, root+"/utils.client", "utils.client")
+	if !reflect.DeepEqual(ext2, []string{".ts"}) {
+		t.Fatalf("p2 existingExtensions = %v, want [.ts]", ext2)
+	}
+	if !t2.ObservedExternalFS() {
+		t.Fatal("p2 warm existingExtensions hit did not propagate ObservedExternalFS")
+	}
+	if got := fs.entriesCalls.Load(); got != 1 {
+		t.Fatalf("p2 existingExtensions re-queried GetAccessibleEntries: %d, want 1", got)
+	}
+}
+
+func TestFileExtensionInImportSharedFSCacheDetachesSourceBuffer(t *testing.T) {
+	t.Parallel()
+
+	sharedFS := lintprogram.NewSharedFSCache()
+	const entryFile = "/virtual-detach-test/index.ts"
+	const importPath = "/virtual-rslint-2943/missing.client"
+	overlay := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+		"/virtual-rslint-2943/missing.client.ts": "export const ok = 1;\n",
+	})
+
+	// Build and lint a Program with a 1 MiB SourceFile.Text(), then drop all
+	// references except sharedFS and verify the source text buffer is GC'd.
+	runWithLargeSource := func() weak.Pointer[byte] {
+		largeSource := "import '" + importPath + "';\n" + strings.Repeat(" ", 1<<20)
+		fs := hostfs.NewOverlayVFS(overlay, map[string]string{
+			entryFile: largeSource,
+		})
+		p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			Host:            hostfs.CreateCompilerHost("/virtual-detach-test", fs),
+			CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+			RootFileNames:   []string{entryFile},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p = p.WithSharedFSCache(sharedFS)
+		sf := p.GetSourceFile(entryFile)
+		if sf == nil {
+			t.Fatal("missing source file")
+		}
+		var diags []rule.RuleDiagnostic
+		ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, p).
+			WithReporter(FileExtensionInImportRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+				diags = append(diags, d)
+			})
+		listeners := FileExtensionInImportRule.Run(ctx, []any{"always"})
+		var walk func(*ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(walk)
+			if fn := listeners[rule.ListenerOnExit(n.Kind)]; fn != nil {
+				fn(n)
+			}
+			return false
+		}
+		walk(sf.AsNode())
+		if len(diags) != 1 || diags[0].Message.Id != "requireExt" {
+			t.Fatalf("diagnostics = %+v, want 1 requireExt diagnostic", diags)
+		}
+		return weak.Make(unsafe.StringData(sf.Text()))
+	}
+
+	ptr := runWithLargeSource()
+	deadline := time.Now().Add(5 * time.Second)
+	for ptr.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("SharedFSCache directoryEntriesKey retained 1 MiB SourceFile.Text() backing buffer")
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+	runtime.KeepAlive(sharedFS)
 }

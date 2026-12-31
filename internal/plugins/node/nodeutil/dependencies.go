@@ -17,7 +17,7 @@ type dependenciesKey string
 // the nearest ancestor workspace that includes this package (eslint-plugin-n
 // v18.3.0). A negative workspace pattern takes precedence over positive ones.
 func AllowsDependency(p *program.Program, pkg *packagejson.Package, name string) bool {
-	names := program.CachedByUniverse(p, dependenciesKey(pkg.Directory()), func() map[string]bool {
+	names := program.CachedByFS(p, dependenciesKey(pkg.Directory()), func() map[string]bool {
 		names := map[string]bool{}
 		add := func(current *packagejson.Package) {
 			if name, ok := current.Field("name").(string); ok {

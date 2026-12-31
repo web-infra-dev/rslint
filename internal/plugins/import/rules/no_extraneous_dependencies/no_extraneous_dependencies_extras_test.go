@@ -495,3 +495,90 @@ func walkListeners(sf *ast.SourceFile, listeners rule.RuleListeners) {
 	}
 	walk(sf.AsNode())
 }
+
+func TestNoExtraneousDependenciesSharedFSCache(t *testing.T) {
+	t.Parallel()
+
+	files := map[string]string{
+		"/shared/package.json":                          `{"name":"root","dependencies":{"real-lib":"1.0.0"}}`,
+		"/shared/extra/package.json":                    `{"name":"extra","dependencies":{"extra-lib":"1.0.0"}}`,
+		"/shared/node_modules/alias-lib/package.json":   `{"name":"real-lib","main":"index.js"}`,
+		"/shared/node_modules/alias-lib/index.js":       `module.exports = 1;`,
+		"/shared/node_modules/extra-lib/package.json":   `{"name":"extra-lib","main":"index.js"}`,
+		"/shared/node_modules/extra-lib/index.js":       `module.exports = 2;`,
+		"/shared/node_modules/missing-lib/package.json": `{"name":"missing-real","main":"index.js"}`,
+		"/shared/node_modules/missing-lib/index.js":     `module.exports = 3;`,
+		"/shared/src/a.ts":                              `import "alias-lib"; import "missing-lib";`,
+		"/shared/src/b.ts":                              `import "alias-lib"; import "extra-lib"; import "missing-lib";`,
+		"/shared/src/empty.ts":                          `export {};`,
+	}
+	overlay := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+	counting := &manifestCountingFS{FS: overlay}
+
+	newProg := func(cwd string, rootFile string) *program.Program {
+		p, err := program.NewFromRoots(program.RootOptions{
+			Host:            hostfs.CreateCompilerHost(cwd, counting),
+			CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+			RootFileNames:   []string{rootFile},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	sharedFS := program.NewSharedFSCache()
+	var t1, t2, t3, t4 program.ExternalReadTracker
+	p1 := newProg("/shared", "/shared/src/a.ts").WithSharedFSCache(sharedFS).WithExternalReadTracker(&t1)
+	p2 := newProg("/other-cwd", "/shared/src/b.ts").WithSharedFSCache(sharedFS).WithExternalReadTracker(&t2)
+
+	// Cold pass on p1 exercises manifestDepsKey, multiManifestDepsKey, and realPackageNameKey.
+	multiOpts := []any{map[string]any{"packageDir": []any{"/shared", "/shared/extra"}}}
+	diags1 := lintWithRule(p1, "/shared/src/a.ts", "/shared", &rule.OptionCache{}, multiOpts)
+	if len(diags1) != 1 || !strings.Contains(diags1[0].Message.Description, "'missing-real'") {
+		t.Fatalf("p1 diagnostics = %+v, want 1 error for 'missing-real'", diags1)
+	}
+	if !t1.ObservedExternalFS() {
+		t.Fatal("p1 did not record external FS read")
+	}
+
+	// Pre-warm single-manifest lookup on p1 too.
+	diags1Single := lintWithRule(p1, "/shared/src/a.ts", "/shared", &rule.OptionCache{}, nil)
+	if len(diags1Single) != 1 || !strings.Contains(diags1Single[0].Message.Description, "'missing-real'") {
+		t.Fatalf("p1 single-manifest diagnostics = %+v, want 1 error for 'missing-real'", diags1Single)
+	}
+
+	// Warm pass on sibling p2 (different CWD) reuses shared CachedByFS entries and propagates ExternalReadTracker.
+	diags2 := lintWithRule(p2, "/shared/src/b.ts", "/shared", &rule.OptionCache{}, multiOpts)
+	if len(diags2) != 1 || !strings.Contains(diags2[0].Message.Description, "'missing-real'") {
+		t.Fatalf("p2 diagnostics = %+v, want 1 error for 'missing-real'", diags2)
+	}
+	if !t2.ObservedExternalFS() {
+		t.Fatal("p2 warm CachedByFS hit did not propagate ObservedExternalFS")
+	}
+
+	// Another sibling Program with a distinct CWD exercising multiManifestDepsKey + realPackageNameKey.
+	p3 := newProg("/third-cwd", "/shared/src/a.ts").WithSharedFSCache(sharedFS).WithExternalReadTracker(&t3)
+	diags3 := lintWithRule(p3, "/shared/src/a.ts", "/shared", &rule.OptionCache{}, multiOpts)
+	if len(diags3) != 1 || !strings.Contains(diags3[0].Message.Description, "'missing-real'") {
+		t.Fatalf("p3 diagnostics = %+v, want 1 error for 'missing-real'", diags3)
+	}
+	if !t3.ObservedExternalFS() {
+		t.Fatal("p3 warm CachedByFS hit did not propagate ObservedExternalFS")
+	}
+
+	// Verify zero package.json reads on a no-import file with explicit single packageDir on a fresh sibling Program.
+	p4 := newProg("/fourth-cwd", "/shared/src/empty.ts").WithSharedFSCache(sharedFS).WithExternalReadTracker(&t4)
+	beforeEmpty := counting.pkgReads.Load()
+	diags4 := lintWithRule(p4, "/shared/src/empty.ts", "/shared", &rule.OptionCache{}, []any{map[string]any{"packageDir": "/shared"}})
+	if len(diags4) != 0 {
+		t.Fatalf("p4 unexpected diagnostics: %+v", diags4)
+	}
+	if got := counting.pkgReads.Load(); got != beforeEmpty {
+		t.Fatalf("p4 single packageDir re-read package.json: %d -> %d", beforeEmpty, got)
+	}
+	if !t4.ObservedExternalFS() {
+		t.Fatal("p4 warm single-manifest CachedByFS hit did not propagate ObservedExternalFS")
+	}
+}

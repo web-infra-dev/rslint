@@ -363,7 +363,7 @@ func loadDependencies(p *program.Program, fileName string, compiled *compiledOpt
 		return &readSingleManifest(p, resolved[0]).deps
 	}
 	key := multiManifestDepsKey(import_utils.EncodeStringSliceKey(resolved))
-	return program.CachedByUniverse(p, key, func() *dependencySet {
+	return program.CachedByFS(p, key, func() *dependencySet {
 		var merged dependencySet
 		for _, dir := range resolved {
 			entry := readSingleManifest(p, dir)
@@ -384,10 +384,12 @@ func loadDependencies(p *program.Program, fileName string, compiled *compiledOpt
 }
 
 func readSingleManifest(p *program.Program, dir string) *manifestDeps {
-	if _, ok := tspath.TryRootedFilePathFromAbsolute(tspath.ResolvePath(dir, "package.json")); !ok {
+	pkgPath, ok := tspath.TryRootedFilePathFromAbsolute(tspath.ResolvePath(dir, "package.json"))
+	if !ok {
 		return &manifestDeps{}
 	}
-	return program.CachedByUniverse(p, manifestDepsKey(dir), func() *manifestDeps {
+	dir = strings.Clone(pkgPath.Directory().AsString())
+	return program.CachedByFS(p, manifestDepsKey(dir), func() *manifestDeps {
 		pkg := packagejson.Read(p, dir)
 		if pkg == nil {
 			text, ok := packagejson.ReadText(p, dir)
@@ -433,7 +435,8 @@ func realPackageName(p *program.Program, resolved string) string {
 	if dir == "" {
 		return ""
 	}
-	return program.CachedByUniverse(p, realPackageNameKey(dir), func() string {
+	dir = strings.Clone(tspath.ResolvePath(p.CurrentDirectory(), dir))
+	return program.CachedByFS(p, realPackageNameKey(dir), func() string {
 		cur := dir
 		for cur != "" {
 			root := p.NearestPackageJSONDirectory(cur)
