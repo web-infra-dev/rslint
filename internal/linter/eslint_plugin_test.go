@@ -1983,25 +1983,47 @@ func TestDispatchEslintPlugin_IntraGroupLPTAndAntiHoLWindowsPreserveExactOutputO
 	}
 
 	var mu sync.Mutex
-	var firstBatchPaths []string
+	var firstWave [][]string
+	waveReady := make(chan struct{})
 	var giantWindowSizes []int
 	var allWindowSizes []int
+	var activeGiants, maxConcurrentGiants int
 	resources := &pluginDispatchResources{
 		slots:    make(chan struct{}, 2),
 		builders: make(chan *pluginProjectionBuffers, 2),
 	}
 	dispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+		isGiant := len(req.Files) > 0 && strings.Contains(req.Files[0].Path, "z_giant_")
+		var waitWave bool
 		mu.Lock()
 		allWindowSizes = append(allWindowSizes, len(req.Files))
-		if len(firstBatchPaths) == 0 {
-			for _, f := range req.Files {
-				firstBatchPaths = append(firstBatchPaths, f.Path)
+		if len(firstWave) < 2 {
+			paths := make([]string, len(req.Files))
+			for idx, f := range req.Files {
+				paths[idx] = f.Path
+			}
+			firstWave = append(firstWave, paths)
+			waitWave = true
+			if len(firstWave) == 2 {
+				close(waveReady)
 			}
 		}
-		if len(req.Files) > 0 && strings.Contains(req.Files[0].Path, "z_giant_") {
+		if isGiant {
 			giantWindowSizes = append(giantWindowSizes, len(req.Files))
+			activeGiants++
+			if activeGiants > maxConcurrentGiants {
+				maxConcurrentGiants = activeGiants
+			}
 		}
 		mu.Unlock()
+		if waitWave {
+			<-waveReady
+		}
+		if isGiant {
+			mu.Lock()
+			activeGiants--
+			mu.Unlock()
+		}
 		results := make([]EslintPluginFileResult, len(req.Files))
 		for idx, f := range req.Files {
 			results[idx] = EslintPluginFileResult{
@@ -2034,8 +2056,23 @@ func TestDispatchEslintPlugin_IntraGroupLPTAndAntiHoLWindowsPreserveExactOutputO
 	if err != nil || len(notices) != 0 {
 		t.Fatalf("dispatch err=%v notices=%v", err, notices)
 	}
-	if len(firstBatchPaths) != pluginGiantWindowFiles || !strings.Contains(firstBatchPaths[0], "z_giant_") {
-		t.Fatalf("expected giant tail files dispatched ahead of tiny files in %d-file window, got %v", pluginGiantWindowFiles, firstBatchPaths)
+	var firstWaveGiant []string
+	var firstWaveSmall []string
+	for _, batch := range firstWave {
+		if len(batch) > 0 && strings.Contains(batch[0], "z_giant_") {
+			firstWaveGiant = batch
+		} else if len(batch) > 0 {
+			firstWaveSmall = batch
+		}
+	}
+	if len(firstWaveGiant) != pluginGiantWindowFiles {
+		t.Fatalf("expected giant tail batch in first wave of size %d, got firstWave=%v", pluginGiantWindowFiles, firstWave)
+	}
+	if len(firstWaveSmall) == 0 {
+		t.Fatalf("expected normal batch scheduled concurrently alongside giant cap in first wave, got firstWave=%v", firstWave)
+	}
+	if maxConcurrentGiants != 1 {
+		t.Fatalf("maxConcurrentGiants = %d, want 1", maxConcurrentGiants)
 	}
 	slices.Sort(allWindowSizes)
 	if !slices.Equal(allWindowSizes, []int{3, 3, 8, 32}) {
@@ -3515,4 +3552,401 @@ func TestEslintPluginWire_DeduplicatesSharedMaps(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestDispatchEslintPlugin_GiantBatchConcurrencyThrottle(t *testing.T) {
+	giantBody := strings.Repeat("export const giantValue = 123456789;\n", 5000) // > 180 KiB
+	makeGiantInput := func(path string) EslintPluginFileInput {
+		text := giantBody
+		return EslintPluginFileInput{
+			Path:       path,
+			ConfigKey:  "/repo",
+			Text:       &text,
+			SourceFile: pluginSyntax(path, text),
+			Rules:      []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityWarning)},
+		}
+	}
+	makeNormalInput := func(path, ruleName string) EslintPluginFileInput {
+		text := "export const small = 1;\n"
+		return EslintPluginFileInput{
+			Path:       path,
+			ConfigKey:  "/repo",
+			Text:       &text,
+			SourceFile: pluginSyntax(path, text),
+			Rules:      []rule.ConfiguredRule{pluginRule(ruleName, nil, rule.SeverityWarning)},
+		}
+	}
+
+	t.Run("interleaves giant and normal batches without stalling normal slots", func(t *testing.T) {
+		var inputs []EslintPluginFileInput
+		var wantOrder []string
+		for i := range 6 {
+			p := fmt.Sprintf("/repo/normal_%02d.ts", i)
+			inputs = append(inputs, makeNormalInput(p, fmt.Sprintf("plugin/norm-%d", i)))
+			wantOrder = append(wantOrder, p)
+		}
+		for g := range 12 {
+			p := fmt.Sprintf("/repo/giant_%02d.ts", g)
+			inputs = append(inputs, makeGiantInput(p))
+			wantOrder = append(wantOrder, p)
+		}
+
+		var mu sync.Mutex
+		var activeGiants, maxConcurrentGiants int
+		var activeNormals, maxConcurrentNormals int
+		var normalsStartedWhileFirstGiantHeld int
+		firstGiantHeld := true
+		releaseFirstGiant := make(chan struct{})
+		releaseClosed := false
+
+		resources := &pluginDispatchResources{
+			slots:    make(chan struct{}, 4),
+			builders: make(chan *pluginProjectionBuffers, 4),
+		}
+		dispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			isGiant := len(req.Files) > 0 && strings.Contains(req.Files[0].Path, "giant_")
+			var holdThisGiant bool
+			mu.Lock()
+			if isGiant {
+				activeGiants++
+				if activeGiants > maxConcurrentGiants {
+					maxConcurrentGiants = activeGiants
+				}
+				if firstGiantHeld && !releaseClosed {
+					holdThisGiant = true
+				}
+			} else {
+				activeNormals++
+				if activeNormals > maxConcurrentNormals {
+					maxConcurrentNormals = activeNormals
+				}
+				if firstGiantHeld {
+					normalsStartedWhileFirstGiantHeld++
+					if normalsStartedWhileFirstGiantHeld >= 3 && !releaseClosed {
+						releaseClosed = true
+						close(releaseFirstGiant)
+					}
+				}
+			}
+			mu.Unlock()
+
+			if holdThisGiant {
+				select {
+				case <-releaseFirstGiant:
+				case <-time.After(5 * time.Second):
+					t.Errorf("timed out waiting for 3 normal batches to run concurrently while giant batch was held")
+				}
+			} else if isGiant {
+				time.Sleep(5 * time.Millisecond)
+			} else {
+				select {
+				case <-releaseFirstGiant:
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+
+			mu.Lock()
+			if isGiant {
+				if holdThisGiant {
+					firstGiantHeld = false
+				}
+				activeGiants--
+			} else {
+				activeNormals--
+			}
+			mu.Unlock()
+
+			results := make([]EslintPluginFileResult, len(req.Files))
+			for idx, f := range req.Files {
+				var rName string
+				for name := range req.Rules {
+					rName = name
+					break
+				}
+				results[idx] = EslintPluginFileResult{
+					FilePath: f.Path,
+					Diagnostics: []EslintPluginDiagnostic{{
+						RuleName: rName,
+						Message:  f.Path,
+						StartPos: 0,
+						EndPos:   5,
+					}},
+				}
+			}
+			return &EslintPluginLintResult{Results: results}, nil
+		})
+
+		var gotOrder []string
+		notices, err := resources.dispatch(
+			t.Context(),
+			dispatch,
+			inputs,
+			false,
+			SuggestionsModeOff,
+			nil,
+			true,
+			func(d rule.RuleDiagnostic) { gotOrder = append(gotOrder, d.FilePath) },
+			nil,
+			nil,
+			nil,
+		)
+		if err != nil || len(notices) != 0 {
+			t.Fatalf("dispatch err=%v notices=%v", err, notices)
+		}
+		if maxConcurrentGiants != 1 {
+			t.Fatalf("maxConcurrentGiants = %d, want 1", maxConcurrentGiants)
+		}
+		if normalsStartedWhileFirstGiantHeld < 3 {
+			t.Fatalf("normalsStartedWhileFirstGiantHeld = %d, want >= 3", normalsStartedWhileFirstGiantHeld)
+		}
+		if maxConcurrentNormals < 2 {
+			t.Fatalf("maxConcurrentNormals = %d, want >= 2", maxConcurrentNormals)
+		}
+		if !slices.Equal(gotOrder, wantOrder) {
+			t.Fatalf("diagnostic order diverged: got %v, want %v", gotOrder, wantOrder)
+		}
+	})
+
+	t.Run("all-giant batches complete without deadlock with bounded concurrency", func(t *testing.T) {
+		var inputs []EslintPluginFileInput
+		var wantOrder []string
+		for g := range 9 {
+			p := fmt.Sprintf("/repo/only_giant_%02d.ts", g)
+			inputs = append(inputs, makeGiantInput(p))
+			wantOrder = append(wantOrder, p)
+		}
+
+		var mu sync.Mutex
+		var activeGiants, maxConcurrentGiants, dispatchedBatches int
+		resources := &pluginDispatchResources{
+			slots:    make(chan struct{}, 4),
+			builders: make(chan *pluginProjectionBuffers, 4),
+		}
+		dispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			mu.Lock()
+			dispatchedBatches++
+			activeGiants++
+			if activeGiants > maxConcurrentGiants {
+				maxConcurrentGiants = activeGiants
+			}
+			mu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+			mu.Lock()
+			activeGiants--
+			mu.Unlock()
+
+			results := make([]EslintPluginFileResult, len(req.Files))
+			for idx, f := range req.Files {
+				results[idx] = EslintPluginFileResult{
+					FilePath: f.Path,
+					Diagnostics: []EslintPluginDiagnostic{{
+						RuleName: "plugin/check",
+						Message:  f.Path,
+						StartPos: 0,
+						EndPos:   5,
+					}},
+				}
+			}
+			return &EslintPluginLintResult{Results: results}, nil
+		})
+
+		var gotOrder []string
+		_, err := resources.dispatch(
+			t.Context(),
+			dispatch,
+			inputs,
+			false,
+			SuggestionsModeOff,
+			nil,
+			true,
+			func(d rule.RuleDiagnostic) { gotOrder = append(gotOrder, d.FilePath) },
+			nil,
+			nil,
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("all-giant dispatch error: %v", err)
+		}
+		if dispatchedBatches != 3 {
+			t.Fatalf("dispatchedBatches = %d, want 3", dispatchedBatches)
+		}
+		if maxConcurrentGiants != 1 {
+			t.Fatalf("maxConcurrentGiants = %d, want 1", maxConcurrentGiants)
+		}
+		if !slices.Equal(gotOrder, wantOrder) {
+			t.Fatalf("diagnostic order diverged: got %v, want %v", gotOrder, wantOrder)
+		}
+	})
+
+	t.Run("cancellation while waiting on giant cap releases sources and marks files incomplete", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var inputs []EslintPluginFileInput
+		for g := range 9 {
+			inputs = append(inputs, makeGiantInput(fmt.Sprintf("/repo/cancel_giant_%02d.ts", g)))
+		}
+
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var mu sync.Mutex
+		var releasedCount int
+		var incompletePaths []string
+
+		resources := &pluginDispatchResources{
+			slots:    make(chan struct{}, 3),
+			builders: make(chan *pluginProjectionBuffers, 3),
+		}
+		dispatch := EslintPluginDispatchFunc(func(dCtx context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			select {
+			case <-firstEntered:
+			default:
+				close(firstEntered)
+			}
+			<-releaseFirst
+			if err := dCtx.Err(); err != nil {
+				return nil, err
+			}
+			return &EslintPluginLintResult{}, nil
+		})
+
+		go func() {
+			<-firstEntered
+			cancel()
+			close(releaseFirst)
+		}()
+
+		_, err := resources.dispatchWithSourceRelease(
+			ctx,
+			dispatch,
+			inputs,
+			false,
+			SuggestionsModeOff,
+			nil,
+			true,
+			func(rule.RuleDiagnostic) {},
+			nil,
+			func(path string, _ PluginFileFailure) {
+				mu.Lock()
+				incompletePaths = append(incompletePaths, path)
+				mu.Unlock()
+			},
+			nil,
+			func(sfs []*ast.SourceFile) {
+				mu.Lock()
+				releasedCount += len(sfs)
+				mu.Unlock()
+			},
+		)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("dispatch err = %v, want context.Canceled", err)
+		}
+		if releasedCount != 9 {
+			t.Fatalf("released SourceFiles = %d, want 9", releasedCount)
+		}
+		if len(incompletePaths) != 9 {
+			t.Fatalf("incomplete files = %d, want 9", len(incompletePaths))
+		}
+	})
+
+	t.Run("shared resources across concurrent units bound giant batches without starving normal batches", func(t *testing.T) {
+		resources := &pluginDispatchResources{
+			slots:    make(chan struct{}, 3),
+			builders: make(chan *pluginProjectionBuffers, 3),
+		}
+		var unitAInputs []EslintPluginFileInput
+		for g := range 6 {
+			unitAInputs = append(unitAInputs, makeGiantInput(fmt.Sprintf("/repo/unitA_giant_%02d.ts", g)))
+		}
+		var unitBInputs []EslintPluginFileInput
+		for g := range 3 {
+			unitBInputs = append(unitBInputs, makeGiantInput(fmt.Sprintf("/repo/unitB_giant_%02d.ts", g)))
+		}
+		for i := range 4 {
+			unitBInputs = append(unitBInputs, makeNormalInput(fmt.Sprintf("/repo/unitB_norm_%02d.ts", i), fmt.Sprintf("plugin/ub-%d", i)))
+		}
+
+		var mu sync.Mutex
+		var activeGiants, maxConcurrentGiants int
+		var normalsDoneWhileGiantHeld int
+		firstGiantStarted := make(chan struct{})
+		releaseFirstGiant := make(chan struct{})
+		var firstGiantClaimed, releaseClosed bool
+
+		dispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			isGiant := len(req.Files) > 0 && strings.Contains(req.Files[0].Path, "_giant_")
+			var hold bool
+			mu.Lock()
+			if isGiant {
+				activeGiants++
+				if activeGiants > maxConcurrentGiants {
+					maxConcurrentGiants = activeGiants
+				}
+				if !firstGiantClaimed {
+					firstGiantClaimed = true
+					hold = true
+					close(firstGiantStarted)
+				}
+			} else if firstGiantClaimed && !releaseClosed {
+				normalsDoneWhileGiantHeld++
+				if normalsDoneWhileGiantHeld >= 2 {
+					releaseClosed = true
+					close(releaseFirstGiant)
+				}
+			}
+			mu.Unlock()
+
+			if hold {
+				select {
+				case <-releaseFirstGiant:
+				case <-time.After(5 * time.Second):
+					t.Errorf("timed out waiting for normal batches in unit B while unit A held giantSlots")
+				}
+			} else if isGiant {
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			if isGiant {
+				mu.Lock()
+				activeGiants--
+				mu.Unlock()
+			}
+			results := make([]EslintPluginFileResult, len(req.Files))
+			for idx, f := range req.Files {
+				results[idx] = EslintPluginFileResult{FilePath: f.Path}
+			}
+			return &EslintPluginLintResult{Results: results}, nil
+		})
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := resources.dispatch(t.Context(), dispatch, unitAInputs, false, SuggestionsModeOff, nil, true, func(rule.RuleDiagnostic) {}, nil, nil, nil)
+			if err != nil {
+				errs <- err
+			}
+		}()
+		<-firstGiantStarted
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := resources.dispatch(t.Context(), dispatch, unitBInputs, false, SuggestionsModeOff, nil, true, func(rule.RuleDiagnostic) {}, nil, nil, nil)
+			if err != nil {
+				errs <- err
+			}
+		}()
+		wg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Fatal(e)
+		}
+		if maxConcurrentGiants != 1 {
+			t.Fatalf("cross-unit maxConcurrentGiants = %d, want 1", maxConcurrentGiants)
+		}
+		if normalsDoneWhileGiantHeld < 2 {
+			t.Fatalf("normalsDoneWhileGiantHeld = %d, want >= 2", normalsDoneWhileGiantHeld)
+		}
+	})
 }

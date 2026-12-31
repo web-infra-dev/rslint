@@ -1,6 +1,7 @@
 /* rslint-disable @typescript-eslint/no-unsafe-type-assertion */
 /** Decode final ESTree records into ordinary, worker-owned JavaScript objects. */
 import { FRAME_FALLBACK_CHILD_KEYS, FRAME_SCHEMAS } from './frame-schema.js';
+import { FrameCancelled, checkFrameCancellation } from './frame-cancel.js';
 import { VISITOR_KEYS } from './visitor-keys.js';
 import {
   buildLineStartOffsets,
@@ -8,6 +9,8 @@ import {
   type SourceLocation,
 } from './positions.js';
 import type { ESTreeNode } from './types.js';
+
+export { FrameCancelled, checkFrameCancellation };
 
 const HEADER = 40;
 const FLAG_HAS_BOM = 1 << 0;
@@ -177,12 +180,6 @@ class NodeConstructorCache {
 }
 
 const nodeConstructorCache = new NodeConstructorCache();
-
-export class FrameCancelled extends Error {}
-
-export function checkFrameCancellation(flag?: Int32Array): void {
-  if (flag && Atomics.load(flag, 0) !== 0) throw new FrameCancelled();
-}
 
 export interface FrameComment {
   type: 'Line' | 'Block' | 'Shebang';

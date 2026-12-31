@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -3765,5 +3766,103 @@ export declare const token: string;
 	}
 	if mappedParses.Load() != 1 {
 		t.Fatalf("content-mapped onParse count = %d, want 1", mappedParses.Load())
+	}
+}
+
+func TestNewSyntaxOnlyLazyIndexingAndConcurrentLookup(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	pathB := tspath.ResolvePath(root, "b.ts")
+	pathA := tspath.ResolvePath(root, "a.ts")
+	pathSub := tspath.ResolvePath(root, "sub/c.ts")
+	vfs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		pathB:   "export const b = 1;\n",
+		pathA:   "export const a = 2;\n",
+		pathSub: "export const c = 3;\n",
+	})
+	rawProg, err := hostfs.CreateProgramFromOptions(
+		false,
+		&core.CompilerOptions{NoLib: core.TSTrue},
+		[]string{pathB, pathA, pathSub},
+		hostfs.CreateCompilerHost(root, vfs),
+	)
+	if err != nil {
+		t.Fatalf("CreateProgramFromOptions: %v", err)
+	}
+	prog := program.NewOwnedFromCompilers([]*compiler.Program{rawProg})[0]
+	eligible := []*ast.SourceFile{
+		prog.GetSourceFile(pathB),
+		prog.GetSourceFile(pathA),
+		prog.GetSourceFile(pathSub),
+	}
+	session, err := NewSyntaxOnly(t.Context(), prog, eligible)
+	if err != nil {
+		t.Fatalf("NewSyntaxOnly: %v", err)
+	}
+	defer session.Close()
+
+	// Lazy indexing: neither sorted order nor secondary path index is built
+	// eagerly when no Descriptor() or non-canonical lookup has occurred.
+	if session.syntax.order != nil {
+		t.Fatalf("expected lazy syntax.order to be nil before Descriptor(), got %v", session.syntax.order)
+	}
+	if session.syntax.byKey != nil {
+		t.Fatalf("expected lazy syntax.byKey to be nil before non-canonical lookup, got %v", session.syntax.byKey)
+	}
+
+	// Exact canonical lookup hits d.files directly without building byKey or order.
+	sfExact, err := session.Source(session.generation, pathA)
+	if err != nil || sfExact == nil || sfExact.FileName().AsString() != pathA {
+		t.Fatalf("exact Source(%q) = (%v, %v)", pathA, sfExact, err)
+	}
+	if session.syntax.order != nil || session.syntax.byKey != nil {
+		t.Fatalf("exact lookup unexpectedly triggered lazy index: order=%v byKey=%v", session.syntax.order, session.syntax.byKey)
+	}
+
+	// Concurrent Descriptor() + non-canonical Source() lookups must populate
+	// order and byKey thread-safely (-race clean) with deterministic sorted output.
+	nonCanonicalSub := root + "/sub/./c.ts"
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			desc, descErr := session.Descriptor()
+			if descErr != nil {
+				errs <- fmt.Errorf("Descriptor: %w", descErr)
+				return
+			}
+			got := make([]string, len(desc.Sources))
+			for i, src := range desc.Sources {
+				got[i] = src.FileName
+			}
+			want := []string{pathA, pathB, pathSub}
+			slices.Sort(want)
+			if !slices.Equal(got, want) {
+				errs <- fmt.Errorf("Descriptor.Sources = %v, want %v", got, want)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			sf, srcErr := session.Source(session.generation, nonCanonicalSub)
+			if srcErr != nil || sf == nil {
+				errs <- fmt.Errorf("Source(%q) = (%v, %w)", nonCanonicalSub, sf, srcErr)
+				return
+			}
+			if sf.FileName().AsString() != pathSub {
+				errs <- fmt.Errorf("Source(%q) resolved to %q, want %q", nonCanonicalSub, sf.FileName().AsString(), pathSub)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	if len(session.syntax.order) != 3 || len(session.syntax.byKey) == 0 {
+		t.Fatalf("expected populated lazy indices, got order=%d byKey=%d", len(session.syntax.order), len(session.syntax.byKey))
+	}
+	if _, err := session.Source(session.generation, tspath.ResolvePath(root, "missing.ts")); err == nil {
+		t.Fatal("expected foreign syntax service source error for unknown path")
 	}
 }

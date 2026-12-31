@@ -23,10 +23,8 @@
  * the file as cancelled.
  */
 
-// esquery ships no type declarations; the matcher is cast to its used shape
-// below. @ts-expect-error keeps the implicit-any import from failing the build.
-// @ts-expect-error -- esquery has no published types
-import esqueryPkg from 'esquery';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import type { ESTreeNode } from '../../languages/js/types.js';
 import type { ListenerFn } from './context.js';
 import {
@@ -34,11 +32,10 @@ import {
   getVisitorKeys,
 } from '../../languages/js/visitor-keys.js';
 
-// esquery ships CJS; its default export is the matcher object with
-// `.parse`/`.matches`. Imported statically (not via createRequire) so rslib
-// bundles it into the worker — consumers don't need esquery at runtime. The
-// matcher only runs inside the synchronous visitor hot path, so a dynamic
-// `import()` (async) isn't an option here.
+// Load `esquery` lazily from the bundled sibling CJS chunk (`esquery.cjs`) only
+// when a rule registers a non-bare selector (bare node-type selectors like
+// `Identifier` bypass esquery completely). Falls back to resolving `esquery`
+// from node_modules when running unbundled TypeScript sources in tests.
 const ESQUERY_OPTIONS = Object.freeze({
   visitorKeys: VISITOR_KEYS,
   fallback: getVisitorKeys,
@@ -46,17 +43,40 @@ const ESQUERY_OPTIONS = Object.freeze({
 
 const EMPTY_ANCESTRY: readonly ESTreeNode[] = Object.freeze([]);
 
-const esqueryApi = esqueryPkg as unknown as {
-  matches: (
+type EsqueryApi = {
+  readonly matches: (
     node: object,
     selector: object,
     ancestry: readonly object[],
     options?: object,
   ) => boolean;
-  parse: (s: string) => object;
+  readonly parse: (s: string) => object;
 };
-function esquery() {
-  return esqueryApi;
+
+const nodeRequire = createRequire(import.meta.url);
+const ESQUERY_CHUNK = './esquery.cjs';
+let cachedEsqueryApi: EsqueryApi | undefined;
+
+function esquery(): EsqueryApi {
+  if (cachedEsqueryApi !== undefined) return cachedEsqueryApi;
+  const siblingPath = fileURLToPath(
+    new URL(/* rspackIgnore: true */ ESQUERY_CHUNK, import.meta.url),
+  );
+  try {
+    cachedEsqueryApi = nodeRequire(siblingPath) as EsqueryApi;
+  } catch (err) {
+    if (
+      err !== null &&
+      typeof err === 'object' &&
+      'code' in err &&
+      err.code === 'MODULE_NOT_FOUND'
+    ) {
+      cachedEsqueryApi = nodeRequire('esquery') as EsqueryApi;
+    } else {
+      throw err;
+    }
+  }
+  return cachedEsqueryApi;
 }
 
 /**
@@ -665,6 +685,17 @@ interface EsqEntry {
  * for cross-rule listener determinism, which is what the flat list
  * preserves.
  */
+interface FlatListener {
+  readonly fn: ListenerFn;
+  readonly ruleName: string | undefined;
+  readonly selector: string;
+}
+
+type SimpleDispatchTable = Record<
+  string,
+  FlatListener | FlatListener[] | undefined
+>;
+
 interface MergedListeners {
   esqueryList: {
     enter: EsqEntry[];
@@ -678,6 +709,12 @@ interface MergedListeners {
     enterWildcard: EsqEntry[];
     exitWildcard: EsqEntry[];
   };
+  /**
+   * Flattened null-prototype dispatch table populated when there are zero exit
+   * listeners, zero wildcard selectors, and every enter entry is `alwaysMatches`
+   * (so `visit()` can skip `Map.get`, `EsqEntry` checks, and ancestry tracking).
+   */
+  simpleEnterDispatch: SimpleDispatchTable | null;
   /**
    * #3: selectors that failed to compile (an invalid esquery selector in a
    * plugin rule). Recorded here and skipped rather than thrown out of
@@ -807,6 +844,45 @@ export function mergeListeners(
     exitList.length > 0
       ? bucketByAnchor(exitList)
       : { byType: new Map<string, EsqEntry[]>(), wildcard: [] as EsqEntry[] };
+  let simpleEnterDispatch: SimpleDispatchTable | null = null;
+  if (
+    exitList.length === 0 &&
+    enterBuckets.wildcard.length === 0 &&
+    enterList.length > 0 &&
+    enterList.every((entry) => entry.alwaysMatches)
+  ) {
+    const table: SimpleDispatchTable = Object.create(
+      null,
+    ) as SimpleDispatchTable;
+    for (const [nodeType, bucket] of enterBuckets.byType) {
+      if (bucket.length === 1 && bucket[0].listeners.length === 1) {
+        const entry = bucket[0];
+        const listener = entry.listeners[0];
+        table[nodeType] = {
+          fn: listener.fn,
+          ruleName: listener.ruleName,
+          selector: entry.raw,
+        };
+      } else {
+        const flat: FlatListener[] = [];
+        for (let i = 0; i < bucket.length; i++) {
+          const entry = bucket[i];
+          const raw = entry.raw;
+          const ls = entry.listeners;
+          for (let j = 0; j < ls.length; j++) {
+            flat.push({
+              fn: ls[j].fn,
+              ruleName: ls[j].ruleName,
+              selector: raw,
+            });
+          }
+        }
+        table[nodeType] = flat;
+      }
+    }
+    simpleEnterDispatch = table;
+  }
+
   const merged: MergedListeners = {
     esqueryList: { enter: enterList, exit: exitList },
     esqueryByType: {
@@ -815,6 +891,7 @@ export function mergeListeners(
       enterWildcard: enterBuckets.wildcard,
       exitWildcard: exitBuckets.wildcard,
     },
+    simpleEnterDispatch,
     selectorErrors,
   };
 
@@ -1127,29 +1204,30 @@ function selectorUsesAncestry(selector: EsqSelector): boolean {
  * Linear merge of two pre-sorted EsqEntry arrays by specificity. Both
  * inputs are already sorted at `mergeListeners` time via
  * `compareSpecificity`; this merge keeps the combined sequence sorted
- * without allocating an intermediate array. Used by fireEnter /
- * fireExit to interleave byType + wildcard bucket events in the order
- * ESLint v10's NodeEventGenerator produces them.
+ * without allocating an intermediate array. Used by enter/exit dispatch
+ * to interleave byType + wildcard bucket events in the order ESLint v10's
+ * NodeEventGenerator produces them.
  */
 function mergeByLinearMerge(
   byType: EsqEntry[] | undefined,
   wild: EsqEntry[],
   node: ESTreeNode,
-  fire: (e: EsqEntry, node: ESTreeNode) => void,
+  state: GeneralVisitState,
 ): void {
   let i = 0;
   let j = 0;
   if (!byType) {
-    while (j < wild.length) fire(wild[j++], node);
+    while (j < wild.length) fireGeneralEntry(wild[j++], node, state);
     return;
   }
   const bt = byType;
   while (i < bt.length && j < wild.length) {
-    if (compareSpecificity(bt[i], wild[j]) <= 0) fire(bt[i++], node);
-    else fire(wild[j++], node);
+    if (compareSpecificity(bt[i], wild[j]) <= 0)
+      fireGeneralEntry(bt[i++], node, state);
+    else fireGeneralEntry(wild[j++], node, state);
   }
-  while (i < bt.length) fire(bt[i++], node);
-  while (j < wild.length) fire(wild[j++], node);
+  while (i < bt.length) fireGeneralEntry(bt[i++], node, state);
+  while (j < wild.length) fireGeneralEntry(wild[j++], node, state);
 }
 
 /**
@@ -1185,6 +1263,402 @@ export interface VisitResult {
   visitedNodes: number;
 }
 
+interface SimpleVisitState {
+  readonly dispatch: SimpleDispatchTable;
+  readonly cancelFlag: Int32Array | undefined;
+  readonly errH: VisitOptions['onListenerError'];
+  cancelled: boolean;
+  visitedNodes: number;
+}
+
+interface GeneralVisitState {
+  readonly enterMap: Map<string, EsqEntry[]>;
+  readonly exitMap: Map<string, EsqEntry[]>;
+  readonly enterWild: EsqEntry[];
+  readonly exitWild: EsqEntry[];
+  readonly hasEnterWild: boolean;
+  readonly hasExitWild: boolean;
+  readonly hasAnyExit: boolean;
+  readonly needsAncestry: boolean;
+  readonly hasEsqueryOptions: object | undefined;
+  readonly cancelFlag: Int32Array | undefined;
+  readonly errH: VisitOptions['onListenerError'];
+  readonly ancestry: ESTreeNode[];
+  readonly reversed: ESTreeNode[];
+  reversedReady: boolean;
+  reportedMatchErrors: Map<EsqEntry, Set<string>> | undefined;
+  cancelled: boolean;
+  visitedNodes: number;
+}
+
+function getReversedAncestry(state: GeneralVisitState): ESTreeNode[] {
+  if (state.reversedReady) return state.reversed;
+  const ancestry = state.ancestry;
+  const reversed = state.reversed;
+  const len = ancestry.length;
+  reversed.length = len;
+  for (let i = 0; i < len; i++) {
+    reversed[i] = ancestry[len - 1 - i];
+  }
+  state.reversedReady = true;
+  return reversed;
+}
+
+function fireGeneralEntry(
+  entry: EsqEntry,
+  node: ESTreeNode,
+  state: GeneralVisitState,
+): void {
+  if (!entry.alwaysMatches) {
+    let matched: boolean;
+    try {
+      matched =
+        entry.fastMatch !== null
+          ? entry.fastMatch(node, state.ancestry)
+          : esquery().matches(
+              node,
+              entry.selector!,
+              entry.usesAncestry ? getReversedAncestry(state) : EMPTY_ANCESTRY,
+              entry.hasClauses.length > 0 &&
+                state.hasEsqueryOptions !== undefined
+                ? state.hasEsqueryOptions
+                : ESQUERY_OPTIONS,
+            );
+    } catch (err) {
+      const errH = state.errH;
+      if (!errH) return;
+      // Different branches of one selector can fail for different reasons.
+      const message = err instanceof Error ? err.message : String(err);
+      const messages =
+        state.reportedMatchErrors?.get(entry) ?? new Set<string>();
+      if (messages.has(message)) return;
+      messages.add(message);
+      (state.reportedMatchErrors ??= new Map()).set(entry, messages);
+      const owners = new Set(
+        entry.listeners.map((listener) => listener.ruleName),
+      );
+      for (const ruleName of owners) {
+        errH({ ruleName, selector: entry.raw, node, err });
+      }
+      return;
+    }
+    if (!matched) return;
+  }
+  const listeners = entry.listeners;
+  const errH = state.errH;
+  for (let i = 0; i < listeners.length; i++) {
+    const listener = listeners[i];
+    try {
+      listener.fn(node);
+    } catch (err) {
+      errH?.({
+        ruleName: listener.ruleName,
+        selector: entry.raw,
+        node,
+        err,
+      });
+    }
+  }
+}
+
+function fireGeneralEnter(
+  node: ESTreeNode,
+  type: string,
+  state: GeneralVisitState,
+): void {
+  if (state.hasEnterWild) {
+    const byType = state.enterMap.get(type);
+    state.reversedReady = false;
+    if (byType !== undefined && byType.length > 0) {
+      mergeByLinearMerge(byType, state.enterWild, node, state);
+    } else {
+      const wild = state.enterWild;
+      for (let j = 0; j < wild.length; j++) {
+        fireGeneralEntry(wild[j], node, state);
+      }
+    }
+    return;
+  }
+  const byType = state.enterMap.get(type);
+  if (byType !== undefined) {
+    state.reversedReady = false;
+    for (let i = 0; i < byType.length; i++) {
+      fireGeneralEntry(byType[i], node, state);
+    }
+  }
+}
+
+function fireGeneralExit(
+  node: ESTreeNode,
+  type: string,
+  state: GeneralVisitState,
+): void {
+  if (state.hasExitWild) {
+    const byType = state.exitMap.get(type);
+    state.reversedReady = false;
+    if (byType !== undefined && byType.length > 0) {
+      mergeByLinearMerge(byType, state.exitWild, node, state);
+    } else {
+      const wild = state.exitWild;
+      for (let j = 0; j < wild.length; j++) {
+        fireGeneralEntry(wild[j], node, state);
+      }
+    }
+    return;
+  }
+  const byType = state.exitMap.get(type);
+  if (byType !== undefined) {
+    state.reversedReady = false;
+    for (let i = 0; i < byType.length; i++) {
+      fireGeneralEntry(byType[i], node, state);
+    }
+  }
+}
+
+// Private sentinel placed on the explicit traversal stack above a parent node
+// so post-order ancestry pop / exit dispatch runs once all descendants finish.
+const EXIT_MARKER = {} as ESTreeNode;
+
+// Hoisted iterative fast-path DFS for simple enter-only `alwaysMatches`
+// listener sets. Using an explicit stack avoids JS call-stack overflow on
+// deeply nested ASTs (e.g. 13,000+ chained MemberExpressions) while preserving
+// exact DFS pre-order and O(1) call stack depth.
+function dfsSimple(root: ESTreeNode, state: SimpleVisitState): void {
+  const stack: ESTreeNode[] = [root];
+  const cancelFlag = state.cancelFlag;
+  const dispatch = state.dispatch;
+  const errH = state.errH;
+
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (
+      cancelFlag !== undefined &&
+      (state.visitedNodes & 255) === 0 &&
+      Atomics.load(cancelFlag, 0) !== 0
+    ) {
+      state.cancelled = true;
+      return;
+    }
+    state.visitedNodes++;
+
+    const type = (node as { type: string }).type;
+    const slot = dispatch[type];
+    if (slot !== undefined) {
+      if (Array.isArray(slot)) {
+        for (let i = 0; i < slot.length; i++) {
+          const item = slot[i];
+          try {
+            item.fn(node);
+          } catch (err) {
+            errH?.({
+              ruleName: item.ruleName,
+              selector: item.selector,
+              node,
+              err,
+            });
+          }
+        }
+      } else {
+        try {
+          slot.fn(node);
+        } catch (err) {
+          errH?.({
+            ruleName: slot.ruleName,
+            selector: slot.selector,
+            node,
+            err,
+          });
+        }
+      }
+    }
+
+    // Monomorphic fast paths for leaf nodes and Identifier (avoid VISITOR_KEYS
+    // dictionary lookup and empty `decorators` array iteration on every leaf).
+    if (
+      type === 'Literal' ||
+      type === 'ThisExpression' ||
+      type === 'JSXText' ||
+      type === 'JSXIdentifier'
+    ) {
+      continue;
+    }
+    if (type === 'Identifier') {
+      // Push `typeAnnotation` before `decorators` so LIFO pop visits
+      // `decorators` first, matching `VISITOR_KEYS.Identifier`.
+      const ann = (node as { typeAnnotation?: unknown }).typeAnnotation;
+      if (ann != null) {
+        if (Array.isArray(ann)) {
+          for (let j = ann.length - 1; j >= 0; j--) {
+            const c = ann[j];
+            if (c && typeof c === 'object' && (c as ESTreeNode).type) {
+              stack.push(c as ESTreeNode);
+            }
+          }
+        } else if (typeof ann === 'object' && (ann as ESTreeNode).type) {
+          stack.push(ann as ESTreeNode);
+        }
+      }
+      const dec = (node as { decorators?: unknown }).decorators;
+      if (dec != null) {
+        if (Array.isArray(dec)) {
+          for (let j = dec.length - 1; j >= 0; j--) {
+            const c = dec[j];
+            if (c && typeof c === 'object' && (c as ESTreeNode).type) {
+              stack.push(c as ESTreeNode);
+            }
+          }
+        } else if (typeof dec === 'object' && (dec as ESTreeNode).type) {
+          stack.push(dec as ESTreeNode);
+        }
+      }
+      continue;
+    }
+
+    const keys = VISITOR_KEYS[type] ?? getVisitorKeys(node);
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const v = (node as Record<string, unknown>)[keys[i]];
+      if (v == null) continue;
+      if (Array.isArray(v)) {
+        for (let j = v.length - 1; j >= 0; j--) {
+          const c = v[j];
+          if (c && typeof c === 'object' && (c as ESTreeNode).type) {
+            stack.push(c as ESTreeNode);
+          }
+        }
+      } else if (typeof v === 'object' && (v as ESTreeNode).type) {
+        stack.push(v as ESTreeNode);
+      }
+    }
+  }
+}
+
+// Hoisted iterative general-path DFS preserving exact pre/post-order, ancestry
+// stack, esquery matchers, exit listeners, and per-node error handling without
+// JS call-stack depth limits.
+function dfsGeneral(root: ESTreeNode, state: GeneralVisitState): void {
+  const stack: ESTreeNode[] = [root];
+  const cancelFlag = state.cancelFlag;
+  const hasAnyExit = state.hasAnyExit;
+  const needsAncestry = state.needsAncestry;
+  const ancestry = state.ancestry;
+  const trackExit = hasAnyExit || needsAncestry;
+
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node === EXIT_MARKER) {
+      const exitNode = stack.pop()!;
+      if (needsAncestry) ancestry.pop();
+      if (hasAnyExit) {
+        fireGeneralExit(exitNode, (exitNode as { type: string }).type, state);
+      }
+      continue;
+    }
+
+    // Amortize Atomics.load to every 256 visited nodes (still checking at
+    // visitedNodes === 0 so pre-cancelled tasks bail immediately before
+    // firing any listener).
+    if (
+      cancelFlag !== undefined &&
+      (state.visitedNodes & 255) === 0 &&
+      Atomics.load(cancelFlag, 0) !== 0
+    ) {
+      state.cancelled = true;
+      return;
+    }
+    state.visitedNodes++;
+
+    const type = (node as { type: string }).type;
+    fireGeneralEnter(node, type, state);
+
+    if (
+      type === 'Literal' ||
+      type === 'ThisExpression' ||
+      type === 'JSXText' ||
+      type === 'JSXIdentifier'
+    ) {
+      if (hasAnyExit) fireGeneralExit(node, type, state);
+      continue;
+    }
+
+    if (type === 'Identifier') {
+      const dec = (node as { decorators?: unknown }).decorators;
+      const ann = (node as { typeAnnotation?: unknown }).typeAnnotation;
+      const hasDec = dec != null && (!Array.isArray(dec) || dec.length > 0);
+      if (!hasDec && ann == null) {
+        if (hasAnyExit) fireGeneralExit(node, type, state);
+        continue;
+      }
+      const markerIdx = stack.length;
+      if (trackExit) stack.push(node, EXIT_MARKER);
+      const beforeChildren = stack.length;
+      if (ann != null) {
+        if (Array.isArray(ann)) {
+          for (let j = ann.length - 1; j >= 0; j--) {
+            const c = ann[j];
+            if (c && typeof c === 'object' && (c as ESTreeNode).type) {
+              stack.push(c as ESTreeNode);
+            }
+          }
+        } else if (typeof ann === 'object' && (ann as ESTreeNode).type) {
+          stack.push(ann as ESTreeNode);
+        }
+      }
+      if (hasDec) {
+        if (Array.isArray(dec)) {
+          for (let j = dec.length - 1; j >= 0; j--) {
+            const c = dec[j];
+            if (c && typeof c === 'object' && (c as ESTreeNode).type) {
+              stack.push(c as ESTreeNode);
+            }
+          }
+        } else if (typeof dec === 'object' && (dec as ESTreeNode).type) {
+          stack.push(dec as ESTreeNode);
+        }
+      }
+      if (stack.length > beforeChildren) {
+        if (needsAncestry) ancestry.push(node);
+      } else {
+        if (trackExit) stack.length = markerIdx;
+        if (hasAnyExit) fireGeneralExit(node, type, state);
+      }
+      continue;
+    }
+
+    // Child-key lookup mirrors ESLint v10's `lib/shared/traverser.js`
+    // exactly: `visitorKeys[node.type]` is consulted first (O(1));
+    // unknown types fall back to `getVisitorKeys` which delegates to
+    // `eslint-visitor-keys`'s enumerable-key filter.
+    const keys = VISITOR_KEYS[type] ?? getVisitorKeys(node);
+    if (keys.length === 0) {
+      if (hasAnyExit) fireGeneralExit(node, type, state);
+      continue;
+    }
+    const markerIdx = stack.length;
+    if (trackExit) stack.push(node, EXIT_MARKER);
+    const beforeChildren = stack.length;
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const v = (node as Record<string, unknown>)[keys[i]];
+      if (v == null) continue;
+      if (Array.isArray(v)) {
+        for (let j = v.length - 1; j >= 0; j--) {
+          const c = v[j];
+          if (c && typeof c === 'object' && (c as ESTreeNode).type) {
+            stack.push(c as ESTreeNode);
+          }
+        }
+      } else if (typeof v === 'object' && (v as ESTreeNode).type) {
+        stack.push(v as ESTreeNode);
+      }
+    }
+    if (stack.length > beforeChildren) {
+      if (needsAncestry) ancestry.push(node);
+    } else {
+      if (trackExit) stack.length = markerIdx;
+      if (hasAnyExit) fireGeneralExit(node, type, state);
+    }
+  }
+}
+
 /**
  * Walk `root` once, dispatching to `merged`'s listeners. Maintains an
  * ancestor stack for ESQuery to use.
@@ -1212,34 +1686,30 @@ export function visit(
     };
   }
 
-  // `ancestry` here is the stack pushed by DFS (root pushed first,
-  // immediate parent last). esquery's contract, on the other hand,
-  // expects `ancestry[0]` to be the IMMEDIATE PARENT (innermost first,
-  // root last) — its `>` (child) combinator does
-  // `matches(ancestry[0], left, ancestry.slice(1))`. Passing the stack
-  // verbatim would invert every parent-walking selector and break
-  // combinators like `FunctionDeclaration > ReturnStatement`,
-  // `MemberExpression > Identifier.property`, etc. The pre-fix runner
-  // had this exact bug — every esquery selector with `>` `+` or `~`
-  // silently never fired. Empirically pinned against ESLint v10 by
-  // running the same `'FunctionDeclaration > BlockStatement > ReturnStatement'`
-  // selector through both engines.
-  const ancestry: ESTreeNode[] = [];
-  // esquery consumes ancestry synchronously; rule listeners receive only node.
-  // This storage belongs to one visit, including when a listener nests visits.
-  const reversed: ESTreeNode[] = [];
-  let reversedReady = false;
-  const reversedAncestry = (): ESTreeNode[] => {
-    if (reversedReady) return reversed;
-    reversed.length = ancestry.length;
-    for (let i = 0; i < ancestry.length; i++)
-      reversed[i] = ancestry[ancestry.length - 1 - i];
-    reversedReady = true;
-    return reversed;
-  };
-  const result: VisitResult = { cancelled: false, visitedNodes: 0 };
-  const errH = opts.onListenerError;
-  let reportedMatchErrors: Map<EsqEntry, Set<string>> | undefined;
+  // Fast path: enter-only, zero wildcards, all entries guaranteed `alwaysMatches`
+  // (no esquery matching, no exit dispatch, no ancestry tracking).
+  const simpleDispatch = merged.simpleEnterDispatch;
+  if (simpleDispatch !== null) {
+    const state: SimpleVisitState = {
+      dispatch: simpleDispatch,
+      cancelFlag,
+      errH: opts.onListenerError,
+      cancelled: false,
+      visitedNodes: 0,
+    };
+    dfsSimple(root, state);
+    if (
+      !state.cancelled &&
+      cancelFlag !== undefined &&
+      Atomics.load(cancelFlag, 0) !== 0
+    ) {
+      state.cancelled = true;
+    }
+    return {
+      cancelled: state.cancelled,
+      visitedNodes: state.visitedNodes,
+    };
+  }
 
   // Elide per-node `ancestry.push` / `ancestry.pop` whenever no active
   // selector reads `ancestry` (`isSimple`, `alwaysMatches`, `[attr=...]`,
@@ -1251,157 +1721,42 @@ export function visit(
     merged.esqueryList.enter.some((entry) => entry.usesAncestry) ||
     merged.esqueryList.exit.some((entry) => entry.usesAncestry);
 
-  const hasEsqueryOptions = merged.hasEsqueryOptions;
-
-  // One dispatcher per visit keeps node-specific closures out of the hot path.
-  const fire = (entry: EsqEntry, node: ESTreeNode): void => {
-    if (!entry.alwaysMatches) {
-      let matched: boolean;
-      try {
-        matched =
-          entry.fastMatch !== null
-            ? entry.fastMatch(node, ancestry)
-            : esquery().matches(
-                node,
-                entry.selector!,
-                entry.usesAncestry ? reversedAncestry() : EMPTY_ANCESTRY,
-                entry.hasClauses.length > 0 && hasEsqueryOptions !== undefined
-                  ? hasEsqueryOptions
-                  : ESQUERY_OPTIONS,
-              );
-      } catch (err) {
-        if (!errH) return;
-        // Different branches of one selector can fail for different reasons.
-        const message = err instanceof Error ? err.message : String(err);
-        const messages = reportedMatchErrors?.get(entry) ?? new Set<string>();
-        if (messages.has(message)) return;
-        messages.add(message);
-        (reportedMatchErrors ??= new Map()).set(entry, messages);
-        const owners = new Set(
-          entry.listeners.map((listener) => listener.ruleName),
-        );
-        for (const ruleName of owners) {
-          errH({ ruleName, selector: entry.raw, node, err });
-        }
-        return;
-      }
-      if (!matched) return;
-    }
-    const listeners = entry.listeners;
-    for (let i = 0; i < listeners.length; i++) {
-      const listener = listeners[i];
-      try {
-        listener.fn(node);
-      } catch (err) {
-        errH?.({
-          ruleName: listener.ruleName,
-          selector: entry.raw,
-          node,
-          err,
-        });
-      }
-    }
+  // `ancestry` is the stack pushed by DFS (root first, immediate parent last);
+  // `getReversedAncestry` reverses lazily for esquery (`ancestry[0]` = parent).
+  // This storage belongs to one visit, including when a listener nests visits.
+  const state: GeneralVisitState = {
+    enterMap,
+    exitMap,
+    enterWild,
+    exitWild,
+    hasEnterWild,
+    hasExitWild,
+    hasAnyExit,
+    needsAncestry,
+    hasEsqueryOptions: merged.hasEsqueryOptions,
+    cancelFlag,
+    errH: opts.onListenerError,
+    ancestry: [],
+    reversed: [],
+    reversedReady: false,
+    reportedMatchErrors: undefined,
+    cancelled: false,
+    visitedNodes: 0,
   };
 
-  const fireEnter = hasEnterWild
-    ? (node: ESTreeNode): void => {
-        const byType = enterMap.get(node.type);
-        reversedReady = false;
-        if (byType !== undefined && byType.length > 0) {
-          mergeByLinearMerge(byType, enterWild, node, fire);
-        } else {
-          for (let j = 0; j < enterWild.length; j++) fire(enterWild[j], node);
-        }
-      }
-    : (node: ESTreeNode): void => {
-        const byType = enterMap.get(node.type);
-        if (byType !== undefined) {
-          reversedReady = false;
-          for (let i = 0; i < byType.length; i++) fire(byType[i], node);
-        }
-      };
-
-  const fireExit = !hasAnyExit
-    ? undefined
-    : hasExitWild
-      ? (node: ESTreeNode): void => {
-          const byType = exitMap.get(node.type);
-          reversedReady = false;
-          if (byType !== undefined && byType.length > 0) {
-            mergeByLinearMerge(byType, exitWild, node, fire);
-          } else {
-            for (let j = 0; j < exitWild.length; j++) fire(exitWild[j], node);
-          }
-        }
-      : (node: ESTreeNode): void => {
-          const byType = exitMap.get(node.type);
-          if (byType !== undefined) {
-            reversedReady = false;
-            for (let i = 0; i < byType.length; i++) fire(byType[i], node);
-          }
-        };
-
-  // Child-key lookup mirrors ESLint v10's `lib/shared/traverser.js`
-  // exactly: `visitorKeys[node.type]` is consulted first (O(1));
-  // unknown types fall back to `getVisitorKeys` which delegates to
-  // `eslint-visitor-keys`'s enumerable-key filter.
-  const dfs = (node: ESTreeNode): boolean /* keep going */ => {
-    // Amortize Atomics.load to every 256 visited nodes (still checking at
-    // visitedNodes === 0 so pre-cancelled tasks bail immediately before
-    // firing any listener).
-    if (
-      cancelFlag !== undefined &&
-      (result.visitedNodes & 255) === 0 &&
-      Atomics.load(cancelFlag, 0) !== 0
-    ) {
-      result.cancelled = true;
-      return false;
-    }
-    result.visitedNodes++;
-
-    fireEnter(node);
-
-    const keys =
-      VISITOR_KEYS[(node as { type: string }).type] ?? getVisitorKeys(node);
-    if (keys.length > 0) {
-      if (needsAncestry) ancestry.push(node);
-      for (let i = 0; i < keys.length; i++) {
-        const v = (node as Record<string, unknown>)[keys[i]];
-        if (v == null) continue;
-        if (Array.isArray(v)) {
-          for (let j = 0; j < v.length; j++) {
-            const c = v[j];
-            if (c && typeof c === 'object' && (c as ESTreeNode).type) {
-              if (!dfs(c as ESTreeNode)) {
-                if (needsAncestry) ancestry.pop();
-                return false;
-              }
-            }
-          }
-        } else if (typeof v === 'object' && (v as ESTreeNode).type) {
-          if (!dfs(v as ESTreeNode)) {
-            if (needsAncestry) ancestry.pop();
-            return false;
-          }
-        }
-      }
-      if (needsAncestry) ancestry.pop();
-    }
-
-    if (fireExit !== undefined) fireExit(node);
-    return true;
-  };
-
-  dfs(root);
+  dfsGeneral(root, state);
   // Check cancelFlag once more after traversal so short files (< 256 nodes)
   // that flip cancelFlag inside a listener still observe cancellation cleanly.
   if (
-    !result.cancelled &&
+    !state.cancelled &&
     cancelFlag !== undefined &&
     Atomics.load(cancelFlag, 0) !== 0
   ) {
-    result.cancelled = true;
+    state.cancelled = true;
   }
-  reversed.length = 0;
-  return result;
+  state.reversed.length = 0;
+  return {
+    cancelled: state.cancelled,
+    visitedNodes: state.visitedNodes,
+  };
 }

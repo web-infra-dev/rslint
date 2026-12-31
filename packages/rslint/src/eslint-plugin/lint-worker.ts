@@ -23,11 +23,14 @@
  * worker sends {kind:'init-error', message} and exits non-zero.
  */
 
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { parentPort, workerData } from 'node:worker_threads';
 
 import {
   lintFileWithContext,
   prepareLintContext,
+  registerLazyTypeServices,
   type CompactFileLintInput,
   type LintFileResult,
   type LintContext,
@@ -43,11 +46,14 @@ import {
 import { viewForSlot } from './cancel-flag.js';
 import type { WorkerRuleSeed, WorkerTask } from './worker-pool.js';
 import type { ConfigDescriptor } from './types.js';
+import type { PluginFileTypeServices } from './plugin/type-service-protocol.js';
 import type { WorkerTypeServices } from './type-service-worker.js';
 import type { WorkerRpcDescriptor } from '../native/types.js';
 import {
   FrameCancelled,
   checkFrameCancellation,
+  releaseFrameNodes,
+  type DecodedFrame,
 } from '../languages/js/frame.js';
 import { clonePlainGlobals } from '../languages/js/scope-factory.js';
 
@@ -185,10 +191,280 @@ function sendInitError(message: string): void {
 }
 
 let typeServices: WorkerTypeServices | undefined;
+type WorkerTypeServicesCtor = typeof WorkerTypeServices;
+let cachedWorkerTypeServicesCtor: WorkerTypeServicesCtor | undefined;
+const workerRequire = createRequire(import.meta.url);
+const TYPE_SERVICE_WORKER_CHUNK = './type-service-worker.cjs';
+
 const initData = workerData as WorkerInitData;
 const cancelSab = initData.cancelSab;
 let workerRpc: WorkerRpcDescriptor | undefined = initData.rpc;
 let closing = false;
+
+function ensureWorkerTypeServices(): WorkerTypeServices {
+  if (typeServices !== undefined) return typeServices;
+  if (cachedWorkerTypeServicesCtor === undefined) {
+    const chunkPath = fileURLToPath(
+      new URL(
+        /* rspackIgnore: true */ TYPE_SERVICE_WORKER_CHUNK,
+        import.meta.url,
+      ),
+    );
+    const mod = workerRequire(chunkPath) as {
+      WorkerTypeServices: WorkerTypeServicesCtor;
+    };
+    cachedWorkerTypeServicesCtor = mod.WorkerTypeServices;
+  }
+  typeServices = new cachedWorkerTypeServicesCtor(parentPort!, workerRpc);
+  return typeServices;
+}
+
+type WorkerFileTypesHandle = ReturnType<WorkerTypeServices['file']>;
+type WorkerParserServices = ReturnType<WorkerFileTypesHandle['services']>;
+type WorkerTypedParserServices = Extract<
+  WorkerParserServices,
+  { getTypeAtLocation: (...args: never[]) => unknown }
+>;
+type WorkerParserOptions = Parameters<WorkerFileTypesHandle['services']>[1];
+
+/**
+ * Lightweight per-file facade for BOTH `syntaxOnly: true` and typed
+ * (`syntaxOnly !== true`) files. Preserves the exact `WorkerTypeServices.file`
+ * property surface (including plain own `{ get, has }` map objects safe for
+ * destructuring and the own `get program()` accessor on typed files) without
+ * loading or evaluating `type-service-worker.cjs` unless a rule actually
+ * invokes a map, reads `.program`, or calls a typed service method.
+ */
+class LazyFileTypeServicesLease {
+  readonly #input: PluginFileTypeServices;
+  readonly #taskId: number;
+  readonly #cancelFlag: Int32Array | undefined;
+  #frame: DecodedFrame | undefined;
+  #parserOptions: WorkerParserOptions | undefined;
+  #realFile: WorkerFileTypesHandle | undefined;
+  #realServices: WorkerParserServices | undefined;
+  // Mirrors `WorkerTypeServices.file`'s `session()` closure: once a typed
+  // file resolves its session `ProgramView` while active, subsequent `.program`
+  // reads on a cached `parserServices` object keep returning that session-level
+  // `ProgramView` even after the file closes, without retaining the closed
+  // file's `DecodedFrame` or node maps.
+  #cachedProgram: WorkerParserServices['program'] | undefined;
+  #closed = false;
+
+  constructor(
+    input: PluginFileTypeServices,
+    taskId: number,
+    cancelFlag: Int32Array | undefined,
+  ) {
+    this.#input = input;
+    this.#taskId = taskId;
+    this.#cancelFlag = cancelFlag;
+  }
+
+  get materialized(): boolean {
+    return this.#realFile !== undefined;
+  }
+
+  readonly services = (
+    parsed: DecodedFrame,
+    parserOptions?: WorkerParserOptions,
+  ): WorkerParserServices => {
+    this.#frame = parsed;
+    this.#parserOptions = parserOptions;
+    const readProgram = () => this.readProgram();
+    const maps = {
+      esTreeNodeToTSNodeMap: {
+        get: (node: object) => {
+          const res = this.materialize().esTreeNodeToTSNodeMap.get(
+            node as never,
+          );
+          this.captureProgramIfActive();
+          return res;
+        },
+        has: (node: object) => {
+          const res = this.materialize().esTreeNodeToTSNodeMap.has(
+            node as never,
+          );
+          this.captureProgramIfActive();
+          return res;
+        },
+      },
+      tsNodeToESTreeNodeMap: {
+        get: (node: object) => {
+          const res = this.materialize().tsNodeToESTreeNodeMap.get(node);
+          this.captureProgramIfActive();
+          return res;
+        },
+        has: (node: object) => {
+          const res = this.materialize().tsNodeToESTreeNodeMap.has(node);
+          this.captureProgramIfActive();
+          return res;
+        },
+      },
+    };
+    const facade = (this.#input.syntaxOnly === true
+      ? {
+          ...maps,
+          program: null,
+          emitDecoratorMetadata:
+            (parserOptions?.emitDecoratorMetadata ??
+              this.#input.emitDecoratorMetadata === true) === true,
+          experimentalDecorators:
+            (parserOptions?.experimentalDecorators ??
+              this.#input.experimentalDecorators === true) === true,
+          isolatedDeclarations:
+            (parserOptions?.isolatedDeclarations ??
+              this.#input.isolatedDeclarations === true) === true,
+        }
+      : {
+          ...maps,
+          get program() {
+            return readProgram();
+          },
+          getContextualType: (
+            ...args: Parameters<WorkerTypedParserServices['getContextualType']>
+          ) => {
+            const res = this.materializeTyped().getContextualType(...args);
+            this.captureProgramIfActive();
+            return res;
+          },
+          getResolvedSignature: (
+            ...args: Parameters<
+              WorkerTypedParserServices['getResolvedSignature']
+            >
+          ) => {
+            const res = this.materializeTyped().getResolvedSignature(...args);
+            this.captureProgramIfActive();
+            return res;
+          },
+          getTypeAtLocation: (
+            ...args: Parameters<WorkerTypedParserServices['getTypeAtLocation']>
+          ) => {
+            const res = this.materializeTyped().getTypeAtLocation(...args);
+            this.captureProgramIfActive();
+            return res;
+          },
+          getSymbolAtLocation: (
+            ...args: Parameters<
+              WorkerTypedParserServices['getSymbolAtLocation']
+            >
+          ) => {
+            const res = this.materializeTyped().getSymbolAtLocation(...args);
+            this.captureProgramIfActive();
+            return res;
+          },
+          getTypeFromTypeNode: (
+            ...args: Parameters<
+              WorkerTypedParserServices['getTypeFromTypeNode']
+            >
+          ) => {
+            const res = this.materializeTyped().getTypeFromTypeNode(...args);
+            this.captureProgramIfActive();
+            return res;
+          },
+          getTypeOfSymbolAtLocation: (
+            ...args: Parameters<
+              WorkerTypedParserServices['getTypeOfSymbolAtLocation']
+            >
+          ) => {
+            const res = this.materializeTyped().getTypeOfSymbolAtLocation(
+              ...args,
+            );
+            this.captureProgramIfActive();
+            return res;
+          },
+          emitDecoratorMetadata: this.#input.emitDecoratorMetadata === true,
+          experimentalDecorators: this.#input.experimentalDecorators === true,
+          isolatedDeclarations: this.#input.isolatedDeclarations === true,
+        }) as unknown as WorkerParserServices;
+    registerLazyTypeServices(facade, this);
+    return facade;
+  };
+
+  readProgram(): WorkerParserServices['program'] {
+    if (this.#cachedProgram !== undefined) {
+      return this.#cachedProgram;
+    }
+    const program = this.materialize().program;
+    this.#cachedProgram = program;
+    return program;
+  }
+
+  captureProgramIfActive(): void {
+    if (
+      this.#cachedProgram === undefined &&
+      this.#realServices !== undefined &&
+      this.#input.syntaxOnly !== true
+    ) {
+      this.#cachedProgram = this.#realServices.program;
+    }
+  }
+
+  materialize(): WorkerParserServices {
+    if (this.#closed) {
+      throw new Error('file type services are closed');
+    }
+    checkFrameCancellation(this.#cancelFlag);
+    if (closing) throw new FrameCancelled();
+    if (this.#realServices !== undefined) {
+      return this.#realServices;
+    }
+    if (this.#frame === undefined) {
+      throw new Error('file type services are closed');
+    }
+    const workerTypes = ensureWorkerTypeServices();
+    const realFile = workerTypes.file(
+      this.#input,
+      this.#taskId,
+      this.#cancelFlag,
+    );
+    this.#realFile = realFile;
+    try {
+      this.#realServices = realFile.services(this.#frame, this.#parserOptions);
+    } catch (err) {
+      realFile.close();
+      this.#realFile = undefined;
+      throw err;
+    }
+    return this.#realServices;
+  }
+
+  materializeTyped(): WorkerTypedParserServices {
+    return this.materialize() as WorkerTypedParserServices;
+  }
+
+  close(): void {
+    const frame = this.#frame;
+    this.#closed = true;
+    this.#frame = undefined;
+    this.#parserOptions = undefined;
+    this.#realFile?.close();
+    this.#realFile = undefined;
+    this.#realServices = undefined;
+    if (frame !== undefined) {
+      releaseFrameNodes(frame);
+    }
+  }
+}
+
+type ActiveFileTypeServices = LazyFileTypeServicesLease | WorkerFileTypesHandle;
+
+function openFileTypeServices(
+  input: PluginFileTypeServices,
+  taskId: number,
+  cancelFlag: Int32Array | undefined,
+): ActiveFileTypeServices {
+  checkFrameCancellation(cancelFlag);
+  if (closing) throw new FrameCancelled();
+  // Once type-service-worker.cjs has already been loaded on an earlier file
+  // (for example, when a rule cached `parserServices.program`), activate this
+  // file's lease eagerly so session-level handles see an active file lease even
+  // if a rule uses a cached handle before reading `ctx.sourceCode.parserServices`.
+  if (typeServices !== undefined) {
+    return typeServices.file(input, taskId, cancelFlag);
+  }
+  return new LazyFileTypeServicesLease(input, taskId, cancelFlag);
+}
 
 // Cache length-1 Int32Array views over the growable cancel SAB for low slot
 // indices (which CancelFlagPool recycles via a LIFO stack), avoiding per-file
@@ -381,16 +657,14 @@ function runTaskSync(
   cancelFlag: Int32Array | undefined,
 ): void {
   let result: LintFileResult;
-  let fileTypes: ReturnType<WorkerTypeServices['file']> | undefined;
+  let fileTypes: ActiveFileTypeServices | undefined;
   try {
     const resolved = resolveTaskExecution(msg);
     if (resolved.errorResult !== undefined) {
       result = resolved.errorResult;
     } else {
       if (msg.request.typeServices) {
-        checkFrameCancellation(cancelFlag);
-        if (closing) throw new FrameCancelled();
-        fileTypes = typeServices!.file(
+        fileTypes = openFileTypeServices(
           msg.request.typeServices,
           msg.taskId,
           cancelFlag,
@@ -423,7 +697,7 @@ async function runTaskAsync(
   neededConfigKey: string | undefined,
 ): Promise<void> {
   let result: LintFileResult;
-  let fileTypes: ReturnType<WorkerTypeServices['file']> | undefined;
+  let fileTypes: ActiveFileTypeServices | undefined;
   try {
     const loadedLazyConfig = await ensureConfigLoaded(
       neededConfigKey,
@@ -442,17 +716,7 @@ async function runTaskAsync(
       result = resolved.errorResult;
     } else {
       if (msg.request.typeServices) {
-        checkFrameCancellation(cancelFlag);
-        if (!typeServices) {
-          const { WorkerTypeServices } =
-            await import('./type-service-worker.js');
-          checkFrameCancellation(cancelFlag);
-          if (closing) throw new FrameCancelled();
-          typeServices = new WorkerTypeServices(parentPort!, workerRpc);
-        }
-        checkFrameCancellation(cancelFlag);
-        if (closing) throw new FrameCancelled();
-        fileTypes = typeServices.file(
+        fileTypes = openFileTypeServices(
           msg.request.typeServices,
           msg.taskId,
           cancelFlag,
@@ -547,12 +811,11 @@ function handleInboundMessage(msg: InboundMessage): void {
       neededConfigKey !== undefined &&
       !loadedPluginsByDir.has(neededConfigKey) &&
       pendingConfigsByDir.has(neededConfigKey);
-    const needsTypeServicesImport =
-      msg.request.typeServices !== undefined && typeServices === undefined;
 
-    if (!needsLazyConfig && !needsTypeServicesImport) {
+    if (!needsLazyConfig) {
       // Hot path: avoid Promise allocations and an await microtask hop on
-      // every file once configs and type services are already initialized.
+      // every file once configs are initialized (type-service-worker.cjs loads
+      // synchronously on demand when a typed file or TS syntax map is used).
       runTaskSync(msg, cancelFlag);
       return;
     }

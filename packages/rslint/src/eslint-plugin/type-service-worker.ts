@@ -6,8 +6,8 @@ import {
 import {
   FrameCancelled,
   checkFrameCancellation,
-  type DecodedFrame,
-} from '../languages/js/frame.js';
+} from '../languages/js/frame-cancel.js';
+import type { DecodedFrame } from '../languages/js/frame.js';
 import {
   SharedByteBudget,
   TypeServiceClient,

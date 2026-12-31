@@ -388,6 +388,27 @@ type ParserOptions = NonNullable<
 >['parserOptions'];
 
 /**
+ * Internal state handle attached via WeakMap to worker-owned lazy
+ * `parserServices` facades (both `syntaxOnly: true` and typed) so
+ * `lintFileWithContext` can release `parsed.nodes` once the file visit
+ * completes whenever no rule materialized TS maps or typed services, without
+ * adding properties to `parserServices` or mutating frames exposed to
+ * arbitrary public `services` callbacks.
+ */
+export interface LazyTypeServicesTracker {
+  readonly materialized: boolean;
+}
+
+const lazyTypeServicesTrackers = new WeakMap<object, LazyTypeServicesTracker>();
+
+export function registerLazyTypeServices(
+  parserServices: object,
+  tracker: LazyTypeServicesTracker,
+): void {
+  lazyTypeServicesTrackers.set(parserServices, tracker);
+}
+
+/**
  * Lint a single file. Stateless — `loadedPlugins` is owned by the
  * Worker; this function does not mutate it.
  *
@@ -464,6 +485,13 @@ export function lintFileWithContext(
       };
     }
     throw err;
+  } finally {
+    if (parsed !== undefined && parserServices !== undefined) {
+      const tracker = lazyTypeServicesTrackers.get(parserServices);
+      if (tracker !== undefined && !tracker.materialized) {
+        releaseFrameNodes(parsed);
+      }
+    }
   }
 }
 

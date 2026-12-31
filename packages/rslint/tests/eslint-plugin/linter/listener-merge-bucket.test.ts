@@ -1634,4 +1634,326 @@ describe('visit — amortized cancelFlag polling', () => {
     });
     expect(bodyAccessed).toBe(false);
   });
+
+  test('hoisted simple enter-only fast path preserves DFS order, leaf/Identifier traversal, error attribution, and nested visits', () => {
+    const ast = {
+      type: 'Program',
+      body: [
+        {
+          type: 'ExpressionStatement',
+          expression: {
+            type: 'CallExpression',
+            callee: {
+              type: 'Identifier',
+              name: 'plain',
+              decorators: [],
+            },
+            arguments: [
+              { type: 'Literal', value: 1, raw: '1' },
+              { type: 'ThisExpression' },
+              {
+                type: 'Identifier',
+                name: 'decorated',
+                decorators: [
+                  {
+                    type: 'Decorator',
+                    expression: { type: 'Identifier', name: 'dec' },
+                  },
+                ],
+                typeAnnotation: {
+                  type: 'TSTypeAnnotation',
+                  typeAnnotation: {
+                    type: 'TSTypeReference',
+                    typeName: { type: 'Identifier', name: 'MyType' },
+                  },
+                },
+              },
+              {
+                type: 'JSXElement',
+                openingElement: {
+                  type: 'JSXOpeningElement',
+                  name: { type: 'JSXIdentifier', name: 'Div' },
+                  attributes: [],
+                  selfClosing: false,
+                },
+                children: [{ type: 'JSXText', value: 'hi', raw: 'hi' }],
+                closingElement: {
+                  type: 'JSXClosingElement',
+                  name: { type: 'JSXIdentifier', name: 'Div' },
+                },
+              },
+            ],
+          },
+        },
+      ],
+    } as unknown as ESTreeNode;
+
+    const events: string[] = [];
+    const errors: Array<{
+      ruleName?: string;
+      selector: string;
+      type: string;
+      msg: string;
+    }> = [];
+    const innerAst = {
+      type: 'Program',
+      body: [
+        {
+          type: 'ExpressionStatement',
+          expression: { type: 'Identifier', name: 'nestedId' },
+        },
+      ],
+    } as unknown as ESTreeNode;
+    const innerMerged = mergeListeners([
+      {
+        ruleName: 'inner',
+        listeners: {
+          Identifier(node) {
+            events.push(`inner:${(node as unknown as { name: string }).name}`);
+          },
+        },
+      },
+    ]);
+
+    const simpleMerged = mergeListeners([
+      {
+        ruleName: 'rule-a',
+        listeners: {
+          Identifier(node) {
+            const name = (node as unknown as { name: string }).name;
+            events.push(`a:Id:${name}`);
+            if (name === 'dec') {
+              visit(innerAst, innerMerged);
+              throw new Error('multi-slot-throw');
+            }
+          },
+          Literal() {
+            events.push('a:Lit');
+            throw new Error('single-slot-throw');
+          },
+          JSXText() {
+            events.push('a:JSXText');
+          },
+          JSXIdentifier(node) {
+            events.push(
+              `a:JSXId:${(node as unknown as { name: string }).name}`,
+            );
+          },
+          ThisExpression() {
+            events.push('a:This');
+          },
+        },
+      },
+      {
+        ruleName: 'rule-b',
+        listeners: {
+          ':matches(Identifier, Decorator)'(node) {
+            events.push(`b:match:${node.type}`);
+          },
+        },
+      },
+    ]);
+
+    const res = visit(ast, simpleMerged, {
+      onListenerError: ({ ruleName, selector, node, err }) => {
+        errors.push({
+          ruleName,
+          selector,
+          type: node.type,
+          msg: err instanceof Error ? err.message : String(err),
+        });
+      },
+    });
+    expect(res.cancelled).toBe(false);
+    // Bare `Identifier` (identifierCount=1) sorts before `:matches(Identifier, Decorator)` (identifierCount=2).
+    expect(events).toEqual([
+      'a:Id:plain',
+      'b:match:Identifier',
+      'a:Lit',
+      'a:This',
+      'a:Id:decorated',
+      'b:match:Identifier',
+      'b:match:Decorator',
+      'a:Id:dec',
+      'inner:nestedId',
+      'b:match:Identifier',
+      'a:Id:MyType',
+      'b:match:Identifier',
+      'a:JSXId:Div',
+      'a:JSXText',
+      'a:JSXId:Div',
+    ]);
+    expect(errors).toEqual([
+      {
+        ruleName: 'rule-a',
+        selector: 'Literal',
+        type: 'Literal',
+        msg: 'single-slot-throw',
+      },
+      {
+        ruleName: 'rule-a',
+        selector: 'Identifier',
+        type: 'Identifier',
+        msg: 'multi-slot-throw',
+      },
+    ]);
+
+    // Verify exact parity with the general DFS path (triggered by an exit listener).
+    const generalEvents: string[] = [];
+    const generalErrors: typeof errors = [];
+    const generalMerged = mergeListeners([
+      {
+        ruleName: 'rule-a',
+        listeners: {
+          Identifier(node) {
+            const name = (node as unknown as { name: string }).name;
+            generalEvents.push(`a:Id:${name}`);
+            if (name === 'dec') {
+              visit(innerAst, innerMerged);
+              throw new Error('multi-slot-throw');
+            }
+          },
+          Literal() {
+            generalEvents.push('a:Lit');
+            throw new Error('single-slot-throw');
+          },
+          JSXText() {
+            generalEvents.push('a:JSXText');
+          },
+          JSXIdentifier(node) {
+            generalEvents.push(
+              `a:JSXId:${(node as unknown as { name: string }).name}`,
+            );
+          },
+          ThisExpression() {
+            generalEvents.push('a:This');
+          },
+          'Program:exit'() {
+            // Forces general DFS path without altering enter event sequence.
+          },
+        },
+      },
+      {
+        ruleName: 'rule-b',
+        listeners: {
+          ':matches(Identifier, Decorator)'(node) {
+            generalEvents.push(`b:match:${node.type}`);
+          },
+        },
+      },
+    ]);
+    // Adjust innerMerged events capture for the general run comparison.
+    const eventsBeforeGeneral = events.length;
+    const generalRes = visit(ast, generalMerged, {
+      onListenerError: ({ ruleName, selector, node, err }) => {
+        generalErrors.push({
+          ruleName,
+          selector,
+          type: node.type,
+          msg: err instanceof Error ? err.message : String(err),
+        });
+      },
+    });
+    expect(generalRes).toEqual(res);
+    expect(generalErrors).toEqual(errors);
+    expect(events.slice(eventsBeforeGeneral)).toEqual(['inner:nestedId']);
+    expect(generalEvents).toEqual(
+      events
+        .slice(0, eventsBeforeGeneral)
+        .filter((e) => e !== 'inner:nestedId'),
+    );
+
+    // Rethrowing from onListenerError (e.g. FrameCancelled) must abort cleanly.
+    const sentinel = new Error('abort-propagation');
+    expect(() =>
+      visit(ast, simpleMerged, {
+        onListenerError: () => {
+          throw sentinel;
+        },
+      }),
+    ).toThrow(sentinel);
+  });
+
+  test('traverses 13,000-deep member expressions without stack overflow on simple, exit, and ancestry paths', () => {
+    const depth = 13_000;
+    let expr: Record<string, unknown> = { type: 'Identifier', name: 'x' };
+    for (let i = 0; i < depth; i++) {
+      expr = {
+        type: 'MemberExpression',
+        object: expr,
+        property: { type: 'Identifier', name: 'p' },
+        computed: false,
+        optional: false,
+      };
+    }
+    const ast = {
+      type: 'Program',
+      sourceType: 'script',
+      body: [{ type: 'ExpressionStatement', expression: expr }],
+    } as unknown as ESTreeNode;
+    const expectedNodes = 2 * depth + 3;
+
+    // 1. Simple enter-only fast path (`dfsSimple`)
+    const simpleHits: string[] = [];
+    const simpleMerged = mergeListeners([
+      {
+        ruleName: 'deep/enter',
+        listeners: {
+          Identifier(node) {
+            const name = (node as unknown as { name: string }).name;
+            if (name === 'x') simpleHits.push(name);
+          },
+        },
+      },
+    ]);
+    expect(simpleMerged.simpleEnterDispatch).not.toBeNull();
+    const simpleRes = visit(ast, simpleMerged);
+    expect(simpleRes).toEqual({
+      cancelled: false,
+      visitedNodes: expectedNodes,
+    });
+    expect(simpleHits).toEqual(['x']);
+
+    // 2. Exit listener path (`dfsGeneral` with hasAnyExit)
+    const exitHits: string[] = [];
+    const exitMerged = mergeListeners([
+      {
+        ruleName: 'deep/exit',
+        listeners: {
+          'Identifier:exit'(node) {
+            const name = (node as unknown as { name: string }).name;
+            if (name === 'x') exitHits.push(name);
+          },
+        },
+      },
+    ]);
+    expect(exitMerged.simpleEnterDispatch).toBeNull();
+    const exitRes = visit(ast, exitMerged);
+    expect(exitRes).toEqual({ cancelled: false, visitedNodes: expectedNodes });
+    expect(exitHits).toEqual(['x']);
+
+    // 3. Ancestry + exit path (`dfsGeneral` with needsAncestry && hasAnyExit)
+    const ancestryHits: string[] = [];
+    const ancestryMerged = mergeListeners([
+      {
+        ruleName: 'deep/ancestry',
+        listeners: {
+          'MemberExpression > Identifier'(node) {
+            const name = (node as unknown as { name: string }).name;
+            if (name === 'x') ancestryHits.push('enter:x');
+          },
+          'MemberExpression > Identifier:exit'(node) {
+            const name = (node as unknown as { name: string }).name;
+            if (name === 'x') ancestryHits.push('exit:x');
+          },
+        },
+      },
+    ]);
+    const ancestryRes = visit(ast, ancestryMerged);
+    expect(ancestryRes).toEqual({
+      cancelled: false,
+      visitedNodes: expectedNodes,
+    });
+    expect(ancestryHits).toEqual(['enter:x', 'exit:x']);
+  });
 });

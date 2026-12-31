@@ -1,3 +1,8 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
 import v8 from 'node:v8';
 import vm from 'node:vm';
@@ -7,8 +12,10 @@ import {
   lintFile,
   lintFileWithContext,
   prepareLintContext,
+  registerLazyTypeServices,
   resetShmScratchForTests,
 } from '../../../src/eslint-plugin/linter/ecma-language-plugin.js';
+import { FrameCancelled } from '../../../src/languages/js/frame-cancel.js';
 import { getNativeBinding } from '../../../src/native/binding.js';
 import type { SharedBytes } from '../../../src/native/types.js';
 import type { SourceCode } from '../../../src/eslint-plugin/source-code/source-code.js';
@@ -24,6 +31,7 @@ import {
   isPlainJson,
 } from '../../../src/eslint-plugin/linter/options-defaults.js';
 import { decodeFrame } from '../../../src/languages/js/frame.js';
+import { FRAME_SCHEMAS } from '../../../src/languages/js/frame-schema.js';
 
 describe('Global bindings and prepared rule isolation', () => {
   test('applies frozen and mutable globals with per-file inline overrides', () => {
@@ -1543,5 +1551,1314 @@ describe('SHM scratch buffer, readBytesInto fallback, lazy token parity, and fra
     );
     expect(resCustom.parseError).toBeUndefined();
     expect(customLookup?.()).toMatchObject({ type: 'Program' });
+  });
+
+  test('releases frame.nodes for untouched lazy syntaxOnly and typed facades while keeping it live when materialized during visit', () => {
+    const frame = makeProgramFrameWithTokensAndComments('const n = 1;', [], []);
+    let observedFrame: ReturnType<typeof decodeFrame> | undefined;
+    let nodesLengthDuringVisit = -1;
+
+    // Untouched lazy facade (syntaxOnly or typed): parsed.nodes stays available
+    // during visit, then is released cleanly in lintFileWithContext's finally block.
+    const untouchedRule = {
+      create() {
+        return {
+          Program() {
+            nodesLengthDuringVisit = observedFrame?.nodes.length ?? -1;
+          },
+        };
+      },
+    };
+    const untouchedRes = lintFile(
+      {
+        filePath: 'lazy-untouched.ts',
+        frame,
+        rules: { 'test/untouched': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      { plugins: [], rules: new Map([['test/untouched', untouchedRule]]) },
+      (decoded) => {
+        observedFrame = decoded;
+        const facade = { program: null };
+        registerLazyTypeServices(facade, { materialized: false });
+        return facade;
+      },
+    );
+    expect(untouchedRes.parseError).toBeUndefined();
+    expect(nodesLengthDuringVisit).toBe(2);
+    expect(observedFrame?.nodes.length).toBe(0);
+
+    // Untouched typed facade (own `get program()` accessor): `lintFileWithContext`
+    // must NOT invoke `.program` and MUST still release `parsed.nodes`.
+    let typedProgramGetterCalls = 0;
+    let observedTypedFrame: ReturnType<typeof decodeFrame> | undefined;
+    const untouchedTypedRes = lintFile(
+      {
+        filePath: 'lazy-typed-untouched.ts',
+        frame,
+        typeServices: {
+          session: 's-typed',
+          binding: { generation: 1, sourceFileName: 'lazy-typed-untouched.ts' },
+          syntaxOnly: false,
+        },
+        rules: { 'test/untouched': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      { plugins: [], rules: new Map([['test/untouched', untouchedRule]]) },
+      (decoded) => {
+        observedTypedFrame = decoded;
+        const facade = {
+          get program() {
+            typedProgramGetterCalls++;
+            return {};
+          },
+        };
+        registerLazyTypeServices(facade, {
+          get materialized() {
+            return typedProgramGetterCalls > 0;
+          },
+        });
+        return facade;
+      },
+    );
+    expect(untouchedTypedRes.parseError).toBeUndefined();
+    expect(typedProgramGetterCalls).toBe(0);
+    expect(observedTypedFrame?.nodes.length).toBe(0);
+
+    // Materialized lazy facade: when a rule touches the TS map during
+    // visit, parsed.nodes remains live after lintFile until caller's close().
+    let materialized = false;
+    let observedFrame2: ReturnType<typeof decodeFrame> | undefined;
+    let nodesLengthWhenTouched = -1;
+    const touchedRule = {
+      create(ctx: {
+        sourceCode: {
+          parserServices?: {
+            esTreeNodeToTSNodeMap?: { get: (n: object) => unknown };
+          };
+        };
+      }) {
+        return {
+          Program(node: object) {
+            ctx.sourceCode.parserServices?.esTreeNodeToTSNodeMap?.get(node);
+            nodesLengthWhenTouched = observedFrame2?.nodes.length ?? -1;
+          },
+        };
+      },
+    };
+    const touchedRes = lintFile(
+      {
+        filePath: 'lazy-touched.ts',
+        frame,
+        rules: { 'test/touched': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      { plugins: [], rules: new Map([['test/touched', touchedRule]]) },
+      (decoded) => {
+        observedFrame2 = decoded;
+        const facade = {
+          program: null,
+          esTreeNodeToTSNodeMap: {
+            get: () => {
+              materialized = true;
+              return decoded.nodes[1];
+            },
+          },
+        };
+        registerLazyTypeServices(facade, {
+          get materialized() {
+            return materialized;
+          },
+        });
+        return facade;
+      },
+    );
+    expect(touchedRes.parseError).toBeUndefined();
+    expect(materialized).toBe(true);
+    expect(nodesLengthWhenTouched).toBe(2);
+    expect(observedFrame2?.nodes.length).toBe(2);
+
+    // FrameCancelled brand matches across distinct ESM/CJS chunk instances.
+    const crossChunkErr = Object.assign(new Error('cancelled'), {
+      [Symbol.for('rslint.FrameCancelled')]: true,
+    });
+    expect(crossChunkErr instanceof FrameCancelled).toBe(true);
+    expect(new Error('plain') instanceof FrameCancelled).toBe(false);
+  });
+
+  test('built lint-worker lazily loads scope-manager, esquery, and type-service-worker chunks only on demand', () => {
+    const pkgRoot = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      '../../..',
+    );
+    const workerEntry = resolve(pkgRoot, 'dist/eslint-plugin/lint-worker.js');
+    const frameBytes = Array.from(
+      makeProgramFrameWithTokensAndComments('const x = 1;', [], []),
+    );
+    const script = `
+      import { Worker } from 'node:worker_threads';
+      import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+      import { tmpdir } from 'node:os';
+      import { join } from 'node:path';
+
+      const workerEntry = process.argv[1];
+      const frame = new Uint8Array(JSON.parse(process.argv[2]));
+      const dir = mkdtempSync(join(tmpdir(), 'rslint-lazy-chunks-'));
+      const cfgPath = join(dir, 'rslint.config.mjs');
+      writeFileSync(cfgPath, \`
+        import { createRequire } from 'node:module';
+        import { basename } from 'node:path';
+        const req = createRequire(import.meta.url);
+        function loadedChunks() {
+          return Object.keys(req.cache)
+            .filter((k) => k.endsWith('.cjs') && k.includes('dist'))
+            .map((k) => basename(k))
+            .sort();
+        }
+        export default [{
+          plugins: {
+            probe: {
+              rules: {
+                'bare-syntax': {
+                  create(ctx) {
+                    const ps = ctx.sourceCode.parserServices;
+                    const keys = ps ? Object.keys(ps) : [];
+                    return {
+                      Program() {
+                        ctx.report({
+                          node: ctx.sourceCode.ast,
+                          message: JSON.stringify({
+                            loaded: loadedChunks(),
+                            keys,
+                            esMapKeys: ps?.esTreeNodeToTSNodeMap ? Object.keys(ps.esTreeNodeToTSNodeMap) : [],
+                            tsMapKeys: ps?.tsNodeToESTreeNodeMap ? Object.keys(ps.tsNodeToESTreeNodeMap) : [],
+                            esMapPlainProto: ps?.esTreeNodeToTSNodeMap ? Object.getPrototypeOf(ps.esTreeNodeToTSNodeMap) === Object.prototype : false,
+                            tsMapPlainProto: ps?.tsNodeToESTreeNodeMap ? Object.getPrototypeOf(ps.tsNodeToESTreeNodeMap) === Object.prototype : false,
+                            programIsNull: ps?.program === null,
+                            hasGet: typeof ps?.esTreeNodeToTSNodeMap?.get === 'function',
+                            hasHas: typeof ps?.tsNodeToESTreeNodeMap?.has === 'function',
+                            emitDecoratorMetadata: ps?.emitDecoratorMetadata,
+                            experimentalDecorators: ps?.experimentalDecorators,
+                            isolatedDeclarations: ps?.isolatedDeclarations,
+                            parserOptionsIsObj: typeof ctx.languageOptions?.parserOptions === 'object' && ctx.languageOptions?.parserOptions !== null,
+                          }),
+                        });
+                      },
+                    };
+                  },
+                },
+                'bare-typed': {
+                  create(ctx) {
+                    const ps = ctx.sourceCode.parserServices;
+                    const keys = ps ? Object.keys(ps) : [];
+                    const programDesc = ps ? Object.getOwnPropertyDescriptor(ps, 'program') : undefined;
+                    return {
+                      Program() {
+                        ctx.report({
+                          node: ctx.sourceCode.ast,
+                          message: JSON.stringify({
+                            loaded: loadedChunks(),
+                            keys,
+                            plainProto: ps ? Object.getPrototypeOf(ps) === Object.prototype : false,
+                            programIsOwnGetter:
+                              typeof programDesc?.get === 'function' &&
+                              programDesc?.set === undefined &&
+                              programDesc?.enumerable === true &&
+                              programDesc?.configurable === true,
+                            esMapKeys: ps?.esTreeNodeToTSNodeMap ? Object.keys(ps.esTreeNodeToTSNodeMap) : [],
+                            tsMapKeys: ps?.tsNodeToESTreeNodeMap ? Object.keys(ps.tsNodeToESTreeNodeMap) : [],
+                            esMapPlainProto: ps?.esTreeNodeToTSNodeMap ? Object.getPrototypeOf(ps.esTreeNodeToTSNodeMap) === Object.prototype : false,
+                            tsMapPlainProto: ps?.tsNodeToESTreeNodeMap ? Object.getPrototypeOf(ps.tsNodeToESTreeNodeMap) === Object.prototype : false,
+                            typedMethodsAreFns: [
+                              'getContextualType',
+                              'getResolvedSignature',
+                              'getTypeAtLocation',
+                              'getSymbolAtLocation',
+                              'getTypeFromTypeNode',
+                              'getTypeOfSymbolAtLocation',
+                            ].every((m) => typeof ps?.[m] === 'function'),
+                            emitDecoratorMetadata: ps?.emitDecoratorMetadata,
+                            experimentalDecorators: ps?.experimentalDecorators,
+                            isolatedDeclarations: ps?.isolatedDeclarations,
+                            parserOptionsIsObj: typeof ctx.languageOptions?.parserOptions === 'object' && ctx.languageOptions?.parserOptions !== null,
+                          }),
+                        });
+                      },
+                    };
+                  },
+                },
+                'uses-scope-and-esquery': {
+                  create(ctx) {
+                    return {
+                      'Program[body.length=0]'(node) {
+                        const scope = ctx.sourceCode.getScope(node);
+                        ctx.report({
+                          node,
+                          message: JSON.stringify({
+                            loaded: loadedChunks(),
+                            scopeType: scope?.type ?? null,
+                          }),
+                        });
+                      },
+                    };
+                  },
+                },
+                'uses-syntax-map': {
+                  create(ctx) {
+                    return {
+                      Program(node) {
+                        const { get: esGet, has: esHas } =
+                          ctx.sourceCode.parserServices.esTreeNodeToTSNodeMap;
+                        const { get: tsGet, has: tsHas } =
+                          ctx.sourceCode.parserServices.tsNodeToESTreeNodeMap;
+                        const errs = [];
+                        for (const fn of [esGet, esHas, tsGet, tsHas]) {
+                          try {
+                            fn(node);
+                          } catch (err) {
+                            errs.push(err instanceof Error ? err.message : String(err));
+                          }
+                        }
+                        ctx.report({
+                          node,
+                          message: JSON.stringify({
+                            loaded: loadedChunks(),
+                            mapErrs: errs,
+                          }),
+                        });
+                      },
+                    };
+                  },
+                },
+                'uses-typed-service': {
+                  create(ctx) {
+                    return {
+                      Program(node) {
+                        const ps = ctx.sourceCode.parserServices;
+                        const { getTypeAtLocation } = ps;
+                        const prog = ps.program;
+                        const loadedAfterProgram = loadedChunks();
+                        let methodErr = null;
+                        try {
+                          getTypeAtLocation(node);
+                        } catch (err) {
+                          methodErr = err instanceof Error ? err.message : String(err);
+                        }
+                        ctx.report({
+                          node,
+                          message: JSON.stringify({
+                            hasProgramChecker: typeof prog?.getTypeChecker === 'function',
+                            loadedAfterProgram,
+                            loaded: loadedChunks(),
+                            methodErr,
+                          }),
+                        });
+                      },
+                    };
+                  },
+                },
+              },
+            },
+          },
+        }];
+      \`);
+
+      try {
+        const w = new Worker(workerEntry, {
+          execArgv: [],
+          workerData: {
+            configs: [{ configPath: cfgPath, configDirectory: dir }],
+          },
+        });
+        const nextMsg = () => new Promise((resolve, reject) => {
+          w.once('message', resolve);
+          w.once('error', reject);
+        });
+        const ready = await nextMsg();
+        if (ready.kind !== 'ready') throw new Error('worker not ready: ' + JSON.stringify(ready));
+
+        // Task 1: syntaxOnly + bare selector + no getScope -> ZERO lazy CJS chunks loaded!
+        w.postMessage({
+          kind: 'task',
+          taskId: 1,
+          cancelSlot: -1,
+          request: {
+            filePath: join(dir, 'a.ts'),
+            configKey: dir,
+            frame,
+            typeServices: {
+              session: 's1',
+              binding: { generation: 1, sourceFileName: join(dir, 'a.ts') },
+              syntaxOnly: true,
+              emitDecoratorMetadata: true,
+              experimentalDecorators: false,
+              isolatedDeclarations: true,
+            },
+            rules: { 'probe/bare-syntax': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        });
+        const r1 = await nextMsg();
+        const d1 = JSON.parse(r1.result.diagnostics[0].message);
+
+        // Task 1b: typed (syntaxOnly: false) + bare selector + no parserServices access ->
+        // STILL ZERO lazy CJS chunks loaded (type-service-worker.cjs stays cold)!
+        w.postMessage({
+          kind: 'task',
+          taskId: 10,
+          cancelSlot: -1,
+          request: {
+            filePath: join(dir, 'typed.ts'),
+            configKey: dir,
+            frame,
+            typeServices: {
+              session: 's-typed',
+              binding: { generation: 1, sourceFileName: join(dir, 'typed.ts') },
+              syntaxOnly: false,
+              emitDecoratorMetadata: false,
+              experimentalDecorators: true,
+              isolatedDeclarations: false,
+            },
+            rules: { 'probe/bare-typed': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        });
+        const r1b = await nextMsg();
+        const d1b = JSON.parse(r1b.result.diagnostics[0].message);
+
+        // Task 2: TS getScope + non-bare esquery selector -> loads ts-scope-manager.cjs & esquery.cjs on demand (still NOT type-service-worker.cjs or eslint-scope.cjs!).
+        w.postMessage({
+          kind: 'task',
+          taskId: 2,
+          cancelSlot: -1,
+          request: {
+            filePath: join(dir, 'a.ts'),
+            configKey: dir,
+            frame,
+            typeServices: {
+              session: 's1',
+              binding: { generation: 1, sourceFileName: join(dir, 'a.ts') },
+              syntaxOnly: true,
+            },
+            rules: { 'probe/uses-scope-and-esquery': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        });
+        const r2 = await nextMsg();
+        const d2 = JSON.parse(r2.result.diagnostics[0].message);
+
+        // Task 3: JS getScope -> loads eslint-scope.cjs on demand.
+        w.postMessage({
+          kind: 'task',
+          taskId: 3,
+          cancelSlot: -1,
+          request: {
+            filePath: join(dir, 'a.js'),
+            configKey: dir,
+            frame,
+            rules: { 'probe/uses-scope-and-esquery': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        });
+        const r3 = await nextMsg();
+        const d3 = JSON.parse(r3.result.diagnostics[0].message);
+
+        // Task 4: touching esTreeNodeToTSNodeMap.get() lazily loads type-service-worker.cjs
+        // synchronously on demand and opens the worker type-bridge.
+        let bridgeOpened = false;
+        const result4Promise = new Promise((resolve, reject) => {
+          const onMsg = (msg) => {
+            if (msg.kind === 'type-bridge') {
+              bridgeOpened = true;
+              const ctrl = new Int32Array(msg.control);
+              msg.port.on('message', (reqEnv) => {
+                msg.port.postMessage({
+                  reqId: reqEnv.reqId,
+                  error: { name: 'Error', message: 'probe-bridge-ack' },
+                });
+                Atomics.add(ctrl, 0, 1);
+                Atomics.notify(ctrl, 0);
+              });
+              return;
+            }
+            if (msg.kind === 'result' && msg.taskId === 4) {
+              w.off('message', onMsg);
+              resolve(msg);
+            }
+          };
+          w.on('message', onMsg);
+          w.once('error', reject);
+        });
+        w.postMessage({
+          kind: 'task',
+          taskId: 4,
+          cancelSlot: -1,
+          request: {
+            filePath: join(dir, 'a.ts'),
+            configKey: dir,
+            frame,
+            typeServices: {
+              session: 's1',
+              binding: { generation: 1, sourceFileName: join(dir, 'a.ts') },
+              syntaxOnly: true,
+            },
+            rules: { 'probe/uses-syntax-map': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        });
+        const r4 = await result4Promise;
+        const d4 = JSON.parse(r4.result.diagnostics[0].message);
+
+        w.postMessage({ kind: 'shutdown' });
+        await new Promise((resolve) => w.once('exit', resolve));
+
+        // Fresh worker 2: verify typed (syntaxOnly: false) access to .program and
+        // destructured getTypeAtLocation lazily loads type-service-worker.cjs on demand.
+        const w2 = new Worker(workerEntry, {
+          execArgv: [],
+          workerData: {
+            configs: [{ configPath: cfgPath, configDirectory: dir }],
+          },
+        });
+        const ready2 = await new Promise((resolve, reject) => {
+          w2.once('message', resolve);
+          w2.once('error', reject);
+        });
+        if (ready2.kind !== 'ready') throw new Error('worker2 not ready: ' + JSON.stringify(ready2));
+
+        let typedBridgeOpened = false;
+        const result5Promise = new Promise((resolve, reject) => {
+          const onMsg = (msg) => {
+            if (msg.kind === 'type-bridge') {
+              typedBridgeOpened = true;
+              const ctrl = new Int32Array(msg.control);
+              msg.port.on('message', (reqEnv) => {
+                msg.port.postMessage({
+                  reqId: reqEnv.reqId,
+                  error: { name: 'Error', message: 'typed-bridge-ack' },
+                });
+                Atomics.add(ctrl, 0, 1);
+                Atomics.notify(ctrl, 0);
+              });
+              return;
+            }
+            if (msg.kind === 'result' && msg.taskId === 5) {
+              w2.off('message', onMsg);
+              resolve(msg);
+            }
+          };
+          w2.on('message', onMsg);
+          w2.once('error', reject);
+        });
+        w2.postMessage({
+          kind: 'task',
+          taskId: 5,
+          cancelSlot: -1,
+          request: {
+            filePath: join(dir, 'typed2.ts'),
+            configKey: dir,
+            frame,
+            typeServices: {
+              session: 's-typed-2',
+              binding: { generation: 1, sourceFileName: join(dir, 'typed2.ts') },
+              syntaxOnly: false,
+            },
+            rules: { 'probe/uses-typed-service': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        });
+        const r5 = await result5Promise;
+        const d5 = JSON.parse(r5.result.diagnostics[0].message);
+
+        w2.postMessage({ kind: 'shutdown' });
+        await new Promise((resolve) => w2.once('exit', resolve));
+
+        process.stdout.write(JSON.stringify({ d1, d1b, d2, d3, d4, d5, bridgeOpened, typedBridgeOpened }));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    `;
+    const stdout = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        script,
+        workerEntry,
+        JSON.stringify(frameBytes),
+      ],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    const { d1, d1b, d2, d3, d4, d5, bridgeOpened, typedBridgeOpened } =
+      JSON.parse(stdout) as {
+        d1: {
+          loaded: string[];
+          keys: string[];
+          esMapKeys: string[];
+          tsMapKeys: string[];
+          esMapPlainProto: boolean;
+          tsMapPlainProto: boolean;
+          programIsNull: boolean;
+          hasGet: boolean;
+          hasHas: boolean;
+          emitDecoratorMetadata: boolean;
+          experimentalDecorators: boolean;
+          isolatedDeclarations: boolean;
+          parserOptionsIsObj: boolean;
+        };
+        d1b: {
+          loaded: string[];
+          keys: string[];
+          plainProto: boolean;
+          programIsOwnGetter: boolean;
+          esMapKeys: string[];
+          tsMapKeys: string[];
+          esMapPlainProto: boolean;
+          tsMapPlainProto: boolean;
+          typedMethodsAreFns: boolean;
+          emitDecoratorMetadata: boolean;
+          experimentalDecorators: boolean;
+          isolatedDeclarations: boolean;
+          parserOptionsIsObj: boolean;
+        };
+        d2: { loaded: string[]; scopeType: string | null };
+        d3: { loaded: string[]; scopeType: string | null };
+        d4: { loaded: string[]; mapErrs: string[] };
+        d5: {
+          hasProgramChecker: boolean;
+          loadedAfterProgram: string[];
+          loaded: string[];
+          methodErr: string | null;
+        };
+        bridgeOpened: boolean;
+        typedBridgeOpened: boolean;
+      };
+
+    expect(d1.loaded).toEqual([]);
+    expect(d1.keys).toEqual([
+      'esTreeNodeToTSNodeMap',
+      'tsNodeToESTreeNodeMap',
+      'program',
+      'emitDecoratorMetadata',
+      'experimentalDecorators',
+      'isolatedDeclarations',
+    ]);
+    expect(d1.esMapKeys).toEqual(['get', 'has']);
+    expect(d1.tsMapKeys).toEqual(['get', 'has']);
+    expect(d1.esMapPlainProto).toBe(true);
+    expect(d1.tsMapPlainProto).toBe(true);
+    expect(d1.programIsNull).toBe(true);
+    expect(d1.hasGet).toBe(true);
+    expect(d1.hasHas).toBe(true);
+    expect(d1.emitDecoratorMetadata).toBe(true);
+    expect(d1.experimentalDecorators).toBe(false);
+    expect(d1.isolatedDeclarations).toBe(true);
+    expect(d1.parserOptionsIsObj).toBe(true);
+
+    expect(d1b.loaded).toEqual([]);
+    expect(d1b.keys).toEqual(
+      Object.keys({
+        ...{ esTreeNodeToTSNodeMap: {}, tsNodeToESTreeNodeMap: {} },
+        get program() {
+          return null;
+        },
+        getContextualType: () => undefined,
+        getResolvedSignature: () => undefined,
+        getTypeAtLocation: () => undefined,
+        getSymbolAtLocation: () => undefined,
+        getTypeFromTypeNode: () => undefined,
+        getTypeOfSymbolAtLocation: () => undefined,
+        emitDecoratorMetadata: false,
+        experimentalDecorators: false,
+        isolatedDeclarations: false,
+      }),
+    );
+    expect(d1b.plainProto).toBe(true);
+    expect(d1b.programIsOwnGetter).toBe(true);
+    expect(d1b.esMapKeys).toEqual(['get', 'has']);
+    expect(d1b.tsMapKeys).toEqual(['get', 'has']);
+    expect(d1b.esMapPlainProto).toBe(true);
+    expect(d1b.tsMapPlainProto).toBe(true);
+    expect(d1b.typedMethodsAreFns).toBe(true);
+    expect(d1b.emitDecoratorMetadata).toBe(false);
+    expect(d1b.experimentalDecorators).toBe(true);
+    expect(d1b.isolatedDeclarations).toBe(false);
+    expect(d1b.parserOptionsIsObj).toBe(true);
+
+    expect(d2.scopeType).toBe('global');
+    expect(d2.loaded).toEqual(['esquery.cjs', 'ts-scope-manager.cjs']);
+
+    expect(d3.scopeType).toBe('global');
+    expect(d3.loaded).toEqual([
+      'eslint-scope.cjs',
+      'esquery.cjs',
+      'ts-scope-manager.cjs',
+    ]);
+
+    expect(bridgeOpened).toBe(true);
+    expect(d4.mapErrs).toEqual([
+      'probe-bridge-ack',
+      'probe-bridge-ack',
+      'probe-bridge-ack',
+      'probe-bridge-ack',
+    ]);
+    expect(d4.loaded).toEqual([
+      'eslint-scope.cjs',
+      'esquery.cjs',
+      'ts-scope-manager.cjs',
+      'type-service-worker.cjs',
+    ]);
+
+    expect(typedBridgeOpened).toBe(true);
+    expect(d5.hasProgramChecker).toBe(true);
+    expect(d5.loadedAfterProgram).toEqual(['type-service-worker.cjs']);
+    expect(d5.methodErr).toBe('typed-bridge-ack');
+    expect(d5.loaded).toEqual(['type-service-worker.cjs']);
+  });
+
+  test('cached parserServices.program works on subsequent files before reading ctx.sourceCode.parserServices', () => {
+    const pkgRoot = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      '../../..',
+    );
+    const workerEntry = resolve(pkgRoot, 'dist/eslint-plugin/lint-worker.js');
+    const frameBytes = Array.from(
+      makeProgramFrameWithTokensAndComments('const x = 1;', [], []),
+    );
+    const script = `
+      import { Worker } from 'node:worker_threads';
+      import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+      import { tmpdir } from 'node:os';
+      import { join } from 'node:path';
+
+      const workerEntry = process.argv[1];
+      const frame = new Uint8Array(JSON.parse(process.argv[2]));
+      const dir = mkdtempSync(join(tmpdir(), 'rslint-cached-program-'));
+      const cfgPath = join(dir, 'rslint.config.mjs');
+      writeFileSync(cfgPath, \`
+        let savedProgram;
+        export default [{
+          plugins: {
+            probe: {
+              rules: {
+                'cache-program': {
+                  create(ctx) {
+                    return {
+                      Program(node) {
+                        if (!savedProgram) {
+                          // Save parserServices.program on file 1 without calling any method on it.
+                          savedProgram = ctx.sourceCode.parserServices.program;
+                          ctx.report({ node, message: JSON.stringify({ phase: 'file1', saved: savedProgram != null }) });
+                          return;
+                        }
+                        // On file 2, call a method on the cached program BEFORE reading ctx.sourceCode.parserServices.
+                        const dirBefore = savedProgram.getCurrentDirectory();
+                        const sameProgram = savedProgram === ctx.sourceCode.parserServices.program;
+                        const dirAfter = savedProgram.getCurrentDirectory();
+                        ctx.report({
+                          node,
+                          message: JSON.stringify({
+                            phase: 'file2',
+                            dirBefore,
+                            sameProgram,
+                            dirAfter,
+                          }),
+                        });
+                      },
+                    };
+                  },
+                },
+              },
+            },
+          },
+        }];
+      \`);
+
+      try {
+        const w = new Worker(workerEntry, {
+          execArgv: [],
+          workerData: {
+            configs: [{ configPath: cfgPath, configDirectory: dir }],
+          },
+        });
+        const pendingResolvers = new Map();
+        w.on('message', (msg) => {
+          if (msg.kind === 'type-bridge') {
+            const ctrl = new Int32Array(msg.control);
+            msg.port.on('message', (reqEnv) => {
+              msg.port.postMessage({
+                reqId: reqEnv.reqId,
+                result: {
+                  descriptor: {
+                    generation: 1,
+                    currentDirectory: '/workspace',
+                    compilerOptions: {},
+                    languageVersion: 99,
+                    sources: [],
+                  },
+                },
+              });
+              Atomics.add(ctrl, 0, 1);
+              Atomics.notify(ctrl, 0);
+            });
+            return;
+          }
+          if (msg.kind === 'ready') {
+            pendingResolvers.get('ready')?.(msg);
+            pendingResolvers.delete('ready');
+            return;
+          }
+          if (msg.kind === 'result') {
+            pendingResolvers.get(msg.taskId)?.(msg);
+            pendingResolvers.delete(msg.taskId);
+          }
+        });
+        const waitFor = (key) => new Promise((resolve, reject) => {
+          pendingResolvers.set(key, resolve);
+          w.once('error', reject);
+        });
+
+        await waitFor('ready');
+
+        const p1 = waitFor(1);
+        w.postMessage({
+          kind: 'task',
+          taskId: 1,
+          cancelSlot: -1,
+          request: {
+            filePath: join(dir, 'a.ts'),
+            configKey: dir,
+            frame,
+            typeServices: {
+              session: 'proj-1',
+              binding: { generation: 1, sourceFileName: join(dir, 'a.ts') },
+              syntaxOnly: false,
+            },
+            rules: { 'probe/cache-program': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        });
+        const r1 = await p1;
+
+        const p2 = waitFor(2);
+        w.postMessage({
+          kind: 'task',
+          taskId: 2,
+          cancelSlot: -1,
+          request: {
+            filePath: join(dir, 'b.ts'),
+            configKey: dir,
+            frame,
+            typeServices: {
+              session: 'proj-1',
+              binding: { generation: 1, sourceFileName: join(dir, 'b.ts') },
+              syntaxOnly: false,
+            },
+            rules: { 'probe/cache-program': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        });
+        const r2 = await p2;
+
+        w.postMessage({ kind: 'shutdown' });
+        await new Promise((resolve) => w.once('exit', resolve));
+        process.stdout.write(JSON.stringify({ r1: r1.result, r2: r2.result }));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    `;
+    const stdout = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        script,
+        workerEntry,
+        JSON.stringify(frameBytes),
+      ],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    const { r1, r2 } = JSON.parse(stdout) as {
+      r1: {
+        parseError?: string;
+        ruleErrors?: unknown[];
+        diagnostics: Array<{ message: string }>;
+      };
+      r2: {
+        parseError?: string;
+        ruleErrors?: unknown[];
+        diagnostics: Array<{ message: string }>;
+      };
+    };
+
+    expect(r1.parseError).toBeUndefined();
+    expect(r1.ruleErrors).toBeUndefined();
+    expect(JSON.parse(r1.diagnostics[0].message)).toEqual({
+      phase: 'file1',
+      saved: true,
+    });
+
+    expect(r2.parseError).toBeUndefined();
+    expect(r2.ruleErrors).toBeUndefined();
+    expect(JSON.parse(r2.diagnostics[0].message)).toEqual({
+      phase: 'file2',
+      dirBefore: '/workspace',
+      sameProgram: true,
+      dirAfter: '/workspace',
+    });
+  });
+
+  test('cached parserServices keeps returning its resolved .program across subsequent files while closed node maps and typed methods throw', () => {
+    const pkgRoot = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      '../../..',
+    );
+    const workerEntry = resolve(pkgRoot, 'dist/eslint-plugin/lint-worker.js');
+    const frameBytes = Array.from(
+      makeProgramFrameWithTokensAndComments('export const v = 1;', [], []),
+    );
+    const script = `
+      import { Worker } from 'node:worker_threads';
+      import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+      import { tmpdir } from 'node:os';
+      import { join } from 'node:path';
+
+      const workerEntry = process.argv[1];
+      const frame = new Uint8Array(JSON.parse(process.argv[2]));
+      const dir = mkdtempSync(join(tmpdir(), 'rslint-cached-services-'));
+      const cfgPath = join(dir, 'rslint.config.mjs');
+      writeFileSync(cfgPath, \`
+        let previous;
+        export default [{
+          plugins: {
+            probe: {
+              rules: {
+                'cache-services': {
+                  create(ctx) {
+                    return {
+                      Program(node) {
+                        const services = ctx.sourceCode.parserServices;
+                        const program = services.program;
+                        if (previous) {
+                          const sameProgram = previous.program === program;
+                          let closedMapErr = null;
+                          try {
+                            previous.esTreeNodeToTSNodeMap.get(node);
+                          } catch (err) {
+                            closedMapErr = err instanceof Error ? err.message : String(err);
+                          }
+                          let closedTypedErr = null;
+                          try {
+                            previous.getTypeAtLocation(node);
+                          } catch (err) {
+                            closedTypedErr = err instanceof Error ? err.message : String(err);
+                          }
+                          ctx.report({
+                            node,
+                            message: JSON.stringify({
+                              sameProgram,
+                              closedMapErr,
+                              closedTypedErr,
+                            }),
+                          });
+                        }
+                        previous = services;
+                      },
+                    };
+                  },
+                },
+              },
+            },
+          },
+        }];
+      \`);
+
+      try {
+        const w = new Worker(workerEntry, {
+          execArgv: [],
+          workerData: {
+            configs: [{ configPath: cfgPath, configDirectory: dir }],
+          },
+        });
+        const nextMsg = () => new Promise((resolve, reject) => {
+          w.once('message', resolve);
+          w.once('error', reject);
+        });
+        const ready = await nextMsg();
+        if (ready.kind !== 'ready') throw new Error('worker not ready');
+
+        const runFile = async (taskId, name) => {
+          w.postMessage({
+            kind: 'task',
+            taskId,
+            cancelSlot: -1,
+            request: {
+              filePath: join(dir, name),
+              configKey: dir,
+              frame,
+              typeServices: {
+                session: 'proj-shared',
+                binding: { generation: 1, sourceFileName: join(dir, name) },
+                syntaxOnly: false,
+              },
+              rules: { 'probe/cache-services': { options: [] } },
+              collectFixes: false,
+              suggestionsMode: 'off',
+            },
+          });
+          return (await nextMsg()).result;
+        };
+
+        const r1 = await runFile(1, 'a.ts');
+        const r2 = await runFile(2, 'b.ts');
+        const r3 = await runFile(3, 'c.ts');
+
+        w.postMessage({ kind: 'shutdown' });
+        await new Promise((resolve) => w.once('exit', resolve));
+        process.stdout.write(JSON.stringify({ r1, r2, r3 }));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    `;
+    const stdout = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        script,
+        workerEntry,
+        JSON.stringify(frameBytes),
+      ],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    const { r1, r2, r3 } = JSON.parse(stdout) as {
+      r1: {
+        parseError?: string;
+        ruleErrors?: unknown[];
+        diagnostics: Array<{ message: string }>;
+      };
+      r2: {
+        parseError?: string;
+        ruleErrors?: unknown[];
+        diagnostics: Array<{ message: string }>;
+      };
+      r3: {
+        parseError?: string;
+        ruleErrors?: unknown[];
+        diagnostics: Array<{ message: string }>;
+      };
+    };
+
+    expect(r1.parseError).toBeUndefined();
+    expect(r1.ruleErrors).toBeUndefined();
+    expect(r1.diagnostics).toEqual([]);
+
+    for (const res of [r2, r3]) {
+      expect(res.parseError).toBeUndefined();
+      expect(res.ruleErrors).toBeUndefined();
+      expect(res.diagnostics).toHaveLength(1);
+      expect(JSON.parse(res.diagnostics[0].message)).toEqual({
+        sameProgram: true,
+        closedMapErr: 'file type services are closed',
+        closedTypedErr: 'file type services are closed',
+      });
+    }
+  });
+
+  test('deep member expressions (13,000 levels) report diagnostics cleanly in lintFile and lint-worker for enter and exit listeners', () => {
+    const typeIdOf = (name: string): number =>
+      FRAME_SCHEMAS.findIndex(([t]) => t === name);
+    const makeDeepMemberFrame = (depth: number): Uint8Array => {
+      const text = `x${'.p'.repeat(depth)};`;
+      const srcBytes = Buffer.from(text, 'utf8');
+      const count = 2 * depth + 3;
+      const TYPE_PROGRAM = typeIdOf('Program');
+      const TYPE_EXPR_STMT = typeIdOf('ExpressionStatement');
+      const TYPE_MEMBER = typeIdOf('MemberExpression');
+      const TYPE_IDENT = typeIdOf('Identifier');
+      // Values: (depth + 1) Identifiers * 4 + depth MemberExpressions * 4 + ExprStmt * 2 + Program * 2
+      const valueCount = (2 * depth + 1) * 4 + 4;
+      const listWords = 2; // [1, stmtId]
+      const stringCount = 3; // 0: "x", 1: "p", 2: "script"
+      const stringBytes = 8 + 8 + 16; // 4-byte len + UTF-16LE chars padded to 4 bytes
+      const align4 = (n: number) => Math.ceil(n / 4) * 4;
+      const types = 40;
+      const starts = align4(types + count * 2);
+      const ends = starts + count * 4;
+      const valueStarts = ends + count * 4;
+      const values = valueStarts + count * 4;
+      const lists = values + valueCount * 4;
+      const strings = lists + listWords * 4;
+      const sourceOffset = strings + stringBytes;
+
+      const raw = new Uint8Array(sourceOffset + srcBytes.length);
+      const view = new DataView(raw.buffer);
+      const rootId = count;
+      view.setUint32(4, rootId, true);
+      view.setUint32(8, count, true);
+      view.setUint32(12, valueCount, true);
+      view.setUint32(16, listWords, true);
+      view.setUint32(20, stringCount, true);
+      view.setUint32(24, stringBytes, true);
+
+      const MISSING = 7 << 29;
+      const FALSE = 4 << 29;
+      const STR = (id: number) => (3 << 29) | id;
+      const NODE = (id: number) => (1 << 29) | id;
+      const LIST = (off: number) => (2 << 29) | off;
+
+      let vIdx = 0;
+      const writeNode = (
+        id1: number,
+        typeId: number,
+        start: number,
+        end: number,
+        vals: readonly number[],
+      ) => {
+        const idx0 = id1 - 1;
+        view.setUint16(types + idx0 * 2, typeId, true);
+        view.setUint32(starts + idx0 * 4, start, true);
+        view.setUint32(ends + idx0 * 4, end, true);
+        view.setUint32(valueStarts + idx0 * 4, vIdx, true);
+        for (let i = 0; i < vals.length; i++) {
+          view.setUint32(values + (vIdx + i) * 4, vals[i], true);
+        }
+        vIdx += vals.length;
+      };
+
+      // Node 1: Identifier "x"
+      writeNode(1, TYPE_IDENT, 0, 1, [MISSING, STR(0), FALSE, MISSING]);
+      let objId = 1;
+      for (let i = 0; i < depth; i++) {
+        const propId = 2 + 2 * i;
+        const memId = 3 + 2 * i;
+        const propStart = 2 + 2 * i;
+        const propEnd = propStart + 1;
+        writeNode(propId, TYPE_IDENT, propStart, propEnd, [
+          MISSING,
+          STR(1),
+          FALSE,
+          MISSING,
+        ]);
+        writeNode(memId, TYPE_MEMBER, 0, propEnd, [
+          NODE(objId),
+          NODE(propId),
+          FALSE,
+          FALSE,
+        ]);
+        objId = memId;
+      }
+      const stmtId = 2 * depth + 2;
+      writeNode(stmtId, TYPE_EXPR_STMT, 0, text.length, [NODE(objId), MISSING]);
+      writeNode(rootId, TYPE_PROGRAM, 0, text.length, [LIST(0), STR(2)]);
+
+      view.setUint32(lists, 1, true);
+      view.setUint32(lists + 4, stmtId, true);
+
+      const writeStr = (off: number, s: string): number => {
+        view.setInt32(strings + off, s.length, true);
+        for (let i = 0; i < s.length; i++) {
+          view.setUint16(strings + off + 4 + i * 2, s.charCodeAt(i), true);
+        }
+        return align4(off + 4 + s.length * 2);
+      };
+      let sOff = writeStr(0, 'x');
+      sOff = writeStr(sOff, 'p');
+      writeStr(sOff, 'script');
+
+      raw.set(srcBytes, sourceOffset);
+      return raw;
+    };
+
+    const deepFrame = makeDeepMemberFrame(13_000);
+    const enterRule = {
+      create(ctx: { report: (d: { node: object; message: string }) => void }) {
+        return {
+          Identifier(node: { name: string }) {
+            if (node.name === 'x')
+              ctx.report({ node, message: 'found-x-enter' });
+          },
+        };
+      },
+    };
+    const exitRule = {
+      create(ctx: { report: (d: { node: object; message: string }) => void }) {
+        return {
+          'Identifier:exit'(node: { name: string }) {
+            if (node.name === 'x')
+              ctx.report({ node, message: 'found-x-exit' });
+          },
+        };
+      },
+    };
+
+    // 1. Public lintFile() — both enter-only and exit listeners
+    const enterRes = lintFile(
+      {
+        filePath: 'deep.js',
+        frame: deepFrame,
+        rules: { 'test/deep-enter': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      { plugins: [], rules: new Map([['test/deep-enter', enterRule]]) },
+    );
+    expect(enterRes.parseError).toBeUndefined();
+    expect(enterRes.ruleErrors).toBeUndefined();
+    expect(enterRes.diagnostics.map((d) => d.message)).toEqual([
+      'found-x-enter',
+    ]);
+
+    const exitRes = lintFile(
+      {
+        filePath: 'deep.js',
+        frame: deepFrame,
+        rules: { 'test/deep-exit': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      { plugins: [], rules: new Map([['test/deep-exit', exitRule]]) },
+    );
+    expect(exitRes.parseError).toBeUndefined();
+    expect(exitRes.ruleErrors).toBeUndefined();
+    expect(exitRes.diagnostics.map((d) => d.message)).toEqual(['found-x-exit']);
+
+    // 2. Built lint-worker.js — both enter-only and exit listeners
+    const pkgRoot = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      '../../..',
+    );
+    const workerEntry = resolve(pkgRoot, 'dist/eslint-plugin/lint-worker.js');
+    const script = `
+      import { Worker } from 'node:worker_threads';
+      import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+      import { tmpdir } from 'node:os';
+      import { join } from 'node:path';
+
+      const workerEntry = process.argv[1];
+      const frame = readFileSync(process.argv[2]);
+      const dir = mkdtempSync(join(tmpdir(), 'rslint-deep-member-'));
+      const cfgPath = join(dir, 'rslint.config.mjs');
+      writeFileSync(cfgPath, \`
+        export default [{
+          plugins: {
+            deep: {
+              rules: {
+                enter: {
+                  create(ctx) {
+                    return {
+                      Identifier(node) {
+                        if (node.name === 'x') ctx.report({ node, message: 'worker-enter-x' });
+                      },
+                    };
+                  },
+                },
+                exit: {
+                  create(ctx) {
+                    return {
+                      'Identifier:exit'(node) {
+                        if (node.name === 'x') ctx.report({ node, message: 'worker-exit-x' });
+                      },
+                    };
+                  },
+                },
+              },
+            },
+          },
+        }];
+      \`);
+      try {
+        const w = new Worker(workerEntry, {
+          execArgv: [],
+          workerData: {
+            configs: [{ configPath: cfgPath, configDirectory: dir }],
+          },
+        });
+        const nextMsg = () => new Promise((resolve, reject) => {
+          w.once('message', resolve);
+          w.once('error', reject);
+        });
+        const ready = await nextMsg();
+        if (ready.kind !== 'ready') throw new Error('worker not ready');
+
+        w.postMessage({
+          kind: 'task',
+          taskId: 1,
+          cancelSlot: -1,
+          request: {
+            filePath: join(dir, 'x.js'),
+            configKey: dir,
+            frame,
+            rules: { 'deep/enter': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        });
+        const r1 = await nextMsg();
+
+        w.postMessage({
+          kind: 'task',
+          taskId: 2,
+          cancelSlot: -1,
+          request: {
+            filePath: join(dir, 'x.js'),
+            configKey: dir,
+            frame,
+            rules: { 'deep/exit': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        });
+        const r2 = await nextMsg();
+
+        w.postMessage({ kind: 'shutdown' });
+        await new Promise((resolve) => w.once('exit', resolve));
+        process.stdout.write(JSON.stringify({ r1: r1.result, r2: r2.result }));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    `;
+    const tmpFrameDir = mkdtempSync(join(tmpdir(), 'rslint-deep-frame-'));
+    const tmpFramePath = join(tmpFrameDir, 'deep.bin');
+    writeFileSync(tmpFramePath, deepFrame);
+    let workerOut: string;
+    try {
+      workerOut = execFileSync(
+        process.execPath,
+        ['--input-type=module', '-e', script, workerEntry, tmpFramePath],
+        { cwd: pkgRoot, encoding: 'utf8' },
+      );
+    } finally {
+      rmSync(tmpFrameDir, { recursive: true, force: true });
+    }
+    const { r1, r2 } = JSON.parse(workerOut) as {
+      r1: {
+        parseError?: string;
+        ruleErrors?: unknown[];
+        diagnostics: Array<{ message: string }>;
+      };
+      r2: {
+        parseError?: string;
+        ruleErrors?: unknown[];
+        diagnostics: Array<{ message: string }>;
+      };
+    };
+    expect(r1.parseError).toBeUndefined();
+    expect(r1.ruleErrors).toBeUndefined();
+    expect(r1.diagnostics.map((d) => d.message)).toEqual(['worker-enter-x']);
+    expect(r2.parseError).toBeUndefined();
+    expect(r2.ruleErrors).toBeUndefined();
+    expect(r2.diagnostics.map((d) => d.message)).toEqual(['worker-exit-x']);
   });
 });
