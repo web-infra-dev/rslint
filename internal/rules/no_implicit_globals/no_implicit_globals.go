@@ -67,7 +67,7 @@ var NoImplicitGlobalsRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		if ctx.SourceFile == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
 		opts := parseOptions(rawOptions)
 

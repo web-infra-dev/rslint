@@ -76,7 +76,7 @@ var NewlineAfterImportRule = rule.Rule{
 			checkRequireCalls(ctx, getCursor, statements, text, opts)
 		}
 
-		return rule.RuleListeners{}
+		return nil
 	},
 }
 

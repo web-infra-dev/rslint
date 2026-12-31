@@ -71,24 +71,13 @@ func IsHookName(name string) bool {
 	return slices.Contains(HooksOrder, name)
 }
 
-// SourceFileMentionsHook reports whether any HooksOrder name, or any of
-// aliases, appears in sourceFile. A hook registration spells its name somewhere
-// in the file even through an import rename, a const alias or a namespace
-// member; aliases are the extra names a framework's configuration maps to a
-// hook, which need not appear alongside the hook's own name. A file that
-// mentions none of them has no hook registrations.
-func SourceFileMentionsHook(sourceFile *ast.SourceFile, aliases ...string) bool {
-	if sourceFile == nil {
-		return false
-	}
-	if utils.SourceFileMayHaveAnyIdentifier(sourceFile, HooksOrder...) {
-		return true
-	}
-	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, aliases...)
-}
-
-// SourceFileMentionsHookInContext is the adaptive file-cached equivalent of
-// [SourceFileMentionsHook].
+// SourceFileMentionsHookInContext reports whether any HooksOrder name, or any
+// of aliases, appears in ctx.SourceFile using the adaptive file-cached
+// identifier pre-filter. A hook registration spells its name somewhere in the
+// file even through an import rename, a const alias or a namespace member;
+// aliases are the extra names a framework's configuration maps to a hook, which
+// need not appear alongside the hook's own name. A file that mentions none of
+// them has no hook registrations.
 func SourceFileMentionsHookInContext(ctx rule.RuleContext, aliases ...string) bool {
 	if ctx.SourceFile == nil {
 		return false

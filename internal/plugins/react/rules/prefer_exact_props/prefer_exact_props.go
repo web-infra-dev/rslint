@@ -18,7 +18,7 @@ var PreferExactPropsRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		exactWrappers := getExactPropWrappers(ctx.Settings)
 		if len(exactWrappers) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		message := rule.RuleMessage{

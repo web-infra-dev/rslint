@@ -46,7 +46,7 @@ var NoDuplicatesRule = rule.Rule{
 
 		sourceFile := ctx.SourceFile
 		if sourceFile == nil || sourceFile.Statements == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		sourceText := sourceFile.Text()
@@ -61,7 +61,7 @@ var NoDuplicatesRule = rule.Rule{
 		// processScope recursively handles those independent statement lists.
 		processScope(&resolver, sourceFile.Statements.Nodes)
 
-		return rule.RuleListeners{}
+		return nil
 	},
 }
 

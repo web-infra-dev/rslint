@@ -7,13 +7,14 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
-func TestSourceFileMayHaveJSX(t *testing.T) {
+func TestSourceFileMayHaveJSXInContext(t *testing.T) {
 	t.Parallel()
 
-	if SourceFileMayHaveJSX(nil) {
-		t.Fatal("SourceFileMayHaveJSX(nil) = true, want false")
+	if SourceFileMayHaveJSXInContext(rule.RuleContext{}) {
+		t.Fatal("SourceFileMayHaveJSXInContext(nil) = true, want false")
 	}
 
 	tests := []struct {
@@ -26,7 +27,8 @@ func TestSourceFileMayHaveJSX(t *testing.T) {
 		{name: "ts with angle bracket", fileName: "/a.ts", code: "const x = a < b;", scriptKind: core.ScriptKindTS, want: false},
 		{name: "tsx without angle bracket", fileName: "/a.tsx", code: "const x = 1;", scriptKind: core.ScriptKindTSX, want: false},
 		{name: "tsx with jsx", fileName: "/a.tsx", code: "const x = <div />;", scriptKind: core.ScriptKindTSX, want: true},
-		{name: "jsx with comparison", fileName: "/a.jsx", code: "const x = a < b;", scriptKind: core.ScriptKindJSX, want: true},
+		{name: "jsx with comparison only", fileName: "/a.jsx", code: "const x = a < b;", scriptKind: core.ScriptKindJSX, want: false},
+		{name: "jsx with comparison and tag chars", fileName: "/a.jsx", code: "const x = a < b && b > a / 2;", scriptKind: core.ScriptKindJSX, want: true},
 		{name: "js without angle bracket", fileName: "/a.js", code: "const x = 1;", scriptKind: core.ScriptKindJS, want: false},
 	}
 	for _, tc := range tests {
@@ -36,8 +38,8 @@ func TestSourceFileMayHaveJSX(t *testing.T) {
 				FileName: tspath.RootedFilePath(tc.fileName),
 				PathKey:  tspath.PathKey(tc.fileName),
 			}, tc.code, tc.scriptKind)
-			if got := SourceFileMayHaveJSX(sf); got != tc.want {
-				t.Fatalf("SourceFileMayHaveJSX(%s) = %v, want %v", tc.name, got, tc.want)
+			if got := SourceFileMayHaveJSXInContext(rule.RuleContext{SourceFile: sf}); got != tc.want {
+				t.Fatalf("SourceFileMayHaveJSXInContext(%s) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
 	}

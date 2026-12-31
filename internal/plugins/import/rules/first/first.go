@@ -24,7 +24,7 @@ var FirstRule = rule.Rule{
 		// The linter visits SourceFile's children but never fires a KindSourceFile
 		// listener, so run the check eagerly before returning listeners.
 		checkFirst(ctx, options)
-		return rule.RuleListeners{}
+		return nil
 	},
 }
 

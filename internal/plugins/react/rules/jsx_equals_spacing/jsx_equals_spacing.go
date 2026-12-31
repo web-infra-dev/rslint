@@ -135,7 +135,7 @@ func BuildRule(name string) rule.Rule {
 			config := parseOption(options)
 			sf := ruleCtx.SourceFile
 			if sf == nil {
-				return rule.RuleListeners{}
+				return nil
 			}
 
 			// One scanner reused across every attribute in the file; each

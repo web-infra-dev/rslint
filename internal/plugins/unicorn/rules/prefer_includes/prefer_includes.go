@@ -48,7 +48,7 @@ var PreferIncludesRule = rule.Rule{
 		hasIndexOf := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "indexOf", "lastIndexOf")
 		hasSome := utils.SourceFileMayHaveIdentifierInContext(ctx, "some")
 		if !hasIndexOf && !hasSome {
-			return rule.RuleListeners{}
+			return nil
 		}
 		listeners := make(rule.RuleListeners, 2)
 		if hasIndexOf {

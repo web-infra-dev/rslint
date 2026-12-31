@@ -2716,7 +2716,7 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if ctx.TypeChecker == nil || ctx.SourceFile == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
 		allowSpecifiers := rule.CachedByOptions(ctx, options, func() []typeutil.TypeOrValueSpecifier {
 			return parseAllowSpecifiers(options)

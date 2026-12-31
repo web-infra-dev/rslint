@@ -40,7 +40,7 @@ var NoRestrictedImportsRule = rule.CreateRule(rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		engine := core.NewEngineForContext(ctx, "@typescript-eslint/no-restricted-imports", options)
 		if !engine.IsActive() {
-			return rule.RuleListeners{}
+			return nil
 		}
 		isAllowedTypeSource := engine.AllowTypeImportSourceFilter()
 

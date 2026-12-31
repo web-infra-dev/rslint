@@ -95,13 +95,13 @@ var BanTsCommentRule = rule.CreateRule(rule.Rule{
 func run(ctx rule.RuleContext, _options []any) rule.RuleListeners {
 	text := ctx.SourceFile.Text()
 	if !strings.Contains(text, "@ts-") {
-		return rule.RuleListeners{}
+		return nil
 	}
 
 	parsed := getParsedBanTsCommentOptions(ctx, _options)
 	configs := &parsed.configs
 	if !containsEnabledDirective(text, configs) {
-		return rule.RuleListeners{}
+		return nil
 	}
 
 	// Determine token position of the first statement (excluding leading trivia)
@@ -114,7 +114,7 @@ func run(ctx rule.RuleContext, _options []any) rule.RuleListeners {
 
 	processComments(ctx, text, configs, parsed.minimumDescriptionLength, firstStatementPos)
 
-	return rule.RuleListeners{}
+	return nil
 }
 
 func parseOptions(options []any) BanTsCommentOptions {

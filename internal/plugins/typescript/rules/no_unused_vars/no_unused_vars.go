@@ -1241,6 +1241,6 @@ var NoUnusedVarsRule = rule.CreateRule(rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptionsForContext(ctx, options)
 		analyzeSourceFile(ctx, opts)
-		return rule.RuleListeners{}
+		return nil
 	},
 })

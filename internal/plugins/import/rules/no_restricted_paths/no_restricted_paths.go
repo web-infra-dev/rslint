@@ -139,7 +139,7 @@ var NoRestrictedPathsRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		compiled := getCompiledOptions(ctx, options)
 		if len(compiled.opts.zones) == 0 || !program.FromContext(&ctx).IsValid() {
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		basePath := resolveBasePath(ctx, compiled.opts.basePath)
@@ -157,7 +157,7 @@ var NoRestrictedPathsRule = rule.Rule{
 			}
 		}
 		if len(matchingZones) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		var applicable []int

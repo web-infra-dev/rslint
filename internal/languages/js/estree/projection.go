@@ -575,7 +575,10 @@ func (p *estreeProjector) addWithOrigin(typeID TypeID, origin *ast.Node, start, 
 func (p *estreeProjector) tokenStart(node *ast.Node) int {
 	// Missing and JSDoc/JSX nodes use different trivia rules. Keep their
 	// scanner behavior rather than sharing an ordinary-source cache entry.
-	if ast.NodeIsMissing(node) || ast.IsJSDocNode(node) ||
+	// Compare the kind range inline to avoid the out-of-line //go:linkname
+	// ast.IsJSDocNode shim.
+	if ast.NodeIsMissing(node) ||
+		(node.Kind >= ast.KindFirstJSDocNode && node.Kind <= ast.KindLastJSDocNode) ||
 		node.Kind == ast.KindJsxText || node.Flags&ast.NodeFlagsJSDoc != 0 {
 		return scanner.GetTokenPosOfNode(node, p.file, false)
 	}

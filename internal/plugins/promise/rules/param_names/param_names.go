@@ -138,7 +138,7 @@ var ParamNamesRule = rule.Rule{
 		}
 		compiled := getCompiledOptions(ctx, options)
 		if !compiled.valid {
-			return rule.RuleListeners{}
+			return nil
 		}
 		ruleCtx := ctx
 		opts := compiled.Options

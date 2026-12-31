@@ -3557,3 +3557,79 @@ func TestResolveImportsPureFSCachesSharedAcrossPrograms(t *testing.T) {
 		t.Fatal("isolated Program observed stale CachedByFS exports result")
 	}
 }
+
+func TestIsExternalModuleInFolderSharedFSCache(t *testing.T) {
+	t.Parallel()
+
+	root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
+	pkgDir := tspath.ResolvePath(root, "packages/app")
+	srcPath := tspath.ResolvePath(pkgDir, "src/index.ts")
+	linkedDir := tspath.ResolvePath(root, "node_modules/linked")
+	linkedFile := tspath.ResolvePath(linkedDir, "index.js")
+	vendorDir := tspath.ResolvePath(root, "vendor/custom")
+	vendorFile := tspath.ResolvePath(vendorDir, "index.js")
+	for _, dir := range []string{tspath.ResolvePath(pkgDir, "src"), linkedDir, vendorDir} {
+		if err := os.MkdirAll(filepath.FromSlash(dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{srcPath, linkedFile, vendorFile} {
+		if err := os.WriteFile(filepath.FromSlash(file), []byte("export {};\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fs := &countingFS{FS: osvfs.FS()}
+	newProg := func(cwd string) *program.Program {
+		p, err := program.NewFromRoots(program.RootOptions{
+			Host:            hostfs.CreateCompilerHost(cwd, fs),
+			CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+			RootFileNames:   []string{srcPath},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	sharedFS := program.NewSharedFSCache()
+	var t1, t2, t3 program.ExternalReadTracker
+	p1 := newProg(pkgDir).WithSharedFSCache(sharedFS).WithExternalReadTracker(&t1)
+	p2 := newProg("/other-cwd").WithSharedFSCache(sharedFS).WithExternalReadTracker(&t2)
+	p3 := newProg("/third-cwd").WithSharedFSCache(sharedFS).WithExternalReadTracker(&t3)
+
+	defaultSettings := CompileModuleSettings(nil)
+	if !defaultSettings.IsExternalModuleInFolder(p1, pkgDir, "linked/subpath", linkedFile, ExternalResolutionCacheKey{}, nil) {
+		t.Fatal("p1 expected linked/subpath to be external under default folders")
+	}
+	if !t1.ObservedExternalFS() {
+		t.Fatal("p1 did not record external FS read")
+	}
+
+	dirChecksBefore := fs.dirChecks.Load()
+	fileChecksBefore := fs.fileChecks.Load()
+	realpathBefore := fs.realpathCalls.Load()
+	if !defaultSettings.IsExternalModuleInFolder(p2, pkgDir, "linked/other", linkedFile, ExternalResolutionCacheKey{}, nil) {
+		t.Fatal("p2 expected linked/other to reuse shared external-folder match")
+	}
+	if !t2.ObservedExternalFS() {
+		t.Fatal("p2 warm CachedByFS hit did not propagate ObservedExternalFS")
+	}
+	if fs.dirChecks.Load() != dirChecksBefore || fs.fileChecks.Load() != fileChecksBefore || fs.realpathCalls.Load() != realpathBefore {
+		t.Fatalf("p2 re-probed VFS on warm CachedByFS hit (dir:%d->%d file:%d->%d realpath:%d->%d)",
+			dirChecksBefore, fs.dirChecks.Load(), fileChecksBefore, fs.fileChecks.Load(), realpathBefore, fs.realpathCalls.Load())
+	}
+
+	// Different external-module-folders settings must not collide in SharedFSCache.
+	vendorSettings := CompileModuleSettings(map[string]any{"import/external-module-folders": []string{"vendor"}})
+	if vendorSettings.IsExternalModuleInFolder(p3, pkgDir, "linked/subpath", linkedFile, ExternalResolutionCacheKey{}, nil) {
+		t.Fatal("vendorSettings unexpectedly matched node_modules/linked from defaultSettings cache entry")
+	}
+	if !vendorSettings.IsExternalModuleInFolder(p3, pkgDir, "custom/subpath", vendorFile, ExternalResolutionCacheKey{}, nil) {
+		t.Fatal("vendorSettings expected vendor/custom to be external")
+	}
+	if !t3.ObservedExternalFS() {
+		t.Fatal("p3 did not record external FS read")
+	}
+}

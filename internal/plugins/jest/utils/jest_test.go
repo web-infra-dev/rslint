@@ -78,6 +78,75 @@ func TestJestVersionPackageLookup(t *testing.T) {
 			t.Fatalf("GetJestVersion(empty) = %q, want %q", got, DefaultJestVersion)
 		}
 	})
+
+	t.Run("SharedFSCache reuses across sibling programs and isolates separate VFS", func(t *testing.T) {
+		overlay := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+			"/jest-shared/nested/a.js":         "jest.fn();",
+			"/jest-shared/nested/b.js":         "jest.fn();",
+			"/jest-shared/nested/package.json": `{"devDependencies":{"jest":"^29.7.0"}}`,
+		})
+		newProg := func(cwd, rootFile string) *program.Program {
+			p, err := program.NewFromRoots(program.RootOptions{
+				Host:            hostfs.CreateCompilerHost(cwd, overlay),
+				CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue, AllowJs: core.TSTrue},
+				RootFileNames:   []string{rootFile},
+				SingleThreaded:  true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+
+		sharedFS := program.NewSharedFSCache()
+		var t1, t2 program.ExternalReadTracker
+		p1 := newProg("/jest-shared", "/jest-shared/nested/a.js").WithSharedFSCache(sharedFS).WithExternalReadTracker(&t1)
+		p2 := newProg("/other-cwd", "/jest-shared/nested/b.js").WithSharedFSCache(sharedFS).WithExternalReadTracker(&t2)
+
+		ctx1 := program.BindContext(rule.RuleContext{SourceFile: p1.GetSourceFile("/jest-shared/nested/a.js")}, p1)
+		ctx2 := program.BindContext(rule.RuleContext{SourceFile: p2.GetSourceFile("/jest-shared/nested/b.js")}, p2)
+
+		if got := readJestVersionFromPackageJson(ctx1); got != "^29.7.0" {
+			t.Fatalf("p1 Jest version = %q, want ^29.7.0", got)
+		}
+		if !t1.ObservedExternalFS() {
+			t.Fatal("p1 did not record external FS read")
+		}
+		// Probe the shared key directly on p2 before FindNearest can mask a
+		// bypassed version cache. jestVersionFromPackage itself is pure over pkg,
+		// so ObservedExternalFS is recorded by FindNearest inside the helper.
+		cached := program.CachedByFS(p2, jestVersionKey("/jest-shared/nested"), func() string {
+			t.Fatal("sibling missed the Jest version cached by p1")
+			return ""
+		})
+		if cached != "^29.7.0" {
+			t.Fatalf("unexpected shared version %q", cached)
+		}
+		if got := readJestVersionFromPackageJson(ctx2); got != "^29.7.0" {
+			t.Fatalf("p2 Jest version = %q, want ^29.7.0", got)
+		}
+		if !t2.ObservedExternalFS() {
+			t.Fatal("p2 did not record external FS read via FindNearest")
+		}
+
+		isolatedFS := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+			"/jest-shared/nested/a.js":         "jest.fn();",
+			"/jest-shared/nested/package.json": `{"devDependencies":{"jest":"^30.0.0"}}`,
+		})
+		isolated, err := program.NewFromRoots(program.RootOptions{
+			Host:            hostfs.CreateCompilerHost("/jest-shared", isolatedFS),
+			CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue, AllowJs: core.TSTrue},
+			RootFileNames:   []string{"/jest-shared/nested/a.js"},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		isoCtx := program.BindContext(rule.RuleContext{SourceFile: isolated.GetSourceFile("/jest-shared/nested/a.js")}, isolated)
+		if got := readJestVersionFromPackageJson(isoCtx); got != "^30.0.0" {
+			t.Fatalf("isolated Jest version = %q, want ^30.0.0", got)
+		}
+	})
 }
 
 func TestMayContainJestKindPredicates(t *testing.T) {

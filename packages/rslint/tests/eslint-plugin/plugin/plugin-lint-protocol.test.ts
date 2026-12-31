@@ -242,6 +242,97 @@ describe('binary plugin frame boundary', () => {
       takeTransferableFrameBuffer(resolvedMixed.files[3].frame),
     ).toBeUndefined();
   });
+
+  test('skips Uint32Array allocation for SHM-only batches after a non-SHM fallback while preserving Uint8Array aliasing checks', () => {
+    const standaloneRaw = Buffer.alloc(Buffer.poolSize, 0x3b);
+    const standaloneB64 = standaloneRaw.toString('base64');
+
+    // Trigger the sticky process-wide owned IPC attachment flag.
+    receiveAttachments([{ bytes: standaloneB64 }], undefined);
+
+    const OriginalUint32Array = globalThis.Uint32Array;
+    let uint32AllocCount = 0;
+    globalThis.Uint32Array = new Proxy(OriginalUint32Array, {
+      construct(target, args: unknown[], newTarget) {
+        uint32AllocCount++;
+        return Reflect.construct(target, args, newTarget) as Uint32Array;
+      },
+    });
+
+    try {
+      // SHM-only batch: no Uint32Array allocation should occur.
+      const shmA = { lease: 10, offset: 0, length: 64 };
+      const shmB = { lease: 11, offset: 0, length: 128 };
+      const resolvedShmOnly = resolvePluginAttachments(
+        {
+          collectFixes: false,
+          files: [
+            { path: 'shm-a.ts', frameAttachment: 0 },
+            { path: 'shm-b.ts', frameAttachment: 1 },
+          ],
+        },
+        [shmA, shmB],
+        { transferOwnedAttachments: true },
+      );
+      expect(uint32AllocCount).toBe(0);
+      expect(resolvedShmOnly.files[0].frame).toBe(shmA);
+      expect(resolvedShmOnly.files[1].frame).toBe(shmB);
+
+      // Mixed batch with a standalone owned buffer and a subarray view aliasing
+      // its backing ArrayBuffer: count table allocates once and excludes both.
+      const receivedAliased = receiveAttachments(
+        [{ bytes: standaloneB64 }],
+        undefined,
+      );
+      const ownedBuf = receivedAliased.values![0] as Uint8Array;
+      const aliasedSubarray = ownedBuf.subarray(0, 16);
+      const resolvedAliasedSubarray = resolvePluginAttachments(
+        {
+          collectFixes: false,
+          files: [
+            { path: 'lead-shm.ts', frameAttachment: 0 },
+            { path: 'owned.ts', frameAttachment: 1 },
+            { path: 'subarray-alias.ts', frameAttachment: 2 },
+          ],
+        },
+        [shmA, ownedBuf, aliasedSubarray],
+        { transferOwnedAttachments: true },
+      );
+      expect(uint32AllocCount).toBe(1);
+      expect(resolvedAliasedSubarray.files[0].frame).toBe(shmA);
+      expect(
+        takeTransferableFrameBuffer(resolvedAliasedSubarray.files[1].frame),
+      ).toBeUndefined();
+      expect(
+        takeTransferableFrameBuffer(resolvedAliasedSubarray.files[2].frame),
+      ).toBeUndefined();
+
+      // Mixed batch where an SHM entry precedes a unique owned Uint8Array:
+      // deferred allocation still promotes the unique buffer.
+      const receivedUnique = receiveAttachments(
+        [{ bytes: standaloneB64 }],
+        undefined,
+      );
+      const uniqueBuf = receivedUnique.values![0] as Uint8Array;
+      const resolvedDeferred = resolvePluginAttachments(
+        {
+          collectFixes: false,
+          files: [
+            { path: 'lead-shm.ts', frameAttachment: 0 },
+            { path: 'unique-after-shm.ts', frameAttachment: 1 },
+          ],
+        },
+        [shmB, uniqueBuf],
+        { transferOwnedAttachments: true },
+      );
+      expect(uint32AllocCount).toBe(2);
+      expect(resolvedDeferred.files[0].frame).toBe(shmB);
+      expect(takeTransferableFrameBuffer(uniqueBuf)).toBe(uniqueBuf.buffer);
+      expect(takeTransferableFrameBuffer(uniqueBuf)).toBeUndefined();
+    } finally {
+      globalThis.Uint32Array = OriginalUint32Array;
+    }
+  });
 });
 
 function input(

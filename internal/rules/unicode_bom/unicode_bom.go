@@ -62,6 +62,6 @@ var UnicodeBomRule = rule.Rule{
 			})
 		}
 
-		return rule.RuleListeners{}
+		return nil
 	},
 }
