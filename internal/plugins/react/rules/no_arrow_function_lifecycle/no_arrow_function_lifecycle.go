@@ -548,6 +548,6 @@ var NoArrowFunctionLifecycleRule = rule.Rule{
 			return false
 		}
 		visit(ctx.SourceFile.AsNode())
-		return rule.RuleListeners{}
+		return nil
 	},
 }

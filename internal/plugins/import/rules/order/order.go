@@ -2463,7 +2463,7 @@ var OrderRule = rule.Rule{
 		opts := getOptions(ctx, rawOptions)
 		sf := ctx.SourceFile
 		if sf == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		// Surface a single file-level diagnostic for malformed `groups`; syntax
@@ -2473,7 +2473,7 @@ var OrderRule = rule.Rule{
 				Id:          "configError",
 				Description: opts.rankErr.Error(),
 			})
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		collector := newBlockCollector()

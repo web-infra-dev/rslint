@@ -31,21 +31,21 @@ var ExpiringTodoCommentsRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := getOptions(ctx, options)
 		if len(opts.terms) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
 		sourceText := ctx.SourceFile.Text()
 		if opts.allowWarningComments {
 			lbrack := strings.IndexByte(sourceText, '[')
 			if lbrack < 0 || strings.IndexByte(sourceText[lbrack+1:], ']') < 0 {
-				return rule.RuleListeners{}
+				return nil
 			}
 		}
 		if !textMayContainAnyTerm(sourceText, opts) {
-			return rule.RuleListeners{}
+			return nil
 		}
 		comments := ctx.Comments.All()
 		if len(comments) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
 		pkg := packagejson.FindNearest(program.FromContext(&ctx), ctx.SourceFile.FileName().AsString())
 		// Upstream parseArgument checks package availability from cwd, while
@@ -115,7 +115,7 @@ var ExpiringTodoCommentsRule = rule.Rule{
 				}
 			}
 		}
-		return rule.RuleListeners{}
+		return nil
 	},
 }
 

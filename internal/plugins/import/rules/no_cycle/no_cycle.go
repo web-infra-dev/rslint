@@ -45,7 +45,7 @@ var NoCycleRule = rule.Rule{
 		} else {
 			checkSourceFile(ctx, opts)
 		}
-		return rule.RuleListeners{}
+		return nil
 	},
 }
 

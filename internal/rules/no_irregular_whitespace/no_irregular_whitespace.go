@@ -21,7 +21,7 @@ var NoIrregularWhitespaceRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 		checkNoIrregularWhitespace(ctx, opts)
-		return rule.RuleListeners{}
+		return nil
 	},
 }
 

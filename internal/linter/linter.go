@@ -163,7 +163,15 @@ func (r *listenerRegistry) visitTS(node *ast.Node) bool {
 	if utils.IsJSDocSyntaxNode(node) {
 		return false
 	}
-	r.run(node.Kind, node)
+	if idx := uint(node.Kind); idx < listenerSlotCount {
+		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) != 0 {
+			for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
+				listener(node)
+			}
+		}
+	} else if r.overflow != nil {
+		r.run(node.Kind, node)
+	}
 	node.ForEachChild(r.walker.tsEnter)
 	return false
 }
@@ -178,7 +186,15 @@ func (r *listenerRegistry) visitJS(node *ast.Node) bool {
 	if utils.IsJSDocSyntaxNode(node) {
 		return false
 	}
-	r.run(node.Kind, node)
+	if idx := uint(node.Kind); idx < listenerSlotCount {
+		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) != 0 {
+			for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
+				listener(node)
+			}
+		}
+	} else if r.overflow != nil {
+		r.run(node.Kind, node)
+	}
 	node.ForEachChild(r.walker.jsEnter)
 	return false
 }
@@ -187,9 +203,26 @@ func (r *listenerRegistry) visitTSWithExit(node *ast.Node) bool {
 	if utils.IsJSDocSyntaxNode(node) {
 		return false
 	}
-	r.run(node.Kind, node)
+	if idx := uint(node.Kind); idx < listenerSlotCount {
+		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) != 0 {
+			for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
+				listener(node)
+			}
+		}
+	} else if r.overflow != nil {
+		r.run(node.Kind, node)
+	}
 	node.ForEachChild(r.walker.tsWithExit)
-	r.run(rule.ListenerOnExit(node.Kind), node)
+	exitKind := rule.ListenerOnExit(node.Kind)
+	if idx := uint(exitKind); idx < listenerSlotCount {
+		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) != 0 {
+			for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
+				listener(node)
+			}
+		}
+	} else if r.overflow != nil {
+		r.run(exitKind, node)
+	}
 	return false
 }
 
@@ -203,9 +236,26 @@ func (r *listenerRegistry) visitJSWithExit(node *ast.Node) bool {
 	if utils.IsJSDocSyntaxNode(node) {
 		return false
 	}
-	r.run(node.Kind, node)
+	if idx := uint(node.Kind); idx < listenerSlotCount {
+		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) != 0 {
+			for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
+				listener(node)
+			}
+		}
+	} else if r.overflow != nil {
+		r.run(node.Kind, node)
+	}
 	node.ForEachChild(r.walker.jsWithExit)
-	r.run(rule.ListenerOnExit(node.Kind), node)
+	exitKind := rule.ListenerOnExit(node.Kind)
+	if idx := uint(exitKind); idx < listenerSlotCount {
+		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) != 0 {
+			for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
+				listener(node)
+			}
+		}
+	} else if r.overflow != nil {
+		r.run(exitKind, node)
+	}
 	return false
 }
 
@@ -461,11 +511,13 @@ func runLintRulesInProgramWithAutofix(
 				ruleDurations[ruleIndex] += time.Since(runStart)
 			}
 
-			for kind, listener := range ruleListeners {
-				if ruleDurations != nil {
-					listener = wrapTimedListener(listener, &ruleDurations[ruleIndex])
+			if len(ruleListeners) > 0 {
+				for kind, listener := range ruleListeners {
+					if ruleDurations != nil {
+						listener = wrapTimedListener(listener, &ruleDurations[ruleIndex])
+					}
+					registeredListeners.add(kind, listener)
 				}
-				registeredListeners.add(kind, listener)
 			}
 		}
 

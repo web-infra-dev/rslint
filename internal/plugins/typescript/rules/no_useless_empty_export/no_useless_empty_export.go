@@ -289,7 +289,7 @@ var NoUselessEmptyExportRule = rule.CreateRule(rule.Rule{
 		// In a definition file, export {} is necessary to make the module properly
 		// encapsulated, even when there are other exports
 		if isDefinitionFile(ctx.SourceFile.FileName().AsString()) {
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		// First pass: collect all statements to check for exports
@@ -318,6 +318,6 @@ var NoUselessEmptyExportRule = rule.CreateRule(rule.Rule{
 		}
 
 		// Return empty listeners since we already processed everything
-		return rule.RuleListeners{}
+		return nil
 	},
 })

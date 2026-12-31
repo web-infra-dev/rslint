@@ -59,7 +59,7 @@ var NoExportsInScriptsRule = rule.Rule{
 		// never matches because the file does not literally start with `#!`.
 		text := ctx.SourceFile.Text()
 		if scanner.GetShebang(text) == "" {
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		reportIfExported := func(node *ast.Node) {

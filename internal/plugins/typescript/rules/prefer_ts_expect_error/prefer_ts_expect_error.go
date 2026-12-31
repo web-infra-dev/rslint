@@ -111,7 +111,7 @@ var PreferTsExpectErrorRule = rule.CreateRule(rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		fullText := ctx.SourceFile.Text()
 		if !strings.Contains(fullText, tsIgnoreDirective) {
-			return rule.RuleListeners{}
+			return nil
 		}
 		for _, comment := range ctx.Comments.All() {
 			if comment == nil {
@@ -130,6 +130,6 @@ var PreferTsExpectErrorRule = rule.CreateRule(rule.Rule{
 			})
 		}
 
-		return rule.RuleListeners{}
+		return nil
 	},
 })

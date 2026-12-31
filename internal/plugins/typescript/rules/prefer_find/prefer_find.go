@@ -51,7 +51,7 @@ var PreferFindRule = rule.CreateRule(rule.Rule{
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if ctx.TypeChecker == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		// parseArrayFilterExpressions returns the list of `<obj>.filter(...)`
