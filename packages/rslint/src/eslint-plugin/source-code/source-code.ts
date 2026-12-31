@@ -87,7 +87,8 @@ export interface EngineInlineScopeConfig {
 export function getEngineDisableDirectives(
   sourceCode: SourceCode,
 ): readonly EngineDisableDirective[] {
-  return SourceCodeImpl.getEngineDisableDirectives(sourceCode);
+  const state = getSourceCodeState(sourceCode);
+  return state ? state.getEngineDisableDirectives() : [];
 }
 
 /**
@@ -99,7 +100,8 @@ export function getEngineDisableDirectives(
 export function getEngineInlineScopeConfig(
   sourceCode: SourceCode,
 ): EngineInlineScopeConfig {
-  return SourceCodeImpl.getEngineInlineScopeConfig(sourceCode);
+  const state = getSourceCodeState(sourceCode);
+  return state ? state.getEngineInlineScopeConfig() : {};
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -521,164 +523,137 @@ function buildComments(
 // ─────────────────────────────────────────────────────────────────────
 
 /**
+ * Non-enumerable internal state symbol on `SourceCodeImpl`.
+ *
+ * Intentionally uses a Symbol property instead of ES `#private` fields/methods:
+ * real ESLint plugins and compatibility wrappers (`@eslint/compat` `fixupRule`,
+ * `eslint-plugin-jsdoc`, `eslint-plugin-header`, `@stylistic`) routinely wrap
+ * `context.sourceCode` in `new Proxy(sourceCode, ...)` or
+ * `Object.create(sourceCode)`. ES `#private` brand checks throw `TypeError`
+ * when prototype methods/getters run with a Proxy or derived-object receiver,
+ * whereas reading `this[SOURCE_CODE_STATE]` traverses both proxies and
+ * prototype chains transparently while remaining hidden from `Object.keys`,
+ * `for..in`, `Object.getOwnPropertyNames`, and object spread.
+ */
+const SOURCE_CODE_STATE = Symbol('SourceCodeState');
+
+interface SourceCodeWithState {
+  readonly [SOURCE_CODE_STATE]: SourceCodeState;
+}
+
+function getSourceCodeState(sourceCode: unknown): SourceCodeState | undefined {
+  if (sourceCode == null || typeof sourceCode !== 'object') return undefined;
+  const state = (sourceCode as Partial<SourceCodeWithState>)[SOURCE_CODE_STATE];
+  return state instanceof SourceCodeState ? state : undefined;
+}
+
+/**
  * Lazy sparse-token adapter passed to `paddedTokenSlice` only when a rule calls
  * the numeric-padding overloads `getTokens(node, before, after)` or
  * `getTokensBetween(left, right, padding)`. Keeps common files free of extra
  * view/closure allocations while reusing the exact same sparse token cache.
  */
 class SparseCodeTokenStreamView implements SparseTokenStream {
-  readonly #sc: SourceCodeImpl;
+  readonly state: SourceCodeState;
 
-  constructor(sc: SourceCodeImpl) {
-    this.#sc = sc;
+  constructor(state: SourceCodeState) {
+    this.state = state;
   }
 
   get length(): number {
-    return SourceCodeImpl.codeTokenCount(this.#sc);
+    return this.state.tokenCount();
   }
 
   indexAtOrAfter(offset: number): number {
-    return SourceCodeImpl.codeTokenIndexAtOrAfter(this.#sc, offset);
+    return this.state.tokenIndexAtOrAfter(offset, false);
   }
 
   indexEndingAtOrBefore(offset: number): number {
-    return SourceCodeImpl.codeTokenIndexEndingAtOrBefore(this.#sc, offset);
+    return this.state.tokenIndexEndingAtOrBefore(offset, false);
   }
 
   slice(start: number, endExclusive: number): Token[] {
-    return SourceCodeImpl.sliceCodeTokens(this.#sc, start, endExclusive);
+    return this.state.sliceCodeTokens(start, endExclusive);
   }
 }
 
 /**
- * Prototype-backed ESLint-compatible `SourceCode` implementation.
- *
- * Uses class prototype methods/getters and `#private` fields so every file
- * allocates a single monomorphic object instead of ~70 per-file closures and
- * `WeakMap` entries. All non-trivial computations remain strictly lazy.
+ * Mutable lazy cache backing one `SourceCodeImpl`. Held behind the
+ * non-enumerable, non-writable `SOURCE_CODE_STATE` symbol so `Object.create`
+ * and `Proxy` wrappers (even frozen ones) share the same lazy caches and
+ * private directive state without mutating the wrapper object.
  */
-class SourceCodeImpl implements SourceCode {
-  text: string;
-  ast: ESTreeNode;
-  isESTree: boolean;
-  hasBOM: boolean;
-  visitorKeys: Record<string, readonly string[]>;
-  parserServices: Record<string, unknown>;
-
-  readonly #input: SourceCodeBuildInput;
-  #lso: readonly number[] | null;
-  #tokens: Token[] | null = null;
-  #tokenCache: Array<Token | undefined> | null = null;
-  #comments: Comment[] | null = null;
-  #scope: unknown = null;
-  #scopeInit = false;
-  // Caches a thrown scope-factory error. Pre-fix the `#scopeInit = true`
+class SourceCodeState {
+  readonly input: SourceCodeBuildInput;
+  readonly text: string;
+  readonly ast: ESTreeNode;
+  lso: readonly number[] | null;
+  tokens: Token[] | null = null;
+  tokenCache: Array<Token | undefined> | null = null;
+  comments: Comment[] | null = null;
+  scope: unknown = null;
+  scopeInit = false;
+  // Caches a thrown scope-factory error. Pre-fix the `scopeInit = true`
   // flip happened BEFORE the factory call, so a throwing factory left
-  // `#scope = null` + `#scopeInit = true` permanently — every subsequent
-  // `#getScopeManager()` silently returned `null`, and scope-dependent
+  // `scope = null` + `scopeInit = true` permanently — every subsequent
+  // `getScopeManager()` silently returned `null`, and scope-dependent
   // rules cascaded into `null` scopes with NO error recorded against
   // them. Caching the original error and re-throwing on every access
   // ensures each downstream consumer records its own `ruleErrors` entry.
-  #scopeError: Error | null = null;
-  #scopeCache: WeakMap<ESTreeNode, unknown> | null = null;
-  #globalRefCache: WeakMap<
+  scopeError: Error | null = null;
+  scopeCache: WeakMap<ESTreeNode, unknown> | null = null;
+  globalRefCache: WeakMap<
     object,
     { refs: unknown; count: number; set: WeakSet<ESTreeNode> }
   > | null = null;
-  #parsedInlineDirectives: ParsedInlineDirectiveEntry[] | null = null;
-  #inlineConfigNodes: Comment[] | null = null;
-  #disableDirectives: ReturnType<SourceCode['getDisableDirectives']> | null =
+  parsedInlineDirectives: ParsedInlineDirectiveEntry[] | null = null;
+  inlineConfigNodes: Comment[] | null = null;
+  disableDirectives: ReturnType<SourceCode['getDisableDirectives']> | null =
     null;
-  #engineDisableDirectives: readonly EngineDisableDirective[] | null = null;
-  #engineInlineScopeConfig: EngineInlineScopeConfig | null = null;
+  engineDisableDirectives: readonly EngineDisableDirective[] | null = null;
+  engineInlineScopeConfig: EngineInlineScopeConfig | null = null;
   // Cache for the merged tokens+comments stream produced by
-  // `#fullStreamFor(true)`. SourceCode is single-file/single-threaded; once
+  // `fullStreamFor(true)`. SourceCode is single-file/single-threaded; once
   // the stream is built it's immutable for the rest of the file's
   // lifetime, so a single allocation suffices regardless of how many
   // rules call comment-aware token APIs (`getTokenBefore`, etc.).
-  #mergedStream: readonly Token[] | null = null;
+  mergedStream: readonly Token[] | null = null;
   // Nonnegative entries refer to code-token indices; negative entries refer
   // to comments. Int32Array keeps merge order unboxed without constructing unseen tokens.
-  #mergedIndices: Int32Array | null = null;
+  mergedIndices: Int32Array | null = null;
   // Cache for `text.split(LINE_TERMINATOR_RE)`. Matches ESLint v10
   // (`SourceCode#lines` is computed once and shared).
-  #lines: string[] | null = null;
-  #codeStreamView: SparseTokenStream | null = null;
+  lines: string[] | null = null;
+  codeStreamView: SparseTokenStream | null = null;
 
   constructor(input: SourceCodeBuildInput) {
-    this.#input = input;
+    this.input = input;
     this.text = input.text;
     this.ast = input.ast;
-    // ESLint sets `isESTree = (ast.type === "Program")` on ESTree-backed
-    // SourceCode (eslint/lib/languages/js/source-code/source-code.js:316).
-    // Stylistic's `indent` rule (alone among the 97 rules) guards
-    // `if (!isESTreeSourceCode(...)) return {}` and would otherwise register
-    // zero listeners under rslint. Mirror ESLint's exact predicate.
-    this.isESTree = input.ast.type === 'Program';
-    // `text` is already normalized by the Go generation; a second leading
-    // U+FEFF is authored whitespace and must remain addressable by ranges.
-    this.hasBOM = input.hasBOM === true;
-    // Share canonical language traversal metadata with plugin queries.
-    this.visitorKeys = RUNNER_VISITOR_KEYS;
-    this.parserServices = {};
-    this.#lso = input.lineStarts ?? null;
+    this.lso = input.lineStarts ?? null;
   }
 
-  static getEngineDisableDirectives(
-    sourceCode: SourceCode,
-  ): readonly EngineDisableDirective[] {
-    return sourceCode instanceof SourceCodeImpl
-      ? sourceCode.#getEngineDisableDirectives()
-      : [];
-  }
-
-  static getEngineInlineScopeConfig(
-    sourceCode: SourceCode,
-  ): EngineInlineScopeConfig {
-    return sourceCode instanceof SourceCodeImpl
-      ? sourceCode.#getEngineInlineScopeConfig()
-      : {};
-  }
-
-  static codeTokenCount(sc: SourceCodeImpl): number {
-    return sc.#tokenCount();
-  }
-
-  static codeTokenIndexAtOrAfter(sc: SourceCodeImpl, offset: number): number {
-    return sc.#tokenIndexAtOrAfter(offset, false);
-  }
-
-  static codeTokenIndexEndingAtOrBefore(
-    sc: SourceCodeImpl,
-    offset: number,
-  ): number {
-    return sc.#tokenIndexEndingAtOrBefore(offset, false);
-  }
-
-  static sliceCodeTokens(
-    sc: SourceCodeImpl,
-    start: number,
-    endExclusive: number,
-  ): Token[] {
-    return sc.#sliceCodeTokens(start, endExclusive);
-  }
-
-  // ── private lazy helpers ──
-
-  #getLso(): readonly number[] {
-    if (this.#lso == null) {
-      this.#lso = buildLineStartOffsets(this.text);
+  getLso(): readonly number[] {
+    if (this.lso == null) {
+      this.lso = buildLineStartOffsets(this.text);
     }
-    return this.#lso;
+    return this.lso;
   }
 
-  #ensureParsedInlineDirectives(): readonly ParsedInlineDirectiveEntry[] {
-    if (this.#parsedInlineDirectives != null) {
-      return this.#parsedInlineDirectives;
+  getLines(): string[] {
+    if (this.lines == null) {
+      this.lines = this.text.split(LINE_TERMINATOR_RE);
     }
-    const parsedComments = this.#input.parsedComments;
+    return this.lines;
+  }
+
+  ensureParsedInlineDirectives(): readonly ParsedInlineDirectiveEntry[] {
+    if (this.parsedInlineDirectives != null) {
+      return this.parsedInlineDirectives;
+    }
+    const parsedComments = this.input.parsedComments;
     const commentData =
-      parsedComments === undefined ? this.#input.parsedCommentData : undefined;
+      parsedComments === undefined ? this.input.parsedCommentData : undefined;
     const count =
       parsedComments !== undefined
         ? parsedComments.length
@@ -686,8 +661,8 @@ class SourceCodeImpl implements SourceCode {
           ? (commentData.length / 3) | 0
           : 0;
     if (count === 0) {
-      this.#parsedInlineDirectives = [];
-      return this.#parsedInlineDirectives;
+      this.parsedInlineDirectives = [];
+      return this.parsedInlineDirectives;
     }
     const text = this.text;
     const hasShebang = hasLeadingShebangPrefix(text);
@@ -725,7 +700,7 @@ class SourceCodeImpl implements SourceCode {
       }
       const parsed = parseInlineDirective(type, value);
       if (parsed === null) continue;
-      cursor ??= createLineCursor(this.#getLso());
+      cursor ??= createLineCursor(this.getLso());
       const loc = cursor.locFromRange(start, end);
       entries.push({
         commentIndex: i + commentIndexOffset,
@@ -735,19 +710,19 @@ class SourceCodeImpl implements SourceCode {
         endLine: loc.end.line,
       });
     }
-    this.#parsedInlineDirectives = entries;
+    this.parsedInlineDirectives = entries;
     return entries;
   }
 
-  #ensureTokens(): Token[] {
-    if (this.#tokens == null) {
+  ensureTokens(): Token[] {
+    if (this.tokens == null) {
       // Lazily rebuild Token[] from the Go-projected columnar token stream;
-      // value is sliced from the original `text`, loc is line/column from `#getLso()`. A
+      // value is sliced from the original `text`, loc is line/column from `getLso()`. A
       // SourceCode built without parser tokens simply has an empty token stream.
-      const pt = this.#input.parsedTokens;
-      if (pt && this.#tokenCache) {
-        const tokens = this.#tokenCache as Token[];
-        const lso = this.#getLso();
+      const pt = this.input.parsedTokens;
+      if (pt && this.tokenCache) {
+        const tokens = this.tokenCache as Token[];
+        const lso = this.getLso();
         const cursor = createLineCursor(lso);
         for (let i = 0; i < tokens.length; i++) {
           tokens[i] =
@@ -761,32 +736,32 @@ class SourceCodeImpl implements SourceCode {
               cursor,
             );
         }
-        this.#tokens = tokens;
-        this.#tokenCache = null;
+        this.tokens = tokens;
+        this.tokenCache = null;
       } else {
-        this.#tokens = pt
-          ? buildTokens(pt.types, pt.starts, pt.ends, this.text, this.#getLso())
+        this.tokens = pt
+          ? buildTokens(pt.types, pt.starts, pt.ends, this.text, this.getLso())
           : [];
       }
-      if (this.#mergedIndices) {
-        const comments = this.#ensureComments();
+      if (this.mergedIndices) {
+        const comments = this.ensureComments();
         if (comments.length > 0) {
-          const merged = new Array<Token>(this.#mergedIndices.length);
-          for (let k = 0; k < this.#mergedIndices.length; k++) {
-            const index = this.#mergedIndices[k];
+          const merged = new Array<Token>(this.mergedIndices.length);
+          for (let k = 0; k < this.mergedIndices.length; k++) {
+            const index = this.mergedIndices[k];
             merged[k] =
               index >= 0
-                ? this.#tokens[index]
+                ? this.tokens[index]
                 : (comments[-index - 1] as unknown as Token);
           }
-          this.#mergedStream = merged;
+          this.mergedStream = merged;
         } else {
-          this.#mergedStream = this.#tokens;
+          this.mergedStream = this.tokens;
         }
-        this.#mergedIndices = null;
+        this.mergedIndices = null;
       }
     }
-    return this.#tokens;
+    return this.tokens;
   }
 
   /**
@@ -795,41 +770,41 @@ class SourceCodeImpl implements SourceCode {
    * (`getAllComments`, `applyDisableDirectives`, rules like `ban-ts-comment`).
    * When absent, the SourceCode simply has no comments.
    */
-  #ensureComments(): Comment[] {
-    if (this.#comments == null) {
-      const pc = this.#input.parsedComments;
-      const pcd = this.#input.parsedCommentData;
+  ensureComments(): Comment[] {
+    if (this.comments == null) {
+      const pc = this.input.parsedComments;
+      const pcd = this.input.parsedCommentData;
       const hasInput = pc !== undefined || pcd !== undefined;
       const count =
         pc !== undefined ? pc.length : pcd !== undefined ? pcd.length : 0;
-      this.#comments =
+      this.comments =
         !hasInput || (count === 0 && !hasLeadingShebangPrefix(this.text))
           ? []
-          : buildComments(pc, pcd, this.text, this.#getLso());
+          : buildComments(pc, pcd, this.text, this.getLso());
     }
-    return this.#comments;
+    return this.comments;
   }
 
   // Query whether any comment lies completely within `[startOffset, endOffset]`
   // without materializing `Comment[]` when backed by `parsedCommentData`.
-  #hasCommentBetweenRaw(startOffset: number, endOffset: number): boolean {
+  hasCommentBetweenRaw(startOffset: number, endOffset: number): boolean {
     if (
-      this.#comments !== null ||
-      this.#input.parsedComments !== undefined ||
-      this.#input.parsedCommentData === undefined
+      this.comments !== null ||
+      this.input.parsedComments !== undefined ||
+      this.input.parsedCommentData === undefined
     ) {
-      const comments = this.#ensureComments();
+      const comments = this.ensureComments();
       const idx = spanIndexStartingAtOrAfter(comments, startOffset);
       return idx >= 0 && comments[idx].range[1] <= endOffset;
     }
-    const data = this.#input.parsedCommentData;
+    const data = this.input.parsedCommentData;
     const count = (data.length / 3) | 0;
     if (
       startOffset <= 0 &&
       (count === 0 || (data[0] !== 2 && data[1] !== 0)) &&
       hasLeadingShebangPrefix(this.text)
     ) {
-      const comments = this.#ensureComments();
+      const comments = this.ensureComments();
       const idx = spanIndexStartingAtOrAfter(comments, startOffset);
       return idx >= 0 && comments[idx].range[1] <= endOffset;
     }
@@ -847,59 +822,58 @@ class SourceCodeImpl implements SourceCode {
   // Queries need offsets and their candidate tokens, not the entire object
   // stream. Once exposed, a token's mutable range takes precedence over its
   // columns. Full-stream APIs reuse every previously returned object.
-  #tokenCount(): number {
-    return this.#tokens?.length ?? this.#input.parsedTokens?.types.length ?? 0;
+  tokenCount(): number {
+    return this.tokens?.length ?? this.input.parsedTokens?.types.length ?? 0;
   }
 
-  #tokenStart(index: number): number {
-    if (this.#tokens) return this.#tokens[index].range[0];
-    const token = this.#tokenCache?.[index];
-    return token ? token.range[0] : this.#input.parsedTokens!.starts[index];
+  tokenStart(index: number): number {
+    if (this.tokens) return this.tokens[index].range[0];
+    const token = this.tokenCache?.[index];
+    return token ? token.range[0] : this.input.parsedTokens!.starts[index];
   }
 
-  #tokenEnd(index: number): number {
-    if (this.#tokens) return this.#tokens[index].range[1];
-    const token = this.#tokenCache?.[index];
-    return token ? token.range[1] : this.#input.parsedTokens!.ends[index];
+  tokenEnd(index: number): number {
+    if (this.tokens) return this.tokens[index].range[1];
+    const token = this.tokenCache?.[index];
+    return token ? token.range[1] : this.input.parsedTokens!.ends[index];
   }
 
-  #tokenAt(index: number): Token {
-    if (this.#tokens) return this.#tokens[index];
-    const cached = this.#tokenCache?.[index];
+  tokenAt(index: number): Token {
+    if (this.tokens) return this.tokens[index];
+    const cached = this.tokenCache?.[index];
     if (cached) return cached;
-    const pt = this.#input.parsedTokens!;
+    const pt = this.input.parsedTokens!;
     const token = buildToken(
       pt.types[index],
       pt.starts[index],
       pt.ends[index],
       this.text,
-      this.#getLso(),
+      this.getLso(),
     );
-    (this.#tokenCache ??= new Array<Token | undefined>(pt.types.length))[
-      index
-    ] = token;
+    (this.tokenCache ??= new Array<Token | undefined>(pt.types.length))[index] =
+      token;
     return token;
   }
 
-  #sliceCodeTokens(start: number, endExclusive: number): Token[] {
-    if (this.#tokens) return this.#tokens.slice(start, endExclusive);
+  sliceCodeTokens(start: number, endExclusive: number): Token[] {
+    if (this.tokens) return this.tokens.slice(start, endExclusive);
     const len = endExclusive - start;
     if (!(len > 0)) return [];
     const out = new Array<Token>(len);
     for (let i = 0; i < len; i++) {
-      out[i] = this.#tokenAt(start + i);
+      out[i] = this.tokenAt(start + i);
     }
     return out;
   }
 
-  #getCodeStreamView(): SparseTokenStream {
-    return (this.#codeStreamView ??= new SparseCodeTokenStreamView(this));
+  getCodeStreamView(): SparseTokenStream {
+    return (this.codeStreamView ??= new SparseCodeTokenStreamView(this));
   }
 
-  #ensureMergedIndices(): Int32Array {
-    if (this.#mergedIndices) return this.#mergedIndices;
-    const comments = this.#ensureComments();
-    let indices = new Int32Array(this.#tokenCount() + comments.length);
+  ensureMergedIndices(): Int32Array {
+    if (this.mergedIndices) return this.mergedIndices;
+    const comments = this.ensureComments();
+    let indices = new Int32Array(this.tokenCount() + comments.length);
     let count = 0;
     let i = 0,
       j = 0;
@@ -911,69 +885,69 @@ class SourceCodeImpl implements SourceCode {
       }
       indices[count++] = value;
     };
-    while (i < this.#tokenCount() && j < comments.length) {
-      if (this.#tokenStart(i) <= comments[j].range[0]) append(i++);
+    while (i < this.tokenCount() && j < comments.length) {
+      if (this.tokenStart(i) <= comments[j].range[0]) append(i++);
       else append(-++j);
     }
-    while (i < this.#tokenCount()) append(i++);
+    while (i < this.tokenCount()) append(i++);
     while (j < comments.length) append(-++j);
     // Range getters can change a public stream during the merge.
     // The initial length is a capacity hint; retain the actual merged size.
-    return (this.#mergedIndices =
+    return (this.mergedIndices =
       count === indices.length ? indices : indices.subarray(0, count));
   }
 
-  #streamCount(include: boolean): number {
+  streamCount(include: boolean): number {
     return include
-      ? (this.#mergedStream?.length ?? this.#ensureMergedIndices().length)
-      : this.#tokenCount();
+      ? (this.mergedStream?.length ?? this.ensureMergedIndices().length)
+      : this.tokenCount();
   }
 
-  #streamStart(index: number, include: boolean): number {
-    if (!include) return this.#tokenStart(index);
-    if (this.#mergedStream) return this.#mergedStream[index].range[0];
-    const entry = this.#ensureMergedIndices()[index];
+  streamStart(index: number, include: boolean): number {
+    if (!include) return this.tokenStart(index);
+    if (this.mergedStream) return this.mergedStream[index].range[0];
+    const entry = this.ensureMergedIndices()[index];
     return entry >= 0
-      ? this.#tokenStart(entry)
-      : this.#ensureComments()[-entry - 1].range[0];
+      ? this.tokenStart(entry)
+      : this.ensureComments()[-entry - 1].range[0];
   }
 
-  #streamEnd(index: number, include: boolean): number {
-    if (!include) return this.#tokenEnd(index);
-    if (this.#mergedStream) return this.#mergedStream[index].range[1];
-    const entry = this.#ensureMergedIndices()[index];
+  streamEnd(index: number, include: boolean): number {
+    if (!include) return this.tokenEnd(index);
+    if (this.mergedStream) return this.mergedStream[index].range[1];
+    const entry = this.ensureMergedIndices()[index];
     return entry >= 0
-      ? this.#tokenEnd(entry)
-      : this.#ensureComments()[-entry - 1].range[1];
+      ? this.tokenEnd(entry)
+      : this.ensureComments()[-entry - 1].range[1];
   }
 
-  #streamAt(index: number, include: boolean): Token {
-    if (!include) return this.#tokenAt(index);
-    if (this.#mergedStream) return this.#mergedStream[index];
-    const entry = this.#ensureMergedIndices()[index];
+  streamAt(index: number, include: boolean): Token {
+    if (!include) return this.tokenAt(index);
+    if (this.mergedStream) return this.mergedStream[index];
+    const entry = this.ensureMergedIndices()[index];
     return entry >= 0
-      ? this.#tokenAt(entry)
-      : (this.#ensureComments()[-entry - 1] as unknown as Token);
+      ? this.tokenAt(entry)
+      : (this.ensureComments()[-entry - 1] as unknown as Token);
   }
 
-  #tokenIndexAtOrAfter(offset: number, include = false): number {
-    const count = this.#streamCount(include);
+  tokenIndexAtOrAfter(offset: number, include = false): number {
+    const count = this.streamCount(include);
     let lo = 0,
       hi = count;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (this.#streamStart(mid, include) < offset) lo = mid + 1;
+      if (this.streamStart(mid, include) < offset) lo = mid + 1;
       else hi = mid;
     }
     return lo < count ? lo : -1;
   }
 
-  #tokenIndexEndingAtOrBefore(offset: number, include = false): number {
+  tokenIndexEndingAtOrBefore(offset: number, include = false): number {
     let lo = 0,
-      hi = this.#streamCount(include);
+      hi = this.streamCount(include);
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (this.#streamEnd(mid, include) <= offset) lo = mid + 1;
+      if (this.streamEnd(mid, include) <= offset) lo = mid + 1;
       else hi = mid;
     }
     return lo - 1;
@@ -988,14 +962,14 @@ class SourceCodeImpl implements SourceCode {
    * Falls back to the tokens array as-is when comments aren't wanted,
    * avoiding the merge cost on the hot path.
    */
-  #fullStreamFor(include: boolean): readonly Token[] {
-    const tokens = this.#ensureTokens();
+  fullStreamFor(include: boolean): readonly Token[] {
+    const tokens = this.ensureTokens();
     if (!include) return tokens;
-    if (this.#mergedStream != null) return this.#mergedStream;
-    const comments = this.#ensureComments();
-    if (this.#mergedStream != null) return this.#mergedStream;
+    if (this.mergedStream != null) return this.mergedStream;
+    const comments = this.ensureComments();
+    if (this.mergedStream != null) return this.mergedStream;
     if (comments.length === 0) {
-      this.#mergedStream = tokens;
+      this.mergedStream = tokens;
       return tokens;
     }
     const merged: Token[] = [];
@@ -1010,7 +984,7 @@ class SourceCodeImpl implements SourceCode {
     }
     while (i < tokens.length) merged.push(tokens[i++]);
     while (j < comments.length) merged.push(comments[j++] as unknown as Token);
-    this.#mergedStream = merged;
+    this.mergedStream = merged;
     return merged;
   }
 
@@ -1018,37 +992,37 @@ class SourceCodeImpl implements SourceCode {
    * Prepare the requested stream and return whether queries should read from
    * the comment-merged stream (`true`) or the bare code-token stream (`false`).
    */
-  #prepareStream(include: boolean): boolean {
+  prepareStream(include: boolean): boolean {
     if (!include) return false;
-    const comments = this.#ensureComments();
-    if (comments.length === 0 && this.#mergedStream == null) {
+    const comments = this.ensureComments();
+    if (comments.length === 0 && this.mergedStream == null) {
       return false;
     }
-    if (this.#mergedStream == null) {
-      if (this.#tokens != null) this.#fullStreamFor(true);
-      else this.#ensureMergedIndices();
+    if (this.mergedStream == null) {
+      if (this.tokens != null) this.fullStreamFor(true);
+      else this.ensureMergedIndices();
     }
     return true;
   }
 
   // Scope — lazy
-  #getScopeManager(): unknown {
-    if (this.#scopeError != null) throw this.#scopeError;
-    if (!this.#scopeInit) {
-      this.#scopeInit = true;
+  getScopeManager(): unknown {
+    if (this.scopeError != null) throw this.scopeError;
+    if (!this.scopeInit) {
+      this.scopeInit = true;
       try {
-        this.#scope = this.#input.scopeManagerFactory();
+        this.scope = this.input.scopeManagerFactory();
       } catch (err) {
-        this.#scopeError = err instanceof Error ? err : new Error(String(err));
-        throw this.#scopeError;
+        this.scopeError = err instanceof Error ? err : new Error(String(err));
+        throw this.scopeError;
       }
     }
-    return this.#scope;
+    return this.scope;
   }
 
-  #getEngineDisableDirectives(): readonly EngineDisableDirective[] {
-    if (this.#engineDisableDirectives != null) {
-      return this.#engineDisableDirectives;
+  getEngineDisableDirectives(): readonly EngineDisableDirective[] {
+    if (this.engineDisableDirectives != null) {
+      return this.engineDisableDirectives;
     }
     const directives: EngineDisableDirective[] = [];
     for (const {
@@ -1056,7 +1030,7 @@ class SourceCodeImpl implements SourceCode {
       startLine,
       startColumn,
       endLine,
-    } of this.#ensureParsedInlineDirectives()) {
+    } of this.ensureParsedInlineDirectives()) {
       if (parsed.disableKind === null) continue;
       if (parsed.disableKind === 'disable-line' && startLine !== endLine) {
         continue;
@@ -1069,15 +1043,15 @@ class SourceCodeImpl implements SourceCode {
         endLine,
       });
     }
-    this.#engineDisableDirectives = directives;
-    return this.#engineDisableDirectives;
+    this.engineDisableDirectives = directives;
+    return this.engineDisableDirectives;
   }
 
-  #getEngineInlineScopeConfig(): EngineInlineScopeConfig {
-    if (this.#engineInlineScopeConfig != null) {
-      return this.#engineInlineScopeConfig;
+  getEngineInlineScopeConfig(): EngineInlineScopeConfig {
+    if (this.engineInlineScopeConfig != null) {
+      return this.engineInlineScopeConfig;
     }
-    const entries = this.#ensureParsedInlineDirectives();
+    const entries = this.ensureParsedInlineDirectives();
     let inlineGlobals: Record<
       string,
       { value: InlineGlobalEntry['value']; comments: Comment[] }
@@ -1086,7 +1060,7 @@ class SourceCodeImpl implements SourceCode {
     let comments: Comment[] | null = null;
     for (const { commentIndex, parsed } of entries) {
       if (parsed.label === 'global' || parsed.label === 'globals') {
-        comments ??= this.#ensureComments();
+        comments ??= this.ensureComments();
         const comment = comments[commentIndex];
         const parsedGlobals = parseGlobalComment(parsed.value);
         for (const [name, rawSetting] of Object.entries(parsedGlobals)) {
@@ -1116,11 +1090,52 @@ class SourceCodeImpl implements SourceCode {
         }
       }
     }
-    this.#engineInlineScopeConfig = {
+    this.engineInlineScopeConfig = {
       inlineGlobals: inlineGlobals ?? undefined,
       exportedVariables: exportedVariables ?? undefined,
     };
-    return this.#engineInlineScopeConfig;
+    return this.engineInlineScopeConfig;
+  }
+}
+
+/**
+ * Prototype-backed ESLint-compatible `SourceCode` implementation.
+ *
+ * Uses class prototype methods/getters and a single non-enumerable Symbol
+ * reference to `SourceCodeState` so every file avoids ~70 per-file closures
+ * while remaining 100% compatible with `Proxy` and `Object.create` wrappers
+ * used by ESLint plugins and compatibility shims.
+ */
+class SourceCodeImpl implements SourceCode, SourceCodeWithState {
+  text: string;
+  ast: ESTreeNode;
+  isESTree: boolean;
+  hasBOM: boolean;
+  visitorKeys: Record<string, readonly string[]>;
+  parserServices: Record<string, unknown>;
+  declare readonly [SOURCE_CODE_STATE]: SourceCodeState;
+
+  constructor(input: SourceCodeBuildInput) {
+    this.text = input.text;
+    this.ast = input.ast;
+    // ESLint sets `isESTree = (ast.type === "Program")` on ESTree-backed
+    // SourceCode (eslint/lib/languages/js/source-code/source-code.js:316).
+    // Stylistic's `indent` rule (alone among the 97 rules) guards
+    // `if (!isESTreeSourceCode(...)) return {}` and would otherwise register
+    // zero listeners under rslint. Mirror ESLint's exact predicate.
+    this.isESTree = input.ast.type === 'Program';
+    // `text` is already normalized by the Go generation; a second leading
+    // U+FEFF is authored whitespace and must remain addressable by ranges.
+    this.hasBOM = input.hasBOM === true;
+    // Share canonical language traversal metadata with plugin queries.
+    this.visitorKeys = RUNNER_VISITOR_KEYS;
+    this.parserServices = {};
+    Object.defineProperty(this, SOURCE_CODE_STATE, {
+      value: new SourceCodeState(input),
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    });
   }
 
   // ── public getters (prototype, lazy) ──
@@ -1132,33 +1147,32 @@ class SourceCodeImpl implements SourceCode {
     // separators, leaving the array shorter than the file actually has.
     // Cached: ESLint v10 computes this once per SourceCode; rules
     // read `sourceCode.lines` many times across line/column work.
-    if (this.#lines == null) this.#lines = this.text.split(LINE_TERMINATOR_RE);
-    return this.#lines;
+    return this[SOURCE_CODE_STATE].getLines();
   }
 
   get scopeManager(): unknown {
-    return this.#getScopeManager();
+    return this[SOURCE_CODE_STATE].getScopeManager();
   }
 
   // ESLint's `SourceCode#tokensAndComments`: the code-token stream merged
-  // with comments, sorted by `range[0]`. Reuses the lazy/cached `#fullStreamFor`
+  // with comments, sorted by `range[0]`. Reuses the lazy/cached `fullStreamFor`
   // merge (same array `getTokens(..., {includeComments:true})` uses).
   get tokensAndComments(): readonly Token[] {
-    return this.#fullStreamFor(true);
+    return this[SOURCE_CODE_STATE].fullStreamFor(true);
   }
 
   // ── public text / location / AST methods ──
 
   getText(node?: ESTreeNode, beforeCount = 0, afterCount = 0): string {
-    if (!node) return this.text;
+    const text = this[SOURCE_CODE_STATE].text;
+    if (!node) return text;
     const start = Math.max(0, node.range[0] - beforeCount);
-    const end = Math.min(this.text.length, node.range[1] + afterCount);
-    return this.text.slice(start, end);
+    const end = Math.min(text.length, node.range[1] + afterCount);
+    return text.slice(start, end);
   }
 
   getLines(): string[] {
-    if (this.#lines == null) this.#lines = this.text.split(LINE_TERMINATOR_RE);
-    return this.#lines;
+    return this[SOURCE_CODE_STATE].getLines();
   }
 
   getLocFromIndex(i: number): LocPosition {
@@ -1168,15 +1182,16 @@ class SourceCodeImpl implements SourceCode {
     // Without it a stale / NaN / out-of-bounds index from a buggy
     // rule produced a plausible-looking-but-wrong `{line, column}`
     // and a garbage diagnostic position with no signal.
+    const state = this[SOURCE_CODE_STATE];
     if (typeof i !== 'number') {
       throw new TypeError('Expected `index` to be a number.');
     }
-    if (i < 0 || i > this.text.length) {
+    if (i < 0 || i > state.text.length) {
       throw new RangeError(
-        `Index out of range (requested index ${i}, but source text has length ${this.text.length}).`,
+        `Index out of range (requested index ${i}, but source text has length ${state.text.length}).`,
       );
     }
-    return offsetToLineColumn(i, this.#getLso());
+    return offsetToLineColumn(i, state.getLso());
   }
 
   getIndexFromLoc(loc: LocPosition): number {
@@ -1198,7 +1213,8 @@ class SourceCodeImpl implements SourceCode {
     if (typeof loc.column !== 'number') {
       throw new TypeError('Expected `loc.column` to be a number.');
     }
-    const lso = this.#getLso();
+    const state = this[SOURCE_CODE_STATE];
+    const lso = state.getLso();
     if (loc.line < 1 || loc.line > lso.length) {
       throw new RangeError(
         `Line number out of range (line ${loc.line} requested). Total lines: ${lso.length}`,
@@ -1221,7 +1237,7 @@ class SourceCodeImpl implements SourceCode {
     // line's `\n` was wrongly accepted (returned the terminator's
     // offset) where ESLint throws RangeError.
     const isLastLine = loc.line === lso.length;
-    const lineEnd = isLastLine ? this.text.length : lso[loc.line];
+    const lineEnd = isLastLine ? state.text.length : lso[loc.line];
     const positionIndex = lineStart + loc.column;
     if (isLastLine ? positionIndex > lineEnd : positionIndex >= lineEnd) {
       throw new RangeError(
@@ -1251,7 +1267,7 @@ class SourceCodeImpl implements SourceCode {
   }
 
   getNodeByRangeIndex(index: number): ESTreeNode | null {
-    const ast = this.ast;
+    const ast = this[SOURCE_CODE_STATE].ast;
     if (!(ast.range[0] <= index && index < ast.range[1])) {
       return null;
     }
@@ -1336,21 +1352,22 @@ class SourceCodeImpl implements SourceCode {
   // stream so they appear as candidates in the same scan.
 
   getTokenBefore(node: ESTreeNode, opts?: TokenSkipOpts): Token | null {
+    const state = this[SOURCE_CODE_STATE];
     const { skip, filter, includeComments } = normalizeSkipOpts(opts);
-    const include = this.#prepareStream(includeComments);
+    const include = state.prepareStream(includeComments);
     const targetStart = node.range[0];
     // Binary-search the first token starting at/after `targetStart`;
     // the backward scan starts just before it. Only a token that
     // CONTAINS `targetStart` can still trip the range guard below.
-    const idxAfter = this.#tokenIndexAtOrAfter(targetStart, include);
+    const idxAfter = state.tokenIndexAtOrAfter(targetStart, include);
     let skipped = 0;
     for (
-      let i = idxAfter < 0 ? this.#streamCount(include) - 1 : idxAfter - 1;
+      let i = idxAfter < 0 ? state.streamCount(include) - 1 : idxAfter - 1;
       i >= 0;
       i--
     ) {
-      if (this.#streamEnd(i, include) > targetStart) continue;
-      const t = this.#streamAt(i, include);
+      if (state.streamEnd(i, include) > targetStart) continue;
+      const t = state.streamAt(i, include);
       if (filter && !filter(t)) continue;
       if (skipped < skip) {
         skipped++;
@@ -1362,16 +1379,17 @@ class SourceCodeImpl implements SourceCode {
   }
 
   getTokenAfter(node: ESTreeNode, opts?: TokenSkipOpts): Token | null {
+    const state = this[SOURCE_CODE_STATE];
     const { skip, filter, includeComments } = normalizeSkipOpts(opts);
-    const include = this.#prepareStream(includeComments);
+    const include = state.prepareStream(includeComments);
     const targetEnd = node.range[1];
     // Binary search guarantees every token from `start` on has
     // `range[0] >= targetEnd`, so no per-token range guard is needed.
-    const start = this.#tokenIndexAtOrAfter(targetEnd, include);
+    const start = state.tokenIndexAtOrAfter(targetEnd, include);
     if (start < 0) return null;
     let skipped = 0;
-    for (let i = start; i < this.#streamCount(include); i++) {
-      const t = this.#streamAt(i, include);
+    for (let i = start; i < state.streamCount(include); i++) {
+      const t = state.streamAt(i, include);
       if (filter && !filter(t)) continue;
       if (skipped < skip) {
         skipped++;
@@ -1383,17 +1401,18 @@ class SourceCodeImpl implements SourceCode {
   }
 
   getFirstToken(node: ESTreeNode, opts?: TokenSkipOpts): Token | null {
+    const state = this[SOURCE_CODE_STATE];
     const { skip, filter, includeComments } = normalizeSkipOpts(opts);
-    const include = this.#prepareStream(includeComments);
+    const include = state.prepareStream(includeComments);
     const nodeEnd = node.range[1];
     // Binary search to the first token starting inside the node's
     // range; from there every token has `range[0] >= node.range[0]`.
-    const start = this.#tokenIndexAtOrAfter(node.range[0], include);
+    const start = state.tokenIndexAtOrAfter(node.range[0], include);
     if (start < 0) return null;
     let skipped = 0;
-    for (let i = start; i < this.#streamCount(include); i++) {
-      if (this.#streamEnd(i, include) > nodeEnd) break;
-      const t = this.#streamAt(i, include);
+    for (let i = start; i < state.streamCount(include); i++) {
+      if (state.streamEnd(i, include) > nodeEnd) break;
+      const t = state.streamAt(i, include);
       if (filter && !filter(t)) continue;
       if (skipped < skip) {
         skipped++;
@@ -1405,23 +1424,24 @@ class SourceCodeImpl implements SourceCode {
   }
 
   getLastToken(node: ESTreeNode, opts?: TokenSkipOpts): Token | null {
+    const state = this[SOURCE_CODE_STATE];
     const { skip, filter, includeComments } = normalizeSkipOpts(opts);
-    const include = this.#prepareStream(includeComments);
+    const include = state.prepareStream(includeComments);
     const nodeStart = node.range[0];
     const nodeEnd = node.range[1];
     // Binary-search the first token starting at/after the node's end;
     // the backward scan starts just before it. Only a token that
     // straddles `node.range[1]` can still trip the range guard below.
-    const idxAfter = this.#tokenIndexAtOrAfter(nodeEnd, include);
+    const idxAfter = state.tokenIndexAtOrAfter(nodeEnd, include);
     let skipped = 0;
     for (
-      let i = idxAfter < 0 ? this.#streamCount(include) - 1 : idxAfter - 1;
+      let i = idxAfter < 0 ? state.streamCount(include) - 1 : idxAfter - 1;
       i >= 0;
       i--
     ) {
-      if (this.#streamEnd(i, include) > nodeEnd) continue;
-      if (this.#streamStart(i, include) < nodeStart) break;
-      const t = this.#streamAt(i, include);
+      if (state.streamEnd(i, include) > nodeEnd) continue;
+      if (state.streamStart(i, include) < nodeStart) break;
+      const t = state.streamAt(i, include);
       if (filter && !filter(t)) continue;
       if (skipped < skip) {
         skipped++;
@@ -1437,6 +1457,7 @@ class SourceCodeImpl implements SourceCode {
     opts?: TokenFilterOpts,
     afterCount?: number,
   ): Token[] {
+    const state = this[SOURCE_CODE_STATE];
     // ESLint v10's `sourceCode.getTokens(node, { includeComments })`
     // honors `includeComments` to splice comment tokens into the
     // returned stream.
@@ -1451,24 +1472,24 @@ class SourceCodeImpl implements SourceCode {
       (opts === undefined && typeof afterCount === 'number')
     ) {
       return paddedTokenSlice(
-        this.#getCodeStreamView(),
+        state.getCodeStreamView(),
         node.range[0],
         node.range[1],
         padding ?? 0,
         (afterCount ?? 0) | 0,
       );
     }
-    const include = this.#prepareStream(includeComments);
+    const include = state.prepareStream(includeComments);
     const out: Token[] = [];
     const nodeEnd = node.range[1];
     // Binary search to the node's start; stop once tokens begin at/after
     // the node's end (no non-empty token starting there can be contained).
-    const start = this.#tokenIndexAtOrAfter(node.range[0], include);
+    const start = state.tokenIndexAtOrAfter(node.range[0], include);
     if (start < 0) return out;
-    for (let i = start; i < this.#streamCount(include); i++) {
-      if (this.#streamStart(i, include) >= nodeEnd) break;
-      if (this.#streamEnd(i, include) <= nodeEnd) {
-        const t = this.#streamAt(i, include);
+    for (let i = start; i < state.streamCount(include); i++) {
+      if (state.streamStart(i, include) >= nodeEnd) break;
+      if (state.streamEnd(i, include) <= nodeEnd) {
+        const t = state.streamAt(i, include);
         if (!filter || filter(t)) out.push(t);
       }
     }
@@ -1480,6 +1501,7 @@ class SourceCodeImpl implements SourceCode {
     right: ESTreeNode,
     opts?: TokenFilterOpts,
   ): Token[] {
+    const state = this[SOURCE_CODE_STATE];
     const { filter, includeComments, padding } = normalizeFilterOpts(opts);
     // Numeric form `getTokensBetween(left, right, padding)`: ESLint's
     // `PaddedTokenCursor` uses `padding` for BOTH before and after,
@@ -1487,22 +1509,22 @@ class SourceCodeImpl implements SourceCode {
     // each side. (before === after === padding.)
     if (padding != null) {
       return paddedTokenSlice(
-        this.#getCodeStreamView(),
+        state.getCodeStreamView(),
         left.range[1],
         right.range[0],
         padding,
         padding,
       );
     }
-    const include = this.#prepareStream(includeComments);
+    const include = state.prepareStream(includeComments);
     const out: Token[] = [];
     const rightStart = right.range[0];
-    const start = this.#tokenIndexAtOrAfter(left.range[1], include);
+    const start = state.tokenIndexAtOrAfter(left.range[1], include);
     if (start < 0) return out;
-    for (let i = start; i < this.#streamCount(include); i++) {
-      if (this.#streamStart(i, include) >= rightStart) break;
-      if (this.#streamEnd(i, include) <= rightStart) {
-        const t = this.#streamAt(i, include);
+    for (let i = start; i < state.streamCount(include); i++) {
+      if (state.streamStart(i, include) >= rightStart) break;
+      if (state.streamEnd(i, include) <= rightStart) {
+        const t = state.streamAt(i, include);
         if (!filter || filter(t)) out.push(t);
       }
     }
@@ -1518,17 +1540,18 @@ class SourceCodeImpl implements SourceCode {
     right: ESTreeNode,
     opts?: TokenSkipOpts,
   ): Token | null {
+    const state = this[SOURCE_CODE_STATE];
     const { skip, filter, includeComments } = normalizeSkipOpts(opts);
     const leftEnd = left.range[1];
     const rightStart = right.range[0];
     if (leftEnd > rightStart) return null;
-    const include = this.#prepareStream(includeComments);
-    const start = this.#tokenIndexAtOrAfter(leftEnd, include);
+    const include = state.prepareStream(includeComments);
+    const start = state.tokenIndexAtOrAfter(leftEnd, include);
     if (start < 0) return null;
     let skipped = 0;
-    for (let i = start; i < this.#streamCount(include); i++) {
-      if (this.#streamEnd(i, include) > rightStart) break;
-      const t = this.#streamAt(i, include);
+    for (let i = start; i < state.streamCount(include); i++) {
+      if (state.streamEnd(i, include) > rightStart) break;
+      const t = state.streamAt(i, include);
       if (filter && !filter(t)) continue;
       if (skipped < skip) {
         skipped++;
@@ -1544,17 +1567,18 @@ class SourceCodeImpl implements SourceCode {
     right: ESTreeNode,
     opts?: TokenCountOpts,
   ): Token[] {
+    const state = this[SOURCE_CODE_STATE];
     const { count, filter, includeComments } = normalizeCountOpts(opts);
     const out: Token[] = [];
     const leftEnd = left.range[1];
     const rightStart = right.range[0];
     if (count <= 0 || leftEnd > rightStart) return out;
-    const include = this.#prepareStream(includeComments);
-    const start = this.#tokenIndexAtOrAfter(leftEnd, include);
+    const include = state.prepareStream(includeComments);
+    const start = state.tokenIndexAtOrAfter(leftEnd, include);
     if (start < 0) return out;
-    for (let i = start; i < this.#streamCount(include); i++) {
-      if (this.#streamEnd(i, include) > rightStart) break;
-      const t = this.#streamAt(i, include);
+    for (let i = start; i < state.streamCount(include); i++) {
+      if (state.streamEnd(i, include) > rightStart) break;
+      const t = state.streamAt(i, include);
       if (filter && !filter(t)) continue;
       out.push(t);
       if (out.length >= count) break;
@@ -1567,21 +1591,22 @@ class SourceCodeImpl implements SourceCode {
     right: ESTreeNode,
     opts?: TokenSkipOpts,
   ): Token | null {
+    const state = this[SOURCE_CODE_STATE];
     const { skip, filter, includeComments } = normalizeSkipOpts(opts);
     const leftEnd = left.range[1];
     const rightStart = right.range[0];
     if (leftEnd > rightStart) return null;
-    const include = this.#prepareStream(includeComments);
-    const idxAfter = this.#tokenIndexAtOrAfter(rightStart, include);
+    const include = state.prepareStream(includeComments);
+    const idxAfter = state.tokenIndexAtOrAfter(rightStart, include);
     let skipped = 0;
     for (
-      let i = idxAfter < 0 ? this.#streamCount(include) - 1 : idxAfter - 1;
+      let i = idxAfter < 0 ? state.streamCount(include) - 1 : idxAfter - 1;
       i >= 0;
       i--
     ) {
-      if (this.#streamEnd(i, include) > rightStart) continue;
-      if (this.#streamStart(i, include) < leftEnd) break;
-      const t = this.#streamAt(i, include);
+      if (state.streamEnd(i, include) > rightStart) continue;
+      if (state.streamStart(i, include) < leftEnd) break;
+      const t = state.streamAt(i, include);
       if (filter && !filter(t)) continue;
       if (skipped < skip) {
         skipped++;
@@ -1597,21 +1622,22 @@ class SourceCodeImpl implements SourceCode {
     right: ESTreeNode,
     opts?: TokenCountOpts,
   ): Token[] {
+    const state = this[SOURCE_CODE_STATE];
     const { count, filter, includeComments } = normalizeCountOpts(opts);
     const out: Token[] = [];
     const leftEnd = left.range[1];
     const rightStart = right.range[0];
     if (count <= 0 || leftEnd > rightStart) return out;
-    const include = this.#prepareStream(includeComments);
-    const idxAfter = this.#tokenIndexAtOrAfter(rightStart, include);
+    const include = state.prepareStream(includeComments);
+    const idxAfter = state.tokenIndexAtOrAfter(rightStart, include);
     for (
-      let i = idxAfter < 0 ? this.#streamCount(include) - 1 : idxAfter - 1;
+      let i = idxAfter < 0 ? state.streamCount(include) - 1 : idxAfter - 1;
       i >= 0;
       i--
     ) {
-      if (this.#streamEnd(i, include) > rightStart) continue;
-      if (this.#streamStart(i, include) < leftEnd) break;
-      const t = this.#streamAt(i, include);
+      if (state.streamEnd(i, include) > rightStart) continue;
+      if (state.streamStart(i, include) < leftEnd) break;
+      const t = state.streamAt(i, include);
       if (filter && !filter(t)) continue;
       out.push(t);
       if (out.length >= count) break;
@@ -1620,16 +1646,17 @@ class SourceCodeImpl implements SourceCode {
   }
 
   getFirstTokens(node: ESTreeNode, opts?: TokenCountOpts): Token[] {
+    const state = this[SOURCE_CODE_STATE];
     const { count, filter, includeComments } = normalizeCountOpts(opts);
     const out: Token[] = [];
     if (count <= 0) return out;
-    const include = this.#prepareStream(includeComments);
+    const include = state.prepareStream(includeComments);
     const nodeEnd = node.range[1];
-    const start = this.#tokenIndexAtOrAfter(node.range[0], include);
+    const start = state.tokenIndexAtOrAfter(node.range[0], include);
     if (start < 0) return out;
-    for (let i = start; i < this.#streamCount(include); i++) {
-      if (this.#streamEnd(i, include) > nodeEnd) break;
-      const t = this.#streamAt(i, include);
+    for (let i = start; i < state.streamCount(include); i++) {
+      if (state.streamEnd(i, include) > nodeEnd) break;
+      const t = state.streamAt(i, include);
       if (filter && !filter(t)) continue;
       out.push(t);
       if (out.length >= count) break;
@@ -1638,21 +1665,22 @@ class SourceCodeImpl implements SourceCode {
   }
 
   getLastTokens(node: ESTreeNode, opts?: TokenCountOpts): Token[] {
+    const state = this[SOURCE_CODE_STATE];
     const { count, filter, includeComments } = normalizeCountOpts(opts);
     const out: Token[] = [];
     if (count <= 0) return out;
-    const include = this.#prepareStream(includeComments);
+    const include = state.prepareStream(includeComments);
     const nodeStart = node.range[0];
     const nodeEnd = node.range[1];
-    const idxAfter = this.#tokenIndexAtOrAfter(nodeEnd, include);
+    const idxAfter = state.tokenIndexAtOrAfter(nodeEnd, include);
     for (
-      let i = idxAfter < 0 ? this.#streamCount(include) - 1 : idxAfter - 1;
+      let i = idxAfter < 0 ? state.streamCount(include) - 1 : idxAfter - 1;
       i >= 0;
       i--
     ) {
-      if (this.#streamEnd(i, include) > nodeEnd) continue;
-      if (this.#streamStart(i, include) < nodeStart) break;
-      const t = this.#streamAt(i, include);
+      if (state.streamEnd(i, include) > nodeEnd) continue;
+      if (state.streamStart(i, include) < nodeStart) break;
+      const t = state.streamAt(i, include);
       if (filter && !filter(t)) continue;
       out.push(t);
       if (out.length >= count) break;
@@ -1661,19 +1689,20 @@ class SourceCodeImpl implements SourceCode {
   }
 
   getTokensBefore(node: ESTreeNode, opts?: TokenCountOpts): Token[] {
+    const state = this[SOURCE_CODE_STATE];
     const { count, filter, includeComments } = normalizeCountOpts(opts);
     const out: Token[] = [];
     if (count <= 0) return out;
-    const include = this.#prepareStream(includeComments);
+    const include = state.prepareStream(includeComments);
     const targetStart = node.range[0];
-    const idxAfter = this.#tokenIndexAtOrAfter(targetStart, include);
+    const idxAfter = state.tokenIndexAtOrAfter(targetStart, include);
     for (
-      let i = idxAfter < 0 ? this.#streamCount(include) - 1 : idxAfter - 1;
+      let i = idxAfter < 0 ? state.streamCount(include) - 1 : idxAfter - 1;
       i >= 0;
       i--
     ) {
-      if (this.#streamEnd(i, include) > targetStart) continue;
-      const t = this.#streamAt(i, include);
+      if (state.streamEnd(i, include) > targetStart) continue;
+      const t = state.streamAt(i, include);
       if (filter && !filter(t)) continue;
       out.push(t);
       if (out.length >= count) break;
@@ -1682,14 +1711,15 @@ class SourceCodeImpl implements SourceCode {
   }
 
   getTokensAfter(node: ESTreeNode, opts?: TokenCountOpts): Token[] {
+    const state = this[SOURCE_CODE_STATE];
     const { count, filter, includeComments } = normalizeCountOpts(opts);
     const out: Token[] = [];
     if (count <= 0) return out;
-    const include = this.#prepareStream(includeComments);
-    const start = this.#tokenIndexAtOrAfter(node.range[1], include);
+    const include = state.prepareStream(includeComments);
+    const start = state.tokenIndexAtOrAfter(node.range[1], include);
     if (start < 0) return out;
-    for (let i = start; i < this.#streamCount(include); i++) {
-      const t = this.#streamAt(i, include);
+    for (let i = start; i < state.streamCount(include); i++) {
+      const t = state.streamAt(i, include);
       if (filter && !filter(t)) continue;
       out.push(t);
       if (out.length >= count) break;
@@ -1701,12 +1731,13 @@ class SourceCodeImpl implements SourceCode {
     start: number,
     opts?: { includeComments?: boolean },
   ): Token | null {
+    const state = this[SOURCE_CODE_STATE];
     // ESLint v10 honors `{ includeComments: true }` so callers can
     // find a comment that begins at a specific offset.
-    const include = this.#prepareStream(opts?.includeComments === true);
-    const idx = this.#tokenIndexAtOrAfter(start, include);
-    if (idx < 0 || this.#streamStart(idx, include) !== start) return null;
-    return this.#streamAt(idx, include);
+    const include = state.prepareStream(opts?.includeComments === true);
+    const idx = state.tokenIndexAtOrAfter(start, include);
+    if (idx < 0 || state.streamStart(idx, include) !== start) return null;
+    return state.streamAt(idx, include);
   }
 
   // ── comments ──
@@ -1719,11 +1750,12 @@ class SourceCodeImpl implements SourceCode {
   // forward only across comments that can still fall inside the bound.
 
   getCommentsBefore(node: ESTreeNode): Comment[] {
-    const comments = this.#ensureComments();
+    const state = this[SOURCE_CODE_STATE];
+    const comments = state.ensureComments();
     let prevTokenEnd = 0;
-    const idxAfter = this.#tokenIndexAtOrAfter(node.range[0]);
-    const prevIdx = idxAfter < 0 ? this.#tokenCount() - 1 : idxAfter - 1;
-    if (prevIdx >= 0) prevTokenEnd = this.#tokenEnd(prevIdx);
+    const idxAfter = state.tokenIndexAtOrAfter(node.range[0]);
+    const prevIdx = idxAfter < 0 ? state.tokenCount() - 1 : idxAfter - 1;
+    if (prevIdx >= 0) prevTokenEnd = state.tokenEnd(prevIdx);
     const out: Comment[] = [];
     const start = spanIndexStartingAtOrAfter(comments, prevTokenEnd);
     if (start < 0) return out;
@@ -1736,9 +1768,10 @@ class SourceCodeImpl implements SourceCode {
   }
 
   getCommentsAfter(node: ESTreeNode): Comment[] {
-    const comments = this.#ensureComments();
-    const idx = this.#tokenIndexAtOrAfter(node.range[1]);
-    const nextTokenStart = idx < 0 ? this.text.length : this.#tokenStart(idx);
+    const state = this[SOURCE_CODE_STATE];
+    const comments = state.ensureComments();
+    const idx = state.tokenIndexAtOrAfter(node.range[1]);
+    const nextTokenStart = idx < 0 ? state.text.length : state.tokenStart(idx);
     const out: Comment[] = [];
     const start = spanIndexStartingAtOrAfter(comments, node.range[1]);
     if (start < 0) return out;
@@ -1751,7 +1784,8 @@ class SourceCodeImpl implements SourceCode {
   }
 
   getCommentsInside(node: ESTreeNode): Comment[] {
-    const comments = this.#ensureComments();
+    const state = this[SOURCE_CODE_STATE];
+    const comments = state.ensureComments();
     const out: Comment[] = [];
     const start = spanIndexStartingAtOrAfter(comments, node.range[0]);
     if (start < 0) return out;
@@ -1765,8 +1799,8 @@ class SourceCodeImpl implements SourceCode {
 
   getAllComments(): Comment[] {
     // Cheap path when `parsedComments` was provided at construction —
-    // skips full text tokenize. See `#ensureComments` for the fallback.
-    return this.#ensureComments().slice();
+    // skips full text tokenize. See `ensureComments` for the fallback.
+    return this[SOURCE_CODE_STATE].ensureComments().slice();
   }
 
   // ── spacing ──
@@ -1774,7 +1808,10 @@ class SourceCodeImpl implements SourceCode {
   commentsExistBetween(left: ESTreeNode, right: ESTreeNode): boolean {
     // comments are sorted by range[0]. Binary search to the first
     // candidate, then O(1) check that it ends before `right`.
-    return this.#hasCommentBetweenRaw(left.range[1], right.range[0]);
+    return this[SOURCE_CODE_STATE].hasCommentBetweenRaw(
+      left.range[1],
+      right.range[0],
+    );
   }
 
   isSpaceBetween(left: ESTreeNode, right: ESTreeNode): boolean {
@@ -1784,6 +1821,7 @@ class SourceCodeImpl implements SourceCode {
     if (!(left.range[1] <= right.range[0] || right.range[1] <= left.range[0])) {
       return false;
     }
+    const state = this[SOURCE_CODE_STATE];
     let startNode: ESTreeNode;
     let endNode: ESTreeNode;
     if (left.range[1] <= right.range[0]) {
@@ -1800,15 +1838,15 @@ class SourceCodeImpl implements SourceCode {
     let lastIdx = -1;
     let startStart = startNode.range[0];
     let startEnd = startNode.range[1];
-    const codeLen = this.#tokenCount();
+    const codeLen = state.tokenCount();
     if (codeLen > 0) {
-      const idxAfter = this.#tokenIndexAtOrAfter(startEnd);
+      const idxAfter = state.tokenIndexAtOrAfter(startEnd);
       for (let k = idxAfter < 0 ? codeLen - 1 : idxAfter - 1; k >= 0; k--) {
-        if (this.#tokenEnd(k) > startEnd) continue;
-        if (this.#tokenStart(k) < startStart) break;
+        if (state.tokenEnd(k) > startEnd) continue;
+        if (state.tokenStart(k) < startStart) break;
         lastIdx = k;
-        startStart = this.#tokenStart(k);
-        startEnd = this.#tokenEnd(k);
+        startStart = state.tokenStart(k);
+        startEnd = state.tokenEnd(k);
         break;
       }
     }
@@ -1817,10 +1855,10 @@ class SourceCodeImpl implements SourceCode {
     let endStart = endNode.range[0];
     const endEnd = endNode.range[1];
     if (codeLen > 0) {
-      const idx = this.#tokenIndexAtOrAfter(endStart);
-      if (idx >= 0 && this.#tokenEnd(idx) <= endEnd) {
+      const idx = state.tokenIndexAtOrAfter(endStart);
+      if (idx >= 0 && state.tokenEnd(idx) <= endEnd) {
         firstIdx = idx;
-        endStart = this.#tokenStart(idx);
+        endStart = state.tokenStart(idx);
       }
     }
 
@@ -1832,33 +1870,33 @@ class SourceCodeImpl implements SourceCode {
     if (
       lastIdx >= 0 &&
       firstIdx === lastIdx + 1 &&
-      !this.#hasCommentBetweenRaw(startEnd, endStart)
+      !state.hasCommentBetweenRaw(startEnd, endStart)
     ) {
       return true;
     }
 
-    const include = this.#prepareStream(true);
-    let i = this.#tokenIndexAtOrAfter(startStart, include);
+    const include = state.prepareStream(true);
+    let i = state.tokenIndexAtOrAfter(startStart, include);
     if (
       i < 0 ||
-      this.#streamStart(i, include) !== startStart ||
-      this.#streamEnd(i, include) !== startEnd
+      state.streamStart(i, include) !== startStart ||
+      state.streamEnd(i, include) !== startEnd
     ) {
       // Fallback: if the anchor isn't a tokenizer-emitted entry (e.g. a
       // caller-built synthetic token), binary-search to the last stream entry
       // whose start < anchor.end.
-      const after = this.#tokenIndexAtOrAfter(startEnd, include);
-      i = after < 0 ? this.#streamCount(include) - 1 : after - 1;
+      const after = state.tokenIndexAtOrAfter(startEnd, include);
+      i = after < 0 ? state.streamCount(include) - 1 : after - 1;
       if (i < 0) i = 0;
     }
-    const streamLen = this.#streamCount(include);
+    const streamLen = state.streamCount(include);
     while (i + 1 < streamLen) {
-      if (this.#streamStart(i, include) >= endStart) break;
-      if (this.#streamEnd(i, include) !== this.#streamStart(i + 1, include)) {
+      if (state.streamStart(i, include) >= endStart) break;
+      if (state.streamEnd(i, include) !== state.streamStart(i + 1, include)) {
         return true;
       }
       i++;
-      if (this.#streamStart(i, include) >= endStart) break;
+      if (state.streamStart(i, include) >= endStart) break;
     }
     return false;
   }
@@ -1871,25 +1909,30 @@ class SourceCodeImpl implements SourceCode {
     if (node == null) {
       throw new TypeError('Missing required argument: node.');
     }
-    if (this.#scopeCache !== null) {
-      const cached = this.#scopeCache.get(node);
+    const state = this[SOURCE_CODE_STATE];
+    if (state.scopeCache !== null) {
+      const cached = state.scopeCache.get(node);
       if (cached !== undefined) return cached;
     }
-    const scope = getScopeForNode(this.#getScopeManager(), node);
+    const scope = getScopeForNode(state.getScopeManager(), node);
     if (scope !== null) {
-      (this.#scopeCache ??= new WeakMap()).set(node, scope);
+      (state.scopeCache ??= new WeakMap()).set(node, scope);
     }
     return scope;
   }
 
   getDeclaredVariables(node: ESTreeNode): unknown[] {
-    return getDeclaredVariablesFromScopeManager(this.#getScopeManager(), node);
+    return getDeclaredVariablesFromScopeManager(
+      this[SOURCE_CODE_STATE].getScopeManager(),
+      node,
+    );
   }
 
   markVariableAsUsed(name: string, node?: ESTreeNode): boolean {
+    const state = this[SOURCE_CODE_STATE];
     return markVariableAsUsedInScopeChain(
-      this.#getScopeManager(),
-      this.ast,
+      state.getScopeManager(),
+      state.ast,
       name,
       node,
     );
@@ -1905,7 +1948,8 @@ class SourceCodeImpl implements SourceCode {
       throw new TypeError('sourceCode.isGlobalReference: node is required');
     }
     if ((node as { type?: string }).type !== 'Identifier') return false;
-    const sm = this.#getScopeManager() as {
+    const state = this[SOURCE_CODE_STATE];
+    const sm = state.getScopeManager() as {
       scopes?: Array<{
         set?: Map<
           string,
@@ -1928,7 +1972,7 @@ class SourceCodeImpl implements SourceCode {
       return false;
     }
     const refs = variable.references;
-    let cached = this.#globalRefCache?.get(variable);
+    let cached = state.globalRefCache?.get(variable);
     if (
       cached === undefined ||
       cached.refs !== refs ||
@@ -1942,7 +1986,7 @@ class SourceCodeImpl implements SourceCode {
         }
       }
       cached = { refs, count: refs.length, set };
-      (this.#globalRefCache ??= new WeakMap()).set(variable, cached);
+      (state.globalRefCache ??= new WeakMap()).set(variable, cached);
     } else if (refs.length > cached.count) {
       for (let i = cached.count; i < refs.length; i++) {
         const id = refs[i].identifier;
@@ -1959,20 +2003,21 @@ class SourceCodeImpl implements SourceCode {
 
   getInlineConfigNodes(): Comment[] {
     // Single-sourced with `getDisableDirectives` and `applyDisableDirectives`
-    // via `#ensureParsedInlineDirectives` (uses `@eslint/plugin-kit` once per
+    // via `ensureParsedInlineDirectives` (uses `@eslint/plugin-kit` once per
     // file for full Unicode whitespace, skips Shebang, and restricts Line
     // comments to line-scoped disable directives, matching ESLint v10).
-    if (this.#inlineConfigNodes != null) return this.#inlineConfigNodes;
-    const entries = this.#ensureParsedInlineDirectives();
+    const state = this[SOURCE_CODE_STATE];
+    if (state.inlineConfigNodes != null) return state.inlineConfigNodes;
+    const entries = state.ensureParsedInlineDirectives();
     if (entries.length === 0) {
-      this.#inlineConfigNodes = [];
-      return this.#inlineConfigNodes;
+      state.inlineConfigNodes = [];
+      return state.inlineConfigNodes;
     }
-    const comments = this.#ensureComments();
-    this.#inlineConfigNodes = entries.map(
+    const comments = state.ensureComments();
+    state.inlineConfigNodes = entries.map(
       (entry) => comments[entry.commentIndex],
     );
-    return this.#inlineConfigNodes;
+    return state.inlineConfigNodes;
   }
 
   /**
@@ -1988,15 +2033,16 @@ class SourceCodeImpl implements SourceCode {
     }>;
     directives: DisableDirective[];
   } {
-    if (this.#disableDirectives != null) return this.#disableDirectives;
+    const state = this[SOURCE_CODE_STATE];
+    if (state.disableDirectives != null) return state.disableDirectives;
     const problems: Array<{
       ruleId: null;
       message: string;
       loc: { start: LocPosition; end: LocPosition };
     }> = [];
     const directives: DisableDirective[] = [];
-    const entries = this.#ensureParsedInlineDirectives();
-    const comments = entries.length > 0 ? this.#ensureComments() : [];
+    const entries = state.ensureParsedInlineDirectives();
+    const comments = entries.length > 0 ? state.ensureComments() : [];
 
     for (const { commentIndex, parsed, startLine, endLine } of entries) {
       if (parsed.disableKind === null) continue;
@@ -2019,8 +2065,8 @@ class SourceCodeImpl implements SourceCode {
       });
     }
 
-    this.#disableDirectives = { problems, directives };
-    return this.#disableDirectives;
+    state.disableDirectives = { problems, directives };
+    return state.disableDirectives;
   }
 }
 

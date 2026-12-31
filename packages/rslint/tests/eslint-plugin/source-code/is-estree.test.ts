@@ -840,7 +840,23 @@ describe('SourceCode lazy comments, backward cursors, padded slices, and scope c
     expect(sc1.getScope).toBe(sc2.getScope);
     expect(Object.hasOwn(sc1, 'getText')).toBe(false);
     expect(Object.hasOwn(sc1, 'lines')).toBe(false);
-    expect(Object.getOwnPropertySymbols(sc1)).toEqual([]);
+    expect(Object.keys(sc1).sort()).toEqual([
+      'ast',
+      'hasBOM',
+      'isESTree',
+      'parserServices',
+      'text',
+      'visitorKeys',
+    ]);
+    expect(Object.getOwnPropertyNames(sc1).sort()).toEqual([
+      'ast',
+      'hasBOM',
+      'isESTree',
+      'parserServices',
+      'text',
+      'visitorKeys',
+    ]);
+    expect(Object.getOwnPropertySymbols({ ...sc1 })).toEqual([]);
     expect(Object.getOwnPropertySymbols(Object.getPrototypeOf(sc1))).toEqual(
       [],
     );
@@ -856,5 +872,104 @@ describe('SourceCode lazy comments, backward cursors, padded slices, and scope c
     // Foreign non-SourceCodeImpl objects safely return empty engine state.
     expect(getEngineDisableDirectives({} as typeof sc1)).toEqual([]);
     expect(getEngineInlineScopeConfig({} as typeof sc1)).toEqual({});
+  });
+
+  test('SourceCode works transparently through Object.create, frozen Object.create, and Proxy wrappers (compat shims)', () => {
+    const text =
+      '/* header */\n/* eslint-disable-next-line no-console */\nconst x = 1;';
+    const id = mkSpanNode(
+      'Identifier',
+      text.indexOf('x'),
+      text.indexOf('x') + 1,
+      {
+        name: 'x',
+      },
+    );
+    const lit = mkSpanNode(
+      'Literal',
+      text.indexOf('1'),
+      text.indexOf('1') + 1,
+      {
+        value: 1,
+      },
+    );
+    const program = mkSpanNode('Program', 0, text.length, { body: [id, lit] });
+    id.parent = program;
+    lit.parent = program;
+    const globalScope = { type: 'global', set: new Map(), variables: [] };
+    const sc = createSourceCode({
+      text,
+      ast: program,
+      scopeManagerFactory: () => ({
+        scopes: [globalScope],
+        globalScope,
+        acquire: () => globalScope,
+      }),
+      parsedTokens: {
+        types: new Uint8Array([1, 0, 2, 4, 2]),
+        starts: new Uint32Array([
+          text.indexOf('const'),
+          text.indexOf('x'),
+          text.indexOf('='),
+          text.indexOf('1'),
+          text.indexOf(';'),
+        ]),
+        ends: new Uint32Array([
+          text.indexOf('const') + 5,
+          text.indexOf('x') + 1,
+          text.indexOf('=') + 1,
+          text.indexOf('1') + 1,
+          text.indexOf(';') + 1,
+        ]),
+      },
+      parsedComments: [
+        { type: 'Block', value: ' header ', start: 0, end: 12 },
+        {
+          type: 'Block',
+          value: ' eslint-disable-next-line no-console ',
+          start: 13,
+          end: 52,
+        },
+      ],
+    });
+
+    const wrappers: Array<readonly [string, typeof sc]> = [
+      ['Object.create', Object.create(sc) as typeof sc],
+      ['frozen Object.create', Object.freeze(Object.create(sc)) as typeof sc],
+      ['plain Proxy', new Proxy(sc, {})],
+      [
+        '@eslint/compat-style Proxy',
+        new Proxy(sc, {
+          get(target, prop, receiver) {
+            if (prop === 'legacyShim') return () => 'shimmed';
+            return Reflect.get(target, prop, receiver);
+          },
+        }),
+      ],
+    ];
+
+    for (const [label, wrapped] of wrappers) {
+      expect(wrapped.text, label).toBe(text);
+      expect(wrapped.ast, label).toBe(program);
+      expect(wrapped.lines, label).toEqual([
+        '/* header */',
+        '/* eslint-disable-next-line no-console */',
+        'const x = 1;',
+      ]);
+      expect(wrapped.getText(id), label).toBe('x');
+      expect(
+        wrapped.getAllComments().map((c) => c.value),
+        label,
+      ).toEqual([' header ', ' eslint-disable-next-line no-console ']);
+      expect(wrapped.getTokenAfter(id)?.value, label).toBe('=');
+      expect(wrapped.getLastToken(program)?.value, label).toBe(';');
+      expect(
+        wrapped.getTokens(id, 1, 1).map((t) => t.value),
+        label,
+      ).toEqual(['const', 'x', '=']);
+      expect(wrapped.getScope(id), label).toBe(globalScope);
+      expect(wrapped.tokensAndComments.length, label).toBe(7);
+      expect(getEngineDisableDirectives(wrapped), label).toHaveLength(1);
+    }
   });
 });

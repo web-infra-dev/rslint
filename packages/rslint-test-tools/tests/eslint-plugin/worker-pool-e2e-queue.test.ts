@@ -3114,7 +3114,7 @@ describe('WorkerPool demand-driven capacity', () => {
       expect(results[2].parseError).toBe('pool_degraded');
       expect(results[3].cancelled).toBe(true);
       expect(results[3].parseError).toBeUndefined();
-      expect(h.state.pendingQueue).toEqual([]);
+      expect(h.state.pendingQueue).toHaveLength(0);
     } finally {
       await h.close();
     }
@@ -3466,11 +3466,10 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
     // properties that the Finding 3 refactor introduced.
 
     test('queue: timers start only when each queued task is dispatched', async () => {
-      // Pre-refactor every queued task armed its timer synchronously.
-      // The queue model must arm only the one dispatched task; the remaining
-      // 19 receive a timer only when a worker actually takes them. An
-      // in-memory Worker drives each result event deterministically here; the
-      // real-worker backpressure test below separately covers integration.
+      // Pre-refactor every queued task armed its deadline synchronously.
+      // The queue model must dispatch only one task per worker and assign each
+      // queued task's deadline only when a worker takes it, monitored by one
+      // shared periodic sweep timer that stops when idle.
       const nonFiringTaskTimeoutMs = 24 * 60 * 60 * 1_000;
       const pool = new WorkerPool({
         configs: [],
@@ -3502,43 +3501,51 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
           configKey: LOCAL_CONFIG_DIR,
         });
       }
-      // Instrument this pool instance rather than retaining a global timer
-      // patch across an async boundary. Every dequeue enters dispatch
-      // synchronously, so each wrapper captures its exact product timer and
-      // restores the global before yielding.
       const originalDispatch = internals.dispatchToWorker;
-      const taskTimers: NodeJS.Timeout[] = [];
+      const sweepTimers: NodeJS.Timeout[] = [];
+      let perTaskSetTimeouts = 0;
       let dispatchCalls = 0;
       internals.dispatchToWorker = function (...args: unknown[]) {
         dispatchCalls++;
         const originalSetTimeout = globalThis.setTimeout;
+        const originalSetInterval = globalThis.setInterval;
         globalThis.setTimeout = ((
           callback: (...callbackArgs: any[]) => void,
           delay?: number,
           ...callbackArgs: any[]
         ) => {
-          const handle = originalSetTimeout(callback, delay, ...callbackArgs);
-          if (delay === nonFiringTaskTimeoutMs) {
-            handle.unref();
-            taskTimers.push(handle);
-          }
-          return handle;
+          if (delay === nonFiringTaskTimeoutMs) perTaskSetTimeouts++;
+          return originalSetTimeout(callback, delay, ...callbackArgs);
         }) as typeof setTimeout;
+        globalThis.setInterval = ((
+          callback: (...callbackArgs: any[]) => void,
+          delay?: number,
+          ...callbackArgs: any[]
+        ) => {
+          const handle = originalSetInterval(callback, delay, ...callbackArgs);
+          handle.unref();
+          sweepTimers.push(handle);
+          return handle;
+        }) as typeof setInterval;
         try {
           return originalDispatch.apply(this, args);
         } finally {
           globalThis.setTimeout = originalSetTimeout;
+          globalThis.setInterval = originalSetInterval;
         }
       };
 
       try {
         const resultsPromise = pool.lintBatch(tasks);
         expect(dispatchCalls).toBe(1);
-        expect(taskTimers).toHaveLength(1);
+        expect(perTaskSetTimeouts).toBe(0);
+        expect(sweepTimers).toHaveLength(1);
         expect(internals.pendingQueue).toHaveLength(19);
+        expect(slot.inflight.size).toBe(1);
 
+        let prevDeadline = 0;
         for (let i = 0; i < tasks.length; i++) {
-          expect(taskTimers).toHaveLength(i + 1);
+          expect(sweepTimers).toHaveLength(1);
           expect(internals.pendingQueue).toHaveLength(tasks.length - i - 1);
           expect(worker.posted).toHaveLength(i + 1);
           const message = worker.posted[i] as {
@@ -3546,6 +3553,11 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
             taskId: number;
           };
           expect(message.kind).toBe('task');
+          const pending = slot.inflight.get(message.taskId) as {
+            deadline: number;
+          };
+          expect(pending.deadline).toBeGreaterThanOrEqual(prevDeadline);
+          prevDeadline = pending.deadline;
           worker.emit('message', {
             kind: 'result',
             taskId: message.taskId,
@@ -3557,24 +3569,19 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
               cancelled: false,
             },
           });
-          expect(
-            (
-              taskTimers[i] as unknown as {
-                _destroyed?: boolean;
-              }
-            )._destroyed,
-          ).toBe(true);
         }
 
         const results = await resultsPromise;
         expect(dispatchCalls).toBe(20);
-        expect(taskTimers).toHaveLength(20);
+        expect(perTaskSetTimeouts).toBe(0);
+        expect(sweepTimers).toHaveLength(1);
+        expect(internals.timeoutSweepTimer).toBeUndefined();
         expect(
-          taskTimers.every(
-            (handle) =>
-              (handle as unknown as { _destroyed?: boolean })._destroyed ===
-              true,
-          ),
+          (
+            sweepTimers[0] as unknown as {
+              _destroyed?: boolean;
+            }
+          )._destroyed,
         ).toBe(true);
         expect(results).toHaveLength(20);
         for (const result of results) {
@@ -3583,7 +3590,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
         }
       } finally {
         internals.dispatchToWorker = originalDispatch;
-        for (const handle of taskTimers) clearTimeout(handle);
+        for (const handle of sweepTimers) clearInterval(handle);
         await pool.shutdown();
       }
     });

@@ -162,6 +162,36 @@ function captureTimeout(delayMs, action) {
   };
 }
 
+// Capture the shared periodic sweep interval created on dispatch without
+// waiting for wall-clock time. The returned fake handle supports unref() and
+// clearInterval().
+function captureSweepInterval(action) {
+  const original = globalThis.setInterval;
+  const callbacks = [];
+  globalThis.setInterval = function (callback, _delayValue, ...args) {
+    callbacks.push(() => callback(...args));
+    return { unref() {} };
+  };
+  let value;
+  try {
+    value = action();
+  } finally {
+    globalThis.setInterval = original;
+  }
+  return {
+    value,
+    count: callbacks.length,
+    fire() {
+      if (callbacks.length !== 1) {
+        throw new Error(
+          `expected exactly one sweep interval, got ${callbacks.length}`,
+        );
+      }
+      callbacks[0]();
+    },
+  };
+}
+
 const localTask = (filePath, text, rule = 'local/no-null') => ({
   filePath,
   frame: execFileSync(process.env.RSLINT_ESTREE_PROJECTOR, {
@@ -471,7 +501,7 @@ const scenarios = {
     await pool.init();
     milestone('init-done');
 
-    const captured = captureTimeout(capturedDelay, () =>
+    const captured = captureSweepInterval(() =>
       pool.lintBatch([localTask('wedge.ts', 'const x = 1;\n', 'hang/hang')]),
     );
     check(
@@ -481,6 +511,9 @@ const scenarios = {
     );
     await waitForFile(enteredFile, 'task timeout listener entry');
     milestone('hang-entered');
+    for (const pending of pool.workers[0].inflight.values()) {
+      pending.deadline = performance.now() - 1;
+    }
     captured.fire();
 
     const hangResult = await captured.value;
