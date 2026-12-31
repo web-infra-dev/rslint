@@ -2457,8 +2457,9 @@ func isMultiline(node *ast.Node, sf *ast.SourceFile) bool {
 var schemaJSON []byte
 
 var OrderRule = rule.Rule{
-	Name:   "import/order",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                     "import/order",
+	RequiresModuleResolution: true,
+	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := getOptions(ctx, rawOptions)
 		sf := ctx.SourceFile

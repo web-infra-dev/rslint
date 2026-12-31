@@ -104,6 +104,23 @@ type ProjectBuildRequest struct {
 	// lintprogram.RootOptions.LazyModuleResolution). Leave false (the default)
 	// to freeze module resolutions eagerly during Load().
 	LazyModuleResolution bool
+	// LazyModuleResolutionForTarget, when non-nil, reports whether a target
+	// permits deferring per-file direct import and module-augmentation
+	// resolution in source-only root Programs (for example, targets with zero
+	// enabled Go rules declaring RequiresModuleResolution). A source-only root
+	// Program defers direct module resolution when LazyModuleResolution is true
+	// or when no cross-file RootUniverse is active and
+	// LazyModuleResolutionForTarget returns true for every target in that batch
+	// (including any mapped target at its exact source path). Leave nil (the
+	// default) to rely solely on LazyModuleResolution.
+	LazyModuleResolutionForTarget func(target.File) bool
+	// SkipSourceBinding, when non-nil, reports whether a target requires no
+	// TypeScript binder pass (for example, source-only targets with zero native
+	// Go rules and no type checking). A source-only root Program skips
+	// binder.BindSourceFile only when SkipSourceBinding returns true for every
+	// target in that batch and no cross-file RootUniverse is active. Leave nil
+	// (the default) to bind every source-only root Program.
+	SkipSourceBinding func(target.File) bool
 }
 
 func (r ProjectBuildRequest) usesRightSizedCheckerPools() bool {
@@ -125,11 +142,13 @@ type ProjectSet struct {
 	targetBinding         *projectTargetBinding
 	// Missing entries use ordinary owner declarations. Present entries are an
 	// ordered candidate list; an empty list explicitly leaves a target unbound.
-	targetProjects       map[target.File][]int
-	lazyModuleResolution bool
-	fsCache              *lintprogram.SharedFSCache
-	fsCacheFS            vfs.FS
-	fsCacheVersion       batchResolverVersion
+	targetProjects                map[target.File][]int
+	lazyModuleResolution          bool
+	lazyModuleResolutionForTarget func(target.File) bool
+	skipSourceBinding             func(target.File) bool
+	fsCache                       *lintprogram.SharedFSCache
+	fsCacheFS                     vfs.FS
+	fsCacheVersion                batchResolverVersion
 }
 
 // Programs returns the configured rslint Programs in stable project-plan order.
@@ -571,6 +590,8 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 		}
 	}
 	set.lazyModuleResolution = request.LazyModuleResolution
+	set.lazyModuleResolutionForTarget = request.LazyModuleResolutionForTarget
+	set.skipSourceBinding = request.SkipSourceBinding
 	return set, nil
 }
 

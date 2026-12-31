@@ -139,21 +139,31 @@ const (
 	testFrameworkPathRoot   = "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
-var importUtilsCrossFileFuncs = map[string]struct{}{
-	"FindExport":                  {},
-	"GetExportMap":                {},
-	"GetLocalExportNames":         {},
-	"HasCommonJSNamespaceDefault": {},
-	"HasDefaultExport":            {},
-	"HasExport":                   {},
-	"IndexFor":                    {},
-	"MayHaveExport":               {},
-	"MayHaveNamespaceExport":      {},
-	"ResolveExportLookup":         {},
-	"ResolveExportQuery":          {},
+type importUtilsCapability struct {
+	crossFileAST     bool
+	moduleResolution bool
 }
 
-var importUtilsSingleFileFuncs = map[string]struct{}{
+var importUtilsExportedFuncs = map[string]importUtilsCapability{
+	// Cross-file export/index helpers (all transitively query Program module resolution).
+	"FindExport":                  {crossFileAST: true, moduleResolution: true},
+	"GetExportMap":                {crossFileAST: true, moduleResolution: true},
+	"GetLocalExportNames":         {crossFileAST: true, moduleResolution: true},
+	"HasCommonJSNamespaceDefault": {crossFileAST: true, moduleResolution: true},
+	"HasDefaultExport":            {crossFileAST: true, moduleResolution: true},
+	"HasExport":                   {crossFileAST: true, moduleResolution: true},
+	"IndexFor":                    {crossFileAST: true, moduleResolution: true},
+	"MayHaveExport":               {crossFileAST: true, moduleResolution: true},
+	"MayHaveNamespaceExport":      {crossFileAST: true, moduleResolution: true},
+	"ResolveExportLookup":         {crossFileAST: true, moduleResolution: true},
+	"ResolveExportQuery":          {crossFileAST: true, moduleResolution: true},
+
+	// Single-file resolution helpers (query Program module resolution without sibling ASTs).
+	"NewImportResolver":       {moduleResolution: true},
+	"ResolveTypeScript":       {moduleResolution: true},
+	"ResolveTypeScriptWithFS": {moduleResolution: true},
+
+	// Pure syntax, settings, path, and glob helpers.
 	"CommonJSRequireSource":         {},
 	"CompileGlob":                   {},
 	"CompileGlobRe":                 {},
@@ -170,13 +180,10 @@ var importUtilsSingleFileFuncs = map[string]struct{}{
 	"LiteralModuleSource":           {},
 	"MayHaveDynamicImport":          {},
 	"MemberReceiverNames":           {},
-	"NewImportResolver":             {},
 	"NewPathGroupMatcher":           {},
 	"NodeVersion":                   {},
 	"PlatformRelativePath":          {},
 	"RelativePathFromDirectory":     {},
-	"ResolveTypeScript":             {},
-	"ResolveTypeScriptWithFS":       {},
 	"SettingsFor":                   {},
 	"VisitModules":                  {},
 	"WithGlobCompileCounterForTest": {},
@@ -192,6 +199,29 @@ var programCrossFileMethods = map[string]struct{}{
 	"RootFileNames":                  {},
 	"SourceFiles":                    {},
 }
+
+var programModuleResolutionMethods = map[string]struct{}{
+	"GetResolvedModule":                    {},
+	"GetResolvedModuleFromModuleSpecifier": {},
+	"GetResolvedModulePath":                {},
+	"GetSourceFileForResolvedModule":       {},
+	"ModuleGraph":                          {},
+	"PackageNames":                         {},
+	"PackageNamesForSourceFile":            {},
+	"ResolveModule":                        {},
+	"ResolveModuleFromPath":                {},
+	"ResolveModuleName":                    {},
+	"ResolveModuleNameAt":                  {},
+	"ResolveModuleTarget":                  {},
+	"SourceFilePackageNames":               {},
+}
+
+type programScanMode uint8
+
+const (
+	scanCrossFileAST programScanMode = iota
+	scanModuleResolution
+)
 
 func unquoteImportPath(spec *ast.ImportSpec) string {
 	unquoted, err := strconv.Unquote(spec.Path.Value)
@@ -444,9 +474,30 @@ func classifyRhsList(lhsCount int, rhs []ast.Expr, s *declScope, dots dotImports
 }
 
 type fileScanner struct {
+	mode        programScanMode
 	dots        dotImports
 	safeResolve map[*ast.CallExpr]struct{}
 	hit         string
+}
+
+func (fs *fileScanner) matchesImportUtilsFunc(name string) bool {
+	caps, ok := importUtilsExportedFuncs[name]
+	if !ok {
+		return false
+	}
+	if fs.mode == scanModuleResolution {
+		return caps.moduleResolution
+	}
+	return caps.crossFileAST
+}
+
+func (fs *fileScanner) matchesProgramMethod(name string) bool {
+	if fs.mode == scanModuleResolution {
+		_, ok := programModuleResolutionMethods[name]
+		return ok
+	}
+	_, ok := programCrossFileMethods[name]
+	return ok
 }
 
 func (fs *fileScanner) markSafeResolveValueSpec(vs *ast.ValueSpec) {
@@ -460,29 +511,27 @@ func (fs *fileScanner) markSafeResolveValueSpec(vs *ast.ValueSpec) {
 func (fs *fileScanner) checkCall(call *ast.CallExpr, s *declScope) {
 	switch fn := unwrapParens(call.Fun).(type) {
 	case *ast.Ident:
-		if fs.dots.importUtils {
-			if _, cross := importUtilsCrossFileFuncs[fn.Name]; cross {
-				if _, shadowed := s.lookup(fn.Name); !shadowed {
-					fs.hit = "import/utils." + fn.Name
-				}
+		if fs.dots.importUtils && fs.matchesImportUtilsFunc(fn.Name) {
+			if _, shadowed := s.lookup(fn.Name); !shadowed {
+				fs.hit = "import/utils." + fn.Name
 			}
 		}
 	case *ast.SelectorExpr:
 		if id, isIdent := unwrapParens(fn.X).(*ast.Ident); isIdent {
 			if kind, found := s.lookup(id.Name); found && kind == declImportUtils {
-				if _, cross := importUtilsCrossFileFuncs[fn.Sel.Name]; cross {
+				if fs.matchesImportUtilsFunc(fn.Sel.Name) {
 					fs.hit = "import/utils." + fn.Sel.Name
 				}
 				return
 			}
 		}
-		if _, cross := programCrossFileMethods[fn.Sel.Name]; !cross {
+		if !fs.matchesProgramMethod(fn.Sel.Name) {
 			return
 		}
 		if !classifyExpr(fn.X, s, fs.dots).isProgram() && classifyType(fn.X, s, fs.dots) != declExplicitProgram {
 			return
 		}
-		if fn.Sel.Name == "ResolveModule" || fn.Sel.Name == "ResolveModuleNameAt" {
+		if fs.mode == scanCrossFileAST && (fn.Sel.Name == "ResolveModule" || fn.Sel.Name == "ResolveModuleNameAt") {
 			if _, discarded := fs.safeResolve[call]; discarded {
 				return
 			}
@@ -820,10 +869,11 @@ func (fs *fileScanner) walkExpr(expr ast.Expr, s *declScope) {
 	}
 }
 
-// findDirectCrossFileCallInPackage scans all files of a package for cross-file
-// Program methods or import/utils functions whose receivers resolve at the call
-// site to an unambiguous Program, RuleContext, or import/utils declaration.
-func findDirectCrossFileCallInPackage(files []*ast.File) (string, int) {
+// findDirectProgramCallInPackage scans all files of a package for Program
+// methods or import/utils functions matching mode whose receivers resolve at
+// the call site to an unambiguous Program, RuleContext, or import/utils
+// declaration.
+func findDirectProgramCallInPackage(files []*ast.File, mode programScanMode) (string, int) {
 	pkgScope := &declScope{}
 	for _, f := range files {
 		for _, decl := range f.Decls {
@@ -898,6 +948,7 @@ func findDirectCrossFileCallInPackage(files []*ast.File) (string, int) {
 
 	for i, f := range files {
 		fs := fileScanner{
+			mode:        mode,
 			dots:        fileDots[i],
 			safeResolve: make(map[*ast.CallExpr]struct{}),
 		}
@@ -929,8 +980,17 @@ func findDirectCrossFileCallInPackage(files []*ast.File) (string, int) {
 	return "", -1
 }
 
+func findDirectCrossFileCallInPackage(files []*ast.File) (string, int) {
+	return findDirectProgramCallInPackage(files, scanCrossFileAST)
+}
+
 func findDirectCrossFileCall(parsed *ast.File) string {
 	hit, _ := findDirectCrossFileCallInPackage([]*ast.File{parsed})
+	return hit
+}
+
+func findDirectModuleResolutionCall(parsed *ast.File) string {
+	hit, _ := findDirectProgramCallInPackage([]*ast.File{parsed}, scanModuleResolution)
 	return hit
 }
 
@@ -958,54 +1018,41 @@ func assertImportUtilsExportedFuncsClassified(t *testing.T, sourceParser *ruleSo
 			if !ok || fn.Recv != nil || !ast.IsExported(fn.Name.Name) {
 				continue
 			}
-			_, isCross := importUtilsCrossFileFuncs[fn.Name.Name]
-			_, isSingle := importUtilsSingleFileFuncs[fn.Name.Name]
-			if !isCross && !isSingle {
+			if _, classified := importUtilsExportedFuncs[fn.Name.Name]; !classified {
 				unclassified = append(unclassified, fmt.Sprintf("%s:%s", entry.Name(), fn.Name.Name))
 			}
 		}
 	}
 	if len(unclassified) > 0 {
 		sort.Strings(unclassified)
-		t.Fatalf("exported functions in internal/plugins/import/utils must be classified in importUtilsCrossFileFuncs or importUtilsSingleFileFuncs: %v", unclassified)
+		t.Fatalf("exported functions in internal/plugins/import/utils must be classified in importUtilsExportedFuncs: %v", unclassified)
 	}
 }
 
-// TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST statically
-// checks directly recognizable cross-file AST and module-graph calls across
-// non-type-aware rules that have not declared RequiresCrossFileAST: true.
-func TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST(t *testing.T) {
-	catalog := rules.All().AllRules()
-	keys := make([]string, 0, len(catalog))
-	for k := range catalog {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+type ruleDirScan struct {
+	selector string
+	file     string
+}
 
-	sourceParser := newRuleSourceParser()
-	assertImportUtilsExportedFuncsClassified(t, sourceParser)
-
-	type dirScan struct {
-		selector string
-		file     string
-	}
-	scannedDirs := make(map[string]dirScan)
+func newRulePackageScanner(t *testing.T, sourceParser *ruleSourceParser, mode programScanMode) func(key string, impl rule.Rule) ruleDirScan {
+	t.Helper()
+	scannedDirs := make(map[string]ruleDirScan)
 	visitedInChain := make(map[string]bool)
 
-	var scanDir func(pkgDir string) dirScan
-	scanDir = func(pkgDir string) dirScan {
+	var scanDir func(pkgDir string) ruleDirScan
+	scanDir = func(pkgDir string) ruleDirScan {
 		if hit, cached := scannedDirs[pkgDir]; cached {
 			return hit
 		}
 		if visitedInChain[pkgDir] {
-			return dirScan{}
+			return ruleDirScan{}
 		}
 		visitedInChain[pkgDir] = true
 		defer delete(visitedInChain, pkgDir)
 
 		var helperDirs []string
 		seenHelperDirs := make(map[string]struct{})
-		var hit dirScan
+		var hit ruleDirScan
 
 		entries, err := os.ReadDir(pkgDir)
 		if err != nil {
@@ -1044,8 +1091,8 @@ func TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST(t *testing.
 				}
 			}
 		}
-		if found, idx := findDirectCrossFileCallInPackage(pkgFiles); found != "" {
-			hit = dirScan{selector: found, file: pkgPaths[idx]}
+		if found, idx := findDirectProgramCallInPackage(pkgFiles, mode); found != "" {
+			hit = ruleDirScan{selector: found, file: pkgPaths[idx]}
 		}
 		if hit.selector == "" {
 			sort.Strings(helperDirs)
@@ -1060,12 +1107,7 @@ func TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST(t *testing.
 		return hit
 	}
 
-	var failures []string
-	for _, key := range keys {
-		impl := catalog[key]
-		if impl.RequiresTypeInfo || impl.RequiresCrossFileAST {
-			continue
-		}
+	return func(key string, impl rule.Rule) ruleDirScan {
 		_, ruleFile, err := sourceParser.runBodyFor(impl.Run)
 		if err != nil {
 			t.Fatalf("rule %q: %v", key, err)
@@ -1088,7 +1130,32 @@ func TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST(t *testing.
 				}
 			}
 		}
-		if hit.selector != "" {
+		return hit
+	}
+}
+
+// TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST statically
+// checks directly recognizable cross-file AST and module-graph calls across
+// non-type-aware rules that have not declared RequiresCrossFileAST: true.
+func TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST(t *testing.T) {
+	catalog := rules.All().AllRules()
+	keys := make([]string, 0, len(catalog))
+	for k := range catalog {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	sourceParser := newRuleSourceParser()
+	assertImportUtilsExportedFuncsClassified(t, sourceParser)
+	scanRule := newRulePackageScanner(t, sourceParser, scanCrossFileAST)
+
+	var failures []string
+	for _, key := range keys {
+		impl := catalog[key]
+		if impl.RequiresTypeInfo || impl.RequiresCrossFileAST {
+			continue
+		}
+		if hit := scanRule(key, impl); hit.selector != "" {
 			failures = append(failures, fmt.Sprintf(
 				"%s: rule %q calls cross-file API %q without declaring RequiresCrossFileAST: true",
 				hit.file, key, hit.selector,
@@ -1099,6 +1166,155 @@ func TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST(t *testing.
 	if len(failures) > 0 {
 		t.Fatalf("non-type-aware rules access sibling SourceFile ASTs without RequiresCrossFileAST: true:\n  %s",
 			strings.Join(failures, "\n  "))
+	}
+}
+
+// checkAllRulesModuleResolutionInvariants statically enforces bidirectional
+// accuracy of Rule.RequiresModuleResolution:
+//   - every non-type-aware Go rule whose package (or transitive internal helper)
+//     calls Program module-resolution methods or import/utils resolution helpers
+//     must declare RequiresModuleResolution: true;
+//   - no rule may declare RequiresModuleResolution: true when it is type-aware
+//     or makes no module-resolution calls.
+func checkAllRulesModuleResolutionInvariants(t *testing.T) {
+	t.Helper()
+	catalog := rules.All().AllRules()
+	keys := make([]string, 0, len(catalog))
+	for k := range catalog {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	sourceParser := newRuleSourceParser()
+	assertImportUtilsExportedFuncsClassified(t, sourceParser)
+	scanRule := newRulePackageScanner(t, sourceParser, scanModuleResolution)
+
+	var failures []string
+	for _, key := range keys {
+		impl := catalog[key]
+		if impl.RequiresTypeInfo {
+			if impl.RequiresModuleResolution {
+				failures = append(failures, fmt.Sprintf(
+					"rule %q declares RequiresModuleResolution: true alongside RequiresTypeInfo: true (type-aware rules already require a full Program)",
+					key,
+				))
+			}
+			continue
+		}
+		hit := scanRule(key, impl)
+		switch {
+		case !impl.RequiresModuleResolution && hit.selector != "":
+			failures = append(failures, fmt.Sprintf(
+				"%s: rule %q calls module-resolution API %q without declaring RequiresModuleResolution: true",
+				hit.file, key, hit.selector,
+			))
+		case impl.RequiresModuleResolution && hit.selector == "":
+			failures = append(failures, fmt.Sprintf(
+				"rule %q declares RequiresModuleResolution: true but calls no Program module-resolution or import/utils resolver API",
+				key,
+			))
+		}
+	}
+
+	if len(failures) > 0 {
+		t.Fatalf("Rule.RequiresModuleResolution static invariant violations:\n  %s",
+			strings.Join(failures, "\n  "))
+	}
+}
+
+// TestAllRules_ModuleResolutionQueriesDeclareRequiresModuleResolution statically
+// enforces that non-type-aware Go rules querying Program module resolution declare
+// RequiresModuleResolution: true, and rules that do not omit it.
+func TestAllRules_ModuleResolutionQueriesDeclareRequiresModuleResolution(t *testing.T) {
+	checkAllRulesModuleResolutionInvariants(t)
+}
+
+func TestFindDirectModuleResolutionCall_UnambiguousReceivers(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "resolve-module-discarding-target-ast-still-requires-module-resolution",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func run(ctx rule.RuleContext) {
+	resolved, _, ok := ctx.Program().ResolveModule(ctx.SourceFile, src)
+	_, _ = resolved, ok
+}`,
+			want: "Program.ResolveModule",
+		},
+		{
+			name: "resolve-module-name-at-discarding-target-ast-still-requires-module-resolution",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/program"
+func helper(p *program.Program) {
+	resolved, _, ok := p.ResolveModuleNameAt(nil, "x", nil)
+	_, _ = resolved, ok
+}`,
+			want: "Program.ResolveModuleNameAt",
+		},
+		{
+			name: "get-resolved-module-path-detected",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/rule"
+func run(ctx rule.RuleContext) {
+	_ = ctx.Program().GetResolvedModulePath(ctx.SourceFile, src, 0)
+}`,
+			want: "Program.GetResolvedModulePath",
+		},
+		{
+			name: "import-utils-new-import-resolver-detected",
+			src: `package sample
+import import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+func run() {
+	_ = import_utils.NewImportResolver(ctx)
+}`,
+			want: "import/utils.NewImportResolver",
+		},
+		{
+			name: "import-utils-resolve-typescript-detected",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+func run() {
+	_, _ = utils.ResolveTypeScript(ctx, "./a", src)
+}`,
+			want: "import/utils.ResolveTypeScript",
+		},
+		{
+			name: "pure-import-utils-settings-not-flagged",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+func run() {
+	_ = utils.SettingsFor(ctx)
+}`,
+			want: "",
+		},
+		{
+			name: "shadowed-program-receiver-not-flagged",
+			src: `package sample
+import "github.com/web-infra-dev/rslint/internal/program"
+func helper(p *program.Program, local other) {
+	{
+		p := local
+		_ = p.GetResolvedModule(nil, "a", 0)
+	}
+}`,
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			parsed, err := parser.ParseFile(fset, "sample.go", tc.src, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatalf("parse snippet: %v", err)
+			}
+			if got := findDirectModuleResolutionCall(parsed); got != tc.want {
+				t.Fatalf("findDirectModuleResolutionCall() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

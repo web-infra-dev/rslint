@@ -176,8 +176,9 @@ type manifestDeps struct {
 // Upstream uses literal messages, without message IDs or edits. Read manifests
 // through the invocation's Program universe so edits and separate VFSs stay isolated.
 var NoExtraneousDependenciesRule = rule.Rule{
-	Name:   "import/no-extraneous-dependencies",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                     "import/no-extraneous-dependencies",
+	RequiresModuleResolution: true,
+	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		p := program.FromContext(&ctx)
 		if !p.IsValid() {

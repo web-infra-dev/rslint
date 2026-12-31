@@ -5172,3 +5172,578 @@ func TestOneShotSnapshotTrackerLinearPruneAndPerBatchDeletion(t *testing.T) {
 		t.Fatal("setConfiguredLoads(0) retained slot files")
 	}
 }
+
+func TestLazyModuleResolutionForTargetLoadCLIAndPlanLoads(t *testing.T) {
+	t.Run("LoadCLI_pure_lazy_vs_mixed_forces_eager", func(t *testing.T) {
+		rawDir := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(rawDir); err == nil {
+			rawDir = resolved
+		}
+		dir := tspath.NormalizePath(rawDir)
+		writeProgramTestFiles(t, dir, map[string]string{
+			"package.json":                       `{"name":"loader-lazy-pred","version":"1.0.0","type":"module"}`,
+			"node_modules/lazy-pkg/package.json": `{"name":"lazy-pkg","version":"1.0.0","main":"./index.js"}`,
+			"node_modules/lazy-pkg/index.js":     "export const v = 1;\n",
+			"src/a.ts":                           "import { v } from 'lazy-pkg';\nexport const a = v;\n",
+			"src/b.ts":                           "import { v } from 'lazy-pkg';\nexport const b = v;\n",
+		})
+		base := bundled.WrapFS(osvfs.FS())
+		aPath := tspath.ResolvePath(dir, "src/a.ts")
+		bPath := tspath.ResolvePath(dir, "src/b.ts")
+		targetA := testLintTarget(base, dir, aPath)
+		targetB := testLintTarget(base, dir, bPath)
+		plan := target.Plan{Files: []target.File{targetA, targetB}}
+		policies := map[target.File]rslintconfig.ProjectPolicy{targetA: {}, targetB: {}}
+		wantResolved := base.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(dir, "node_modules/lazy-pkg/index.js"))).AsString()
+
+		// 1. Pure lazy predicate -> zero node_modules/lazy-pkg probes during LoadCLI.
+		lazyFS := &loaderProbeCountingFS{FS: base}
+		lazySession := NewSession(lazyFS)
+		lazySet, err := lazySession.BuildProjects(ProjectBuildRequest{
+			Scope:                         ActiveOwners,
+			Targets:                       plan,
+			Policies:                      policies,
+			OneShot:                       true,
+			LazyModuleResolutionForTarget: func(target.File) bool { return true },
+			SingleThreaded:                true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects(pure lazy): %v", err)
+		}
+		lazyFS.reset()
+		lazyRes, err := lazySession.LoadCLI(lazySet, plan, dir, true)
+		if err != nil || len(lazyRes.Programs) != 1 {
+			t.Fatalf("LoadCLI(pure lazy): programs=%d err=%v", len(lazyRes.Programs), err)
+		}
+		for _, probed := range lazyFS.snapshot() {
+			if strings.Contains(probed, "node_modules/lazy-pkg") {
+				t.Fatalf("pure lazy LoadCLI eagerly probed %q", probed)
+			}
+		}
+		sf := lazyRes.Programs[0].GetSourceFile(aPath)
+		resolved := lazyRes.Programs[0].GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+		if resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName.AsString() != wantResolved {
+			t.Fatalf("lazy query resolution = %+v, want %q", resolved, wantResolved)
+		}
+
+		// 2. Mixed batch (one target requires eager resolution) -> entire batch resolves eagerly during LoadCLI.
+		mixedFS := &loaderProbeCountingFS{FS: base}
+		mixedSession := NewSession(mixedFS)
+		mixedSet, err := mixedSession.BuildProjects(ProjectBuildRequest{
+			Scope:                         ActiveOwners,
+			Targets:                       plan,
+			Policies:                      policies,
+			OneShot:                       true,
+			LazyModuleResolutionForTarget: func(f target.File) bool { return f.Path != aPath },
+			SingleThreaded:                true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects(mixed): %v", err)
+		}
+		mixedFS.reset()
+		mixedRes, err := mixedSession.LoadCLI(mixedSet, plan, dir, true)
+		if err != nil || len(mixedRes.Programs) != 1 {
+			t.Fatalf("LoadCLI(mixed): programs=%d err=%v", len(mixedRes.Programs), err)
+		}
+		sawLazyPkgProbe := false
+		for _, probed := range mixedFS.snapshot() {
+			if strings.Contains(probed, "node_modules/lazy-pkg") {
+				sawLazyPkgProbe = true
+				break
+			}
+		}
+		if !sawLazyPkgProbe {
+			t.Fatal("mixed batch expected eager node_modules/lazy-pkg probe during LoadCLI")
+		}
+	})
+
+	t.Run("LoadCLI_canonical_mapping_overwrite_forces_eager", func(t *testing.T) {
+		rawDir := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(rawDir); err == nil {
+			rawDir = resolved
+		}
+		dir := tspath.NormalizePath(rawDir)
+		writeProgramTestFiles(t, dir, map[string]string{
+			"package.json":                       `{"name":"loader-canon-eager","version":"1.0.0","type":"module"}`,
+			"node_modules/lazy-pkg/package.json": `{"name":"lazy-pkg","version":"1.0.0","main":"./index.js"}`,
+			"node_modules/lazy-pkg/index.js":     "export const v = 1;\n",
+			"tsconfig.json":                      `{"compilerOptions":{"noLib":true},"files":["link.ts"]}`,
+			"real.ts":                            "import { v } from 'lazy-pkg';\nexport const x = v;\n",
+		})
+		if err := os.Symlink(filepath.Join(filepath.FromSlash(dir), "real.ts"), filepath.Join(filepath.FromSlash(dir), "link.ts")); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		base := bundled.WrapFS(osvfs.FS())
+		realPath := tspath.ResolvePath(dir, "real.ts")
+		linkPath := tspath.ResolvePath(dir, "link.ts")
+		realTarget := testLintTarget(base, dir, realPath)
+		linkTarget := testLintTarget(base, dir, linkPath)
+		decl := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"tsconfig.json"}}
+		plan := target.Plan{Files: []target.File{realTarget, linkTarget}}
+		policies := map[target.File]rslintconfig.ProjectPolicy{
+			realTarget: {ProjectDisabled: true},
+			linkTarget: {ExplicitProject: decl},
+		}
+		probeFS := &loaderProbeCountingFS{FS: base}
+		session := NewSession(probeFS)
+		set, err := session.BuildProjects(ProjectBuildRequest{
+			Scope:                         Targeted,
+			Targets:                       plan,
+			Policies:                      policies,
+			OneShot:                       true,
+			LazyModuleResolutionForTarget: func(f target.File) bool { return f.Path == realPath },
+			SingleThreaded:                true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects: %v", err)
+		}
+		probeFS.reset()
+		res, err := session.LoadCLI(set, plan, dir, true)
+		if err != nil || len(res.Programs) != 2 {
+			t.Fatalf("LoadCLI: programs=%d err=%v", len(res.Programs), err)
+		}
+		sawLazyPkgProbe := false
+		for _, probed := range probeFS.snapshot() {
+			if strings.Contains(probed, "node_modules/lazy-pkg") {
+				sawLazyPkgProbe = true
+				break
+			}
+		}
+		if !sawLazyPkgProbe {
+			t.Fatal("expected unbound program to resolve eagerly when canonical mapping target forbids lazy resolution")
+		}
+	})
+
+	t.Run("streamed_PlanLoads_per_batch_eager_and_lazy", func(t *testing.T) {
+		const totalFiles = unboundRootBatchSize + 4
+		rawDir := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(rawDir); err == nil {
+			rawDir = resolved
+		}
+		dir := tspath.NormalizePath(rawDir)
+		files := map[string]string{
+			"package.json":                        `{"name":"stream-per-batch-lazy","version":"1.0.0","type":"module"}`,
+			"node_modules/eager-pkg/package.json": `{"name":"eager-pkg","version":"1.0.0","main":"./index.js"}`,
+			"node_modules/eager-pkg/index.js":     "export const e = 1;\n",
+			"node_modules/lazy-only/package.json": `{"name":"lazy-only","version":"1.0.0","main":"./index.js"}`,
+			"node_modules/lazy-only/index.js":     "export const l = 1;\n",
+		}
+		paths := make([]string, totalFiles)
+		for i := range totalFiles {
+			rel := fmt.Sprintf("src/f_%03d.ts", i)
+			if i == 0 {
+				files[rel] = "import { e } from 'eager-pkg';\nexport const v0 = e;\n"
+			} else {
+				files[rel] = fmt.Sprintf("import { l } from 'lazy-only';\nexport const v%d = l;\n", i)
+			}
+			paths[i] = tspath.ResolvePath(dir, rel)
+		}
+		writeProgramTestFiles(t, dir, files)
+		base := bundled.WrapFS(osvfs.FS())
+		targets := make([]target.File, totalFiles)
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, totalFiles)
+		for i, p := range paths {
+			targets[i] = testLintTarget(base, dir, p)
+			policies[targets[i]] = rslintconfig.ProjectPolicy{}
+		}
+		probeFS := &loaderProbeCountingFS{FS: base}
+		loads, err := NewSession(probeFS).PlanLoads(ProjectBuildRequest{
+			Scope:                         ActiveOwners,
+			Targets:                       target.Plan{Files: targets},
+			Policies:                      policies,
+			OneShot:                       true,
+			SingleThreaded:                true,
+			LazyModuleResolutionForTarget: func(f target.File) bool { return f.Path != paths[0] },
+		}, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+		}
+
+		// Batch 1 contains only paths[len(batch0):] (all permit lazy resolution)
+		// -> zero node_modules/lazy-only probes during Load().
+		probeFS.reset()
+		if _, err := loads[1].Load(); err != nil {
+			t.Fatalf("batch 1 Load: %v", err)
+		}
+		for _, probed := range probeFS.snapshot() {
+			if strings.Contains(probed, "node_modules/lazy-only") {
+				t.Fatalf("lazy batch 1 eagerly probed %q", probed)
+			}
+		}
+
+		// Batch 0 contains paths[0] (forbids lazy resolution) -> eagerly probes eager-pkg during Load().
+		probeFS.reset()
+		if _, err := loads[0].Load(); err != nil {
+			t.Fatalf("batch 0 Load: %v", err)
+		}
+		sawEagerProbe := false
+		for _, probed := range probeFS.snapshot() {
+			if strings.Contains(probed, "node_modules/eager-pkg") {
+				sawEagerProbe = true
+				break
+			}
+		}
+		if !sawEagerProbe {
+			t.Fatal("eager batch 0 did not eagerly probe node_modules/eager-pkg during Load()")
+		}
+	})
+
+	t.Run("streamed_PlanLoads_cross_file_policy_preserves_load_time_cycle", func(t *testing.T) {
+		const fillerCount = unboundRootBatchSize - 1 // 191 fillers + a.js + pkg/src/z.js = 193 -> 2 batches (97 + 96)
+		rawDir := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(rawDir); err == nil {
+			rawDir = resolved
+		}
+		dir := tspath.NormalizePath(rawDir)
+		files := map[string]string{
+			"package.json":         `{"name":"cross-batch-cycle-loader","version":"1.0.0","type":"module"}`,
+			"a.js":                 "import './pkg';\n",
+			"pkg/package.json":     `{"main":"./src/z.js"}`,
+			"pkg/src/package.json": `{"type":"module"}`,
+			"pkg/src/z.js":         "import '../../a.js';\n",
+			"pkg/src/leaf.js":      "export const leaf = 1;\n",
+		}
+		paths := make([]string, 0, fillerCount+2)
+		aPath := tspath.ResolvePath(dir, "a.js")
+		zPath := tspath.ResolvePath(dir, "pkg/src/z.js")
+		paths = append(paths, aPath)
+		for i := range fillerCount {
+			rel := fmt.Sprintf("f_%03d.js", i)
+			files[rel] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+			paths = append(paths, tspath.ResolvePath(dir, rel))
+		}
+		paths = append(paths, zPath)
+		writeProgramTestFiles(t, dir, files)
+
+		base := bundled.WrapFS(osvfs.FS())
+		targets := make([]target.File, len(paths))
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
+		for i, p := range paths {
+			tf := testLintTarget(base, dir, p)
+			targets[i] = tf
+			policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: p == zPath}
+		}
+
+		// Batch 0 contains a.js and has zero module-resolving targets, while
+		// batch 1 contains pkg/src/z.js with RequiresCrossFileAST: true. Because
+		// hasCrossFilePolicy is true, batch 0 must stay eager so a.js's ./pkg
+		// resolution is frozen into the shared RootUniverse at load time.
+		loads, err := NewSession(base).PlanLoads(ProjectBuildRequest{
+			Scope:                         ActiveOwners,
+			Targets:                       target.Plan{Files: targets},
+			Policies:                      policies,
+			OneShot:                       true,
+			SingleThreaded:                true,
+			LazyModuleResolutionForTarget: func(f target.File) bool { return f.Path != zPath },
+		}, dir, false)
+		if err != nil || len(loads) != 2 || loads[0].TargetCount != 97 || loads[1].TargetCount != 96 {
+			t.Fatalf("PlanLoads expected 2 balanced batches (97 + 96), got loads=%d err=%v", len(loads), err)
+		}
+
+		res0, err := loads[0].Load()
+		if err != nil || len(res0.Programs) != 1 {
+			t.Fatalf("batch 0 Load: programs=%d err=%v", len(res0.Programs), err)
+		}
+		res1, err := loads[1].Load()
+		if err != nil || len(res1.Programs) != 1 {
+			t.Fatalf("batch 1 Load: programs=%d err=%v", len(res1.Programs), err)
+		}
+
+		// Redirect pkg/package.json after both batches have finished loading;
+		// batch 1's cross-file import/no-cycle must still see the load-time cycle.
+		if err := os.WriteFile(filepath.Join(rawDir, "pkg", "package.json"), []byte(`{"main":"./src/leaf.js"}`), 0o644); err != nil {
+			t.Fatalf("redirect pkg/package.json: %v", err)
+		}
+
+		noCycleRules := []rule.ConfiguredRule{{
+			Name:                     no_cycle.NoCycleRule.Name,
+			Severity:                 rule.SeverityError,
+			RequiresCrossFileAST:     no_cycle.NoCycleRule.RequiresCrossFileAST,
+			RequiresModuleResolution: no_cycle.NoCycleRule.RequiresModuleResolution,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				if ctx.SourceFile == nil || ctx.SourceFile.FileName().AsString() != zPath {
+					return nil
+				}
+				return no_cycle.NoCycleRule.Run(ctx, nil)
+			},
+		}}
+		diags := canonicalizeDiagnostics(lintProgramsWithRules(t, res1.Programs, res1.TargetsByProgram, noCycleRules, true))
+		if len(diags) != 1 || diags[0].RuleName != no_cycle.NoCycleRule.Name || diags[0].FilePath != zPath {
+			t.Fatalf("expected 1 load-time import/no-cycle diagnostic on %q after post-load manifest redirect, got %+v", zPath, diags)
+		}
+	})
+}
+
+func TestSkipSourceBindingLoadCLIAndPlanLoads(t *testing.T) {
+	t.Run("single_batch_LoadCLI_pure_mixed_default_and_reuse", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		writeProgramTestFiles(t, dir, map[string]string{
+			"src/a.ts": "export const a = 1;\n",
+			"src/b.ts": "export const b = 2;\n",
+		})
+		base := bundled.WrapFS(osvfs.FS())
+		aPath := tspath.ResolvePath(dir, "src/a.ts")
+		bPath := tspath.ResolvePath(dir, "src/b.ts")
+		targetA := testLintTarget(base, dir, aPath)
+		targetB := testLintTarget(base, dir, bPath)
+		plan := target.Plan{Files: []target.File{targetA, targetB}}
+		policies := map[target.File]rslintconfig.ProjectPolicy{targetA: {}, targetB: {}}
+
+		// Pure skip -> unbound.
+		session := NewSession(base)
+		set, err := session.BuildProjects(ProjectBuildRequest{
+			Scope:             ActiveOwners,
+			Targets:           plan,
+			Policies:          policies,
+			OneShot:           true,
+			SkipSourceBinding: func(target.File) bool { return true },
+			SingleThreaded:    true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects(pure skip): %v", err)
+		}
+		res, err := session.LoadCLI(set, plan, dir, true)
+		if err != nil || len(res.Programs) != 1 {
+			t.Fatalf("LoadCLI(pure skip): programs=%d err=%v", len(res.Programs), err)
+		}
+		for _, sf := range res.Programs[0].SourceFiles() {
+			if sf.IsBound() {
+				t.Fatalf("pure skip expected unbound %s", sf.FileName())
+			}
+		}
+
+		// Mixed batch (a requires binding, b skips) -> entire batch bound.
+		mixedSet, err := session.BuildProjects(ProjectBuildRequest{
+			Scope:             ActiveOwners,
+			Targets:           plan,
+			Policies:          policies,
+			OneShot:           true,
+			SkipSourceBinding: func(f target.File) bool { return f.Path != aPath },
+			SingleThreaded:    true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects(mixed): %v", err)
+		}
+		mixedRes, err := session.LoadCLI(mixedSet, plan, dir, true)
+		if err != nil || len(mixedRes.Programs) != 1 {
+			t.Fatalf("LoadCLI(mixed): programs=%d err=%v", len(mixedRes.Programs), err)
+		}
+		for _, sf := range mixedRes.Programs[0].SourceFiles() {
+			if !sf.IsBound() {
+				t.Fatalf("mixed batch expected bound %s", sf.FileName())
+			}
+		}
+
+		// Default (nil predicate) -> bound.
+		defSet, err := session.BuildProjects(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        plan,
+			Policies:       policies,
+			SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects(default): %v", err)
+		}
+		defRes, err := session.LoadCLI(defSet, plan, dir, true)
+		if err != nil || len(defRes.Programs) != 1 {
+			t.Fatalf("LoadCLI(default): programs=%d err=%v", len(defRes.Programs), err)
+		}
+		for _, sf := range defRes.Programs[0].SourceFiles() {
+			if !sf.IsBound() {
+				t.Fatalf("default LoadCLI expected bound %s", sf.FileName())
+			}
+		}
+
+		// EnableASTReuse + SkipSourceBinding followed by a bound build on the
+		// same Session must never serve an unbound AST.
+		reuseSession := NewSession(base)
+		reuseSession.EnableASTReuse()
+		skipReuseSet, err := reuseSession.BuildProjects(ProjectBuildRequest{
+			Scope:             ActiveOwners,
+			Targets:           plan,
+			Policies:          policies,
+			SkipSourceBinding: func(target.File) bool { return true },
+			SingleThreaded:    true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects(reuse skip): %v", err)
+		}
+		if _, err := reuseSession.LoadCLI(skipReuseSet, plan, dir, true); err != nil {
+			t.Fatalf("LoadCLI(reuse skip): %v", err)
+		}
+		boundReuseSet, err := reuseSession.BuildProjects(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        plan,
+			Policies:       policies,
+			SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects(reuse bound): %v", err)
+		}
+		boundReuseRes, err := reuseSession.LoadCLI(boundReuseSet, plan, dir, true)
+		if err != nil || len(boundReuseRes.Programs) != 1 {
+			t.Fatalf("LoadCLI(reuse bound): programs=%d err=%v", len(boundReuseRes.Programs), err)
+		}
+		for _, sf := range boundReuseRes.Programs[0].SourceFiles() {
+			if !sf.IsBound() {
+				t.Fatalf("reuse bound build received unbound %s", sf.FileName())
+			}
+		}
+	})
+
+	t.Run("LoadCLI_canonical_mapping_overwrite_forces_binding", func(t *testing.T) {
+		rawDir := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(rawDir); err == nil {
+			rawDir = resolved
+		}
+		dir := tspath.NormalizePath(rawDir)
+		writeProgramTestFiles(t, dir, map[string]string{
+			"tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["link.ts"]}`,
+			"real.ts":       "export const x = 1;\n",
+		})
+		if err := os.Symlink(filepath.Join(filepath.FromSlash(dir), "real.ts"), filepath.Join(filepath.FromSlash(dir), "link.ts")); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		base := bundled.WrapFS(osvfs.FS())
+		realPath := tspath.ResolvePath(dir, "real.ts")
+		linkPath := tspath.ResolvePath(dir, "link.ts")
+		realTarget := testLintTarget(base, dir, realPath)
+		linkTarget := testLintTarget(base, dir, linkPath)
+		decl := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"tsconfig.json"}}
+		// realTarget is unbound and skips binding, while linkTarget is bound to
+		// tsconfig.json and overwrites real.ts's canonical entry in
+		// LintTargetBySourcePath with a target that requires binding.
+		plan := target.Plan{Files: []target.File{realTarget, linkTarget}}
+		policies := map[target.File]rslintconfig.ProjectPolicy{
+			realTarget: {ProjectDisabled: true},
+			linkTarget: {ExplicitProject: decl},
+		}
+		session := NewSession(base)
+		set, err := session.BuildProjects(ProjectBuildRequest{
+			Scope:             Targeted,
+			Targets:           plan,
+			Policies:          policies,
+			OneShot:           true,
+			SkipSourceBinding: func(f target.File) bool { return f.Path == realPath },
+			SingleThreaded:    true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects: %v", err)
+		}
+		res, err := session.LoadCLI(set, plan, dir, true)
+		if err != nil || len(res.Programs) != 2 {
+			t.Fatalf("LoadCLI: programs=%d err=%v", len(res.Programs), err)
+		}
+		unboundProg := res.Programs[1]
+		sf := unboundProg.GetSourceFile(realPath)
+		if sf == nil || !sf.IsBound() {
+			t.Fatalf("expected unbound program for %q to stay bound when canonical mapping target requires binding (sf=%v)", realPath, sf)
+		}
+	})
+
+	t.Run("streamed_PlanLoads_pure_mixed_and_cross_file", func(t *testing.T) {
+		const totalFiles = unboundRootBatchSize + 4
+		dir := tspath.NormalizePath(t.TempDir())
+		files := make(map[string]string, totalFiles)
+		paths := make([]string, totalFiles)
+		for i := range totalFiles {
+			rel := fmt.Sprintf("src/f_%03d.ts", i)
+			files[rel] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+			paths[i] = tspath.ResolvePath(dir, rel)
+		}
+		writeProgramTestFiles(t, dir, files)
+		base := bundled.WrapFS(osvfs.FS())
+		targets := make([]target.File, totalFiles)
+		for i, p := range paths {
+			targets[i] = testLintTarget(base, dir, p)
+		}
+		plan := target.Plan{Files: targets}
+
+		// 1. Pure skip: every streamed batch has IsBound()==false.
+		purePolicies := make(map[target.File]rslintconfig.ProjectPolicy, totalFiles)
+		for _, tf := range targets {
+			purePolicies[tf] = rslintconfig.ProjectPolicy{}
+		}
+		loads, err := NewSession(base).PlanLoads(ProjectBuildRequest{
+			Scope:                ActiveOwners,
+			Targets:              plan,
+			Policies:             purePolicies,
+			OneShot:              true,
+			LazyModuleResolution: true,
+			SkipSourceBinding:    func(target.File) bool { return true },
+		}, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads(pure): loads=%d err=%v", len(loads), err)
+		}
+		for i, load := range loads {
+			res, loadErr := load.Load()
+			if loadErr != nil || len(res.Programs) != 1 {
+				t.Fatalf("pure batch %d Load: %v", i, loadErr)
+			}
+			for _, sf := range res.Programs[0].SourceFiles() {
+				if sf.IsBound() {
+					t.Fatalf("pure batch %d expected unbound %s", i, sf.FileName())
+				}
+			}
+		}
+
+		// 2. Mixed batches: first file requires binding -> batch 0 bound, batch 1 unbound.
+		mixedLoads, err := NewSession(base).PlanLoads(ProjectBuildRequest{
+			Scope:                ActiveOwners,
+			Targets:              plan,
+			Policies:             purePolicies,
+			OneShot:              true,
+			LazyModuleResolution: true,
+			SkipSourceBinding:    func(f target.File) bool { return f.Path != paths[0] },
+		}, dir, false)
+		if err != nil || len(mixedLoads) != 2 {
+			t.Fatalf("PlanLoads(mixed): loads=%d err=%v", len(mixedLoads), err)
+		}
+		res0, err := mixedLoads[0].Load()
+		if err != nil || len(res0.Programs) != 1 {
+			t.Fatalf("mixed batch 0 Load: %v", err)
+		}
+		for _, sf := range res0.Programs[0].SourceFiles() {
+			if !sf.IsBound() {
+				t.Fatalf("mixed batch 0 expected bound %s", sf.FileName())
+			}
+		}
+		res1, err := mixedLoads[1].Load()
+		if err != nil || len(res1.Programs) != 1 {
+			t.Fatalf("mixed batch 1 Load: %v", err)
+		}
+		for _, sf := range res1.Programs[0].SourceFiles() {
+			if sf.IsBound() {
+				t.Fatalf("mixed batch 1 expected unbound %s", sf.FileName())
+			}
+		}
+
+		// 3. Cross-file RootUniverse policy forces binding even if SkipSourceBinding returns true.
+		crossPolicies := make(map[target.File]rslintconfig.ProjectPolicy, totalFiles)
+		for i, tf := range targets {
+			crossPolicies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: i == 0}
+		}
+		crossLoads, err := NewSession(base).PlanLoads(ProjectBuildRequest{
+			Scope:                ActiveOwners,
+			Targets:              plan,
+			Policies:             crossPolicies,
+			OneShot:              true,
+			LazyModuleResolution: true,
+			SkipSourceBinding:    func(target.File) bool { return true },
+		}, dir, false)
+		if err != nil || len(crossLoads) != 2 {
+			t.Fatalf("PlanLoads(cross-file): loads=%d err=%v", len(crossLoads), err)
+		}
+		for i, load := range crossLoads {
+			res, loadErr := load.Load()
+			if loadErr != nil || len(res.Programs) != 1 {
+				t.Fatalf("cross-file batch %d Load: %v", i, loadErr)
+			}
+			for _, sf := range res.Programs[0].SourceFiles() {
+				if !sf.IsBound() {
+					t.Fatalf("cross-file RootUniverse batch %d expected bound %s", i, sf.FileName())
+				}
+			}
+		}
+	})
+}

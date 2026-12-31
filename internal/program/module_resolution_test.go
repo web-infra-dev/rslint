@@ -1,6 +1,7 @@
 package program_test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -2196,4 +2197,223 @@ func TestParsedBackendPackageNamesEagerAndLazyParity(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestNewFromRootsSkipBindingInvariantsAndParseCache(t *testing.T) {
+	t.Parallel()
+
+	const root = "/skip-binding-invariants"
+	files := map[string]string{
+		root + "/valid.ts":        "export function greet(name: string) { const msg = `hi ${name}`; return msg; }\n",
+		root + "/syntax_err.ts":   "export const broken = ;\n",
+		root + "/js_decorator.js": "class C { method(@dec param) { return param; } }\n",
+		root + "/jsx_sample.tsx":  "export const el = <div className=\"a\">{1 + 2}</div>;\n",
+	}
+	roots := []string{
+		root + "/valid.ts",
+		root + "/syntax_err.ts",
+		root + "/js_decorator.js",
+		root + "/jsx_sample.tsx",
+	}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	opts := lintprogram.SourceOnlyCompilerOptions()
+
+	t.Run("rejects_universe_with_skip_binding", func(t *testing.T) {
+		t.Parallel()
+		universe, err := lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
+			RootFileNames:    roots,
+			Host:             host,
+			CurrentDirectory: root,
+			CompilerOptions:  opts,
+			SingleThreaded:   true,
+		})
+		if err != nil {
+			t.Fatalf("NewRootUniverse: %v", err)
+		}
+		if _, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames: roots,
+			Universe:      universe,
+			SkipBinding:   true,
+		}); err == nil {
+			t.Fatal("expected error combining Universe and SkipBinding")
+		}
+	})
+
+	t.Run("skips_binding_preserving_parents_and_syntactic_diagnostics", func(t *testing.T) {
+		t.Parallel()
+		boundProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:    roots,
+			Host:             host,
+			CurrentDirectory: root,
+			CompilerOptions:  opts,
+			SingleThreaded:   true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots(bound): %v", err)
+		}
+		unboundProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:        roots,
+			Host:                 host,
+			CurrentDirectory:     root,
+			CompilerOptions:      opts,
+			LazyModuleResolution: true,
+			SkipBinding:          true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots(SkipBinding): %v", err)
+		}
+
+		collectParentSignature := func(sf *ast.SourceFile) []string {
+			var sigs []string
+			var visit func(*ast.Node) bool
+			visit = func(node *ast.Node) bool {
+				if node.Parent == nil {
+					t.Errorf("%s: node kind %v at [%d,%d) has nil Parent", sf.FileName(), node.Kind, node.Pos(), node.End())
+				}
+				parentKind := ast.KindUnknown
+				if node.Parent != nil {
+					parentKind = node.Parent.Kind
+				}
+				sigs = append(sigs, fmt.Sprintf("%d:%d:%d->%d", node.Kind, node.Pos(), node.End(), parentKind))
+				node.ForEachChild(visit)
+				return false
+			}
+			sf.AsNode().ForEachChild(visit)
+			return sigs
+		}
+
+		ctx := context.Background()
+		for _, r := range roots {
+			boundSF := boundProg.GetSourceFile(r)
+			unboundSF := unboundProg.GetSourceFile(r)
+			if boundSF == nil || unboundSF == nil {
+				t.Fatalf("missing source file %q", r)
+			}
+			if !boundSF.IsBound() {
+				t.Fatalf("bound %s has IsBound()==false", r)
+			}
+			if unboundSF.IsBound() {
+				t.Fatalf("SkipBinding %s unexpectedly bound", r)
+			}
+			if !slices.Equal(collectParentSignature(unboundSF), collectParentSignature(boundSF)) {
+				t.Fatalf("%s parent tree diverged when SkipBinding=true", r)
+			}
+			boundDiags := boundProg.SyntacticDiagnostics(ctx, boundSF)
+			unboundDiags := unboundProg.SyntacticDiagnostics(ctx, unboundSF)
+			if len(boundDiags) != len(unboundDiags) {
+				t.Fatalf("%s syntactic diagnostics len=%d, want %d", r, len(unboundDiags), len(boundDiags))
+			}
+			for i := range boundDiags {
+				if boundDiags[i].Code() != unboundDiags[i].Code() ||
+					boundDiags[i].Pos() != unboundDiags[i].Pos() ||
+					boundDiags[i].End() != unboundDiags[i].End() {
+					t.Fatalf("%s syntactic diagnostic[%d] = (%d,%d,%d), want (%d,%d,%d)",
+						r, i,
+						unboundDiags[i].Code(), unboundDiags[i].Pos(), unboundDiags[i].End(),
+						boundDiags[i].Code(), boundDiags[i].Pos(), boundDiags[i].End())
+				}
+			}
+		}
+		if len(unboundProg.SyntacticDiagnostics(ctx, unboundProg.GetSourceFile(root+"/syntax_err.ts"))) == 0 {
+			t.Fatal("expected syntactic diagnostic for syntax_err.ts")
+		}
+		if len(unboundProg.SyntacticDiagnostics(ctx, unboundProg.GetSourceFile(root+"/js_decorator.js"))) == 0 {
+			t.Fatal("expected additional JS syntactic diagnostic for js_decorator.js")
+		}
+	})
+
+	t.Run("parse_cache_never_poisoned_by_skip_binding", func(t *testing.T) {
+		t.Parallel()
+		countingFS := &probeCountingFS{
+			FS: hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files),
+		}
+		baseHost := hostfs.CreateCompilerHost(root, countingFS)
+		parseCache := hostfs.NewParseCache()
+
+		// 1. Source-snapshot-only host with SkipBinding populates raw text
+		// snapshots while leaving the returned SourceFiles unbound.
+		snapHost := hostfs.WithSourceSnapshots(baseHost, parseCache)
+		unboundProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:    roots,
+			Host:             snapHost,
+			CurrentDirectory: root,
+			CompilerOptions:  opts,
+			SkipBinding:      true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots(snapHost, SkipBinding): %v", err)
+		}
+		for _, sf := range unboundProg.SourceFiles() {
+			if sf.IsBound() {
+				t.Fatalf("snapHost SkipBinding %s unexpectedly bound", sf.FileName())
+			}
+		}
+
+		// A subsequent caller using WithParseCache on the same ParseCache must
+		// reuse the cached source text without extra VFS ReadFile calls and
+		// return bound SourceFiles.
+		readsBefore := countingFS.readFile.Load()
+		cachedHost := hostfs.WithParseCache(baseHost, parseCache)
+		boundProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:    roots,
+			Host:             cachedHost,
+			CurrentDirectory: root,
+			CompilerOptions:  opts,
+			SkipBinding:      false,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots(cachedHost, bound): %v", err)
+		}
+		if countingFS.readFile.Load() != readsBefore {
+			t.Fatalf("expected cached source text reuse with 0 extra ReadFile calls, got %d",
+				countingFS.readFile.Load()-readsBefore)
+		}
+		for _, sf := range boundProg.SourceFiles() {
+			if !sf.IsBound() {
+				t.Fatalf("subsequent bound caller got unbound %s from ParseCache", sf.FileName())
+			}
+		}
+
+		// 2. Fresh ParseCache shared concurrently between SkipBinding=true and
+		// SkipBinding=false callers via WithParseCache must always serve bound
+		// ASTs cleanly under -race.
+		freshCache := hostfs.NewParseCache()
+		sharedHost := hostfs.WithParseCache(baseHost, freshCache)
+		const workers = 8
+		start := make(chan struct{})
+		errCh := make(chan error, workers)
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Add(1)
+			skip := w%2 == 0
+			go func(skipBinding bool) {
+				defer wg.Done()
+				<-start
+				prog, buildErr := lintprogram.NewFromRoots(lintprogram.RootOptions{
+					RootFileNames:    roots,
+					Host:             sharedHost,
+					CurrentDirectory: root,
+					CompilerOptions:  opts,
+					SkipBinding:      skipBinding,
+				})
+				if buildErr != nil {
+					errCh <- buildErr
+					return
+				}
+				for _, sf := range prog.SourceFiles() {
+					if !skipBinding && !sf.IsBound() {
+						errCh <- fmt.Errorf("SkipBinding=false received unbound %s", sf.FileName())
+						return
+					}
+				}
+			}(skip)
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
 }

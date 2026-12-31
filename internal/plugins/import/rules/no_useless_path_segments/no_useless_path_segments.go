@@ -61,8 +61,9 @@ func indexMatcherForSettings(ctx rule.RuleContext) ([]string, *esregexp.RegExp) 
 
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-useless-path-segments.js
 var NoUselessPathSegmentsRule = rule.Rule{
-	Name:   "import/no-useless-path-segments",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                     "import/no-useless-path-segments",
+	RequiresModuleResolution: true,
+	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := getOptions(ctx, options)
 		var resolver *import_utils.ImportResolver

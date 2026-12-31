@@ -261,6 +261,9 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					if !hasCrossFilePolicy {
 						batchSlotIdx = snapshots.registerUnboundSlot(batch)
 					}
+					batchLazyModuleResolution := request.LazyModuleResolution ||
+						(!hasCrossFilePolicy && allTargetsSatisfyForGroup(batch, nil, request.LazyModuleResolutionForTarget))
+					batchSkipBinding := !hasCrossFilePolicy && allTargetsSatisfyForGroup(batch, nil, request.SkipSourceBinding)
 					var released atomic.Bool
 					loads = append(loads, ProgramLoad{
 						TargetCount:   len(batch),
@@ -332,7 +335,8 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								cwd,
 								request.SingleThreaded,
 								snapshotMode,
-								request.LazyModuleResolution,
+								batchLazyModuleResolution,
+								batchSkipBinding,
 							)
 							finalizeResult(&binding)
 							return binding, err
@@ -344,6 +348,11 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			// Keep all unmatched roots together when compiler-backed API roots
 			// or case-collision partitions apply.
 			singleSlotIdx := snapshots.registerUnboundSlot(files)
+			singleLazyModuleResolution := !compilerRoots && (request.LazyModuleResolution || allTargetsSatisfyForGroup(files, nil, request.LazyModuleResolutionForTarget))
+			var singleSkipBindingFn func(target.File) bool
+			if !compilerRoots && allTargetsSatisfyForGroup(files, nil, request.SkipSourceBinding) {
+				singleSkipBindingFn = alwaysAllowTarget
+			}
 			var released atomic.Bool
 			loads = append(loads, ProgramLoad{
 				TargetCount:   len(files),
@@ -370,7 +379,9 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 							cwd,
 							request.SingleThreaded,
 							snapshotMode,
-							request.LazyModuleResolution,
+							singleLazyModuleResolution,
+							nil,
+							singleSkipBindingFn,
 							sharedFSCaches,
 						)
 					} else {

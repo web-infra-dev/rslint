@@ -15,8 +15,9 @@ var schemaJSON []byte
 
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-nodejs-modules.js
 var NoNodejsModulesRule = rule.Rule{
-	Name:   "import/no-nodejs-modules",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                     "import/no-nodejs-modules",
+	RequiresModuleResolution: true,
+	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		var allowed []any
 		if len(options) > 0 {

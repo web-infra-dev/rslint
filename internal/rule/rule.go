@@ -101,6 +101,15 @@ type Rule struct {
 	// (via program.FromContext). Rules with RequiresTypeInfo: true already
 	// require a full Program and need not set this flag.
 	RequiresCrossFileAST bool
+	// RequiresModuleResolution marks a non-type-aware rule whose execution
+	// queries Program module resolution (such as Program.ResolveModule,
+	// Program.GetResolvedModule*, Program.ModuleGraph, or import/utils
+	// resolver/export helpers). Source-only loaders keep direct module
+	// resolutions eager for batches containing any such rule so disk-backed
+	// runs preserve Program's point-in-time snapshot guarantee. Rules with
+	// RequiresTypeInfo: true already require a full Program and need not set
+	// this flag.
+	RequiresModuleResolution bool
 	// IsEslintPluginRule marks a placeholder rule whose actual execution
 	// happens in a Node worker — an ESLint-plugin rule mounted via the
 	// config's object-form `plugins`. Its Run is a no-op in Go; the linter
@@ -120,10 +129,11 @@ type Rule struct {
 
 func CreateRule(r Rule) Rule {
 	return Rule{
-		Name:                 "@typescript-eslint/" + r.Name,
-		RequiresTypeInfo:     r.RequiresTypeInfo,
-		RequiresCrossFileAST: r.RequiresCrossFileAST,
-		Schema:               r.Schema,
-		Run:                  r.Run,
+		Name:                     "@typescript-eslint/" + r.Name,
+		RequiresTypeInfo:         r.RequiresTypeInfo,
+		RequiresCrossFileAST:     r.RequiresCrossFileAST,
+		RequiresModuleResolution: r.RequiresModuleResolution,
+		Schema:                   r.Schema,
+		Run:                      r.Run,
 	}
 }

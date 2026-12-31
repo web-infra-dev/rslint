@@ -52,8 +52,9 @@ func getVisitorOptions(ctx rule.RuleContext, options []any) import_utils.VisitMo
 
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-relative-packages.js
 var NoRelativePackagesRule = rule.Rule{
-	Name:   "import/no-relative-packages",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                     "import/no-relative-packages",
+	RequiresModuleResolution: true,
+	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		visitorOptions := getVisitorOptions(ctx, options)
 		visitorOptions.Context = ctx

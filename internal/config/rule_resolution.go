@@ -70,13 +70,14 @@ func ConfiguredRules(
 		ruleConfigCopy := ruleConfig
 		options := rule.NormalizeOptions(ruleConfigCopy.Options)
 		enabledRules = append(enabledRules, rule.ConfiguredRule{
-			Name:                 ruleName,
-			Environment:          environment,
-			Severity:             ruleConfig.GetSeverity(),
-			RequiresTypeInfo:     ruleImpl.RequiresTypeInfo,
-			RequiresCrossFileAST: ruleImpl.RequiresCrossFileAST,
-			IsEslintPluginRule:   ruleImpl.IsEslintPluginRule,
-			Options:              options,
+			Name:                     ruleName,
+			Environment:              environment,
+			Severity:                 ruleConfig.GetSeverity(),
+			RequiresTypeInfo:         ruleImpl.RequiresTypeInfo,
+			RequiresCrossFileAST:     ruleImpl.RequiresCrossFileAST,
+			RequiresModuleResolution: ruleImpl.RequiresModuleResolution,
+			IsEslintPluginRule:       ruleImpl.IsEslintPluginRule,
+			Options:                  options,
 			Run: func(ctx rule.RuleContext) rule.RuleListeners {
 				return ruleImpl.Run(ctx, options)
 			},
