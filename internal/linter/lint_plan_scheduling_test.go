@@ -3767,7 +3767,7 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		}
 	})
 
-	t.Run("pressure-gated non-blocking dead-garbage GC runs single-flight and rate-limited while activeUnits > 0", func(t *testing.T) {
+	t.Run("pressure-gated non-blocking pipelined GC runs single-flight and rate-limited while activeUnits > 0", func(t *testing.T) {
 		var mu sync.Mutex
 		now := time.Unix(1_700_000_000, 0)
 		curSample := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
@@ -3792,7 +3792,6 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 				<-releaseGC
 			}
 			mu.Lock()
-			// Simulate GC collecting dead garbage back down to liveBytes.
 			curSample = heapSample{
 				liveBytes:    curSample.liveBytes,
 				objectsBytes: curSample.liveBytes,
@@ -3801,14 +3800,14 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 			mu.Unlock()
 		}
 
-		// Checker budget = 4 GiB -> soft = 2 GiB, hard = 3 GiB, deadThreshold = max(384 MiB, 2 GiB/4) = 512 MiB.
+		// Checker budget = 4 GiB -> soft = 2 GiB, hard = 3 GiB, minReleasedChecker = 64 MiB.
 		admission := newProgramAdmissionWithCheckerBudget(16, 6, 4000, 4*gib)
 		admission.now = clock
 		admission.bgGCCooldown = 250 * time.Millisecond
 		admission.enableLiveHeapFeedback(2*gib, 3*gib, sampler, drainGC)
 
 		admission.mu.Lock()
-		anchor := admission.reserveLocked(2, 600, false, false)
+		anchor := admission.reserveLocked(2, 1200, false, false)
 		heavyLowPressure := admission.reserveLocked(2, 600, false, false)
 		heavy1 := admission.reserveLocked(2, 600, false, false)
 		heavy2 := admission.reserveLocked(2, 600, false, false)
@@ -3817,7 +3816,14 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		admission.mu.Unlock()
 		defer anchor.close()
 
-		// Light unit release below heavy classification must not trigger GC even above pressure.
+		// Acquire >= 64 MiB checker memory on heavy units so releasing them satisfies hasReleasedResourcesLocked.
+		for _, res := range []*programReservation{heavyLowPressure, heavy1, heavy2, heavy3} {
+			if err := res.acquireCheckerMemory(t.Context(), 100*mib, 50*mib); err != nil {
+				t.Fatalf("acquireCheckerMemory: %v", err)
+			}
+		}
+
+		// Light unit release below released-resource threshold must not trigger GC even above pressure.
 		mu.Lock()
 		curSample = heapSample{liveBytes: 2200 * mib, objectsBytes: 2900 * mib, gcCycles: 2}
 		mu.Unlock()
@@ -3827,8 +3833,8 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		}
 
 		// Below unified pressure gate (incLive = 1,700 MiB < 2,048 MiB = soft AND
-		// incObjects = 2,500 MiB < 3,072 MiB = hard), even with 800 MiB dead (>= 512 MiB):
-		// lightweight/medium multi-project runs must NOT pay spurious background GC.
+		// incObjects = 2,500 MiB < 3,072 MiB = hard), releasing a heavy unit must
+		// NOT pay spurious background GC.
 		mu.Lock()
 		curSample = heapSample{liveBytes: 1800 * mib, objectsBytes: 2600 * mib, gcCycles: 2}
 		mu.Unlock()
@@ -3838,7 +3844,7 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 			t.Fatalf("heavy close below pressure gate triggered %d GCs, want 0", got)
 		}
 
-		// Above soft budget (incLive = 2,100 MiB >= 2,048 MiB) with 700 MiB dead (>= 512 MiB):
+		// Above soft budget (incLive = 2,100 MiB >= 2,048 MiB) after heavy unit release:
 		// closing heavy1 while activeUnits > 0 triggers ONE non-blocking background GC.
 		mu.Lock()
 		curSample = heapSample{liveBytes: 2200 * mib, objectsBytes: 2900 * mib, gcCycles: 2}
@@ -3848,7 +3854,7 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		select {
 		case <-gcStarted:
 		case <-time.After(5 * time.Second):
-			t.Fatal("heavy unit release with 700 MiB dead garbage under pressure did not launch non-blocking background GC")
+			t.Fatal("heavy unit release under pressure did not launch non-blocking background GC")
 		}
 
 		// Single-flight: closing heavy2 while bgGC #1 is still in flight must NOT spawn a second GC.
@@ -3882,6 +3888,9 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		admission.mu.Lock()
 		heavy4 := admission.reserveLocked(2, 600, false, false)
 		admission.mu.Unlock()
+		if err := heavy4.acquireCheckerMemory(t.Context(), 100*mib, 50*mib); err != nil {
+			t.Fatalf("heavy4 acquireCheckerMemory: %v", err)
+		}
 		mu.Lock()
 		now = now.Add(300 * time.Millisecond)
 		curSample = heapSample{liveBytes: 1800 * mib, objectsBytes: 3300 * mib, gcCycles: curSample.gcCycles}
@@ -3893,7 +3902,7 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		}
 	})
 
-	t.Run("non-blocking dead-garbage GC skips tail when no pending units remain and drain joins in-flight bgGC", func(t *testing.T) {
+	t.Run("pipelined GC skips tail when no pending units remain and drain rechecks live heap after joining bgGC", func(t *testing.T) {
 		var mu sync.Mutex
 		curSample := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
 		sampler := func() heapSample {
@@ -3913,13 +3922,17 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 			mu.Unlock()
 		}
 
-		// 2 concurrent units with no remaining pending queue after both start -> closing unit 0 while unit 1
-		// finishes sees pendingUnits == 0 and skips dead-garbage GC at exit.
+		// 2 concurrent heavy units with no remaining pending queue after both start -> closing unit 0
+		// while unit 1 finishes sees pendingUnits == 0 and skips pipelined GC at exit.
 		admission := newProgramAdmissionWithCheckerBudget(8, 2, 4000, 4*gib)
 		admission.enableLiveHeapFeedback(2*gib, 3*gib, sampler, drainGC)
 		bothEntered := make(chan struct{})
 		var entered atomic.Int32
-		admission.run([]int{1, 1}, []int{600, 600}, func(index int, _ *programReservation) {
+		admission.run([]int{1, 1}, []int{2000, 2000}, func(index int, res *programReservation) {
+			if err := res.acquireCheckerMemory(t.Context(), 600*mib, 300*mib); err != nil {
+				t.Errorf("acquireCheckerMemory: %v", err)
+				return
+			}
 			if entered.Add(1) == 2 {
 				close(bothEntered)
 			}
@@ -3935,57 +3948,468 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 			t.Fatalf("tail with pendingUnits==0 triggered %d background GCs, want 0", got)
 		}
 
-		// Drain joining an already in-flight background GC must not run a duplicate GC.
-		bgEntered := make(chan struct{}, 1)
-		releaseBG := make(chan struct{})
-		var joinCalls atomic.Int32
-		joinDrain := func() {
-			joinCalls.Add(1)
-			select {
-			case bgEntered <- struct{}{}:
-			default:
+		// Case 1: joined bgGC already drops live heap below softBudget -> single-cycle fast path (1 GC total).
+		t.Run("joined bgGC clears live pressure", func(t *testing.T) {
+			bgEntered := make(chan struct{}, 1)
+			releaseBG := make(chan struct{})
+			var joinCalls atomic.Int32
+			joinDrain := func() {
+				joinCalls.Add(1)
+				select {
+				case bgEntered <- struct{}{}:
+				default:
+				}
+				<-releaseBG
+				mu.Lock()
+				curSample = heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: curSample.gcCycles + 1}
+				mu.Unlock()
 			}
-			<-releaseBG
 			mu.Lock()
-			curSample = heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: curSample.gcCycles + 1}
+			curSample = heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 10}
 			mu.Unlock()
-		}
-		mu.Lock()
-		curSample = heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 10}
-		mu.Unlock()
-		adm2 := newProgramAdmissionWithCheckerBudget(8, 2, 1000, 800*mib)
-		adm2.enableLiveHeapFeedback(200*mib, 300*mib, sampler, joinDrain)
-		adm2.mu.Lock()
-		u0 := adm2.reserveLocked(1, 500, false, false)
-		u1 := adm2.reserveLocked(1, 500, false, false)
-		adm2.mu.Unlock()
-		mu.Lock()
-		curSample = heapSample{liveBytes: 350 * mib, objectsBytes: 900 * mib, gcCycles: 11}
-		mu.Unlock()
-		u0.close()
-		<-bgEntered
-		u1.close()
+			adm := newProgramAdmissionWithCheckerBudget(8, 2, 1000, 800*mib)
+			adm.enableLiveHeapFeedback(200*mib, 300*mib, sampler, joinDrain)
+			adm.mu.Lock()
+			u0 := adm.reserveLocked(1, 500, false, false)
+			u1 := adm.reserveLocked(1, 500, false, false)
+			adm.mu.Unlock()
+			mu.Lock()
+			curSample = heapSample{liveBytes: 350 * mib, objectsBytes: 350 * mib, gcCycles: 11}
+			mu.Unlock()
+			u0.close()
+			select {
+			case <-bgEntered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("u0.close did not launch background GC")
+			}
+			u1.close()
 
-		nextDone := make(chan struct{})
-		pending := []scheduledProgramTask{{index: 0, estimate: 1, weight: 100}}
-		go func() {
-			_, res := adm2.acquireNext(&pending)
-			res.close()
-			close(nextDone)
-		}()
-		select {
-		case <-nextDone:
-			t.Fatal("acquireNext admitted next batch before in-flight bgGC finished")
-		case <-time.After(30 * time.Millisecond):
+			nextDone := make(chan struct{})
+			pending := []scheduledProgramTask{{index: 0, estimate: 1, weight: 100}}
+			go func() {
+				_, res := adm.acquireNext(&pending)
+				res.close()
+				close(nextDone)
+			}()
+			select {
+			case <-nextDone:
+				t.Fatal("acquireNext admitted next unit before in-flight bgGC finished")
+			case <-time.After(30 * time.Millisecond):
+			}
+			close(releaseBG)
+			select {
+			case <-nextDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("acquireNext did not resume after in-flight bgGC finished")
+			}
+			if got := joinCalls.Load(); got != 1 {
+				t.Fatalf("drain after clearing bgGC ran %d GCs, want 1", got)
+			}
+		})
+
+		// Case 2: joined bgGC marked while u1 was still alive (leaving incLive >= softBudget),
+		// so acquireNext must run one fresh drainGC before admitting the queued project.
+		t.Run("joined bgGC marked while final unit was still live", func(t *testing.T) {
+			bgEntered := make(chan struct{}, 1)
+			releaseBG := make(chan struct{})
+			var gcCount atomic.Int32
+			var u2ObservedGC atomic.Int32
+			overlapDrain := func() {
+				call := gcCount.Add(1)
+				if call == 1 {
+					select {
+					case bgEntered <- struct{}{}:
+					default:
+					}
+					<-releaseBG
+					// Cycle 1 marked while u1 was still reachable: live stays >= softBudget (250 MiB >= 200 MiB).
+					mu.Lock()
+					curSample = heapSample{liveBytes: 350 * mib, objectsBytes: 350 * mib, gcCycles: curSample.gcCycles + 1}
+					mu.Unlock()
+					return
+				}
+				// Cycle 2 runs after u1 released and activeUnits == 0: collects u1's memory down to baseline.
+				mu.Lock()
+				curSample = heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: curSample.gcCycles + 1}
+				mu.Unlock()
+			}
+			mu.Lock()
+			curSample = heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 20}
+			mu.Unlock()
+			adm := newProgramAdmissionWithCheckerBudget(8, 2, 1000, 800*mib)
+			adm.enableLiveHeapFeedback(200*mib, 300*mib, sampler, overlapDrain)
+			adm.mu.Lock()
+			u0 := adm.reserveLocked(1, 500, false, false)
+			u1 := adm.reserveLocked(1, 500, false, false)
+			adm.mu.Unlock()
+			mu.Lock()
+			curSample = heapSample{liveBytes: 350 * mib, objectsBytes: 350 * mib, gcCycles: 21}
+			mu.Unlock()
+			u0.close()
+			select {
+			case <-bgEntered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("u0.close did not launch background GC")
+			}
+			// u1 closes while bgGC #1 is still in flight -> sets needsDrainGC with activeUnits == 0.
+			u1.close()
+
+			nextDone := make(chan struct{})
+			pending := []scheduledProgramTask{{index: 0, estimate: 1, weight: 100}}
+			go func() {
+				_, res := adm.acquireNext(&pending)
+				u2ObservedGC.Store(gcCount.Load())
+				res.close()
+				close(nextDone)
+			}()
+			select {
+			case <-nextDone:
+				t.Fatal("acquireNext admitted u2 before bgGC #1 finished")
+			case <-time.After(30 * time.Millisecond):
+			}
+			close(releaseBG)
+			select {
+			case <-nextDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("acquireNext did not complete fresh drainGC and admit u2")
+			}
+			if got := gcCount.Load(); got != 2 {
+				t.Fatalf("overlap drain GC count = %d, want 2 (joined bgGC + fresh post-drain GC)", got)
+			}
+			if got := u2ObservedGC.Load(); got != 2 {
+				t.Fatalf("u2 admitted after %d GCs, want 2", got)
+			}
+		})
+	})
+
+	t.Run("tracks released resources and independent objects baseline and respects RetainsPrograms", func(t *testing.T) {
+		t.Run("newly allocated live objects without heavy released unit trigger 0 GCs", func(t *testing.T) {
+			var mu sync.Mutex
+			curSample := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+			sampler := func() heapSample {
+				mu.Lock()
+				defer mu.Unlock()
+				return curSample
+			}
+			var gcCalls atomic.Int32
+			drainGC := func() { gcCalls.Add(1) }
+
+			// Checker budget 1 GiB -> soft 512 MiB, hard 768 MiB, minReleasedChecker 64 MiB.
+			adm := newProgramAdmissionWithCheckerBudget(8, 4, 1000, 1*gib)
+			adm.enableLiveHeapFeedback(512*mib, 768*mib, sampler, drainGC)
+
+			adm.mu.Lock()
+			anchor := adm.reserveLocked(2, 800, false, false) // crosses memBudget*3/4 (750)
+			light := adm.reserveLocked(1, 50, false, false)   // below memBudget/2 (500)
+			adm.mu.Unlock()
+			defer anchor.close()
+
+			// 40 MiB newly allocated and still reachable on live heap above softBudget;
+			// closing only a light unit releases no heavy resources -> 0 forced GCs.
+			mu.Lock()
+			curSample = heapSample{liveBytes: 650 * mib, objectsBytes: 690 * mib, gcCycles: 2}
+			mu.Unlock()
+			light.close()
+			adm.waitBackgroundGC()
+			if got := gcCalls.Load(); got != 0 {
+				t.Fatalf("reachable allocation growth with light release triggered %d GCs, want 0", got)
+			}
+		})
+
+		t.Run("heavy unit released after previous mark with objects==live triggers 1 GC", func(t *testing.T) {
+			var mu sync.Mutex
+			curSample := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+			sampler := func() heapSample {
+				mu.Lock()
+				defer mu.Unlock()
+				return curSample
+			}
+			var gcCalls atomic.Int32
+			drainGC := func() {
+				gcCalls.Add(1)
+				mu.Lock()
+				curSample = heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: curSample.gcCycles + 1}
+				mu.Unlock()
+			}
+
+			// Checker budget 400 MiB -> 1/4 = 100 MiB, minReleasedChecker = 64 MiB, soft = 200 MiB, hard = 300 MiB.
+			adm := newProgramAdmissionWithCheckerBudget(8, 4, 2000, 400*mib)
+			adm.enableLiveHeapFeedback(200*mib, 300*mib, sampler, drainGC)
+
+			adm.mu.Lock()
+			anchor := adm.reserveLocked(1, 200, false, false)
+			heavy := adm.reserveLocked(1, 200, false, false)
+			adm.mu.Unlock()
+			defer anchor.close()
+			if err := anchor.acquireCheckerMemory(t.Context(), 80*mib, 80*mib); err != nil {
+				t.Fatalf("anchor acquireCheckerMemory: %v", err)
+			}
+			if err := heavy.acquireCheckerMemory(t.Context(), 80*mib, 80*mib); err != nil {
+				t.Fatalf("heavy acquireCheckerMemory: %v", err)
+			}
+
+			// Previous GC cycle marked heavy's 80 MiB while live, so objectsBytes == liveBytes (objects - live == 0).
+			// Closing heavy releases 80 MiB (>= 64 MiB) while incLive = 250 MiB >= 200 MiB -> triggers 1 forced GC.
+			mu.Lock()
+			curSample = heapSample{liveBytes: 350 * mib, objectsBytes: 350 * mib, gcCycles: 2}
+			mu.Unlock()
+			heavy.close()
+			adm.waitBackgroundGC()
+			if got := gcCalls.Load(); got != 1 {
+				t.Fatalf("post-mark 80 MiB release with objects==live triggered %d GCs, want 1", got)
+			}
+		})
+
+		t.Run("pre-admission objectsBytes baseline prevents false object-pressure GC", func(t *testing.T) {
+			var mu sync.Mutex
+			// 100 MiB pre-existing uncollected objects before admission starts (live = 20 MiB, objects = 120 MiB).
+			curSample := heapSample{liveBytes: 20 * mib, objectsBytes: 120 * mib, gcCycles: 1}
+			sampler := func() heapSample {
+				mu.Lock()
+				defer mu.Unlock()
+				return curSample
+			}
+			var gcCalls atomic.Int32
+			drainGC := func() { gcCalls.Add(1) }
+
+			// Soft = 50 MiB, Hard = 80 MiB, checkerBudget = 160 MiB (1/4 = 40 MiB, minReleasedChecker = 40 MiB).
+			adm := newProgramAdmissionWithCheckerBudget(8, 4, 1000, 160*mib)
+			adm.enableLiveHeapFeedback(50*mib, 80*mib, sampler, drainGC)
+
+			adm.mu.Lock()
+			anchor := adm.reserveLocked(1, 200, false, false)
+			heavy := adm.reserveLocked(1, 200, false, false)
+			adm.mu.Unlock()
+			defer anchor.close()
+			if err := anchor.acquireCheckerMemory(t.Context(), 50*mib, 50*mib); err != nil {
+				t.Fatalf("anchor acquireCheckerMemory: %v", err)
+			}
+			if err := heavy.acquireCheckerMemory(t.Context(), 50*mib, 50*mib); err != nil {
+				t.Fatalf("heavy acquireCheckerMemory: %v", err)
+			}
+
+			// Less than 1 MiB allocated after admission: incObjects = 512 KiB < 80 MiB and incLive = 0 < 50 MiB.
+			mu.Lock()
+			curSample = heapSample{liveBytes: 20 * mib, objectsBytes: 120*mib + 512*(1<<10), gcCycles: 1}
+			mu.Unlock()
+			heavy.close()
+			adm.waitBackgroundGC()
+			if got := gcCalls.Load(); got != 0 {
+				t.Fatalf("pre-admission objectsBytes baseline tripped %d GCs, want 0", got)
+			}
+		})
+
+		t.Run("disablePipelinedGC and RetainsPrograms suppress pipelined GC while type-check-only keeps it enabled", func(t *testing.T) {
+			var mu sync.Mutex
+			curSample := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+			sampler := func() heapSample {
+				mu.Lock()
+				defer mu.Unlock()
+				return curSample
+			}
+			var gcCalls atomic.Int32
+			drainGC := func() {
+				gcCalls.Add(1)
+				mu.Lock()
+				curSample = heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: curSample.gcCycles + 1}
+				mu.Unlock()
+			}
+
+			adm := newProgramAdmissionWithCheckerBudget(8, 4, 2000, 400*mib)
+			adm.enableLiveHeapFeedback(200*mib, 300*mib, sampler, drainGC)
+			adm.disablePipelinedGC()
+
+			adm.mu.Lock()
+			anchor := adm.reserveLocked(1, 200, false, false)
+			heavy := adm.reserveLocked(1, 200, false, false)
+			adm.mu.Unlock()
+			defer anchor.close()
+			if err := anchor.acquireCheckerMemory(t.Context(), 80*mib, 80*mib); err != nil {
+				t.Fatalf("anchor acquireCheckerMemory: %v", err)
+			}
+			if err := heavy.acquireCheckerMemory(t.Context(), 80*mib, 80*mib); err != nil {
+				t.Fatalf("heavy acquireCheckerMemory: %v", err)
+			}
+
+			mu.Lock()
+			curSample = heapSample{liveBytes: 350 * mib, objectsBytes: 350 * mib, gcCycles: 2}
+			mu.Unlock()
+			heavy.close()
+			adm.waitBackgroundGC()
+			if got := gcCalls.Load(); got != 0 {
+				t.Fatalf("disablePipelinedGC triggered %d GCs, want 0", got)
+			}
+
+			// Verify end-to-end runTypeCheckAcrossPrograms wiring for RetainsPrograms true vs false.
+			prevGOMAXPROCS := runtime.GOMAXPROCS(4)
+			t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+			prevHostLimit := hostMemoryLimit
+			hostMemoryLimit = func() sysmem.MemoryLimit {
+				return sysmem.MemoryLimit{Bytes: 512 * mib, Known: true}
+			}
+			t.Cleanup(func() { hostMemoryLimit = prevHostLimit })
+			prevHeapSample := hostHeapSample
+			prevDrainGC := hostDrainGC
+			t.Cleanup(func() {
+				hostHeapSample = prevHeapSample
+				hostDrainGC = prevDrainGC
+			})
+
+			for _, retainsPrograms := range []bool{true, false} {
+				t.Run(fmt.Sprintf("RetainsPrograms=%t", retainsPrograms), func(t *testing.T) {
+					var sampleMu sync.Mutex
+					sample := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+					var tcGCCalls atomic.Int32
+					hostHeapSample = func() heapSample {
+						sampleMu.Lock()
+						defer sampleMu.Unlock()
+						return sample
+					}
+					hostDrainGC = func() {
+						tcGCCalls.Add(1)
+						sampleMu.Lock()
+						sample = heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: sample.gcCycles + 1}
+						sampleMu.Unlock()
+					}
+
+					var armed atomic.Bool
+					p1Entered := make(chan struct{})
+					p2Entered := make(chan struct{})
+					releaseP1 := make(chan struct{})
+					unblockP1 := sync.OnceFunc(func() { close(releaseP1) })
+					t.Cleanup(unblockP1)
+
+					buildTCProg := func(name string, onEnter func()) *program.Program {
+						root := fmt.Sprintf("/tc-retains-%t-%s", retainsPrograms, name)
+						entry := tspath.ResolvePath(root, "index.ts")
+						fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+							entry: `export const bad: number = "err";` + "\n",
+						})
+						if onEnter != nil {
+							var seen atomic.Bool
+							fsys = blockingRealpathFS{
+								FS:      fsys,
+								target:  entry,
+								armed:   &armed,
+								seen:    &seen,
+								onEnter: onEnter,
+								onExit:  func() {},
+							}
+						}
+						host := hostfs.CreateCompilerHost(root, fsys)
+						oneChecker := 1
+						cfg := testLinterParsedCommandLine(&core.CompilerOptions{SkipLibCheck: core.TSTrue, Checkers: &oneChecker}, []string{entry}, host)
+						cp, err := hostfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
+						if err != nil {
+							t.Fatalf("CreateProgram %s: %v", name, err)
+						}
+						return program.NewFromCompiler(cp)
+					}
+
+					// At 512 MiB host limit: maxPrograms = 2, checkerBudget = 128 MiB (1/4 = 32 MiB),
+					// minReleasedChecker = 32 MiB, soft = 64 MiB. Each 1-file program reserves ~33 MiB.
+					// Hold p1 active while p0 completes and closes (with p2 pending in queue), then wait
+					// until p2 starts so p0's release has already run before releasing p1.
+					p0 := buildTCProg("p0", func() {
+						select {
+						case <-p1Entered:
+						case <-time.After(5 * time.Second):
+							t.Error("timed out waiting for p1 to enter type-check")
+						}
+						// incLive == soft (64 MiB): triggers pressure-gated pipelined GC without
+						// clamping effMaxPrograms below 2 so p2 can enter while p1 stays held.
+						sampleMu.Lock()
+						sample = heapSample{liveBytes: 164 * mib, objectsBytes: 164 * mib, gcCycles: 2}
+						sampleMu.Unlock()
+					})
+					p1 := buildTCProg("p1", func() {
+						close(p1Entered)
+						<-releaseP1
+					})
+					p2 := buildTCProg("p2", func() {
+						close(p2Entered)
+					})
+
+					done := make(chan struct{})
+					t.Cleanup(func() {
+						unblockP1()
+						joinProgramAdmissionTestWorker(t, done)
+					})
+					armed.Store(true)
+					go func() {
+						defer close(done)
+						runTypeCheckAcrossPrograms(typeCheckRequest{
+							Ctx:                context.Background(),
+							Programs:           []*program.Program{p0, p1, p2},
+							CheckCheckerBudget: true,
+							RetainsPrograms:    retainsPrograms,
+						})
+					}()
+
+					select {
+					case <-p2Entered:
+					case <-time.After(5 * time.Second):
+						t.Fatal("p2 did not enter type-check after p0 finished")
+					}
+					// Drop sample below softBudget before p1 & p2 drain so synchronous drain GC does not fire.
+					sampleMu.Lock()
+					sample = heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: sample.gcCycles + 1}
+					sampleMu.Unlock()
+					unblockP1()
+					select {
+					case <-done:
+					case <-time.After(5 * time.Second):
+						t.Fatal("runTypeCheckAcrossPrograms did not finish")
+					}
+
+					want := int32(1)
+					if retainsPrograms {
+						want = 0
+					}
+					if got := tcGCCalls.Load(); got != want {
+						t.Fatalf("RetainsPrograms=%t: pipelined GC calls = %d, want %d", retainsPrograms, got, want)
+					}
+				})
+			}
+		})
+	})
+
+	t.Run("low-pressure guard skips heap sampling across 51 single-file typed projects at 4 GiB", func(t *testing.T) {
+		var sampleCalls atomic.Int32
+		sampler := func() heapSample {
+			sampleCalls.Add(1)
+			return heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
 		}
-		close(releaseBG)
-		select {
-		case <-nextDone:
-		case <-time.After(5 * time.Second):
-			t.Fatal("acquireNext did not resume after in-flight bgGC finished")
+		var gcCalls atomic.Int32
+		drainGC := func() { gcCalls.Add(1) }
+
+		// 4 GiB container limits: memBudget = 1,200 (3/4 = 900), checkerMemBudget = 1,024 MiB (1/4 = 256 MiB),
+		// maxPrograms = 2, soft = 512 MiB, hard = 768 MiB.
+		const projectCount = 51
+		estimates := make([]int, projectCount)
+		weights := make([]int, projectCount)
+		for i := range projectCount {
+			estimates[i] = 1
+			weights[i] = 151
 		}
-		if got := joinCalls.Load(); got != 1 {
-			t.Fatalf("drain while bgGC in flight ran %d GCs, want 1", got)
+
+		adm := newProgramAdmissionWithCheckerBudget(4, 2, constrainedProgramMemoryBudget, 1024*mib)
+		adm.enableLiveHeapFeedback(512*mib, 768*mib, sampler, drainGC)
+		baselineCalls := sampleCalls.Load()
+
+		adm.run(estimates, weights, func(_ int, res *programReservation) {
+			// Single-file typed project: 33 MiB checker memory; with 2 active, peakMem = 302 < 900
+			// and peakChecker = 66 MiB < 256 MiB.
+			if err := res.acquireCheckerMemory(t.Context(), 33*mib, 33*mib); err != nil {
+				t.Errorf("acquireCheckerMemory: %v", err)
+			}
+		})
+
+		if got := sampleCalls.Load() - baselineCalls; got != 0 {
+			t.Fatalf("sampler calls after init across %d single-file typed projects = %d, want 0", projectCount, got)
+		}
+		if got := gcCalls.Load(); got != 0 {
+			t.Fatalf("gcCalls across %d single-file typed projects = %d, want 0", projectCount, got)
 		}
 	})
 }

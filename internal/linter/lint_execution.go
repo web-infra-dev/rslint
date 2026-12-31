@@ -190,6 +190,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				SingleThreaded:     e.options.SingleThreaded,
 				ProjectSources:     e.projectTypeCheckSources,
 				CheckCheckerBudget: e.options.reservation == nil,
+				RetainsPrograms:    len(e.programs) > 0,
 			})
 		} else {
 			clear(programs)
@@ -807,10 +808,10 @@ type heapSample struct {
 }
 
 const (
-	// Non-blocking dead-garbage GC pacing thresholds when heavy units finish
-	// while activeUnits > 0 in pipelined multi-project runs.
-	minDeadGarbageGCBytes        = 384 << 20 // 384 MiB floor on >= 8 GiB hosts
-	minHeavyReleasedCheckerBytes = 64 << 20  // 64 MiB checker peak classifies a heavy unit
+	// Minimum released checker bytes since the last GC cycle before a
+	// pipelined unit release may trigger a non-blocking GC (scales down to
+	// checkerMemBudget/4 on small-memory containers).
+	minHeavyReleasedCheckerBytes = 64 << 20
 	defaultBgGCCooldown          = 250 * time.Millisecond
 )
 
@@ -847,48 +848,52 @@ func satSubUint64(a, b uint64) uint64 {
 }
 
 type programAdmission struct {
-	mu                       sync.Mutex
-	cond                     *sync.Cond
-	changed                  chan struct{}
-	limit                    int
-	maxPrograms              int
-	maxUntyped               int
-	maxBuilding              int
-	maxActiveBuilding        int
-	memBudget                int
-	checkerMemBudget         uint64
-	checkerMemUsed           uint64
-	checkerWaiters           int
-	liveHeapSoftBudget       uint64
-	liveHeapHardBudget       uint64
-	heapSampler              func() heapSample
-	drainGC                  func()
-	now                      func() time.Time
-	bgGCCooldown             time.Duration
-	lastBgGCAt               time.Time
-	bgGCInFlight             atomic.Bool
-	bgGCGroup                sync.WaitGroup
-	heapBaseline             uint64
-	trackedLive              uint64
-	lastGCCycle              uint64
-	effMaxPrograms           int
-	needsDrainGC             bool
-	tracksPending            bool
-	pendingUnits             int
-	shards                   int
-	programs                 int
-	untypedPrograms          int
-	untypedUnits             int
-	building                 int
-	activeBuilding           int
-	typedBuilding            int
-	activeUnits              int
-	privateMemUsed           int
-	programASTWeightEighths  int
-	retainedASTWeightEighths int
-	wavePeakMemUsed          int
-	wavePeakCheckerUsed      uint64
-	liveASTs                 map[*ast.SourceFile]liveASTRefs
+	mu                          sync.Mutex
+	cond                        *sync.Cond
+	changed                     chan struct{}
+	limit                       int
+	maxPrograms                 int
+	maxUntyped                  int
+	maxBuilding                 int
+	maxActiveBuilding           int
+	memBudget                   int
+	checkerMemBudget            uint64
+	checkerMemUsed              uint64
+	checkerWaiters              int
+	liveHeapSoftBudget          uint64
+	liveHeapHardBudget          uint64
+	heapSampler                 func() heapSample
+	drainGC                     func()
+	now                         func() time.Time
+	bgGCCooldown                time.Duration
+	lastBgGCAt                  time.Time
+	bgGCInFlight                atomic.Bool
+	bgGCGroup                   sync.WaitGroup
+	heapBaseline                uint64
+	heapObjectsBaseline         uint64
+	trackedLive                 uint64
+	lastGCCycle                 uint64
+	releasedCheckerBytesSinceGC uint64
+	releasedWeightSinceGC       int
+	pipelinedGCDisabled         bool
+	effMaxPrograms              int
+	needsDrainGC                bool
+	tracksPending               bool
+	pendingUnits                int
+	shards                      int
+	programs                    int
+	untypedPrograms             int
+	untypedUnits                int
+	building                    int
+	activeBuilding              int
+	typedBuilding               int
+	activeUnits                 int
+	privateMemUsed              int
+	programASTWeightEighths     int
+	retainedASTWeightEighths    int
+	wavePeakMemUsed             int
+	wavePeakCheckerUsed         uint64
+	liveASTs                    map[*ast.SourceFile]liveASTRefs
 }
 
 type programReservation struct {
@@ -1055,10 +1060,10 @@ func newProgramAdmissionWithCheckerBudget(limit int, maxPrograms int, memBudget 
 // Program concurrency ramps smoothly from maxPrograms down to 1 so heavy
 // generic type-inference caches cannot stack unboundedly across siblings. It
 // also triggers a pressure-gated, rate-limited single-flight non-blocking GC
-// when a heavy unit finishes with substantial uncollected dead heap
-// (objects - live) while sibling units keep activeUnits > 0, and triggers one
-// lock-free drain GC when a heavy batch drains to activeUnits == 0 with more
-// work pending so Go reuses freed spans instead of doubling peak RSS.
+// when completed units have released substantial resources since the last GC
+// cycle while sibling units keep activeUnits > 0, and triggers one lock-free
+// drain GC when a heavy batch drains to activeUnits == 0 with more work
+// pending so Go reuses freed spans instead of doubling peak RSS.
 func (a *programAdmission) enableLiveHeapFeedback(
 	softBudget uint64,
 	hardBudget uint64,
@@ -1083,36 +1088,58 @@ func (a *programAdmission) enableLiveHeapFeedback(
 		a.bgGCCooldown = defaultBgGCCooldown
 	}
 	a.heapBaseline = initial.liveBytes
+	a.heapObjectsBaseline = initial.objectsBytes
 	a.lastGCCycle = initial.gcCycles
 	a.trackedLive = 0
+	a.releasedCheckerBytesSinceGC = 0
+	a.releasedWeightSinceGC = 0
 	a.effMaxPrograms = a.maxPrograms
 }
 
-func (a *programAdmission) sampleHeapLocked() heapSample {
+func (a *programAdmission) disablePipelinedGC() {
+	a.mu.Lock()
+	a.pipelinedGCDisabled = true
+	a.mu.Unlock()
+}
+
+func (a *programAdmission) sampleHeapLocked() (heapSample, bool) {
 	s := a.heapSampler()
-	if s.gcCycles != a.lastGCCycle {
+	advanced := s.gcCycles != a.lastGCCycle
+	if advanced {
 		a.lastGCCycle = s.gcCycles
 		if s.liveBytes < a.heapBaseline {
 			a.heapBaseline = s.liveBytes
 		}
 		a.trackedLive = satSubUint64(s.liveBytes, a.heapBaseline)
 	}
-	return s
+	if s.objectsBytes < a.heapObjectsBaseline {
+		a.heapObjectsBaseline = s.objectsBytes
+	}
+	return s, advanced
 }
 
 func (a *programAdmission) sampleLiveHeapLocked() uint64 {
-	a.sampleHeapLocked()
+	if _, advanced := a.sampleHeapLocked(); advanced {
+		a.releasedCheckerBytesSinceGC = 0
+		a.releasedWeightSinceGC = 0
+	}
 	return a.trackedLive
 }
 
-func (a *programAdmission) deadGarbageGCThresholdLocked() uint64 {
-	if a.liveHeapSoftBudget == 0 {
-		return minDeadGarbageGCBytes
+func (a *programAdmission) isLowPressureLocked(peakMem int, peakChecker uint64) bool {
+	return a.trackedLive < a.liveHeapSoftBudget &&
+		(a.memBudget <= 0 || peakMem < a.memBudget*3/4) &&
+		(a.checkerMemBudget == 0 || peakChecker < a.checkerMemBudget/4)
+}
+
+func (a *programAdmission) hasReleasedResourcesLocked(releasedCheckerBytes uint64, releasedWeight int) bool {
+	if a.checkerMemBudget > 0 {
+		minReleasedChecker := min(minHeavyReleasedCheckerBytes, max(uint64(1), a.checkerMemBudget/4))
+		if releasedCheckerBytes >= minReleasedChecker {
+			return true
+		}
 	}
-	// On >= 8 GiB hosts this is max(384 MiB, liveHeapSoftBudget/4); on tighter
-	// containers (< 8 GiB) the floor scales down to liveHeapSoftBudget/2 so
-	// dead garbage cannot exceed half the soft budget before being collected.
-	return max(min(minDeadGarbageGCBytes, a.liveHeapSoftBudget/2), a.liveHeapSoftBudget/4)
+	return a.memBudget > 0 && releasedWeight >= a.memBudget/2
 }
 
 func (a *programAdmission) waitBackgroundGC() {
@@ -1125,14 +1152,12 @@ func (a *programAdmission) refreshLiveHeapLocked() uint64 {
 		return 0
 	}
 	// Skip runtime/metrics sampling on lightweight workloads whose static
-	// memory and checker reservations (including intra-wave peaks prior to
+	// memory and checker reservations (including intra-batch peaks prior to
 	// checker reclamation or post-native downgrade) stay well below pressure
 	// thresholds.
 	peakMem := max(a.memUsedLocked(), a.wavePeakMemUsed)
 	peakChecker := max(a.checkerMemUsed, a.wavePeakCheckerUsed)
-	if a.trackedLive < a.liveHeapSoftBudget &&
-		(a.memBudget <= 0 || peakMem < a.memBudget*3/4) &&
-		(a.checkerMemBudget == 0 || peakChecker < a.checkerMemBudget/4) {
+	if a.isLowPressureLocked(peakMem, peakChecker) {
 		a.effMaxPrograms = a.maxPrograms
 		return a.trackedLive
 	}
@@ -1162,12 +1187,12 @@ func (a *programAdmission) onUnitReleasedLocked(
 	if a.activeUnits == 0 {
 		a.wavePeakMemUsed = 0
 		a.wavePeakCheckerUsed = 0
+		a.releasedCheckerBytesSinceGC = 0
+		a.releasedWeightSinceGC = 0
 		if a.liveHeapHardBudget == 0 || a.heapSampler == nil {
 			return
 		}
-		if a.drainGC != nil && (a.trackedLive >= a.liveHeapSoftBudget ||
-			(a.memBudget > 0 && peakMem >= a.memBudget*3/4) ||
-			(a.checkerMemBudget > 0 && peakChecker >= a.checkerMemBudget/4)) {
+		if a.drainGC != nil && !a.isLowPressureLocked(peakMem, peakChecker) {
 			if a.sampleLiveHeapLocked() >= a.liveHeapSoftBudget {
 				a.needsDrainGC = true
 			}
@@ -1176,40 +1201,47 @@ func (a *programAdmission) onUnitReleasedLocked(
 		a.effMaxPrograms = a.maxPrograms
 		return
 	}
-	// Pipelined monorepos keep activeUnits > 0 continuously while completed
-	// heavy Programs drop hundreds of MiB each. When heap pressure reaches the
-	// admission budget and uncollected dead heap (objects - live) exceeds the
-	// dead-garbage threshold with pending work remaining, trigger one
-	// rate-limited, single-flight non-blocking GC so Go reuses freed spans
+	// Pipelined multi-project runs keep activeUnits > 0 continuously while
+	// completed heavy Programs drop substantial checker and AST memory. When
+	// actual released resources since the last GC cycle are significant, heap
+	// pressure reaches the admission budget, and more work is pending, trigger
+	// one rate-limited, single-flight non-blocking GC so Go reuses freed spans
 	// instead of climbing toward 2x live heap.
-	if a.liveHeapHardBudget == 0 || a.heapSampler == nil || a.drainGC == nil {
+	if a.pipelinedGCDisabled || a.liveHeapHardBudget == 0 || a.heapSampler == nil || a.drainGC == nil {
 		return
 	}
-	if a.tracksPending && a.pendingUnits == 0 {
+	if a.isLowPressureLocked(peakMem, peakChecker) ||
+		(a.tracksPending && a.pendingUnits == 0) ||
+		a.bgGCInFlight.Load() ||
+		(!a.lastBgGCAt.IsZero() && a.now().Sub(a.lastBgGCAt) < a.bgGCCooldown) ||
+		!a.hasReleasedResourcesLocked(
+			a.releasedCheckerBytesSinceGC+releasedPeakChecker,
+			a.releasedWeightSinceGC+releasedPeakMem,
+		) {
+		a.releasedCheckerBytesSinceGC += releasedPeakChecker
+		a.releasedWeightSinceGC += releasedPeakMem
 		return
 	}
-	heavyReleased := (a.memBudget > 0 && releasedPeakMem >= a.memBudget/8) ||
-		(a.checkerMemBudget > 0 && releasedPeakChecker >= a.checkerMemBudget/16) ||
-		releasedPeakChecker >= minHeavyReleasedCheckerBytes
-	if !heavyReleased || a.bgGCInFlight.Load() {
+	s, advanced := a.sampleHeapLocked()
+	if advanced {
+		a.releasedCheckerBytesSinceGC = 0
+		a.releasedWeightSinceGC = 0
+	}
+	a.releasedCheckerBytesSinceGC += releasedPeakChecker
+	a.releasedWeightSinceGC += releasedPeakMem
+	if !a.hasReleasedResourcesLocked(a.releasedCheckerBytesSinceGC, a.releasedWeightSinceGC) {
 		return
 	}
-	if !a.lastBgGCAt.IsZero() && a.now().Sub(a.lastBgGCAt) < a.bgGCCooldown {
-		return
-	}
-	s := a.sampleHeapLocked()
 	incLive := satSubUint64(s.liveBytes, a.heapBaseline)
-	incObjects := satSubUint64(s.objectsBytes, a.heapBaseline)
+	incObjects := satSubUint64(s.objectsBytes, a.heapObjectsBaseline)
 	if incLive < a.liveHeapSoftBudget && incObjects < a.liveHeapHardBudget {
-		return
-	}
-	deadBytes := satSubUint64(s.objectsBytes, s.liveBytes)
-	if deadBytes < a.deadGarbageGCThresholdLocked() {
 		return
 	}
 	if !a.bgGCInFlight.CompareAndSwap(false, true) {
 		return
 	}
+	a.releasedCheckerBytesSinceGC = 0
+	a.releasedWeightSinceGC = 0
 	drainGC := a.drainGC
 	a.bgGCGroup.Add(1)
 	go func() {
@@ -1506,15 +1538,43 @@ func (a *programAdmission) acquireNext(pending *[]scheduledProgramTask) (int, *p
 			a.mu.Unlock()
 			if bgRunning {
 				a.waitBackgroundGC()
+				a.mu.Lock()
+				// The joined background GC may have marked while the final
+				// active unit was still reachable; recheck live heap now that
+				// activeUnits == 0 and run one fresh GC if pressure remains.
+				needsFreshGC := false
+				if a.activeUnits == 0 {
+					if a.heapSampler != nil {
+						s, advanced := a.sampleHeapLocked()
+						if advanced {
+							a.releasedCheckerBytesSinceGC = 0
+							a.releasedWeightSinceGC = 0
+						}
+						needsFreshGC = satSubUint64(s.liveBytes, a.heapBaseline) >= a.liveHeapSoftBudget
+					} else {
+						needsFreshGC = true
+					}
+				}
+				if needsFreshGC {
+					a.mu.Unlock()
+					drainGC()
+					a.mu.Lock()
+					if a.now != nil {
+						a.lastBgGCAt = a.now()
+					}
+					if a.heapSampler != nil {
+						a.sampleLiveHeapLocked()
+					}
+				}
 			} else {
 				drainGC()
-			}
-			a.mu.Lock()
-			if !bgRunning && a.now != nil {
-				a.lastBgGCAt = a.now()
-			}
-			if a.heapSampler != nil {
-				a.sampleLiveHeapLocked()
+				a.mu.Lock()
+				if a.now != nil {
+					a.lastBgGCAt = a.now()
+				}
+				if a.heapSampler != nil {
+					a.sampleLiveHeapLocked()
+				}
 			}
 		}
 		index, res, ok := a.selectNextLocked(pending)
