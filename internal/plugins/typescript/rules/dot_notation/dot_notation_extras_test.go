@@ -273,7 +273,7 @@ func TestDotNotationNoPropertyAccessFromIndexSignatureMultiFile(t *testing.T) {
 	normalizedDir := tspath.NormalizePath(tmpDir)
 	files := map[string]string{
 		"tsconfig.json": `{"compilerOptions":{"noPropertyAccessFromIndexSignature":true},"include":["./a.ts","./b.ts"]}`,
-		"a.ts": `
+		"a.ts": `export {};
 declare const dict: Record<string, number>;
 declare const concrete: { foo_bar: number; normal: number; default: number };
 dict['dynamicKey'];
@@ -281,7 +281,7 @@ concrete['foo_bar'];
 concrete['normal'];
 concrete.default;
 `,
-		"b.ts": `
+		"b.ts": `export {};
 declare const dict: Record<string, string>;
 declare const concrete: { baz_qux: string; plain: string; while: string };
 dict['otherKey'];
@@ -303,9 +303,9 @@ concrete.while;
 		t.Fatalf("CreateProgram: %v", err)
 	}
 
-	// Share one options slice across both files to exercise CachedByOptions
-	// while compilerOptions.noPropertyAccessFromIndexSignature enables the
-	// type-aware path.
+	// Share both the options slice and the configured rule slice across files
+	// so PrepareLintPlan attaches a single shared OptionCache while
+	// compilerOptions.noPropertyAccessFromIndexSignature enables the type-aware path.
 	sharedOptions := []any{map[string]any{
 		"allowKeywords": false,
 		"allowPattern":  `^[a-z]+_[a-z]+$`,
@@ -313,20 +313,29 @@ concrete.while;
 	fileA := tspath.ResolvePath(normalizedDir, "a.ts")
 	fileB := tspath.ResolvePath(normalizedDir, "b.ts")
 
+	var cachedByFile []*compiledOptions
+	configuredRules := []rule.ConfiguredRule{{
+		Name:             DotNotationRule.Name,
+		Severity:         rule.SeverityError,
+		RequiresTypeInfo: DotNotationRule.RequiresTypeInfo,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			listeners := DotNotationRule.Run(ctx, sharedOptions)
+			cached := rule.CachedByOptions(ctx, sharedOptions, func() *compiledOptions {
+				t.Errorf("cache miss in %s after DotNotationRule.Run", ctx.SourceFile.FileName().AsString())
+				return nil
+			})
+			cachedByFile = append(cachedByFile, cached)
+			return listeners
+		},
+	}}
+
 	lintProgram := lintprogram.NewFromCompiler(compilerProgram)
 	plan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{lintProgram},
 		TargetsByProgram: [][]string{{fileA, fileB}},
 		SingleThreaded:   true,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:             DotNotationRule.Name,
-				Severity:         rule.SeverityError,
-				RequiresTypeInfo: DotNotationRule.RequiresTypeInfo,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return DotNotationRule.Run(ctx, sharedOptions)
-				},
-			}}
+			return configuredRules
 		},
 	})
 	if err != nil {
@@ -336,8 +345,10 @@ concrete.while;
 	var diagnostics []rule.RuleDiagnostic
 	if _, err := linter.RunLinter(linter.RunLinterOptions{
 		SingleThreaded: true,
+		TypeCheck:      true,
 		LintPlan:       plan,
 		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
 			Report: func(d rule.RuleDiagnostic) {
 				diagnostics = append(diagnostics, d)
 			},
@@ -346,7 +357,11 @@ concrete.while;
 		t.Fatalf("RunLinter: %v", err)
 	}
 
-	// Each file should report 2 diagnostics:
+	if len(cachedByFile) != 2 || cachedByFile[0] == nil || cachedByFile[0] != cachedByFile[1] {
+		t.Fatalf("expected both files to hit the exact same cached *compiledOptions pointer, got %v", cachedByFile)
+	}
+
+	// Each file should have 0 TypeScript semantic errors and report 2 lint diagnostics:
 	// - concrete['normal'] / concrete['plain'] (useDot)
 	// - concrete.default / concrete.while (useBrackets)
 	// While dict['...'] (noPropertyAccessFromIndexSignature) and
@@ -354,22 +369,32 @@ concrete.while;
 	if len(diagnostics) != 4 {
 		t.Fatalf("got %d diagnostics, want 4: %+v", len(diagnostics), diagnostics)
 	}
-	wantByFile := map[string][]string{
-		fileA: {"useDot", "useBrackets"},
-		fileB: {"useDot", "useBrackets"},
+	type wantDiag struct {
+		id      string
+		fixText string
 	}
-	gotByFile := make(map[string][]string, 2)
+	wantByFile := map[string][]wantDiag{
+		fileA: {{id: "useDot", fixText: ".normal"}, {id: "useBrackets", fixText: `["default"]`}},
+		fileB: {{id: "useDot", fixText: ".plain"}, {id: "useBrackets", fixText: `["while"]`}},
+	}
+	gotByFile := make(map[string][]rule.RuleDiagnostic, 2)
 	for _, d := range diagnostics {
-		gotByFile[d.FilePath] = append(gotByFile[d.FilePath], d.Message.Id)
-	}
-	for path, wantIDs := range wantByFile {
-		gotIDs := gotByFile[path]
-		if len(gotIDs) != len(wantIDs) {
-			t.Fatalf("%s diagnostics = %v, want %v", path, gotIDs, wantIDs)
+		if d.Origin != rule.DiagnosticOriginLint {
+			t.Errorf("unexpected non-lint diagnostic in %s: %+v", d.FilePath, d)
 		}
-		for i := range wantIDs {
-			if gotIDs[i] != wantIDs[i] {
-				t.Errorf("%s diagnostic[%d] = %q, want %q", path, i, gotIDs[i], wantIDs[i])
+		gotByFile[d.FilePath] = append(gotByFile[d.FilePath], d)
+	}
+	for path, want := range wantByFile {
+		got := gotByFile[path]
+		if len(got) != len(want) {
+			t.Fatalf("%s diagnostics = %+v, want %+v", path, got, want)
+		}
+		for i := range want {
+			if got[i].Message.Id != want[i].id {
+				t.Errorf("%s diagnostic[%d].Message.Id = %q, want %q", path, i, got[i].Message.Id, want[i].id)
+			}
+			if got[i].FixesPtr == nil || len(*got[i].FixesPtr) != 1 || (*got[i].FixesPtr)[0].Text != want[i].fixText {
+				t.Errorf("%s diagnostic[%d] fixes = %+v, want [%q]", path, i, got[i].FixesPtr, want[i].fixText)
 			}
 		}
 	}
