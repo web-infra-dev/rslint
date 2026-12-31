@@ -879,7 +879,7 @@ func packageTextHasExports(text string) bool {
 }
 
 func packageHasExports(p *program.Program, pkgRoot string) bool {
-	pkgRoot = tspath.ResolvePath(p.CurrentDirectory(), pkgRoot)
+	pkgRoot = strings.Clone(tspath.ResolvePath(p.CurrentDirectory(), pkgRoot))
 	return program.CachedByFS(p, packageHasExportsKey(pkgRoot), func() bool {
 		pkg, decoded, text, ok := packagejson.ReadOrText(p, pkgRoot)
 		if decoded && pkg != nil {

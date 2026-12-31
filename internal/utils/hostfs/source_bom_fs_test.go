@@ -2089,3 +2089,185 @@ func TestCachedBOMSourceFSRealpathConcurrencyInvalidationAndBufferSafety(t *test
 		runtime.KeepAlive(fsys)
 	})
 }
+
+func TestCachedBOMSourceFSRealpathUnixLiteralBackslashDir(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows treats backslash as a path separator")
+	}
+
+	dir := t.TempDir()
+	// Literal backslash directory "a\b" alongside nested directory "a/b".
+	literalDir := filepath.Join(dir, `a\b`)
+	nestedDir := filepath.Join(dir, "a", "b")
+	if err := os.MkdirAll(literalDir, 0o755); err != nil {
+		t.Fatalf("mkdir literal backslash dir: %v", err)
+	}
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatalf("mkdir nested dir: %v", err)
+	}
+	realTarget := writeTestFile(t, dir, "real.ts", []byte("export const real = 1;\n"))
+	writeTestFile(t, nestedDir, "index.ts", []byte("export const decoy = 2;\n"))
+	if err := os.Symlink(filepath.FromSlash(realTarget), filepath.Join(literalDir, "index.ts")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	aliasDir := filepath.Join(dir, "alias")
+	if err := os.Symlink(literalDir, aliasDir); err != nil {
+		t.Skipf("directory symlink unavailable: %v", err)
+	}
+
+	// Also ensure a symlink "c/d -> decoy" is not poisoned when "alias2 -> c\d".
+	literalDir2 := filepath.Join(dir, `c\d`)
+	decoyTarget := filepath.Join(dir, "decoy-target")
+	if err := os.MkdirAll(literalDir2, 0o755); err != nil {
+		t.Fatalf("mkdir literalDir2: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "c"), 0o755); err != nil {
+		t.Fatalf("mkdir c: %v", err)
+	}
+	if err := os.MkdirAll(decoyTarget, 0o755); err != nil {
+		t.Fatalf("mkdir decoyTarget: %v", err)
+	}
+	writeTestFile(t, literalDir2, "file.ts", []byte("export const ok = 1;\n"))
+	cdLink := filepath.Join(dir, "c", "d")
+	if err := os.Symlink(decoyTarget, cdLink); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	aliasDir2 := filepath.Join(dir, "alias2")
+	if err := os.Symlink(literalDir2, aliasDir2); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	baseline := osvfs.FS()
+	aliasIndex := tspath.RootedPath(tspath.NormalizePath(filepath.Join(aliasDir, "index.ts")))
+	alias2File := tspath.RootedPath(tspath.NormalizePath(filepath.Join(aliasDir2, "file.ts")))
+	cdPath := tspath.RootedPath(tspath.NormalizePath(cdLink))
+	wantReal := baseline.Realpath(tspath.RootedPath(realTarget))
+	wantAliasIndex := baseline.Realpath(aliasIndex)
+	if wantAliasIndex != wantReal {
+		t.Fatalf("baseline osvfs.Realpath(%q) = %q, want %q", aliasIndex, wantAliasIndex, wantReal)
+	}
+	wantCD := baseline.Realpath(cdPath)
+
+	for _, prewarm := range []bool{false, true} {
+		label := "cold-entries"
+		if prewarm {
+			label = "prewarmed-a-b-entries"
+		}
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			fsys := NewCachedDiskFS()
+			if prewarm {
+				// Pre-populate GetAccessibleEntries for unrelated "a/b" to prove
+				// cached listings for "a/b" are never used for "alias -> a\b".
+				_ = fsys.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(nestedDir)))
+			}
+			for pass := range 2 {
+				if got := fsys.Realpath(aliasIndex); got != wantAliasIndex {
+					t.Fatalf("pass=%d Realpath(%q) = %q, want %q", pass, aliasIndex, got, wantAliasIndex)
+				}
+				if got, want := fsys.Realpath(alias2File), baseline.Realpath(alias2File); got != want {
+					t.Fatalf("pass=%d Realpath(%q) = %q, want %q", pass, alias2File, got, want)
+				}
+				if got := fsys.Realpath(cdPath); got != wantCD {
+					t.Fatalf("pass=%d Realpath(%q) = %q, want %q (poisoned by alias2 -> c\\d)", pass, cdPath, got, wantCD)
+				}
+			}
+		})
+	}
+}
+
+func TestCachedBOMSourceFSRealpathUnsearchable0400Dir(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires non-root Unix permission enforcement")
+	}
+
+	dir := t.TempDir()
+	targetDir := filepath.Join(dir, "target")
+	subDir := filepath.Join(targetDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir target/sub: %v", err)
+	}
+	targetIndex := writeTestFile(t, targetDir, "index.ts", []byte("export const disk = 1;\n"))
+	writeTestFile(t, subDir, "leaf.ts", []byte("export const leaf = 2;\n"))
+
+	aliasDir := filepath.Join(dir, "alias")
+	if err := os.Symlink(targetDir, aliasDir); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	// Readable (0755) directory containing a 0000 file must still resolve through
+	// its symlink because POSIX lstat only requires +x on the directory.
+	readableDir := filepath.Join(dir, "readable")
+	if err := os.MkdirAll(readableDir, 0o755); err != nil {
+		t.Fatalf("mkdir readable: %v", err)
+	}
+	unreadableFile := writeTestFile(t, readableDir, "secret.ts", []byte("export const secret = 1;\n"))
+	if err := os.Chmod(filepath.FromSlash(unreadableFile), 0o000); err != nil {
+		t.Fatalf("chmod 0000 file: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.FromSlash(unreadableFile), 0o644) })
+	readableAlias := filepath.Join(dir, "readable-alias")
+	if err := os.Symlink(readableDir, readableAlias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	// Clear execute/search bit on target while keeping read bit (0400).
+	if err := os.Chmod(targetDir, 0o400); err != nil {
+		t.Fatalf("chmod 0400 target: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(targetDir, 0o700) })
+
+	aliasIndex := tspath.RootedPath(tspath.NormalizePath(filepath.Join(aliasDir, "index.ts")))
+	aliasLeaf := tspath.RootedPath(tspath.NormalizePath(filepath.Join(aliasDir, "sub", "leaf.ts")))
+	readableAliasSecret := tspath.RootedPath(tspath.NormalizePath(filepath.Join(readableAlias, "secret.ts")))
+	baseline := osvfs.FS()
+
+	// Sanity check: on non-root Unix, osvfs cannot traverse the 0400 directory.
+	if got := baseline.Realpath(aliasIndex); got != aliasIndex {
+		t.Skipf("host filesystem allowed traversing 0400 dir (%q -> %q)", aliasIndex, got)
+	}
+	wantReadableSecret := baseline.Realpath(readableAliasSecret)
+
+	for _, preReadDir := range []bool{false, true} {
+		label := "direct"
+		if preReadDir {
+			label = "after-ReadDir"
+		}
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			disk := NewCachedDiskFS()
+			if preReadDir {
+				// ReadDir succeeds on 0400 directories; caching entries must not
+				// bypass the missing +x searchability check.
+				_ = disk.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(targetDir)))
+				_ = disk.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(aliasDir)))
+			}
+			for pass := range 2 {
+				if got := disk.Realpath(aliasIndex); got != aliasIndex {
+					t.Fatalf("pass=%d Realpath(%q) = %q, want unchanged %q", pass, aliasIndex, got, aliasIndex)
+				}
+				if got := disk.Realpath(aliasLeaf); got != aliasLeaf {
+					t.Fatalf("pass=%d Realpath(%q) = %q, want unchanged %q", pass, aliasLeaf, got, aliasLeaf)
+				}
+				if got := disk.Realpath(readableAliasSecret); got != wantReadableSecret {
+					t.Fatalf("pass=%d Realpath(%q) = %q, want %q", pass, readableAliasSecret, got, wantReadableSecret)
+				}
+			}
+
+			// OverlayVFS buffer at target/index.ts must not be served for the
+			// inaccessible alias/index.ts.
+			overlay := NewOverlayVFS(disk, map[string]string{
+				targetIndex: "export const overlay = 99;\n",
+			})
+			aliasFile := tspath.RootedFilePathFromPath(aliasIndex)
+			if text, ok := overlay.ReadFile(aliasFile); ok || text != "" {
+				t.Fatalf("OverlayVFS.ReadFile(%q) = (%q, %v), want (\"\", false)", aliasIndex, text, ok)
+			}
+			if overlay.FileExists(aliasFile) {
+				t.Fatalf("OverlayVFS.FileExists(%q) = true, want false", aliasIndex)
+			}
+		})
+	}
+}

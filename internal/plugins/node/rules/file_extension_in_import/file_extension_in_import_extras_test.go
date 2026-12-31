@@ -5,11 +5,15 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
+	"unsafe"
+	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
@@ -478,4 +482,71 @@ func TestFileExtensionInImportSharedFSCache(t *testing.T) {
 	if got := fs.entriesCalls.Load(); got != 1 {
 		t.Fatalf("p2 existingExtensions re-queried GetAccessibleEntries: %d, want 1", got)
 	}
+}
+
+func TestFileExtensionInImportSharedFSCacheDetachesSourceBuffer(t *testing.T) {
+	t.Parallel()
+
+	sharedFS := lintprogram.NewSharedFSCache()
+	const entryFile = "/virtual-detach-test/index.ts"
+	const importPath = "/virtual-rslint-2943/missing.client"
+	overlay := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+		"/virtual-rslint-2943/missing.client.ts": "export const ok = 1;\n",
+	})
+
+	// Build and lint a Program with a 1 MiB SourceFile.Text(), then drop all
+	// references except sharedFS and verify the source text buffer is GC'd.
+	runWithLargeSource := func() weak.Pointer[byte] {
+		largeSource := "import '" + importPath + "';\n" + strings.Repeat(" ", 1<<20)
+		fs := hostfs.NewOverlayVFS(overlay, map[string]string{
+			entryFile: largeSource,
+		})
+		p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			Host:            hostfs.CreateCompilerHost("/virtual-detach-test", fs),
+			CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+			RootFileNames:   []string{entryFile},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p = p.WithSharedFSCache(sharedFS)
+		sf := p.GetSourceFile(entryFile)
+		if sf == nil {
+			t.Fatal("missing source file")
+		}
+		var diags []rule.RuleDiagnostic
+		ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, p).
+			WithReporter(FileExtensionInImportRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+				diags = append(diags, d)
+			})
+		listeners := FileExtensionInImportRule.Run(ctx, []any{"always"})
+		var walk func(*ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(walk)
+			if fn := listeners[rule.ListenerOnExit(n.Kind)]; fn != nil {
+				fn(n)
+			}
+			return false
+		}
+		walk(sf.AsNode())
+		if len(diags) != 1 || diags[0].Message.Id != "requireExt" {
+			t.Fatalf("diagnostics = %+v, want 1 requireExt diagnostic", diags)
+		}
+		return weak.Make(unsafe.StringData(sf.Text()))
+	}
+
+	ptr := runWithLargeSource()
+	deadline := time.Now().Add(5 * time.Second)
+	for ptr.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("SharedFSCache directoryEntriesKey retained 1 MiB SourceFile.Text() backing buffer")
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+	runtime.KeepAlive(sharedFS)
 }

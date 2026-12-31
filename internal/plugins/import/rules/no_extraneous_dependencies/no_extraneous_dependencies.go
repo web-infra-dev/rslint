@@ -388,7 +388,7 @@ func readSingleManifest(p *program.Program, dir string) *manifestDeps {
 	if !ok {
 		return &manifestDeps{}
 	}
-	dir = pkgPath.Directory().AsString()
+	dir = strings.Clone(pkgPath.Directory().AsString())
 	return program.CachedByFS(p, manifestDepsKey(dir), func() *manifestDeps {
 		pkg := packagejson.Read(p, dir)
 		if pkg == nil {
@@ -435,7 +435,7 @@ func realPackageName(p *program.Program, resolved string) string {
 	if dir == "" {
 		return ""
 	}
-	dir = tspath.ResolvePath(p.CurrentDirectory(), dir)
+	dir = strings.Clone(tspath.ResolvePath(p.CurrentDirectory(), dir))
 	return program.CachedByFS(p, realPackageNameKey(dir), func() string {
 		cur := dir
 		for cur != "" {
