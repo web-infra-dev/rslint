@@ -1,6 +1,6 @@
 package sourceindex_test
 
-// cspell:ignore romise omise Promis allback llback erload mred ntch
+// cspell:ignore romise omise Promis allback llback erload mred ntch ilter
 
 import (
 	"fmt"
@@ -848,6 +848,22 @@ func BenchmarkSourceTextIndex_MultiRuleMisses(b *testing.B) {
 		}
 	})
 
+	b.Run("Adaptive_EarlyHitMultiName", func(b *testing.B) {
+		earlySF := parseSource("xs.every(fn);\n"+sb.String(), "/early.ts", core.ScriptKindTS)
+		methods := []string{
+			"every", "filter", "find", "findLast", "findIndex", "findLastIndex",
+			"flatMap", "forEach", "map", "reduce", "reduceRight", "some",
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			var cache rule.FileCache
+			ctx := (rule.RuleContext{SourceFile: earlySF}).WithFileCache(&cache)
+			if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, methods...) {
+				b.Fatal("expected early match")
+			}
+		}
+	})
+
 	b.Run("HotToken_PresentHit", func(b *testing.B) {
 		idx := sourceindex.Build(sf)
 		b.ReportAllocs()
@@ -907,7 +923,8 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 		t.Fatal("expected hit for present hot token return after promotion")
 	}
 
-	// A single large multi-name query (>8 names) promotes immediately.
+	// A single large multi-name query (>8 names) where all candidates miss
+	// promotes after exhausting the 8-probe cold budget.
 	largeCache := rule.NewFileCache()
 	largeCtx := (rule.RuleContext{SourceFile: sf}).WithFileCache(largeCache)
 	largeNames := []string{"Promise", "RegExp", "eval", "Symbol", "Proxy", "Reflect", "WeakMap", "WeakSet", "Map"}
@@ -915,17 +932,134 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 		t.Fatal("unexpected hit for largeNames")
 	}
 	if sourceindex.Peek(largeCtx) == nil {
-		t.Fatal("9-name MayHaveAnyIdentifierInContext did not promote immediately")
+		t.Fatal("9-name all-miss MayHaveAnyIdentifierInContext did not promote")
 	}
 
-	// Matching multi-name query (>8 names) also promotes immediately.
+	// Matching multi-name query (>8 names) where all candidates miss also promotes.
 	matchCache := rule.NewFileCache()
 	matchCtx := (rule.RuleContext{SourceFile: sf}).WithFileCache(matchCache)
 	if utils.SourceFileMayHaveMatchingIdentifierInContext(matchCtx, largeNames, func(string) bool { return true }) {
 		t.Fatal("unexpected hit for MayHaveMatchingIdentifierInContext")
 	}
 	if sourceindex.Peek(matchCtx) == nil {
-		t.Fatal("9-name MayHaveMatchingIdentifierInContext did not promote immediately")
+		t.Fatal("9-name all-miss MayHaveMatchingIdentifierInContext did not promote")
+	}
+
+	// Cold 12-name query where candidate 0 ("every") hits early at byte 3 stays
+	// zero-alloc and does NOT build SourceTextIndex, while an all-miss 12-name
+	// query promotes after the 8th miss.
+	twelveNames := []string{
+		"every", "filter", "find", "findLast", "findIndex", "findLastIndex",
+		"flatMap", "forEach", "map", "reduce", "reduceRight", "some",
+	}
+	earlyHitSF := parseSource("xs.every(fn);\n"+sb.String(), "/early_hit.ts", core.ScriptKindTS)
+	earlyCache := rule.NewFileCache()
+	earlyCtx := (rule.RuleContext{SourceFile: earlyHitSF}).WithFileCache(earlyCache)
+	if !utils.SourceFileMayHaveAnyIdentifierInContext(earlyCtx, twelveNames...) {
+		t.Fatal("expected early hit for \"every\"")
+	}
+	if sourceindex.Peek(earlyCtx) != nil {
+		t.Fatal("12-name cold call with candidate-0 hit unexpectedly built SourceTextIndex")
+	}
+	if got := earlyCache.BumpSourceIndexProbes(0); got != 1 {
+		t.Fatalf("12-name cold call with candidate-0 hit charged %d probes, want 1", got)
+	}
+	earlyAllocs := testing.AllocsPerRun(50, func() {
+		var localCache rule.FileCache
+		localCtx := (rule.RuleContext{SourceFile: earlyHitSF}).WithFileCache(&localCache)
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(localCtx, twelveNames...) {
+			t.Fatal("expected early hit")
+		}
+		if sourceindex.Peek(localCtx) != nil {
+			t.Fatal("unexpected SourceTextIndex build on early hit")
+		}
+	})
+	if earlyAllocs != 0 {
+		t.Fatalf("12-name cold call with candidate-0 hit allocated %.1f times, want 0", earlyAllocs)
+	}
+
+	// Same 12 names when all 12 miss promotes after the 8th miss (on probe #9).
+	allMissCache := rule.NewFileCache()
+	allMissCtx := (rule.RuleContext{SourceFile: sf}).WithFileCache(allMissCache)
+	if utils.SourceFileMayHaveAnyIdentifierInContext(allMissCtx, twelveNames...) {
+		t.Fatal("unexpected hit when all 12 names are absent")
+	}
+	if sourceindex.Peek(allMissCtx) == nil {
+		t.Fatal("12-name all-miss cold call did not promote SourceTextIndex")
+	}
+	if got := allMissCache.BumpSourceIndexProbes(0); got != 9 {
+		t.Fatalf("12-name all-miss cold call charged %d probes before promotion, want 9", got)
+	}
+
+	// Escaped candidate 0 in a 12-name cold call must never produce a false
+	// negative even though candidates 0..7 miss verbatim before promotion.
+	escapedEarlySF := parseSource("const x = \\u0065very;\n"+sb.String(), "/escaped_early.ts", core.ScriptKindTS)
+	escapedEarlyCtx := (rule.RuleContext{SourceFile: escapedEarlySF}).WithFileCache(rule.NewFileCache())
+	if !utils.SourceFileMayHaveAnyIdentifierInContext(escapedEarlyCtx, twelveNames...) {
+		t.Fatal("FALSE NEGATIVE for escaped candidate 0 in 12-name cold call")
+	}
+	if sourceindex.Peek(escapedEarlyCtx) == nil {
+		t.Fatal("expected escaped candidate 0 in 12-name cold call to promote after 8 verbatim misses")
+	}
+
+	// Partial cold budget (6 prior probes): hit on candidate 1 (probe #8) does
+	// not promote; miss through candidate 1 promotes on candidate 2 (probe #9).
+	partialHitSF := parseSource("xs.filter(fn);\n"+sb.String(), "/partial_hit.ts", core.ScriptKindTS)
+	partialHitCache := rule.NewFileCache()
+	partialHitCache.BumpSourceIndexProbes(6)
+	partialHitCtx := (rule.RuleContext{SourceFile: partialHitSF}).WithFileCache(partialHitCache)
+	if !utils.SourceFileMayHaveAnyIdentifierInContext(partialHitCtx, twelveNames...) {
+		t.Fatal("expected hit on candidate 1 within remaining cold budget")
+	}
+	if sourceindex.Peek(partialHitCtx) != nil {
+		t.Fatal("hit at exact threshold probe #8 unexpectedly promoted SourceTextIndex")
+	}
+
+	// Cold 12-name MayHaveMatchingIdentifierInContext:
+	// (a) early hit stays zero-alloc and does not build SourceTextIndex;
+	// (b) rejected verbatim hit before promotion is never passed to match twice
+	//     and an escaped earlier candidate is still caught after promotion.
+	earlyMatchAllocs := testing.AllocsPerRun(50, func() {
+		var localCache rule.FileCache
+		localCtx := (rule.RuleContext{SourceFile: earlyHitSF}).WithFileCache(&localCache)
+		if !utils.SourceFileMayHaveMatchingIdentifierInContext(localCtx, twelveNames, func(name string) bool {
+			return name == "every"
+		}) {
+			t.Fatal("expected early matching hit")
+		}
+		if sourceindex.Peek(localCtx) != nil {
+			t.Fatal("unexpected SourceTextIndex build on early matching hit")
+		}
+	})
+	if earlyMatchAllocs != 0 {
+		t.Fatalf("12-name cold MayHaveMatchingIdentifierInContext early hit allocated %.1f times, want 0", earlyMatchAllocs)
+	}
+
+	rejectedThenEscapedSF := parseSource("xs.every(fn); const y = \\u0066ilter;\n"+sb.String(), "/rejected_escaped.ts", core.ScriptKindTS)
+	rejectedThenEscapedCtx := (rule.RuleContext{SourceFile: rejectedThenEscapedSF}).WithFileCache(rule.NewFileCache())
+	matchCalls := map[string]int{}
+	if !utils.SourceFileMayHaveMatchingIdentifierInContext(rejectedThenEscapedCtx, twelveNames, func(name string) bool {
+		matchCalls[name]++
+		return name == "filter"
+	}) {
+		t.Fatal("FALSE NEGATIVE for escaped \"filter\" after rejected verbatim \"every\"")
+	}
+	if matchCalls["every"] != 1 {
+		t.Fatalf("match(\"every\") called %d times, want 1", matchCalls["every"])
+	}
+	if matchCalls["filter"] != 1 {
+		t.Fatalf("match(\"filter\") called %d times, want 1", matchCalls["filter"])
+	}
+
+	// Edge cases: empty names and nil FileCache.
+	if utils.SourceFileMayHaveAnyIdentifierInContext(earlyCtx) {
+		t.Fatal("empty MayHaveAnyIdentifierInContext must return false")
+	}
+	if !utils.SourceFileMayHaveAnyIdentifierInContext(rule.RuleContext{SourceFile: earlyHitSF}, twelveNames...) {
+		t.Fatal("nil FileCache MayHaveAnyIdentifierInContext must still match")
+	}
+	if utils.SourceFileMayHaveAnyIdentifierInContext(rule.RuleContext{SourceFile: sf}, twelveNames...) {
+		t.Fatal("nil FileCache MayHaveAnyIdentifierInContext unexpectedly matched")
 	}
 
 	// Single-rule run with a pre-allocated FileCache allocates 0 times.

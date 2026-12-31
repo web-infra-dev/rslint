@@ -36,41 +36,96 @@ func SourceFileMayHaveIdentifierInContext(ctx rule.RuleContext, name string) boo
 }
 
 // SourceFileMayHaveAnyIdentifierInContext is the adaptive file-cached
-// equivalent of [SourceFileMayHaveAnyIdentifier]. Multi-name queries bump the
-// probe counter by len(names) so large candidate sets promote immediately to a
-// single-pass [sourceindex.SourceTextIndex].
+// equivalent of [SourceFileMayHaveAnyIdentifier]. On a cold FileCache,
+// candidates consume the direct probe budget one at a time so an early
+// verbatim match returns immediately without building a SourceTextIndex,
+// while misses past the threshold promote once and serve the remainder from
+// the shared per-file index.
 func SourceFileMayHaveAnyIdentifierInContext(ctx rule.RuleContext, names ...string) bool {
 	if len(names) == 0 {
 		return false
 	}
-	if cache := ctx.FileCache(); cache != nil {
-		if idx := sourceindex.Peek(ctx); idx != nil {
-			return idx.MayHaveAnyIdentifier(names...)
-		}
-		if cache.BumpSourceIndexProbes(len(names)) > sourceIndexPromoteThreshold {
+	if len(names) == 1 {
+		return SourceFileMayHaveIdentifierInContext(ctx, names[0])
+	}
+	sf := ctx.SourceFile
+	if sf == nil || sf.AsNode().Kind != ast.KindSourceFile || hasParseDiagnostics(sf) {
+		return true
+	}
+	cache := ctx.FileCache()
+	if cache == nil {
+		return SourceFileMayHaveAnyIdentifier(sf, names...)
+	}
+	if idx := sourceindex.Peek(ctx); idx != nil {
+		return idx.MayHaveAnyIdentifier(names...)
+	}
+	text := sf.Text()
+	for _, name := range names {
+		if cache.BumpSourceIndexProbes(1) > sourceIndexPromoteThreshold {
 			return sourceindex.For(ctx).MayHaveAnyIdentifier(names...)
 		}
+		if hasValidVerbatimOccurrence(text, name) {
+			return true
+		}
 	}
-	return SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names...)
+	return mayHaveNonVerbatimAny(sf, text, names)
 }
 
 // SourceFileMayHaveMatchingIdentifierInContext is the adaptive file-cached
-// equivalent of [SourceFileMayHaveMatchingIdentifier]. Candidate lists bump
-// the probe counter by len(names) so large lists promote immediately to a
-// single-pass [sourceindex.SourceTextIndex].
+// equivalent of [SourceFileMayHaveMatchingIdentifier]. On a cold FileCache,
+// candidates consume the direct probe budget one at a time so an early
+// matching verbatim hit returns immediately without building a
+// SourceTextIndex, while misses past the threshold promote once while still
+// invoking match lazily at most once per candidate.
 func SourceFileMayHaveMatchingIdentifierInContext(ctx rule.RuleContext, names []string, match func(string) bool) bool {
 	if len(names) == 0 || match == nil {
 		return false
 	}
-	if cache := ctx.FileCache(); cache != nil {
-		if idx := sourceindex.Peek(ctx); idx != nil {
-			return idx.MayHaveMatchingIdentifier(names, match)
+	if len(names) == 1 {
+		return SourceFileMayHaveIdentifierInContext(ctx, names[0]) && match(names[0])
+	}
+	sf := ctx.SourceFile
+	if sf == nil || sf.AsNode().Kind != ast.KindSourceFile || hasParseDiagnostics(sf) {
+		for _, name := range names {
+			if match(name) {
+				return true
+			}
 		}
-		if cache.BumpSourceIndexProbes(len(names)) > sourceIndexPromoteThreshold {
-			return sourceindex.For(ctx).MayHaveMatchingIdentifier(names, match)
+		return false
+	}
+	cache := ctx.FileCache()
+	if cache == nil {
+		return SourceFileMayHaveMatchingIdentifier(sf, names, match)
+	}
+	if idx := sourceindex.Peek(ctx); idx != nil {
+		return idx.MayHaveMatchingIdentifier(names, match)
+	}
+	text := sf.Text()
+	state := escapeMaskState{remaining: len(names)}
+	for i, name := range names {
+		if cache.BumpSourceIndexProbes(1) > sourceIndexPromoteThreshold {
+			idx := sourceindex.For(ctx)
+			if state.remaining == len(names) {
+				return idx.MayHaveMatchingIdentifier(names, match)
+			}
+			for j := range i {
+				if !state.isRejected(j) && idx.MayHaveIdentifier(names[j]) && match(names[j]) {
+					return true
+				}
+			}
+			return idx.MayHaveMatchingIdentifier(names[i:], match)
+		}
+		if hasValidVerbatimOccurrence(text, name) {
+			if match(name) {
+				return true
+			}
+			state.reject(i, len(names))
 		}
 	}
-	return SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, names, match)
+	if state.remaining == 0 {
+		return false
+	}
+	return mayHaveNonVerbatimMatching(sf, text, names, match, &state)
 }
 
 // SourceFileMayHaveJSXInContext reports whether ctx.SourceFile may contain any
@@ -184,7 +239,10 @@ func SourceFileMayHaveAnyIdentifier(sourceFile *ast.SourceFile, names ...string)
 			return true
 		}
 	}
+	return mayHaveNonVerbatimAny(sourceFile, text, names)
+}
 
+func mayHaveNonVerbatimAny(sourceFile *ast.SourceFile, text string, names []string) bool {
 	var state escapeMaskState
 	hasCR := false
 	crChecked := false
@@ -260,7 +318,16 @@ func SourceFileMayHaveMatchingIdentifier(sourceFile *ast.SourceFile, names []str
 	if state.remaining == 0 {
 		return false
 	}
+	return mayHaveNonVerbatimMatching(sourceFile, text, names, match, &state)
+}
 
+func mayHaveNonVerbatimMatching(
+	sourceFile *ast.SourceFile,
+	text string,
+	names []string,
+	match func(string) bool,
+	state *escapeMaskState,
+) bool {
 	hasCR := false
 	crChecked := false
 	hasJSDocSig := false
@@ -308,7 +375,7 @@ func SourceFileMayHaveMatchingIdentifier(sourceFile *ast.SourceFile, names []str
 	if state.remaining == 0 || strings.IndexByte(text, '\\') < 0 {
 		return false
 	}
-	return mayContainEscaped(text, "", names, match, &state)
+	return mayContainEscaped(text, "", names, match, state)
 }
 
 // SourceTextMayContainEscapedIdentifier reports whether text (assumed to come
