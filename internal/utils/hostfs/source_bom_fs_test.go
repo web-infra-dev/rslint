@@ -2354,3 +2354,111 @@ func TestCachedBOMSourceFSRealpathLongExpandedPathFallsBack(t *testing.T) {
 		})
 	}
 }
+
+func TestCachedBOMSourceFSRealpathOverlongInputSymlinkToShortTargetFallsBack(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX symlink exceeding PATH_MAX on input path")
+	}
+
+	root := t.TempDir()
+	baseline := osvfs.FS()
+	limit := hierarchicalRealpathMaxBytes()
+
+	// Create a short physical target directory and file.
+	shortTargetDir := filepath.Join(root, "t")
+	if err := os.MkdirAll(shortTargetDir, 0o755); err != nil {
+		t.Fatalf("mkdir short target: %v", err)
+	}
+	longName := strings.Repeat("y", 72) + ".ts"
+	shortTargetFile := writeTestFile(t, shortTargetDir, longName, []byte("export const shortTarget = 1;\n"))
+
+	// Create a deeply nested directory near PATH_MAX with a symlink "l" -> shortTargetDir
+	// so deepDir/l stays below PATH_MAX while deepDir/l/<longName> reaches or exceeds PATH_MAX.
+	deepDir := root
+	segment := strings.Repeat("d", 50)
+	for i := 0; len(deepDir)+1+len(segment) <= limit-30; i++ {
+		seg := fmt.Sprintf("d%02d_%s", i, segment[:46])
+		deepDir = filepath.Join(deepDir, seg)
+	}
+	if err := os.MkdirAll(deepDir, 0o755); err != nil {
+		t.Fatalf("mkdir deepDir (len=%d): %v", len(deepDir), err)
+	}
+	linkDir := filepath.Join(deepDir, "l")
+	if err := os.Symlink(shortTargetDir, linkDir); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	overlongAliasHost := filepath.Join(linkDir, longName)
+	if len(overlongAliasHost) < limit {
+		t.Fatalf("test setup error: overlongAlias len = %d, want >= %d", len(overlongAliasHost), limit)
+	}
+	overlongAlias := tspath.RootedPath(tspath.NormalizePath(overlongAliasHost))
+	overlongAliasFile := tspath.RootedFilePathFromPath(overlongAlias)
+	wantRealpath := baseline.Realpath(overlongAlias)
+
+	// Verify the hierarchical fast path is bypassed even when parent dir and
+	// entries are already cached (including direct joinVerifiedChild symmetry).
+	spy := &hierarchicalRealpathSpyFS{FS: baseline}
+	cached := &cachedBOMSourceFS{FS: spy, unifyStat: true, hierarchicalRealpath: true}
+	cached.reset(false)
+	normLinkDir := tspath.NormalizePath(linkDir)
+	_ = cached.Realpath(tspath.RootedPath(normLinkDir))
+	_ = cached.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(shortTargetDir)))
+	beforeCalls := spy.realpathCalls.Load()
+	if got := cached.Realpath(overlongAlias); got != wantRealpath {
+		t.Fatalf("spy Realpath(%q) = %q, want %q", overlongAlias, got, wantRealpath)
+	}
+	if delta := spy.realpathCalls.Load() - beforeCalls; delta != 1 {
+		t.Fatalf("overlong input path underlying Realpath calls = %d, want 1 (must bypass hierarchical shortcut)", delta)
+	}
+	if resolved, ok := joinVerifiedChild(
+		tspath.RootedPath(tspath.NormalizePath(shortTargetDir)),
+		tspath.RootedPath(normLinkDir),
+		overlongAlias,
+		longName,
+	); ok || resolved != "" {
+		t.Fatalf("joinVerifiedChild allowed overlong origPath (%d >= %d): (%q, %v)", len(overlongAlias), limit, resolved, ok)
+	}
+
+	// Verify NewCachedDiskFS parity on cold & warm lookups and OverlayVFS parity.
+	baseOverlay := NewOverlayVFS(baseline, map[string]string{
+		shortTargetFile: "export const overlaySecret = 99;\n",
+	})
+	wantOverlayExists := baseOverlay.FileExists(overlongAliasFile)
+	wantOverlayText, wantOverlayOK := baseOverlay.ReadFile(overlongAliasFile)
+
+	for _, preReadDir := range []bool{false, true} {
+		label := "cold"
+		if preReadDir {
+			label = "prewarmed-entries"
+		}
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			disk := NewCachedDiskFS()
+			if preReadDir {
+				_ = disk.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(normLinkDir))
+				_ = disk.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(shortTargetDir)))
+			}
+			for pass := range 2 {
+				if got := disk.Realpath(overlongAlias); got != wantRealpath {
+					t.Fatalf("pass=%d Realpath(%q) = %q, want %q", pass, overlongAlias, got, wantRealpath)
+				}
+			}
+			overlay := NewOverlayVFS(disk, map[string]string{
+				shortTargetFile: "export const overlaySecret = 99;\n",
+			})
+			if got := overlay.FileExists(overlongAliasFile); got != wantOverlayExists {
+				t.Fatalf("OverlayVFS.FileExists(%q) = %v, want %v", overlongAlias, got, wantOverlayExists)
+			}
+			if gotText, gotOK := overlay.ReadFile(overlongAliasFile); gotOK != wantOverlayOK || gotText != wantOverlayText {
+				t.Fatalf("OverlayVFS.ReadFile(%q) = (%q, %v), want (%q, %v)", overlongAlias, gotText, gotOK, wantOverlayText, wantOverlayOK)
+			}
+			// On OSes where Realpath fails ENAMETOOLONG on overlongAlias (e.g. Linux),
+			// confirm OverlayVFS never serves the short target's overlay buffer.
+			if wantRealpath == overlongAlias && (wantOverlayExists || wantOverlayOK) {
+				t.Fatalf("unexpected overlay hit when Realpath preserved overlong alias")
+			}
+		})
+	}
+}

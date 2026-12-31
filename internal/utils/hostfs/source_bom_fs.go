@@ -779,7 +779,7 @@ func isHierarchicalBaseCandidate(base string) bool {
 }
 
 func splitHierarchicalRealpath(raw string) (dir tspath.RootedPath, base string, ok bool) {
-	if len(raw) < 2 || isNetworkPath(raw) {
+	if len(raw) < 2 || len(raw) >= hierarchicalRealpathMaxBytes() || isNetworkPath(raw) {
 		return "", "", false
 	}
 	if os.PathSeparator == '/' && strings.IndexByte(raw, '\\') >= 0 {
@@ -850,10 +850,10 @@ func joinVerifiedChild(realDir, origDir, origPath tspath.RootedPath, base string
 		return "", false
 	}
 	maxBytes := hierarchicalRealpathMaxBytes()
+	if len(origPath) >= maxBytes {
+		return "", false
+	}
 	if realDir == origDir {
-		if len(origPath) >= maxBytes {
-			return "", false
-		}
 		return origPath, true
 	}
 	realStr := realDir.AsString()
