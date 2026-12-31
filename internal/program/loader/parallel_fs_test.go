@@ -1787,3 +1787,82 @@ func benchmarkProgramFSQueries(b *testing.B, fsys vfs.FS, filePath, srcDir strin
 		})
 	})
 }
+
+func TestParallelProgramFSDelegatesRealpathToCachedFS(t *testing.T) {
+	t.Parallel()
+
+	root := tspath.NormalizePath(t.TempDir())
+	writeProgramBuildFixture(t, root, map[string]string{
+		"src/a.ts": "export const a = 1;\n",
+		"src/b.ts": "export const b = 2;\n",
+		"v1/x.ts":  "export const x = 1;\n",
+		"v2/x.ts":  "export const x = 2;\n",
+	})
+
+	fileA := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "src/a.ts"))
+	fileB := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "src/b.ts"))
+	missing := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "src/missing.ts"))
+	linkDir := filepath.FromSlash(tspath.ResolvePath(root, "link"))
+	v1Dir := filepath.FromSlash(tspath.ResolvePath(root, "v1"))
+	v2Dir := filepath.FromSlash(tspath.ResolvePath(root, "v2"))
+	haveLink := os.Symlink(v1Dir, linkDir) == nil
+	linkFile := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "link/x.ts"))
+
+	disk := hostfs.NewCachedDiskFS()
+	frozen, err := WithFrozenIO(disk, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := testParallelFS(frozen)
+	if view.metadata.Load() != nil {
+		t.Fatal("expected cached disk view to skip parallelProgramFS metadata layer")
+	}
+
+	baseline := osvfs.FS()
+	for _, p := range []tspath.RootedPath{fileA, fileB, missing} {
+		if got, want := view.Realpath(p), baseline.Realpath(p); got != want {
+			t.Fatalf("Realpath(%q) = %q, want %q", p, got, want)
+		}
+	}
+	var wantV1 tspath.RootedPath
+	if haveLink {
+		wantV1 = baseline.Realpath(linkFile)
+		if got := view.Realpath(linkFile); got != wantV1 {
+			t.Fatalf("Realpath(linkFile) = %q, want %q", got, wantV1)
+		}
+	}
+
+	// Verify parallelProgramFS did not populate a second redundant realpathCache.
+	var cachedEntries int
+	view.realpathCache.Range(func(_, _ any) bool {
+		cachedEntries++
+		return true
+	})
+	if cachedEntries != 0 {
+		t.Fatalf("parallelProgramFS.realpathCache has %d entries when wrapping cached disk FS, want 0", cachedEntries)
+	}
+
+	// Chtimes keeps Realpath pinned; WriteFile invalidates it through the underlying cache.
+	if haveLink {
+		if err := os.Remove(linkDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(v2Dir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		if err := view.Chtimes(fileA, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if got := view.Realpath(linkFile); got != wantV1 {
+			t.Fatalf("Realpath after Chtimes = %q, want pinned %q", got, wantV1)
+		}
+		if err := view.WriteFile(tspath.RootedFilePathFromPath(fileB), "export const b = 3;\n"); err != nil {
+			t.Fatal(err)
+		}
+		wantV2 := baseline.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "v2/x.ts")))
+		if got := view.Realpath(linkFile); got != wantV2 {
+			t.Fatalf("Realpath after WriteFile = %q, want %q", got, wantV2)
+		}
+	}
+}

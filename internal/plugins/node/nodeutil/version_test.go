@@ -6,11 +6,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
@@ -18,6 +20,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/npmsemver"
+	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
@@ -574,5 +577,98 @@ m.readFile;
 	uncachedTargets := CollectRequireTargets(uncachedCtx)
 	if !reflect.DeepEqual(uncachedTargets, targets1) {
 		t.Fatalf("nil-FileCache CollectRequireTargets mismatch: got %+v, want %+v", uncachedTargets, targets1)
+	}
+}
+
+func TestNodeUtilPureFSCachesSharedAcrossPrograms(t *testing.T) {
+	t.Parallel()
+
+	const rootDir = "/ws-shared"
+	const pkgDir = rootDir + "/packages/app"
+	const filePath = pkgDir + "/src/index.js"
+	files := map[string]string{
+		rootDir + "/package.json": `{"name":"monorepo","workspaces":["packages/*"],"devDependencies":{"ws-dep":"^1.0.0"}}`,
+		pkgDir + "/package.json":  `{"name":"app","dependencies":{"local-dep":"^1.0.0"},"engines":{"node":"^20.10.0"}}`,
+		filePath:                  "export {};\n",
+	}
+	fs := &countingPublicationFS{
+		FS:    hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files),
+		files: files,
+	}
+
+	newProg := func(cwd string) *lintprogram.Program {
+		p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			Host:            hostfs.CreateCompilerHost(cwd, fs),
+			CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+			RootFileNames:   []string{filePath},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	sharedFS := lintprogram.NewSharedFSCache()
+	var t1, t2, vT1, vT2 lintprogram.ExternalReadTracker
+	p1 := newProg(pkgDir).WithSharedFSCache(sharedFS).WithExternalReadTracker(&t1)
+	p2 := newProg("/other-cwd").WithSharedFSCache(sharedFS).WithExternalReadTracker(&t2)
+	vp1 := newProg(pkgDir).WithSharedFSCache(sharedFS).WithExternalReadTracker(&vT1)
+	vp2 := newProg("/another-cwd").WithSharedFSCache(sharedFS).WithExternalReadTracker(&vT2)
+
+	// 1. AllowsDependency (dependenciesKey): workspace traversal + manifest deps shared across Programs.
+	pkg1 := packagejson.Read(p1, pkgDir)
+	if pkg1 == nil {
+		t.Fatal("p1 missing package.json")
+	}
+	if !AllowsDependency(p1, pkg1, "local-dep") || !AllowsDependency(p1, pkg1, "ws-dep") || AllowsDependency(p1, pkg1, "unknown") {
+		t.Fatal("p1 AllowsDependency returned unexpected results")
+	}
+	if !t1.ObservedExternalFS() {
+		t.Fatal("p1 AllowsDependency did not record external FS read")
+	}
+	rootReadsAfterP1 := fs.readCount(rootDir + "/package.json")
+	appReadsAfterP1 := fs.readCount(pkgDir + "/package.json")
+
+	pkg2 := packagejson.Read(p2, pkgDir)
+	if pkg2 == nil {
+		t.Fatal("p2 missing package.json")
+	}
+	if !AllowsDependency(p2, pkg2, "local-dep") || !AllowsDependency(p2, pkg2, "ws-dep") || AllowsDependency(p2, pkg2, "unknown") {
+		t.Fatal("p2 AllowsDependency returned unexpected results")
+	}
+	if !t2.ObservedExternalFS() {
+		t.Fatal("p2 warm AllowsDependency hit did not propagate ObservedExternalFS")
+	}
+	if got := fs.readCount(rootDir + "/package.json"); got != rootReadsAfterP1 {
+		t.Fatalf("p2 AllowsDependency re-read root workspace package.json: %d -> %d", rootReadsAfterP1, got)
+	}
+	if got := fs.readCount(pkgDir + "/package.json"); got != appReadsAfterP1 {
+		t.Fatalf("p2 re-read app package.json: %d -> %d", appReadsAfterP1, got)
+	}
+
+	// 2. ConfiguredNodeVersion (packageNodeVersionKey): shared across Programs with different CWDs.
+	wantVersion, ok := npmsemver.Parse("^20.10.0")
+	if !ok {
+		t.Fatal("failed to parse expected version")
+	}
+	ctx1 := lintprogram.BindContext(rule.RuleContext{SourceFile: vp1.GetSourceFile(filePath)}, vp1)
+	if got := ConfiguredNodeVersion(ctx1, nil); !reflect.DeepEqual(got, wantVersion) {
+		t.Fatalf("vp1 ConfiguredNodeVersion = %+v, want %+v", got, wantVersion)
+	}
+	if !vT1.ObservedExternalFS() {
+		t.Fatal("vp1 ConfiguredNodeVersion did not record external FS read")
+	}
+	readsAfterVP1 := fs.readCount(pkgDir + "/package.json")
+
+	ctx2 := lintprogram.BindContext(rule.RuleContext{SourceFile: vp2.GetSourceFile(filePath)}, vp2)
+	if got := ConfiguredNodeVersion(ctx2, nil); !reflect.DeepEqual(got, wantVersion) {
+		t.Fatalf("vp2 ConfiguredNodeVersion = %+v, want %+v", got, wantVersion)
+	}
+	if !vT2.ObservedExternalFS() {
+		t.Fatal("vp2 warm ConfiguredNodeVersion hit did not propagate ObservedExternalFS")
+	}
+	if got := fs.readCount(pkgDir + "/package.json"); got != readsAfterVP1 {
+		t.Fatalf("vp2 ConfiguredNodeVersion re-read package.json: %d -> %d", readsAfterVP1, got)
 	}
 }

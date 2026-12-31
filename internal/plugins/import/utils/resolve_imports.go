@@ -170,7 +170,7 @@ func nearestPackageImports(ctx rule.RuleContext, p *program.Program, fsys vfs.FS
 			return "", "", nil
 		}
 		pkgDir = pkg.Directory()
-		parsed = program.Cached(p, packageImportsKey(pkgDir), func() *parsedPackageImports {
+		parsed = program.CachedByFS(p, packageImportsKey(pkgDir), func() *parsedPackageImports {
 			if pkg.Field("imports") == nil {
 				return nil
 			}
@@ -880,7 +880,7 @@ func packageTextHasExports(text string) bool {
 
 func packageHasExports(p *program.Program, pkgRoot string) bool {
 	pkgRoot = tspath.ResolvePath(p.CurrentDirectory(), pkgRoot)
-	return program.Cached(p, packageHasExportsKey(pkgRoot), func() bool {
+	return program.CachedByFS(p, packageHasExportsKey(pkgRoot), func() bool {
 		pkg, decoded, text, ok := packagejson.ReadOrText(p, pkgRoot)
 		if decoded && pkg != nil {
 			return hasTruthyExports(pkg.Field("exports"))

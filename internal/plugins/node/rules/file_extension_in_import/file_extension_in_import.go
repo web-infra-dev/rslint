@@ -39,7 +39,7 @@ func existingExtensions(p *program.Program, filePath, basename string) []string 
 		return nil
 	}
 	directory = tspath.NormalizePath(directory)
-	names := program.Cached(p, directoryEntriesKey(directory), func() []string {
+	names := program.CachedByFS(p, directoryEntriesKey(directory), func() []string {
 		fs := p.FS()
 		rootedDir, ok := tspath.TryRootedPathFromAbsolute(directory)
 		if !ok {

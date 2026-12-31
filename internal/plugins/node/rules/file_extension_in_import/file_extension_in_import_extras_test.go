@@ -7,12 +7,16 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/fstest"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -411,4 +415,67 @@ func TestFileExtensionInImportResourceSuffixes(t *testing.T) {
 		}
 	}
 	rule_tester.RunRuleTester(root, "tsconfig.json", t, &FileExtensionInImportRule, valid, invalid)
+}
+
+type countingEntriesFS struct {
+	vfs.FS
+	entriesCalls atomic.Int64
+}
+
+func (f *countingEntriesFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	f.entriesCalls.Add(1)
+	return f.FS.GetAccessibleEntries(path)
+}
+
+func TestFileExtensionInImportSharedFSCache(t *testing.T) {
+	t.Parallel()
+
+	const root = "/shared-ext"
+	const targetFile = root + "/utils.client.ts"
+	const entryFile = root + "/index.ts"
+	overlay := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+		targetFile: "export const ok = 1;\n",
+		entryFile:  "import './utils.client';\n",
+	})
+	fs := &countingEntriesFS{FS: overlay}
+
+	newProg := func(cwd string) *lintprogram.Program {
+		p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			Host:            hostfs.CreateCompilerHost(cwd, fs),
+			CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+			RootFileNames:   []string{entryFile, targetFile},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	sharedFS := lintprogram.NewSharedFSCache()
+	var t1, t2 lintprogram.ExternalReadTracker
+	p1 := newProg(root).WithSharedFSCache(sharedFS).WithExternalReadTracker(&t1)
+	p2 := newProg("/other-cwd").WithSharedFSCache(sharedFS).WithExternalReadTracker(&t2)
+
+	ext1 := existingExtensions(p1, root+"/utils.client", "utils.client")
+	if !reflect.DeepEqual(ext1, []string{".ts"}) {
+		t.Fatalf("p1 existingExtensions = %v, want [.ts]", ext1)
+	}
+	if !t1.ObservedExternalFS() {
+		t.Fatal("p1 existingExtensions did not record external FS read")
+	}
+	if got := fs.entriesCalls.Load(); got != 1 {
+		t.Fatalf("GetAccessibleEntries calls after p1 = %d, want 1", got)
+	}
+
+	ext2 := existingExtensions(p2, root+"/utils.client", "utils.client")
+	if !reflect.DeepEqual(ext2, []string{".ts"}) {
+		t.Fatalf("p2 existingExtensions = %v, want [.ts]", ext2)
+	}
+	if !t2.ObservedExternalFS() {
+		t.Fatal("p2 warm existingExtensions hit did not propagate ObservedExternalFS")
+	}
+	if got := fs.entriesCalls.Load(); got != 1 {
+		t.Fatalf("p2 existingExtensions re-queried GetAccessibleEntries: %d, want 1", got)
+	}
 }

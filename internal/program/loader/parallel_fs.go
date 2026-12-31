@@ -11,9 +11,11 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
-// parallelProgramFS coalesces cold same-path Realpath queries. It adds
-// metadata caching only to views that do not already cache their observations.
-// Source and BOM reads always go through the request VFS.
+// parallelProgramFS adds metadata and single-flight Realpath caching only to
+// views that do not already cache their observations. Views backed by a cached
+// metadata layer (such as CachedFS / NewCachedDiskFS) delegate directly so
+// Realpath is not double-cached across two sync.Maps. Source and BOM reads
+// always go through the request VFS.
 //
 // Keys are deliberately left in the caller's path space. In particular, this
 // layer never cleans, case-folds, or resolves a path before caching it, so
@@ -69,8 +71,10 @@ func (f *parallelProgramFS) metadataFS() vfs.FS {
 
 func (f *parallelProgramFS) invalidate() {
 	f.resetMetadata()
-	// A pending Realpath can only publish by replacing its own flight.
-	f.realpathCache.Clear()
+	if f.metadata.Load() != nil {
+		// A pending Realpath can only publish by replacing its own flight.
+		f.realpathCache.Clear()
+	}
 }
 
 func (f *parallelProgramFS) SourceSnapshotFS() vfs.FS {
@@ -106,6 +110,9 @@ func (f *parallelProgramFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 }
 
 func (f *parallelProgramFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	if f.metadata.Load() == nil {
+		return f.programMetadataFS.Realpath(path)
+	}
 	return cachedPathQuery(&f.realpathCache, path, f.programMetadataFS.Realpath)
 }
 

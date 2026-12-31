@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,9 +72,11 @@ func HasCachedMetadata(fsys vfs.FS) bool {
 
 // CachedFS caches a request's filesystem observations while preserving BOMs.
 func CachedFS(base vfs.FS) vfs.FS {
+	osBacked := isOSBackedStatFS(base)
 	f := &cachedBOMSourceFS{
-		FS:        base,
-		unifyStat: isOSBackedStatFS(base),
+		FS:                   base,
+		unifyStat:            osBacked,
+		hierarchicalRealpath: osBacked,
 	}
 	f.reset(false)
 	return f
@@ -404,10 +408,71 @@ func decodeUTF16(b []byte, order binary.ByteOrder) string {
 	return string(utf16.Decode(ints))
 }
 
+func singleFlightQuery[K comparable, V any](cache *sync.Map, key K, cloneKey func(K) K, query func(K) V) V {
+	for {
+		if entry, ok := cache.Load(key); ok {
+			if pending, ok := entry.(*sync.WaitGroup); ok {
+				pending.Wait()
+				continue
+			}
+			return entry.(V) //nolint:forcetypeassert // Each private map holds only pending flights and its query result type.
+		}
+		clonedKey := cloneKey(key)
+		pending := new(sync.WaitGroup)
+		pending.Add(1)
+		if _, loaded := cache.LoadOrStore(clonedKey, pending); loaded {
+			continue
+		}
+		completed := false
+		defer func() {
+			if !completed {
+				cache.CompareAndDelete(clonedKey, pending)
+			}
+			pending.Done()
+		}()
+		value := query(clonedKey)
+		cache.CompareAndSwap(clonedKey, pending, value)
+		completed = true
+		return value
+	}
+}
+
+func cloneRootedPath(p tspath.RootedPath) tspath.RootedPath {
+	return tspath.RootedPath(strings.Clone(p.AsString()))
+}
+
+func cloneRootedDirectoryPath(p tspath.RootedDirectoryPath) tspath.RootedDirectoryPath {
+	return tspath.RootedDirectoryPath(strings.Clone(p.AsString()))
+}
+
+type cachedPathGeneration struct {
+	cache sync.Map // tspath.RootedPath -> tspath.RootedPath or *sync.WaitGroup
+}
+
+func (g *cachedPathGeneration) loadCompleted(path tspath.RootedPath) (tspath.RootedPath, bool) {
+	if entry, ok := g.cache.Load(path); ok {
+		if resolved, ok := entry.(tspath.RootedPath); ok {
+			return resolved, true
+		}
+	}
+	return "", false
+}
+
+func (g *cachedPathGeneration) query(path tspath.RootedPath, fn func(tspath.RootedPath) tspath.RootedPath) tspath.RootedPath {
+	return singleFlightQuery(&g.cache, path, cloneRootedPath, fn)
+}
+
+func (g *cachedPathGeneration) seedCanonical(orig, resolved tspath.RootedPath) {
+	if resolved != "" && resolved != orig {
+		cloned := cloneRootedPath(resolved)
+		g.cache.LoadOrStore(cloned, cloned)
+	}
+}
+
 type cachedMetadataGeneration struct {
 	vfs     *cachedvfs.FS
 	stats   collections.SyncMap[tspath.RootedPath, vfs.FileInfo]
-	entries collections.SyncMap[tspath.RootedDirectoryPath, AccessibleDirectoryEntries]
+	entries sync.Map // tspath.RootedDirectoryPath -> AccessibleDirectoryEntries or *sync.WaitGroup
 }
 
 func (g *cachedMetadataGeneration) stat(base vfs.FS, path tspath.RootedPath) vfs.FileInfo {
@@ -419,14 +484,54 @@ func (g *cachedMetadataGeneration) stat(base vfs.FS, path tspath.RootedPath) vfs
 	return actual
 }
 
+func (g *cachedMetadataGeneration) loadCompletedEntries(path tspath.RootedDirectoryPath) (AccessibleDirectoryEntries, bool) {
+	if entry, ok := g.entries.Load(path); ok {
+		if cached, ok := entry.(AccessibleDirectoryEntries); ok {
+			return cached, true
+		}
+	}
+	return AccessibleDirectoryEntries{}, false
+}
+
+func (g *cachedMetadataGeneration) loadCachedEntries(realDir, dir tspath.RootedPath) (AccessibleDirectoryEntries, bool) {
+	if isUsableRealDir(realDir) {
+		if entries, ok := g.loadCompletedEntries(tspath.RootedDirectoryPathFromPath(realDir)); ok {
+			return entries, true
+		}
+	}
+	if dir != realDir {
+		return g.loadCompletedEntries(tspath.RootedDirectoryPathFromPath(dir))
+	}
+	return AccessibleDirectoryEntries{}, false
+}
+
+func (g *cachedMetadataGeneration) loadCachedEntriesForParent(
+	paths *cachedPathGeneration,
+	dir tspath.RootedPath,
+) (AccessibleDirectoryEntries, bool) {
+	if entries, ok := g.loadCompletedEntries(tspath.RootedDirectoryPathFromPath(dir)); ok {
+		return entries, true
+	}
+	if realDir, ok := paths.loadCompleted(dir); ok && realDir != dir && isUsableRealDir(realDir) {
+		return g.loadCompletedEntries(tspath.RootedDirectoryPathFromPath(realDir))
+	}
+	return AccessibleDirectoryEntries{}, false
+}
+
 // Keep path and metadata entries separate. Chtimes can then release the old
 // metadata without changing the real paths used to resolve overlay buffers.
 // An in-flight lookup can only populate its original cache.
+//
+// hierarchicalRealpath may only be enabled when FS delegates Realpath and
+// GetAccessibleEntries directly to osvfs.FS() (where GetAccessibleEntries
+// returns sorted Files/Directories and an accurate non-nil Symlinks set from
+// os.ReadDir).
 type cachedBOMSourceFS struct {
 	vfs.FS
-	unifyStat bool
-	metadata  atomic.Pointer[cachedMetadataGeneration]
-	paths     atomic.Pointer[cachedvfs.FS]
+	unifyStat            bool
+	hierarchicalRealpath bool
+	metadata             atomic.Pointer[cachedMetadataGeneration]
+	paths                atomic.Pointer[cachedPathGeneration]
 }
 
 var (
@@ -456,14 +561,17 @@ func (f *cachedBOMSourceFS) probeOverlay(depth int, state *overlayProbeState) bo
 }
 
 func (f *cachedBOMSourceFS) reset(timestampsOnly bool) {
-	if !timestampsOnly {
-		f.paths.Store(cachedvfs.From(f.FS))
-	}
 	gen := &cachedMetadataGeneration{}
 	if !f.unifyStat {
 		gen.vfs = cachedvfs.From(f.FS)
 	}
+	// Publish metadata before paths so any Realpath observing a new path
+	// generation is guaranteed to observe the matching (or newer) metadata
+	// generation and never pairs new paths with pre-invalidation entries.
 	f.metadata.Store(gen)
+	if !timestampsOnly {
+		f.paths.Store(&cachedPathGeneration{})
+	}
 }
 
 func (f *cachedBOMSourceFS) ReadSourceBOM(path string) (bool, error) {
@@ -471,7 +579,191 @@ func (f *cachedBOMSourceFS) ReadSourceBOM(path string) (bool, error) {
 }
 
 func (f *cachedBOMSourceFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
-	return f.paths.Load().Realpath(path)
+	paths := f.paths.Load()
+	if !f.hierarchicalRealpath {
+		return paths.query(path, f.FS.Realpath)
+	}
+	if resolved, ok := paths.loadCompleted(path); ok {
+		return resolved
+	}
+	meta := f.metadata.Load()
+	return f.resolveHierarchicalRealpath(paths, meta, path, true)
+}
+
+func (f *cachedBOMSourceFS) resolveHierarchicalRealpath(
+	paths *cachedPathGeneration,
+	meta *cachedMetadataGeneration,
+	path tspath.RootedPath,
+	populateEntries bool,
+) tspath.RootedPath {
+	if resolved, ok := paths.loadCompleted(path); ok {
+		return resolved
+	}
+	dir, base, ok := splitHierarchicalRealpath(path.AsString())
+	if !ok {
+		return paths.query(path, f.FS.Realpath)
+	}
+
+	// Lock-free in-memory fast path when both the parent directory's realpath
+	// and its directory entries are already cached. Avoids allocating a
+	// single-flight WaitGroup for sibling leaf files.
+	if realDir, dirOK := paths.loadCompleted(dir); dirOK {
+		if entries, entriesOK := meta.loadCachedEntries(realDir, dir); entriesOK {
+			if resolved, matched := matchNonSymlinkEntry(realDir, dir, path, base, entries); matched {
+				if resolved == path {
+					cloned := cloneRootedPath(path)
+					paths.cache.LoadOrStore(cloned, cloned)
+					return cloned
+				}
+				paths.cache.LoadOrStore(cloneRootedPath(path), resolved)
+				return resolved
+			}
+			return paths.query(path, f.FS.Realpath)
+		}
+	}
+
+	return paths.query(path, func(clonedPath tspath.RootedPath) tspath.RootedPath {
+		cDir, cBase, _ := splitHierarchicalRealpath(clonedPath.AsString())
+		if !populateEntries {
+			// Ancestor directory resolution climbs only across parents whose
+			// entries are already cached, stopping cleanly at the boundary of
+			// walked trees instead of listing /, home, temp, or node_modules.
+			parentEntries, hasParent := meta.loadCachedEntriesForParent(paths, cDir)
+			if !hasParent || !isExactNonSymlinkEntry(cBase, parentEntries) {
+				resolved := f.FS.Realpath(clonedPath)
+				paths.seedCanonical(clonedPath, resolved)
+				return resolved
+			}
+			realParent := f.resolveHierarchicalRealpath(paths, meta, cDir, false)
+			if resolved, matched := joinVerifiedChild(realParent, cDir, clonedPath, cBase); matched {
+				paths.seedCanonical(clonedPath, resolved)
+				return resolved
+			}
+			resolved := f.FS.Realpath(clonedPath)
+			paths.seedCanonical(clonedPath, resolved)
+			return resolved
+		}
+
+		realDir := f.resolveHierarchicalRealpath(paths, meta, cDir, false)
+		if !isUsableRealDir(realDir) {
+			return f.FS.Realpath(clonedPath)
+		}
+		entries, hasCached := meta.loadCachedEntries(realDir, cDir)
+		if !hasCached {
+			entries = f.getEntriesInGen(meta, tspath.RootedDirectoryPathFromPath(realDir))
+		}
+		if resolved, matched := matchNonSymlinkEntry(realDir, cDir, clonedPath, cBase, entries); matched {
+			return resolved
+		}
+		return f.FS.Realpath(clonedPath)
+	})
+}
+
+func isNetworkPath(path string) bool {
+	if len(path) < 2 || (path[0] != '/' && path[0] != '\\') {
+		return false
+	}
+	if path[1] == '/' || path[1] == '\\' {
+		return true
+	}
+	return len(path) >= 3 && path[1] == '?' && path[2] == '?' && (len(path) == 3 || path[3] == '/' || path[3] == '\\')
+}
+
+func isUsableRealDir(realDir tspath.RootedPath) bool {
+	s := realDir.AsString()
+	return s != "" && !isNetworkPath(s)
+}
+
+func isHierarchicalBaseCandidate(base string) bool {
+	if base == "" || base == "." || base == ".." {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		if last := base[len(base)-1]; last == '.' || last == ' ' {
+			return false
+		}
+	}
+	for i := range len(base) {
+		b := base[i]
+		if b >= 0x80 {
+			return false
+		}
+		if runtime.GOOS == "windows" && b == '~' {
+			return false
+		}
+	}
+	return true
+}
+
+func splitHierarchicalRealpath(raw string) (dir tspath.RootedPath, base string, ok bool) {
+	if len(raw) < 2 || isNetworkPath(raw) {
+		return "", "", false
+	}
+	var rootLen int
+	if raw[0] == '/' {
+		rootLen = 1
+	} else if len(raw) > 3 && tspath.IsVolumeCharacter(raw[0]) && raw[1] == ':' && raw[2] == '/' {
+		rootLen = 3
+	} else {
+		return "", "", false
+	}
+	if len(raw) <= rootLen {
+		return "", "", false
+	}
+	if _, normalized := tspath.TryRootedPathFromNormalized(raw); !normalized {
+		return "", "", false
+	}
+	lastSlash := strings.LastIndexByte(raw, '/')
+	if lastSlash < rootLen {
+		dir = tspath.RootedPath(raw[:rootLen])
+		base = raw[rootLen:]
+	} else {
+		dir = tspath.RootedPath(raw[:lastSlash])
+		base = raw[lastSlash+1:]
+	}
+	if !isHierarchicalBaseCandidate(base) {
+		return "", "", false
+	}
+	return dir, base, true
+}
+
+func isExactNonSymlinkEntry(base string, entries AccessibleDirectoryEntries) bool {
+	if entries.Symlinks == nil {
+		return false
+	}
+	if _, isSymlink := entries.Symlinks[base]; isSymlink {
+		return false
+	}
+	if _, found := slices.BinarySearch(entries.Files, base); found {
+		return true
+	}
+	_, found := slices.BinarySearch(entries.Directories, base)
+	return found
+}
+
+func joinVerifiedChild(realDir, origDir, origPath tspath.RootedPath, base string) (tspath.RootedPath, bool) {
+	if !isUsableRealDir(realDir) {
+		return "", false
+	}
+	if realDir == origDir {
+		return origPath, true
+	}
+	realStr := realDir.AsString()
+	if realStr[len(realStr)-1] == '/' {
+		return tspath.RootedPath(realStr + base), true
+	}
+	return tspath.RootedPath(realStr + "/" + base), true
+}
+
+func matchNonSymlinkEntry(
+	realDir, origDir, origPath tspath.RootedPath,
+	base string,
+	entries AccessibleDirectoryEntries,
+) (tspath.RootedPath, bool) {
+	if !isExactNonSymlinkEntry(base, entries) {
+		return "", false
+	}
+	return joinVerifiedChild(realDir, origDir, origPath, base)
 }
 
 func (f *cachedBOMSourceFS) Stat(path tspath.RootedPath) vfs.FileInfo {
@@ -504,28 +796,29 @@ func (f *cachedBOMSourceFS) GetAccessibleEntries(path tspath.RootedDirectoryPath
 	return f.GetAccessibleEntriesWithCompleteness(path).Entries
 }
 
+func (f *cachedBOMSourceFS) getEntriesInGen(gen *cachedMetadataGeneration, path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+	return singleFlightQuery(
+		&gen.entries,
+		path,
+		cloneRootedDirectoryPath,
+		func(p tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+			return getAccessibleEntriesComplete(f.FS, p)
+		},
+	)
+}
+
 func (f *cachedBOMSourceFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
 	if f == nil {
 		return AccessibleDirectoryEntries{}
 	}
-	gen := f.metadata.Load()
-	if cached, ok := gen.entries.Load(path); ok {
-		return cached
-	}
-	result := getAccessibleEntriesComplete(f.FS, path)
-	actual, _ := gen.entries.LoadOrStore(path, result)
-	return actual
+	return f.getEntriesInGen(f.metadata.Load(), path)
 }
 
 func (f *cachedBOMSourceFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, _ CachedDirectoryEntriesProbe) (AccessibleDirectoryEntries, bool) {
 	if f == nil {
 		return AccessibleDirectoryEntries{}, false
 	}
-	gen := f.metadata.Load()
-	if cached, ok := gen.entries.Load(path); ok {
-		return cached, true
-	}
-	return AccessibleDirectoryEntries{}, false
+	return f.metadata.Load().loadCompletedEntries(path)
 }
 
 func (f *cachedBOMSourceFS) WriteFile(path tspath.RootedFilePath, data string) error {
