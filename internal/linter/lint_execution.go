@@ -1719,6 +1719,35 @@ func (r *programReservation) releaseRetainedASTsLocked() {
 	r.retainedASTs = nil
 }
 
+func (r *programReservation) setRetainedASTsLocked(retainedASTs []*ast.SourceFile) {
+	r.releaseRetainedASTsLocked()
+	if len(retainedASTs) == 0 {
+		return
+	}
+	a := r.admission
+	if a.liveASTs == nil {
+		a.liveASTs = make(map[*ast.SourceFile]liveASTRefs, len(retainedASTs))
+	}
+	for _, sf := range retainedASTs {
+		a.addRetainedASTLocked(sf)
+	}
+	r.retainedASTs = retainedASTs
+}
+
+// retainResponseASTs registers unique source files transferred to the completed
+// API result so close excludes their weight from GC credit while still
+// returning the full reservation to the admission budget.
+func (r *programReservation) retainResponseASTs(retainedASTs []*ast.SourceFile) {
+	if r == nil || len(retainedASTs) == 0 {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r.setRetainedASTsLocked(retainedASTs)
+	a.recordWavePeakMemLocked()
+}
+
 func (r *programReservation) reconcilePluginPrivateLocked() {
 	a := r.admission
 	privateRetained := max(0, r.pluginBaseWeight-r.syntaxWeight)
@@ -2164,12 +2193,7 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 			a.addRetainedASTLocked(sf)
 		}
 	}
-	if len(retainedASTs) > 0 {
-		for _, sf := range retainedASTs {
-			a.addRetainedASTLocked(sf)
-		}
-		r.retainedASTs = retainedASTs
-	}
+	r.setRetainedASTsLocked(retainedASTs)
 	// Keep the active-plugin base floor independent of shared-pool AST
 	// ownership so admission never depends on whether co-resident Programs
 	// load shared trees before or after this unit finishes native lint.

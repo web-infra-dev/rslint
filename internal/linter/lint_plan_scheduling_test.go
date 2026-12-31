@@ -4847,6 +4847,68 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 			}
 			runtime.KeepAlive(responseASTs)
 		})
+
+		t.Run("retainResponseASTs excludes response ASTs on direct program close without double-counting", func(t *testing.T) {
+			var sampleMu sync.Mutex
+			cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+			sampler := func() heapSample {
+				sampleMu.Lock()
+				defer sampleMu.Unlock()
+				return cur
+			}
+			var calls atomic.Int32
+			adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 256*mib)
+			adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
+			adm.mu.Lock()
+			adm.tracksPending = true
+			adm.pendingUnits = 1
+			hold := adm.reserveLocked(1, 300, false, false)
+			u := adm.reserveLocked(1, 500, false, false)
+			adm.mu.Unlock()
+			defer hold.close()
+
+			// 500 program ASTs: program weight = floor(500*7/8) = 437; retained weight = 250.
+			// Total with 213 private weight = 650 (above 600 threshold), net drop = 400 (below 600).
+			asts := make([]*ast.SourceFile, 500)
+			for i := range asts {
+				asts[i] = &ast.SourceFile{}
+			}
+			// Clone because finishBuildWithASTs takes ownership of asts and clears it on close.
+			responseASTs := slices.Clone(asts)
+			u.finishBuildWithASTs(650, asts)
+			adm.mu.Lock()
+			beforeRetain := adm.memUsedLocked()
+			adm.mu.Unlock()
+
+			u.retainResponseASTs(responseASTs)
+			adm.mu.Lock()
+			afterRetain := adm.memUsedLocked()
+			adm.mu.Unlock()
+			if afterRetain != beforeRetain {
+				t.Fatalf("retainResponseASTs changed live weight: %d -> %d", beforeRetain, afterRetain)
+			}
+
+			sampleMu.Lock()
+			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 2}
+			sampleMu.Unlock()
+
+			u.close()
+			adm.waitBackgroundGC()
+			adm.mu.Lock()
+			remaining := adm.memUsedLocked()
+			credited := adm.releasedWeightSinceGC
+			adm.mu.Unlock()
+			if got := calls.Load(); got != 0 {
+				t.Fatalf("direct close with 500 retained response ASTs triggered %d GCs, want 0", got)
+			}
+			if credited != 400 {
+				t.Fatalf("releasedWeightSinceGC = %d, want 400 (650 - 250 response ASTs)", credited)
+			}
+			if remaining != 300 {
+				t.Fatalf("memUsedLocked() after close = %d, want 300 (full reservation returned)", remaining)
+			}
+			runtime.KeepAlive(responseASTs)
+		})
 	})
 
 	t.Run("two 35 MiB close-only releases after same GC preserve cumulative checker threshold", func(t *testing.T) {

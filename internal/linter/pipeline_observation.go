@@ -501,27 +501,14 @@ func executeConcurrentObservation(
 	if nativeErr != nil && cancelPlugin != nil {
 		cancelPlugin()
 	}
+	var responseASTs []*ast.SourceFile
+	if retainResultASTs && reservation != nil && nativeErr == nil && len(execution.native.files) > 0 {
+		responseASTs = collectUniqueLintedSourceFiles(execution.native.files)
+	}
+	registeredResponseASTs := false
 	if pluginCh != nil {
 		if nativeErr == nil && reservation != nil && canDowngradeAfterNative {
-			var responseASTs []*ast.SourceFile
-			if retainResultASTs && len(execution.native.files) > 0 {
-				if len(execution.native.files) == 1 {
-					if sf := execution.native.files[0].SourceFile; sf != nil {
-						responseASTs = []*ast.SourceFile{sf}
-					}
-				} else {
-					seen := make(map[*ast.SourceFile]struct{}, len(execution.native.files))
-					responseASTs = make([]*ast.SourceFile, 0, len(execution.native.files))
-					for i := range execution.native.files {
-						if sf := execution.native.files[i].SourceFile; sf != nil {
-							if _, dup := seen[sf]; !dup {
-								seen[sf] = struct{}{}
-								responseASTs = append(responseASTs, sf)
-							}
-						}
-					}
-				}
-			}
+			registeredResponseASTs = len(responseASTs) > 0
 			// Keep the active plugin floor for outstanding IPC requests and the live
 			// syntax session until plugin dispatch finishes, independently of how
 			// many original input ASTs have already been projected and released.
@@ -570,11 +557,34 @@ func executeConcurrentObservation(
 	} else {
 		execution.pluginKind = pluginObservationNone
 	}
+	if len(responseASTs) > 0 && !registeredResponseASTs && ctx.Err() == nil {
+		reservation.retainResponseASTs(responseASTs)
+	}
 	if cancelPlugin != nil {
 		cancelPlugin()
 	}
 	pluginPanic.rethrow()
 	return execution, joinContextError(nativeErr, ctx)
+}
+
+func collectUniqueLintedSourceFiles(files []LintedFile) []*ast.SourceFile {
+	if len(files) == 1 {
+		if sf := files[0].SourceFile; sf != nil {
+			return []*ast.SourceFile{sf}
+		}
+		return nil
+	}
+	seen := make(map[*ast.SourceFile]struct{}, len(files))
+	out := make([]*ast.SourceFile, 0, len(files))
+	for i := range files {
+		if sf := files[i].SourceFile; sf != nil {
+			if _, dup := seen[sf]; !dup {
+				seen[sf] = struct{}{}
+				out = append(out, sf)
+			}
+		}
+	}
+	return out
 }
 
 func joinContextError(err error, ctx context.Context) error {
