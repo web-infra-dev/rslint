@@ -34,12 +34,6 @@ const (
 	syntaxLessThan uint64 = 1 << iota
 	syntaxGreaterThan
 	syntaxSlash
-	syntaxArrow         // "=>"
-	syntaxOptionalChain // "?."
-	syntaxTemplateExpr  // "${"
-	syntaxLineComment   // "//"
-	syntaxBlockComment  // "/*"
-	syntaxDotDot        // ".."
 
 	jsxSyntaxMask = syntaxLessThan | syntaxGreaterThan | syntaxSlash
 
@@ -364,31 +358,11 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 			idx.syntaxMask |= syntaxLessThan
 		case '>':
 			idx.syntaxMask |= syntaxGreaterThan
-			if prev == '=' {
-				idx.syntaxMask |= syntaxArrow
-			}
 		case '/':
 			idx.syntaxMask |= syntaxSlash
-			if prev == '/' {
-				idx.syntaxMask |= syntaxLineComment
-			}
-		case '.':
-			switch prev {
-			case '?':
-				idx.syntaxMask |= syntaxOptionalChain
-			case '.':
-				idx.syntaxMask |= syntaxDotDot
-			}
-		case '{':
-			if prev == '$' {
-				idx.syntaxMask |= syntaxTemplateExpr
-			}
 		case '\r':
 			idx.hasCR = true
 		case '*':
-			if prev == '/' {
-				idx.syntaxMask |= syntaxBlockComment
-			}
 			if prev2 == '/' && prev == '*' {
 				hasJSDocOpen = true
 			}
@@ -650,43 +624,6 @@ func (idx *SourceTextIndex) MayHaveJSX(sf *ast.SourceFile) bool {
 		return idx.syntaxMask&syntaxLessThan != 0
 	}
 	return idx.syntaxMask&jsxSyntaxMask == jsxSyntaxMask
-}
-
-// MayHaveArrow reports whether the indexed source text contains "=>" (or true
-// conservatively when the index is invalid or has parse diagnostics).
-func (idx *SourceTextIndex) MayHaveArrow() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.syntaxMask&syntaxArrow != 0
-}
-
-// MayHaveOptionalChain reports whether the indexed source text contains "?."
-// (or true conservatively when the index is invalid or has parse diagnostics).
-func (idx *SourceTextIndex) MayHaveOptionalChain() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.syntaxMask&syntaxOptionalChain != 0
-}
-
-// MayHaveTemplateExpr reports whether the indexed source text contains "${"
-// (or true conservatively when the index is invalid or has parse diagnostics).
-func (idx *SourceTextIndex) MayHaveTemplateExpr() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.syntaxMask&syntaxTemplateExpr != 0
-}
-
-// MayHaveLineComment reports whether the indexed source text contains "//"
-// (or true conservatively when the index is invalid or has parse diagnostics).
-func (idx *SourceTextIndex) MayHaveLineComment() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.syntaxMask&syntaxLineComment != 0
-}
-
-// MayHaveBlockComment reports whether the indexed source text contains "/*"
-// (or true conservatively when the index is invalid or has parse diagnostics).
-func (idx *SourceTextIndex) MayHaveBlockComment() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.syntaxMask&syntaxBlockComment != 0
-}
-
-// MayHaveDotDot reports whether the indexed source text contains ".." (such as
-// spread/rest "..." or relative-path ".."), or true conservatively when the
-// index is invalid or has parse diagnostics.
-func (idx *SourceTextIndex) MayHaveDotDot() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.syntaxMask&syntaxDotDot != 0
 }
 
 func (idx *SourceTextIndex) mayHaveNonVerbatimIdent(name string) bool {

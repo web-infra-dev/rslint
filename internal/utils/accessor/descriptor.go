@@ -6,16 +6,10 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-// MayHavePropertyDescriptorCall reports whether sourceFile may contain a call
-// to Object.defineProperty, Reflect.defineProperty, Object.defineProperties, or
-// Object.create (including bracket, template, or escaped forms).
-func MayHavePropertyDescriptorCall(sourceFile *ast.SourceFile) bool {
-	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, "defineProperty", "defineProperties", "create") &&
-		utils.SourceFileMayHaveAnyIdentifier(sourceFile, "Object", "Reflect")
-}
-
-// MayHavePropertyDescriptorCallInContext is the adaptive file-cached equivalent
-// of [MayHavePropertyDescriptorCall].
+// MayHavePropertyDescriptorCallInContext reports whether ctx.SourceFile may
+// contain a call to Object.defineProperty, Reflect.defineProperty,
+// Object.defineProperties, or Object.create (including bracket, template, or
+// escaped forms) using the adaptive file-cached identifier pre-filter.
 func MayHavePropertyDescriptorCallInContext(ctx rule.RuleContext) bool {
 	return utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "defineProperty", "defineProperties", "create") &&
 		utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "Object", "Reflect")

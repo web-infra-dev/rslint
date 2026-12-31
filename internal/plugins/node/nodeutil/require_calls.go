@@ -28,14 +28,9 @@ var (
 
 var requireGlobalNames = []string{"require", "global", "globalThis", "self", "window"}
 
-// MayHaveRequire uses a zero-alloc identifier pre-filter to skip files that cannot
-// reference require, including through a computed property on a global object.
-func MayHaveRequire(file *ast.SourceFile) bool {
-	return utils.SourceFileMayHaveAnyIdentifier(file, requireGlobalNames...)
-}
-
-// MayHaveRequireInContext is the adaptive file-cached equivalent of
-// [MayHaveRequire].
+// MayHaveRequireInContext uses the adaptive file-cached identifier pre-filter
+// to skip files that cannot reference require, including through a computed
+// property on a global object.
 func MayHaveRequireInContext(ctx rule.RuleContext) bool {
 	return utils.SourceFileMayHaveAnyIdentifierInContext(ctx, requireGlobalNames...)
 }

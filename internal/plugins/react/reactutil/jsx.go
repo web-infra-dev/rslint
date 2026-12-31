@@ -8,8 +8,10 @@ import (
 )
 
 // SourceFileMayHaveJSXInContext reports whether ctx.SourceFile can contain any
-// JSX syntax node, reusing the per-file SourceTextIndex. Non-JSX language
-// variants return false without building an index.
+// JSX syntax node. It delegates to [utils.SourceFileMayHaveJSXInContext],
+// which checks the memoized FileCache.JSXMayHave() result first, peeks
+// SourceTextIndex only if it is already built, and falls back to zero-alloc
+// byte scanning without building an index.
 func SourceFileMayHaveJSXInContext(ctx rule.RuleContext) bool {
 	return utils.SourceFileMayHaveJSXInContext(ctx)
 }

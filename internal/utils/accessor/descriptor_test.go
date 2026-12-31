@@ -45,7 +45,7 @@ func findObjectLiterals(sf *ast.SourceFile) []*ast.Node {
 	return objects
 }
 
-func TestMayHavePropertyDescriptorCall(t *testing.T) {
+func TestMayHavePropertyDescriptorCallInContext(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
@@ -66,8 +66,9 @@ func TestMayHavePropertyDescriptorCall(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			sf := parseBoundTS(tc.code)
-			if got := MayHavePropertyDescriptorCall(sf); got != tc.want {
-				t.Fatalf("MayHavePropertyDescriptorCall(%q) = %v, want %v", tc.code, got, tc.want)
+			ctx := rule.RuleContext{SourceFile: sf}
+			if got := MayHavePropertyDescriptorCallInContext(ctx); got != tc.want {
+				t.Fatalf("MayHavePropertyDescriptorCallInContext(%q) = %v, want %v", tc.code, got, tc.want)
 			}
 		})
 	}
