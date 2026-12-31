@@ -9,7 +9,9 @@ import type { LintFileResult } from '../../../src/eslint-plugin/linter/ecma-lang
 import {
   getInternedEnvKey,
   resolvePluginAttachments,
+  takeTransferableFrameBuffer,
 } from '../../../src/eslint-plugin/plugin/attachments.js';
+import { receiveAttachments } from '../../../src/ipc/memory-transport.js';
 import type { NativeEslintPluginLintRequest } from '../../../src/eslint-plugin/plugin/plugin-lint-protocol.js';
 
 describe('binary plugin frame boundary', () => {
@@ -92,6 +94,153 @@ describe('binary plugin frame boundary', () => {
         [new Uint8Array([1])],
       ),
     ).toThrow(/invalid plugin settings table index/);
+  });
+
+  test('promotes uniquely referenced non-SHM IPC { bytes } Buffers to zero-copy transfer only when opted in, while skipping shared, pooled, and caller-owned attachments', () => {
+    const standaloneRaw = Buffer.alloc(Buffer.poolSize, 0x2a);
+    const standaloneB64 = standaloneRaw.toString('base64');
+    const smallB64 = Buffer.from([1, 2, 3, 4]).toString('base64');
+
+    // 0. Default (public path, transferOwnedAttachments omitted / false) -> NEVER transferred.
+    const receivedDefault = receiveAttachments(
+      [{ bytes: standaloneB64 }],
+      undefined,
+    );
+    const resolvedDefault = resolvePluginAttachments(
+      {
+        collectFixes: false,
+        files: [{ path: 'public-default.ts', frameAttachment: 0 }],
+      },
+      receivedDefault.values,
+    );
+    expect(
+      takeTransferableFrameBuffer(resolvedDefault.files[0].frame),
+    ).toBeUndefined();
+
+    // 1. Unique reference to freshly decoded standalone IPC `{ bytes }` Buffer with opt-in -> transferred once.
+    const receivedUnique = receiveAttachments(
+      [{ bytes: standaloneB64 }, { bytes: smallB64 }],
+      undefined,
+    );
+    const resolvedUnique = resolvePluginAttachments(
+      {
+        collectFixes: false,
+        files: [
+          { path: 'unique-large.ts', frameAttachment: 0 },
+          { path: 'unique-small.ts', frameAttachment: 1 },
+        ],
+      },
+      receivedUnique.values,
+      { transferOwnedAttachments: true },
+    );
+    const largeFrame = resolvedUnique.files[0].frame as Uint8Array;
+    const smallFrame = resolvedUnique.files[1].frame as Uint8Array;
+    expect(largeFrame.byteOffset).toBe(0);
+    expect(largeFrame.byteLength).toBe(largeFrame.buffer.byteLength);
+    expect(takeTransferableFrameBuffer(largeFrame)).toBe(largeFrame.buffer);
+    // Second claim must return undefined (single-consumer).
+    expect(takeTransferableFrameBuffer(largeFrame)).toBeUndefined();
+    // Small pooled Buffer slab must never transfer.
+    expect(takeTransferableFrameBuffer(smallFrame)).toBeUndefined();
+
+    // 2. Multi-referenced `frameAttachment` index -> NEVER transferred.
+    const receivedSharedIdx = receiveAttachments(
+      [{ bytes: standaloneB64 }],
+      undefined,
+    );
+    const resolvedSharedIdx = resolvePluginAttachments(
+      {
+        collectFixes: false,
+        files: [
+          { path: 'dup-a.ts', frameAttachment: 0 },
+          { path: 'dup-b.ts', frameAttachment: 0 },
+        ],
+      },
+      receivedSharedIdx.values,
+      { transferOwnedAttachments: true },
+    );
+    expect(resolvedSharedIdx.files[0].frame).toBe(
+      resolvedSharedIdx.files[1].frame,
+    );
+    expect(
+      takeTransferableFrameBuffer(resolvedSharedIdx.files[0].frame),
+    ).toBeUndefined();
+    expect(
+      takeTransferableFrameBuffer(resolvedSharedIdx.files[1].frame),
+    ).toBeUndefined();
+
+    // 3. Distinct indices aliasing the same decoded Buffer / ArrayBuffer -> NEVER transferred.
+    const receivedAliased = receiveAttachments(
+      [{ bytes: standaloneB64 }],
+      undefined,
+    );
+    const aliasedBuf = receivedAliased.values![0] as Uint8Array;
+    const resolvedAliased = resolvePluginAttachments(
+      {
+        collectFixes: false,
+        files: [
+          { path: 'alias-a.ts', frameAttachment: 0 },
+          { path: 'alias-b.ts', frameAttachment: 1 },
+        ],
+      },
+      [aliasedBuf, aliasedBuf],
+      { transferOwnedAttachments: true },
+    );
+    expect(
+      takeTransferableFrameBuffer(resolvedAliased.files[0].frame),
+    ).toBeUndefined();
+    expect(
+      takeTransferableFrameBuffer(resolvedAliased.files[1].frame),
+    ).toBeUndefined();
+
+    // 4. Caller-supplied standalone Buffer (not decoded by receiveAttachments) -> NEVER transferred.
+    const callerStandalone = Buffer.allocUnsafeSlow(Buffer.poolSize);
+    expect(callerStandalone.byteOffset).toBe(0);
+    expect(callerStandalone.byteLength).toBe(
+      callerStandalone.buffer.byteLength,
+    );
+    const resolvedCaller = resolvePluginAttachments(
+      {
+        collectFixes: false,
+        files: [{ path: 'caller.ts', frameAttachment: 0 }],
+      },
+      [callerStandalone],
+      { transferOwnedAttachments: true },
+    );
+    expect(
+      takeTransferableFrameBuffer(resolvedCaller.files[0].frame),
+    ).toBeUndefined();
+
+    // 5. Mixed request: unique standalone transfers while shared index & SharedBytes do not.
+    const receivedMixed = receiveAttachments(
+      [{ bytes: standaloneB64 }, { bytes: standaloneB64 }],
+      undefined,
+    );
+    const shmCap = { lease: 3, offset: 0, length: Buffer.poolSize };
+    const resolvedMixed = resolvePluginAttachments(
+      {
+        collectFixes: false,
+        files: [
+          { path: 'm-unique.ts', frameAttachment: 0 },
+          { path: 'm-shared-1.ts', frameAttachment: 1 },
+          { path: 'm-shared-2.ts', frameAttachment: 1 },
+          { path: 'm-shm.ts', frameAttachment: 2 },
+        ],
+      },
+      [...receivedMixed.values!, shmCap],
+      { transferOwnedAttachments: true },
+    );
+    const mUnique = resolvedMixed.files[0].frame as Uint8Array;
+    expect(takeTransferableFrameBuffer(mUnique)).toBe(mUnique.buffer);
+    expect(
+      takeTransferableFrameBuffer(resolvedMixed.files[1].frame),
+    ).toBeUndefined();
+    expect(
+      takeTransferableFrameBuffer(resolvedMixed.files[2].frame),
+    ).toBeUndefined();
+    expect(
+      takeTransferableFrameBuffer(resolvedMixed.files[3].frame),
+    ).toBeUndefined();
   });
 });
 

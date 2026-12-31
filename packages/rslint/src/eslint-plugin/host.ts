@@ -180,7 +180,9 @@ async function createHost(
         types.retire(req.retiredTypeServices);
       }
       if (req.files.length === 0) return { results: [] };
-      const resolved = resolvePluginAttachments(req, attachments);
+      const resolved = resolvePluginAttachments(req, attachments, {
+        transferOwnedAttachments: source === 'native',
+      });
       const tasks = buildPluginLintTasks(resolved);
       if (!transport) {
         // Backwards compatibility: older callers (e.g. an editor host before
