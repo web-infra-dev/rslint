@@ -84,10 +84,20 @@ type SourceSnapshotFSProvider interface {
 }
 
 type sourceSnapshotGeneration struct {
-	overlay  *OverlayVFS
-	base     *sourceSnapshotGeneration
-	entries  sync.Map // exact opts.FileName -> sourceSnapshot
-	inflight sync.Map // exact opts.FileName -> *sourceSnapshotFlight
+	overlay      *OverlayVFS
+	base         *sourceSnapshotGeneration
+	entries      sync.Map // exact opts.FileName -> sourceSnapshot
+	inflight     sync.Map // exact opts.FileName -> *sourceSnapshotFlight
+	pinMu        sync.Mutex
+	readerPinned bool
+}
+
+func (g *sourceSnapshotGeneration) pin() {
+	for cur := g; cur != nil; cur = cur.base {
+		cur.pinMu.Lock()
+		cur.readerPinned = true
+		cur.pinMu.Unlock()
+	}
 }
 
 type sourceSnapshot struct {
@@ -416,15 +426,20 @@ func (c *ParseCache) RetainOnlySourceSnapshots(keep map[string]struct{}) map[str
 
 // DeleteSourceSnapshot removes a single exact-path snapshot from the current
 // source generation's local entries in O(1) without allocating a new
-// generation or mutating any chained parent base generation. It is safe with
-// concurrent readers; callers must only delete paths that no concurrent or
-// future consumer still depends on.
+// generation or mutating any chained parent base generation. If any
+// SnapshotReader or OverlaySources view has pinned the current generation,
+// DeleteSourceSnapshot leaves entries intact so retained readers keep an
+// immutable first-read view.
 func (c *ParseCache) DeleteSourceSnapshot(path string) {
 	if c == nil || path == "" {
 		return
 	}
 	if gen := c.sourceGeneration.Load(); gen != nil {
-		gen.entries.Delete(path)
+		gen.pinMu.Lock()
+		if !gen.readerPinned {
+			gen.entries.Delete(path)
+		}
+		gen.pinMu.Unlock()
 	}
 }
 
@@ -618,15 +633,25 @@ func WithReadOnlySourceSnapshots(host compiler.CompilerHost, cache *ParseCache) 
 // ReadSourceText lets construction preflight share the same immutable bytes
 // later consumed by compiler hosts. It does not parse or retain an AST.
 func (c *ParseCache) ReadSourceText(fsys vfs.FS, fileName string) (string, bool) {
-	return c.SnapshotReader(fsys)(fileName)
+	rooted, ok := tspath.TryRootedFilePathFromAbsolute(fileName)
+	if !ok {
+		return "", false
+	}
+	if c == nil || !c.bindSourceSnapshotFS(fsys) {
+		return fsys.ReadFile(rooted)
+	}
+	snapshot, ok := c.acquireSourceSnapshot(fsys, c.currentSourceGeneration(), rooted)
+	return snapshot.text, ok
 }
 
 // SnapshotReader binds a batch of reads to a single source generation.
-// Retained readers keep that generation alive when the cache moves on.
+// Retained readers keep that generation alive and immutable when the cache
+// moves on or deletes unpinned per-path snapshots.
 func (c *ParseCache) SnapshotReader(fsys vfs.FS) func(string) (string, bool) {
 	var generation *sourceSnapshotGeneration
 	if c != nil && c.bindSourceSnapshotFS(fsys) {
 		generation = c.currentSourceGeneration()
+		generation.pin()
 	}
 	return func(fileName string) (string, bool) {
 		rooted, ok := tspath.TryRootedFilePathFromAbsolute(fileName)
@@ -649,7 +674,9 @@ func (c *ParseCache) OverlaySources(overlay *OverlayVFS) *ParseCache {
 	}
 	view := &ParseCache{sourceFS: overlay}
 	if c.bindSourceSnapshotFS(overlay.BaseFS()) {
-		view.sourceGeneration.Store(&sourceSnapshotGeneration{base: c.currentSourceGeneration(), overlay: overlay})
+		base := c.currentSourceGeneration()
+		base.pin()
+		view.sourceGeneration.Store(&sourceSnapshotGeneration{base: base, overlay: overlay})
 	}
 	return view
 }

@@ -1887,4 +1887,72 @@ func TestParseCacheRetainOnlySourceSnapshotsAndReadOnlyHost(t *testing.T) {
 	if text, ok := ovBaseCache.ReadSourceText(ovBaseFS, delA); !ok || text != "export const baseA = 1;\n" {
 		t.Fatalf("DeleteSourceSnapshot on overlay mutated parent base cache: (%q, %v)", text, ok)
 	}
+
+	// SnapshotReader pins the captured generation so subsequent DeleteSourceSnapshot
+	// and InvalidateSourceSnapshots calls keep the reader's first-read view immutable,
+	// including under concurrent SnapshotReader + DeleteSourceSnapshot access (-race).
+	pinFS := newMemoryReadFS(map[string]string{
+		delA: "export const pinnedA = 1;\n",
+		delB: "export const pinnedB = 1;\n",
+	})
+	pinCache := NewParseCache()
+	pinHost := WithSourceSnapshots(CreateCompilerHost("/del", pinFS), pinCache)
+	if sf := pinHost.GetSourceFile(testParseOpts(delA, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const pinnedA = 1;\n" {
+		t.Fatalf("pin seed delA = %v", sf)
+	}
+	if sf := pinHost.GetSourceFile(testParseOpts(delB, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const pinnedB = 1;\n" {
+		t.Fatalf("pin seed delB = %v", sf)
+	}
+	pinReader := pinCache.SnapshotReader(pinFS)
+	if text, ok := pinReader(delA); !ok || text != "export const pinnedA = 1;\n" {
+		t.Fatalf("pinReader initial delA = (%q, %v)", text, ok)
+	}
+	pinFS.mu.Lock()
+	pinFS.contents[delA] = "export const pinnedA = 2;\n"
+	pinFS.contents[delB] = "export const pinnedB = 2;\n"
+	pinFS.mu.Unlock()
+	pinCache.DeleteSourceSnapshot(delA)
+	if text, ok := pinReader(delA); !ok || text != "export const pinnedA = 1;\n" {
+		t.Fatalf("DeleteSourceSnapshot mutated pinned SnapshotReader delA: (%q, %v)", text, ok)
+	}
+	pinCache.InvalidateSourceSnapshots()
+	if text, ok := pinReader(delA); !ok || text != "export const pinnedA = 1;\n" {
+		t.Fatalf("InvalidateSourceSnapshots mutated pinned SnapshotReader delA: (%q, %v)", text, ok)
+	}
+	if text, ok := pinReader(delB); !ok || text != "export const pinnedB = 1;\n" {
+		t.Fatalf("InvalidateSourceSnapshots mutated pinned SnapshotReader delB: (%q, %v)", text, ok)
+	}
+
+	// Concurrent SnapshotReader + DeleteSourceSnapshot on a fresh generation stays race-free
+	// and every returned reader stays self-consistent across repeated reads.
+	raceFS := newMemoryReadFS(map[string]string{delA: "export const r = 1;\n"})
+	raceCache := NewParseCache()
+	if text, ok := raceCache.ReadSourceText(raceFS, delA); !ok || text != "export const r = 1;\n" {
+		t.Fatalf("race seed = (%q, %v)", text, ok)
+	}
+	raceFS.mu.Lock()
+	raceFS.contents[delA] = "export const r = 2;\n"
+	raceFS.mu.Unlock()
+	var raceWG sync.WaitGroup
+	raceWG.Add(2)
+	go func() {
+		defer raceWG.Done()
+		r := raceCache.SnapshotReader(raceFS)
+		first, ok := r(delA)
+		if !ok {
+			t.Errorf("concurrent SnapshotReader first read failed")
+			return
+		}
+		for range 16 {
+			if again, ok := r(delA); !ok || again != first {
+				t.Errorf("concurrent SnapshotReader drifted from %q to %q (ok=%v)", first, again, ok)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer raceWG.Done()
+		raceCache.DeleteSourceSnapshot(delA)
+	}()
+	raceWG.Wait()
 }

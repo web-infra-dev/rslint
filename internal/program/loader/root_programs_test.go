@@ -4825,6 +4825,49 @@ func TestOneShotMixedPlanSharedTargetCoherenceAndUniverseFSIsolation(t *testing.
 		}
 	})
 
+	t.Run("retained_reader_during_one_shot", func(t *testing.T) {
+		dir, session, loads := planMixed(t, false, "import './shared'; import './u191';")
+		path := tspath.ResolvePath(dir, "shared.ts")
+		project := loadProgram(t, loads[0])
+		imported := project.GetSourceFile(path)
+		if imported == nil || imported.Text() != "export const x: number = 1;" {
+			t.Fatal("missing original import")
+		}
+		other := tspath.ResolvePath(dir, "u191.ts")
+		if project.GetSourceFile(other) == nil {
+			t.Fatal("missing the second batch's import")
+		}
+		reader := session.SnapshotReader()
+		before, ok := reader(path)
+		if !ok || before != imported.Text() {
+			t.Fatalf("reader did not capture the original import, got %q", before)
+		}
+		if err := os.WriteFile(filepath.FromSlash(path), []byte("export const x: string = 'edit';"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if text, ok := reader(path); !ok || text != before {
+			t.Fatalf("reader changed before the batch ran, got %q", text)
+		}
+		batch := loadProgram(t, loads[1])
+		if root := batch.GetSourceFile(path); root == nil || root.Text() != before {
+			t.Fatal("batch lost the original text")
+		}
+		if batch.GetSourceFile(other) != nil {
+			t.Fatal("u191.ts must be in the second batch")
+		}
+		// The second batch still needs u191.ts, so the pruned generation remains active;
+		// the pinned SnapshotReader must stay immutable across both batch completions.
+		if after, ok := reader(path); !ok || after != before {
+			t.Fatalf("same reader changed from %q to %q after the first batch", before, after)
+		}
+		if loadProgram(t, loads[2]).GetSourceFile(other) == nil {
+			t.Fatal("second batch did not include u191.ts")
+		}
+		if afterFinal, ok := reader(path); !ok || afterFinal != before {
+			t.Fatalf("same reader changed from %q to %q after the final batch", before, afterFinal)
+		}
+	})
+
 	// Regression 3: 1 configured project + 32 unbound batches of 192 files
 	// (6,144 targets) where the configured project imports 1 file per batch.
 	// Verify every batch observes its original pre-edit snapshot AND each
