@@ -2102,13 +2102,15 @@ describe('Worker rule contexts', () => {
       ]);
 
       // Complete task 1 -> kicks queued secondTask inside worker 'message' handler.
+      // Accessor-backed `filePath` is materialized once at enqueue time and
+      // frozen onto a shallow clone so postMessage never invokes the getter again.
       const msg1 = worker.posted[0] as {
         taskId: number;
         request: { filePath: string };
       };
       expect(msg1.request.filePath).toBe('first.js');
-      expect(statefulReads).toBe(0);
-      expect(oneShotReads).toBe(0);
+      expect(statefulReads).toBe(1);
+      expect(oneShotReads).toBe(1);
 
       worker.emit('message', {
         kind: 'result',
@@ -2252,10 +2254,11 @@ describe('Worker rule contexts', () => {
 
       const results = await batch;
       expect(results[0]).toMatchObject({
-        filePath: '',
+        filePath: 'timed-out.js',
         parseError: 'task_timeout',
         cancelled: false,
       });
+      expect(reads).toBe(1);
 
       worker.emit('exit', 1);
       await pool.shutdown();
@@ -2468,5 +2471,595 @@ describe('Worker rule contexts', () => {
     expect(res1[0].filePath).toBe('/repo/a/one.ts');
     expect(res2[0].filePath).toBe('/repo/b/one.ts');
     await pool.shutdown();
+  });
+
+  test('accessor-backed typeServices and typeServices.session preserve bridge queries and retireTypeServices with single getter reads', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rslint-ts-accessor-'));
+    const configPath = path.join(dir, 'rslint.config.mjs');
+    fs.writeFileSync(
+      configPath,
+      `
+      const queryDir = {
+        create(ctx) {
+          return {
+            Program(node) {
+              const currentDir = ctx.sourceCode.parserServices.program.getCurrentDirectory();
+              ctx.report({ node, message: currentDir });
+            },
+          };
+        },
+      };
+      export default [{
+        plugins: { tp: { rules: { 'query-dir': queryDir } } },
+        rules: { 'tp/query-dir': 'error' },
+      }];
+      `,
+      'utf8',
+    );
+    const pool = new WorkerPool({
+      configs: [{ configDirectory: dir, configPath }],
+      workerCount: 1,
+      warmupWorkerCount: 1,
+    });
+    await pool.init();
+    try {
+      const frameBytes = makeMinimalProgramFrame(Buffer.from('1;', 'utf8'), 2);
+      const seenSessions: string[] = [];
+      const makeDescriptor = (filePath: string) => ({
+        generation: 1,
+        currentDirectory: '/virtual-repo',
+        compilerOptions: {},
+        sources: [
+          {
+            fileName: filePath,
+            path: filePath,
+            packages: [],
+            external: false,
+            defaultLibrary: false,
+            isDeclarationFile: false,
+          },
+        ],
+        packageNames: [],
+      });
+
+      // 1. Both `typeServices: { get session() }` and `get typeServices()`
+      //    evaluate each getter once and pass HostTypeBridge session validation.
+      const fileA = path.join(dir, 'a.ts');
+      const fileB = path.join(dir, 'b.ts');
+      let sessionReads = 0;
+      let tsReads = 0;
+      let nestedSessionReads = 0;
+
+      const taskA: LintTask = {
+        filePath: fileA,
+        frame: frameBytes,
+        configKey: dir,
+        cwd: dir,
+        rules: { 'tp/query-dir': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+        typeServices: {
+          get session(): string {
+            sessionReads++;
+            if (sessionReads === 1) return 's-getter';
+            throw new Error('session getter read twice');
+          },
+          binding: { generation: 1, sourceFileName: fileA },
+        },
+      };
+      const taskB: LintTask = {
+        filePath: fileB,
+        frame: frameBytes,
+        configKey: dir,
+        cwd: dir,
+        rules: { 'tp/query-dir': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+        get typeServices() {
+          tsReads++;
+          if (tsReads > 1) throw new Error('typeServices getter read twice');
+          return {
+            get session(): string {
+              nestedSessionReads++;
+              if (nestedSessionReads === 1) return 's-nested';
+              throw new Error('nested session getter read twice');
+            },
+            binding: { generation: 1, sourceFileName: fileB },
+          };
+        },
+      };
+
+      const results = await pool.lintBatch(
+        [taskA, taskB],
+        undefined,
+        async (req) => {
+          seenSessions.push(req.session);
+          const fileName = req.session === 's-getter' ? fileA : fileB;
+          return { descriptor: makeDescriptor(fileName) };
+        },
+      );
+
+      expect(sessionReads).toBe(1);
+      expect(tsReads).toBe(1);
+      expect(nestedSessionReads).toBe(1);
+      expect(seenSessions).toEqual(['s-getter', 's-nested']);
+      expect(results[0].parseError).toBeUndefined();
+      expect(results[0].ruleErrors).toBeUndefined();
+      expect(results[0].diagnostics.map((d) => d.message)).toEqual([
+        '/virtual-repo',
+      ]);
+      expect(results[1].parseError).toBeUndefined();
+      expect(results[1].ruleErrors).toBeUndefined();
+      expect(results[1].diagnostics.map((d) => d.message)).toEqual([
+        '/virtual-repo',
+      ]);
+
+      // 2. `retireTypeServices` cancels queued tasks whose `typeServices` or
+      //    `typeServices.session` is accessor-backed without running them.
+      const busyFile = path.join(dir, 'busy.ts');
+      const queuedFile1 = path.join(dir, 'queued1.ts');
+      const queuedFile2 = path.join(dir, 'queued2.ts');
+      let releaseBusy!: () => void;
+      const busyGate = new Promise<void>((resolve) => {
+        releaseBusy = resolve;
+      });
+      let markBusyEntered!: () => void;
+      const busyEntered = new Promise<void>((resolve) => {
+        markBusyEntered = resolve;
+      });
+
+      let retireSessionReads = 0;
+      let retireTsReads = 0;
+      const retireTransportSessions: string[] = [];
+
+      const batch2 = pool.lintBatch(
+        [
+          {
+            filePath: busyFile,
+            frame: frameBytes,
+            configKey: dir,
+            cwd: dir,
+            rules: { 'tp/query-dir': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+            typeServices: {
+              session: 's-busy',
+              binding: { generation: 1, sourceFileName: busyFile },
+            },
+          },
+          {
+            filePath: queuedFile1,
+            frame: frameBytes,
+            configKey: dir,
+            cwd: dir,
+            rules: { 'tp/query-dir': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+            typeServices: {
+              get session(): string {
+                retireSessionReads++;
+                if (retireSessionReads === 1) return 's-retire';
+                throw new Error('retire session getter read twice');
+              },
+              binding: { generation: 1, sourceFileName: queuedFile1 },
+            },
+          },
+          {
+            filePath: queuedFile2,
+            frame: frameBytes,
+            configKey: dir,
+            cwd: dir,
+            rules: { 'tp/query-dir': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+            get typeServices() {
+              retireTsReads++;
+              if (retireTsReads > 1) {
+                throw new Error('retire typeServices getter read twice');
+              }
+              return {
+                session: 's-retire',
+                binding: { generation: 1, sourceFileName: queuedFile2 },
+              };
+            },
+          },
+        ],
+        undefined,
+        async (req) => {
+          retireTransportSessions.push(req.session);
+          if (req.session === 's-busy') {
+            markBusyEntered();
+            await busyGate;
+          }
+          return { descriptor: makeDescriptor(busyFile) };
+        },
+      );
+
+      await busyEntered;
+      pool.retireTypeServices(['s-retire']);
+      releaseBusy();
+
+      const results2 = await batch2;
+      expect(retireSessionReads).toBe(1);
+      expect(retireTsReads).toBe(1);
+      expect(retireTransportSessions).toEqual(['s-busy']);
+      expect(results2[0].cancelled).toBe(false);
+      expect(results2[0].diagnostics.map((d) => d.message)).toEqual([
+        '/virtual-repo',
+      ]);
+      expect(results2[1]).toMatchObject({
+        filePath: queuedFile1,
+        cancelled: true,
+        diagnostics: [],
+      });
+      expect(results2[1].parseError).toBeUndefined();
+      expect(results2[2]).toMatchObject({
+        filePath: queuedFile2,
+        cancelled: true,
+        diagnostics: [],
+      });
+      expect(results2[2].parseError).toBeUndefined();
+    } finally {
+      await pool.shutdown();
+      await cleanupTempDir(dir);
+    }
+  });
+
+  test('accessor-backed configKey selects lazy config-load timeout budget and reads getter once', async () => {
+    const root = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'rslint-config-key-accessor-'),
+    );
+    const dirA = path.join(root, 'pkgA');
+    const dirB = path.join(root, 'pkgB');
+    fs.mkdirSync(dirA);
+    fs.mkdirSync(dirB);
+    const cfgA = path.join(dirA, 'rslint.config.mjs');
+    const cfgB = path.join(dirB, 'rslint.config.mjs');
+
+    fs.writeFileSync(
+      cfgA,
+      `export default [{
+        plugins: {
+          pa: {
+            rules: {
+              gate: {
+                create(ctx) {
+                  return {
+                    Program(node) {
+                      const dir = ctx.sourceCode.parserServices.program.getCurrentDirectory();
+                      ctx.report({ node, message: 'from-A:' + dir });
+                    },
+                  };
+                },
+              },
+              fast: {
+                create(ctx) {
+                  return {
+                    Program(node) {
+                      ctx.report({ node, message: 'fast-A' });
+                    },
+                  };
+                },
+              },
+            },
+          },
+        },
+      }];
+      `,
+      'utf8',
+    );
+    // Slow lazy import: 500ms > taskTimeoutMs (250ms), < workerInitTimeoutMs (5000ms).
+    fs.writeFileSync(
+      cfgB,
+      `await new Promise((r) => setTimeout(r, 500));
+      export default [{
+        plugins: {
+          pb: {
+            rules: {
+              flag: {
+                create(ctx) {
+                  return {
+                    Program(node) {
+                      ctx.report({ node, message: 'from-B' });
+                    },
+                  };
+                },
+              },
+            },
+          },
+        },
+      }];
+      `,
+      'utf8',
+    );
+
+    const pool = new WorkerPool({
+      configs: [
+        { configPath: cfgA, configDirectory: dirA },
+        { configPath: cfgB, configDirectory: dirB },
+      ],
+      workerCount: 2,
+      warmupWorkerCount: 1,
+      workerInitTimeoutMs: 5_000,
+      taskTimeoutMs: 250,
+      retryCap: 0,
+    });
+    await pool.init();
+    try {
+      const frameBytes = makeMinimalProgramFrame(Buffer.from('1;', 'utf8'), 2);
+      const fileA = path.join(dirA, 'a.ts');
+      const fileB = path.join(dirB, 'b.ts');
+      const descriptorA = {
+        generation: 1,
+        currentDirectory: dirA,
+        compilerOptions: {},
+        sources: [
+          {
+            fileName: fileA,
+            path: fileA,
+            packages: [],
+            external: false,
+            defaultLibrary: false,
+            isDeclarationFile: false,
+          },
+        ],
+        packageNames: [],
+      };
+
+      // Step 1: Spawn lazy expansion worker #1 with cfgA only (so #1 has NOT loaded cfgB).
+      let releaseWarmup!: () => void;
+      const warmupGate = new Promise<void>((resolve) => {
+        releaseWarmup = resolve;
+      });
+      let markWarmupEntered!: () => void;
+      const warmupEntered = new Promise<void>((resolve) => {
+        markWarmupEntered = resolve;
+      });
+      const warmupBatch = pool.lintBatch(
+        [
+          {
+            filePath: fileA,
+            frame: frameBytes,
+            configKey: dirA,
+            cwd: dirA,
+            rules: { 'pa/gate': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+            typeServices: {
+              session: 's-warm',
+              binding: { generation: 1, sourceFileName: fileA },
+            },
+          },
+          {
+            filePath: path.join(dirA, 'a2.ts'),
+            frame: frameBytes,
+            configKey: dirA,
+            cwd: dirA,
+            rules: { 'pa/fast': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+        ],
+        undefined,
+        async () => {
+          markWarmupEntered();
+          await warmupGate;
+          return { descriptor: descriptorA };
+        },
+      );
+      await warmupEntered;
+      // Release warmup worker #0 immediately; worker #1 was already triggered
+      // because 2 tasks arrived with only 1 worker.
+      releaseWarmup();
+      await warmupBatch;
+      await Promise.all([...(pool as any).startingWorkers]);
+      expect((pool as any).workers).toHaveLength(2);
+      expect((pool as any).workers[1].lazyConfigs).toBe(true);
+      expect((pool as any).workers[1].loadedConfigKeys.has(dirB)).toBe(false);
+
+      // Step 2: Occupy eager worker #0 briefly so the accessor-backed cfgB
+      // task MUST dispatch to lazy worker #1 and load cfgB under workerInitTimeoutMs.
+      let releaseHold!: () => void;
+      const holdGate = new Promise<void>((resolve) => {
+        releaseHold = resolve;
+      });
+      let markHoldEntered!: () => void;
+      const holdEntered = new Promise<void>((resolve) => {
+        markHoldEntered = resolve;
+      });
+
+      let configKeyReads = 0;
+      const cfgBTask: LintTask = {
+        filePath: fileB,
+        frame: frameBytes,
+        cwd: dirB,
+        rules: { 'pb/flag': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+        get configKey(): string {
+          configKeyReads++;
+          if (configKeyReads === 1) return dirB;
+          throw new Error('configKey getter read twice');
+        },
+      };
+
+      const mixed = pool.lintBatch(
+        [
+          {
+            filePath: fileA,
+            frame: frameBytes,
+            configKey: dirA,
+            cwd: dirA,
+            rules: { 'pa/gate': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+            typeServices: {
+              session: 's-hold',
+              binding: { generation: 1, sourceFileName: fileA },
+            },
+          },
+          cfgBTask,
+        ],
+        undefined,
+        async () => {
+          markHoldEntered();
+          await holdGate;
+          return { descriptor: descriptorA };
+        },
+      );
+      await holdEntered;
+      // Both tasks are already dispatched: worker #0 is running `pa/gate` and
+      // worker #1 is lazily importing cfgB under workerInitTimeoutMs.
+      const lazySlot = (pool as any).workers[1];
+      const lazyPending = [...lazySlot.inflight.values()][0];
+      expect(lazyPending?.awaitingConfigLoad).toBe(true);
+      expect(lazyPending?.timeoutPhase).toBe('init');
+      releaseHold();
+
+      const mixedResults = await mixed;
+      expect(configKeyReads).toBe(1);
+      expect(mixedResults[0].parseError).toBeUndefined();
+      expect(mixedResults[1].parseError).toBeUndefined();
+      expect(mixedResults[1].diagnostics.map((d) => d.message)).toEqual([
+        'from-B',
+      ]);
+    } finally {
+      await pool.shutdown();
+      await cleanupTempDir(root);
+    }
+  });
+
+  test('filePath getter is read once on pre-dispatch cancel, empty pool, and mid-batch shutdown', async () => {
+    const baseTask = {
+      frame: new Uint8Array(),
+      configKey: '/cfg',
+      rules: {},
+      collectFixes: false,
+      suggestionsMode: 'off' as const,
+    };
+
+    // 1. Pre-dispatch cancellation via onTaskDispatched reads stateful getter once.
+    {
+      const worker = new FakeWorker([]);
+      const { pool, state } = makePool(worker);
+      const internals = pool as any;
+      internals.attachOngoingHandlers(state.workers[0]);
+
+      let reads = 0;
+      const statefulTask: LintTask = {
+        ...baseTask,
+        get filePath(): string {
+          return `entry-${++reads}.js`;
+        },
+      };
+
+      const [res] = await pool.lintBatch([statefulTask], (id) => {
+        pool.cancelTask(id);
+      });
+      expect(reads).toBe(1);
+      expect(res).toMatchObject({
+        filePath: 'entry-1.js',
+        cancelled: true,
+      });
+      expect(res.parseError).toBeUndefined();
+      expect(worker.posted).toHaveLength(0);
+
+      worker.emit('exit', 0);
+      await pool.shutdown();
+    }
+
+    // 2. One-shot getter returning 'cancel.js' on read 1 and throwing on read 2
+    //    preserves 'cancel.js' on both queued cancel and empty-pool fast path.
+    {
+      const worker = new FakeWorker([]);
+      const { pool, state } = makePool(worker);
+      const internals = pool as any;
+      internals.attachOngoingHandlers(state.workers[0]);
+
+      let cancelReads = 0;
+      const oneShotCancelTask: LintTask = {
+        ...baseTask,
+        get filePath(): string {
+          cancelReads++;
+          if (cancelReads === 1) return 'cancel.js';
+          throw new Error('second read forbidden');
+        },
+      };
+
+      const [cancelRes] = await pool.lintBatch([oneShotCancelTask], (id) => {
+        pool.cancelTask(id);
+      });
+      expect(cancelReads).toBe(1);
+      expect(cancelRes).toMatchObject({
+        filePath: 'cancel.js',
+        cancelled: true,
+      });
+      expect(cancelRes.parseError).toBeUndefined();
+
+      worker.emit('exit', 0);
+      await pool.shutdown();
+    }
+
+    // 3. Empty pool (`workerCount === 0`) reads one-shot `filePath` getter once.
+    {
+      const emptyPool = new WorkerPool({ configs: [] });
+      await emptyPool.init();
+      let emptyReads = 0;
+      const oneShotEmptyTask: LintTask = {
+        ...baseTask,
+        get filePath(): string {
+          emptyReads++;
+          if (emptyReads === 1) return 'cancel.js';
+          throw new Error('second read forbidden');
+        },
+      };
+
+      const [emptyRes] = await emptyPool.lintBatch([oneShotEmptyTask]);
+      expect(emptyReads).toBe(1);
+      expect(emptyRes).toMatchObject({
+        filePath: 'cancel.js',
+        cancelled: false,
+      });
+      expect(emptyRes.parseError).toBeUndefined();
+      await emptyPool.shutdown();
+    }
+
+    // 4. Mid-batch shutdown inside onTaskDispatched reads remaining task's
+    //    one-shot `filePath` getter once.
+    {
+      const worker = new FakeWorker([]);
+      const { pool, state } = makePool(worker);
+      const internals = pool as any;
+      internals.attachOngoingHandlers(state.workers[0]);
+
+      let closedReads = 0;
+      const secondTask: LintTask = {
+        ...baseTask,
+        get filePath(): string {
+          closedReads++;
+          if (closedReads === 1) return 'closed.js';
+          throw new Error('second read forbidden');
+        },
+      };
+
+      let calls = 0;
+      const batch = pool.lintBatch(
+        [{ ...baseTask, filePath: 'first.js' }, secondTask],
+        () => {
+          calls++;
+          if (calls === 1) {
+            void pool.shutdown();
+          }
+        },
+      );
+      worker.emit('exit', 0);
+      const results = await batch;
+      expect(closedReads).toBe(1);
+      expect(results[1]).toMatchObject({
+        filePath: 'closed.js',
+        cancelled: false,
+        parseError: 'shutdown',
+      });
+    }
   });
 });
