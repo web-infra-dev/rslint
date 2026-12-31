@@ -254,10 +254,22 @@ func NewOwnedFromCompilers(rawPrograms []*compiler.Program) []*Program {
 // mapping or directory inputs outside the parsed command line. Files dropped
 // by package ID deduplication can still change other files' dependency depth.
 func NewOwnedFromProjectPlan(rawPrograms []*compiler.Program, generation *byte) []*Program {
+	return NewOwnedFromProjectPlanWithSharedFSCache(rawPrograms, generation, nil)
+}
+
+// NewOwnedFromProjectPlanWithSharedFSCache behaves like NewOwnedFromProjectPlan
+// and, when sharedFSCache is non-nil, attaches sharedFSCache directly to every
+// created facade without allocating per-VFS derivedValueCache entries or
+// performing a follow-up shallow Program copy via WithSharedFSCache.
+func NewOwnedFromProjectPlanWithSharedFSCache(
+	rawPrograms []*compiler.Program,
+	generation *byte,
+	sharedFSCache *SharedFSCache,
+) []*Program {
 	programs := make([]*Program, len(rawPrograms))
 	caches := make(map[*compiler.Program]*derivedCache, len(rawPrograms))
 	var fsCaches map[vfs.FS]*derivedValueCache
-	if len(rawPrograms) > 1 {
+	if sharedFSCache == nil && len(rawPrograms) > 1 {
 		fsCaches = make(map[vfs.FS]*derivedValueCache, 1)
 	}
 	for index, raw := range rawPrograms {
@@ -277,7 +289,9 @@ func NewOwnedFromProjectPlan(rawPrograms []*compiler.Program, generation *byte) 
 			caches[raw] = cache
 		}
 		var fsCache *derivedValueCache
-		if fsCaches != nil {
+		if sharedFSCache != nil {
+			fsCache = &sharedFSCache.values
+		} else if fsCaches != nil {
 			if host := raw.Host(); !isNilInterface(host) {
 				if fsys := host.FS(); !isNilInterface(fsys) && isComparableValue(fsys) {
 					fsCache = fsCaches[fsys]

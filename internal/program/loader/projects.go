@@ -455,57 +455,52 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		}
 		plan.specs = specs
 	}
+	fsCache, targetFS, fsCacheVersion := s.resolveProjectSetFSCache(compilerPrograms, genBefore, versionBefore, tracksWrites)
 	set := ProjectSet{
 		compilerPrograms: compilerPrograms,
-		programs:         s.wrapCompilerPrograms(compilerPrograms),
+		programs:         s.wrapCompilerProgramsWithSharedFSCache(compilerPrograms, genBefore, fsCache),
 		configOrders:     orders,
 		targetProjects:   plan.targetProjects,
+		fsCache:          fsCache,
+		fsCacheFS:        targetFS,
+		fsCacheVersion:   fsCacheVersion,
 	}
-	s.attachProjectSetFSCache(&set, genBefore, versionBefore, tracksWrites)
 	return set, nil
 }
 
-// attachProjectSetFSCache attaches one generation-guarded SharedFSCache to all
-// configured Programs in set when they were built on a single write-tracked,
-// unchanged filesystem generation, allowing LoadCLI / LoadAPI to share the same
-// pure-FS CachedByFS tables with sibling unbound Programs on that generation.
-func (s *Session) attachProjectSetFSCache(
-	set *ProjectSet,
+// resolveProjectSetFSCache creates one generation-guarded SharedFSCache when
+// all configured compilerPrograms were built on a single write-tracked,
+// unchanged filesystem generation, allowing LoadCLI / LoadAPI to attach it
+// directly during wrapping and share pure-FS CachedByFS tables with sibling
+// unbound Programs on that generation.
+func (s *Session) resolveProjectSetFSCache(
+	compilerPrograms []*compiler.Program,
 	genBefore *sourceGeneration,
 	versionBefore batchResolverVersion,
 	tracksWrites bool,
-) {
-	if set == nil || len(set.programs) == 0 || len(set.compilerPrograms) == 0 ||
-		genBefore == nil || !tracksWrites || versionBefore.writeInFlight() {
-		return
+) (*lintprogram.SharedFSCache, vfs.FS, batchResolverVersion) {
+	if len(compilerPrograms) == 0 || genBefore == nil || !tracksWrites || versionBefore.writeInFlight() {
+		return nil, nil, batchResolverVersion{}
 	}
 	afterGen := s.refreshSnapshots()
 	afterVersion := afterGen.resolverVersion()
 	if afterGen != genBefore || afterVersion != versionBefore {
-		return
+		return nil, nil, batchResolverVersion{}
 	}
 	targetFS := afterGen.compilerFS()
 	if isNilFS(targetFS) || !isComparableFS(targetFS) {
-		return
+		return nil, nil, batchResolverVersion{}
 	}
-	for _, cp := range set.compilerPrograms {
+	for _, cp := range compilerPrograms {
 		if cp == nil {
 			continue
 		}
 		host := cp.Host()
 		if host == nil || !sameComparableFS(host.FS(), targetFS) {
-			return
+			return nil, nil, batchResolverVersion{}
 		}
 	}
-	fsCache := lintprogram.NewSharedFSCache()
-	for i, prog := range set.programs {
-		if prog != nil {
-			set.programs[i] = prog.WithSharedFSCache(fsCache)
-		}
-	}
-	set.fsCache = fsCache
-	set.fsCacheFS = targetFS
-	set.fsCacheVersion = versionBefore
+	return lintprogram.NewSharedFSCache(), targetFS, versionBefore
 }
 
 // BuildProjects prepares explicit and discovered configs in one project plan,
