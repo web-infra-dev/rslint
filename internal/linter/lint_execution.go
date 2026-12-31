@@ -1223,8 +1223,9 @@ func (a *programAdmission) onUnitReleasedLocked(
 			a.releasedCheckerBytesSinceGC+justReleasedChecker,
 			a.releasedWeightSinceGC+justReleasedWeight,
 		) {
-		a.releasedCheckerBytesSinceGC += justReleasedChecker
-		a.releasedWeightSinceGC += justReleasedWeight
+		// Synchronize the GC cycle under pressure even on below-threshold
+		// releases so a later dispatch sample cannot erase this contribution.
+		a.recordReleasedDeltaLocked(peakMem, peakChecker, justReleasedChecker, justReleasedWeight)
 		return
 	}
 	// Advance cycle first (clearing only prior pre-cycle releases), then credit
@@ -1775,7 +1776,8 @@ func (r *programReservation) releasePluginInputASTs(released []*ast.SourceFile) 
 	if len(r.pluginASTs) == 0 {
 		r.pluginASTs = nil
 	}
-	if a.memUsedLocked() < prevUsed {
+	if dropped := prevUsed - a.memUsedLocked(); dropped > 0 {
+		a.recordReleasedDeltaLocked(prevUsed, a.checkerMemUsed, 0, dropped)
 		a.notify()
 	}
 }
@@ -1821,7 +1823,8 @@ func (r *programReservation) releaseSyntaxSession() {
 	if !r.holdsProgram && r.pluginBaseWeight > 0 {
 		r.reconcilePluginPrivateLocked()
 	}
-	if a.memUsedLocked() < prevUsed {
+	if dropped := prevUsed - a.memUsedLocked(); dropped > 0 {
+		a.recordReleasedDeltaLocked(prevUsed, a.checkerMemUsed, 0, dropped)
 		a.notify()
 	}
 }

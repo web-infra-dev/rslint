@@ -4740,6 +4740,105 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 				t.Fatalf("releasedWeightSinceGC = %d, want 300", credited)
 			}
 		})
+
+		t.Run("plugin AST projection and syntax session teardown credit net weight drops", func(t *testing.T) {
+			var sampleMu sync.Mutex
+			cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+			sampler := func() heapSample {
+				sampleMu.Lock()
+				defer sampleMu.Unlock()
+				return cur
+			}
+			adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 256*mib)
+			adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() {})
+			adm.mu.Lock()
+			hold := adm.reserveLocked(1, 750, false, false)
+			u := adm.reserveLocked(1, 200, false, false)
+			adm.mu.Unlock()
+			defer hold.close()
+			defer u.close()
+
+			// 250 pooled plugin ASTs + 256 syntax parses (128 weight - 60 plugin floor = 68 net drop).
+			asts := make([]*ast.SourceFile, 250)
+			inputs := make([]EslintPluginFileInput, len(asts))
+			for i := range asts {
+				asts[i] = &ast.SourceFile{}
+				inputs[i] = EslintPluginFileInput{SourceFile: asts[i]}
+			}
+			u.beginPluginInputs(inputs)
+			u.downgradeAfterNativeWithRetainedASTs(1, 60, nil)
+			for range 256 {
+				u.recordSyntaxSessionParse()
+			}
+			sampleMu.Lock()
+			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 2}
+			sampleMu.Unlock()
+
+			adm.mu.Lock()
+			beforeProj := adm.memUsedLocked()
+			adm.mu.Unlock()
+			u.releasePluginInputASTs(asts)
+			adm.mu.Lock()
+			projDrop := beforeProj - adm.memUsedLocked()
+			adm.refreshLiveHeapLocked()
+			afterProjCredit := adm.releasedWeightSinceGC
+			beforeSyntax := adm.memUsedLocked()
+			adm.mu.Unlock()
+			if projDrop <= 0 || afterProjCredit != projDrop {
+				t.Fatalf("after releasePluginInputASTs: drop=%d credit=%d, want equal positive", projDrop, afterProjCredit)
+			}
+
+			u.releaseSyntaxSession()
+			adm.mu.Lock()
+			syntaxDrop := beforeSyntax - adm.memUsedLocked()
+			adm.refreshLiveHeapLocked()
+			afterSyntaxCredit := adm.releasedWeightSinceGC
+			adm.mu.Unlock()
+			if syntaxDrop != 68 || afterSyntaxCredit != projDrop+68 {
+				t.Fatalf("after releaseSyntaxSession: drop=%d credit=%d, want 68 and %d", syntaxDrop, afterSyntaxCredit, projDrop+68)
+			}
+		})
+	})
+
+	t.Run("two 35 MiB close-only releases after same GC preserve cumulative checker threshold", func(t *testing.T) {
+		var sampleMu sync.Mutex
+		cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+		sampler := func() heapSample {
+			sampleMu.Lock()
+			defer sampleMu.Unlock()
+			return cur
+		}
+		var calls atomic.Int32
+		adm := newProgramAdmissionWithCheckerBudget(4, 3, 1200, 256*mib)
+		adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
+		adm.mu.Lock()
+		adm.tracksPending = true
+		adm.pendingUnits = 1
+		hold := adm.reserveLocked(1, 200, false, false)
+		u1 := adm.reserveLocked(1, 200, false, false)
+		u2 := adm.reserveLocked(1, 200, false, false)
+		adm.mu.Unlock()
+		defer hold.close()
+		for _, r := range []*programReservation{u1, u2} {
+			if err := r.acquireCheckerMemory(t.Context(), 35*mib, 35*mib); err != nil {
+				t.Fatalf("acquireCheckerMemory: %v", err)
+			}
+		}
+
+		// GC completes while u1 and u2 are both live; u1 closes (below 64 MiB),
+		// then a dispatcher refresh observes the new cycle before u2 closes.
+		sampleMu.Lock()
+		cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 2}
+		sampleMu.Unlock()
+		u1.close()
+		adm.mu.Lock()
+		adm.refreshLiveHeapLocked()
+		adm.mu.Unlock()
+		u2.close()
+		adm.waitBackgroundGC()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("two 35 MiB post-GC closes triggered %d GCs, want 1", got)
+		}
 	})
 }
 
