@@ -75,7 +75,7 @@ func TestConfigureContainerMemoryLimit(t *testing.T) {
 		t.Cleanup(func() {
 			if ok {
 				// Clear any auto-applied marker in sysmem before restoring prev.
-				debug.SetMemoryLimit(0)
+				debug.SetMemoryLimit(math.MaxInt64)
 				_ = sysmem.EffectiveMemoryLimit()
 			}
 			debug.SetMemoryLimit(prev)

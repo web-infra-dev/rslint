@@ -106,53 +106,124 @@ func TestParseWindowsJobMemoryLimit(t *testing.T) {
 	}
 }
 
-func TestResolveWindowsContainerMemoryLimit(t *testing.T) {
-	const gib = uint64(1) << 30
+func TestWindowsSystemCommitLimitBytes(t *testing.T) {
+	const mib = uint64(1) << 20
 	cases := []struct {
-		name          string
-		totalPhys     uint64
-		totalPageFile uint64
-		jobLimit      uint64
-		hasJobLimit   bool
-		want          uint64
-		wantOK        bool
+		name             string
+		commitLimitPages uint64
+		pageSize         uint64
+		want             uint64
+		wantOK           bool
 	}{
 		{
-			name:          "unconstrained workstation with pagefile larger than RAM",
-			totalPhys:     32 * gib,
-			totalPageFile: 48 * gib,
-			wantOK:        false,
+			name:             "zero commit pages",
+			commitLimitPages: 0,
+			pageSize:         4096,
 		},
 		{
-			name:          "unconstrained workstation with pagefile equal to RAM",
-			totalPhys:     32 * gib,
-			totalPageFile: 32 * gib,
-			wantOK:        false,
+			name:             "zero page size",
+			commitLimitPages: 2095104,
+			pageSize:         0,
 		},
 		{
-			name:          "immediate job limit active",
-			totalPhys:     32 * gib,
-			totalPageFile: 48 * gib,
-			jobLimit:      4 * gib,
-			hasJobLimit:   true,
-			want:          4 * gib,
-			wantOK:        true,
+			name:             "normal 4 KiB pages",
+			commitLimitPages: 2095104,
+			pageSize:         4096,
+			want:             8184 * mib,
+			wantOK:           true,
 		},
 		{
-			name:          "immediate job limit tighter outer commit limit",
-			totalPhys:     32 * gib,
-			totalPageFile: 2 * gib,
-			jobLimit:      4 * gib,
-			hasJobLimit:   true,
-			want:          2 * gib,
-			wantOK:        true,
+			name:             "overflow rejected",
+			commitLimitPages: math.MaxUint64,
+			pageSize:         4096,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := windowsSystemCommitLimitBytes(tc.commitLimitPages, tc.pageSize)
+			if got != tc.want || ok != tc.wantOK {
+				t.Fatalf("windowsSystemCommitLimitBytes(%d, %d) = (%d, %v), want (%d, %v)",
+					tc.commitLimitPages, tc.pageSize, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestResolveWindowsContainerMemoryLimit(t *testing.T) {
+	const (
+		mib = uint64(1) << 20
+		gib = uint64(1) << 30
+	)
+	cases := []struct {
+		name               string
+		processCommitLimit uint64
+		systemCommitLimit  uint64
+		jobLimit           uint64
+		hasJobLimit        bool
+		want               uint64
+		wantOK             bool
+	}{
+		{
+			name:               "standalone workstation with pagefile enabled",
+			processCommitLimit: 48 * gib,
+			systemCommitLimit:  48 * gib,
+			wantOK:             false,
 		},
 		{
-			name:          "nested outer job limit tighter than host physical RAM",
-			totalPhys:     32 * gib,
-			totalPageFile: 4 * gib,
-			want:          4 * gib,
-			wantOK:        true,
+			name:               "standalone workstation with pagefile disabled (process commit equals system commit below 8192 MiB RAM)",
+			processCommitLimit: 8184 * mib,
+			systemCommitLimit:  8184 * mib,
+			wantOK:             false,
+		},
+		{
+			name:               "unavailable system commit limit skips fallback safely",
+			processCommitLimit: 4096 * mib,
+			systemCommitLimit:  0,
+			wantOK:             false,
+		},
+		{
+			name:               "nested restricted job object clamps process commit below system commit",
+			processCommitLimit: 4096 * mib,
+			systemCommitLimit:  8184 * mib,
+			want:               4096 * mib,
+			wantOK:             true,
+		},
+		{
+			name:               "explicit immediate job limit honored directly when system commit is larger",
+			processCommitLimit: 48 * gib,
+			systemCommitLimit:  48 * gib,
+			jobLimit:           4 * gib,
+			hasJobLimit:        true,
+			want:               4 * gib,
+			wantOK:             true,
+		},
+		{
+			name:               "explicit immediate job limit honored directly when system commit is unavailable",
+			processCommitLimit: 2 * gib,
+			systemCommitLimit:  0,
+			jobLimit:           4 * gib,
+			hasJobLimit:        true,
+			want:               4 * gib,
+			wantOK:             true,
+		},
+		{
+			name:               "explicit immediate job limit honored directly on pagefile-disabled workstation",
+			processCommitLimit: 8184 * mib,
+			systemCommitLimit:  8184 * mib,
+			jobLimit:           16 * gib,
+			hasJobLimit:        true,
+			want:               16 * gib,
+			wantOK:             true,
+		},
+		{
+			name:               "explicit immediate job limit tightened by outer nested job commit limit",
+			processCommitLimit: 2 * gib,
+			systemCommitLimit:  8 * gib,
+			jobLimit:           4 * gib,
+			hasJobLimit:        true,
+			want:               2 * gib,
+			wantOK:             true,
 		},
 		{
 			name:   "unknown memory stats without job limit",
@@ -162,20 +233,39 @@ func TestResolveWindowsContainerMemoryLimit(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := resolveWindowsContainerMemoryLimit(tc.totalPhys, tc.totalPageFile, tc.jobLimit, tc.hasJobLimit)
+			got, ok := resolveWindowsContainerMemoryLimit(
+				tc.processCommitLimit,
+				tc.systemCommitLimit,
+				tc.jobLimit,
+				tc.hasJobLimit,
+			)
 			if got != tc.want || ok != tc.wantOK {
 				t.Fatalf("resolveWindowsContainerMemoryLimit(%d, %d, %d, %v) = (%d, %v), want (%d, %v)",
-					tc.totalPhys, tc.totalPageFile, tc.jobLimit, tc.hasJobLimit, got, ok, tc.want, tc.wantOK)
+					tc.processCommitLimit, tc.systemCommitLimit, tc.jobLimit, tc.hasJobLimit, got, ok, tc.want, tc.wantOK)
 			}
 		})
 	}
 }
 
+func getAutoAppliedGoMemLimitForTest() int64 {
+	goMemLimitMu.Lock()
+	defer goMemLimitMu.Unlock()
+	return autoAppliedGoMemLimit
+}
+
+func setAutoAppliedGoMemLimitForTest(limit int64) int64 {
+	goMemLimitMu.Lock()
+	defer goMemLimitMu.Unlock()
+	prev := autoAppliedGoMemLimit
+	autoAppliedGoMemLimit = limit
+	return prev
+}
+
 func TestContainerMemoryLimitExcludesGoMemLimit(t *testing.T) {
 	prev := debug.SetMemoryLimit(-1)
-	prevAuto := autoAppliedGoMemLimit.Load()
+	prevAuto := getAutoAppliedGoMemLimitForTest()
 	t.Cleanup(func() {
-		autoAppliedGoMemLimit.Store(prevAuto)
+		setAutoAppliedGoMemLimitForTest(prevAuto)
 		debug.SetMemoryLimit(prev)
 	})
 
@@ -402,11 +492,10 @@ func TestComputeContainerGoMemoryLimit(t *testing.T) {
 func resetGoMemoryLimitForTest(t *testing.T) {
 	t.Helper()
 	prevLimit := debug.SetMemoryLimit(-1)
-	prevAuto := autoAppliedGoMemLimit.Load()
-	autoAppliedGoMemLimit.Store(0)
+	prevAuto := setAutoAppliedGoMemLimitForTest(0)
 	debug.SetMemoryLimit(math.MaxInt64)
 	t.Cleanup(func() {
-		autoAppliedGoMemLimit.Store(prevAuto)
+		setAutoAppliedGoMemLimitForTest(prevAuto)
 		debug.SetMemoryLimit(prevLimit)
 	})
 }
@@ -444,7 +533,7 @@ func TestApplyContainerGoMemoryLimit(t *testing.T) {
 			if cur := debug.SetMemoryLimit(-1); cur != math.MaxInt64 {
 				t.Fatalf("GOMEMLIMIT=%q: runtime limit = %d, want MaxInt64", envVal, cur)
 			}
-			if auto := autoAppliedGoMemLimit.Load(); auto != 0 {
+			if auto := getAutoAppliedGoMemLimitForTest(); auto != 0 {
 				t.Fatalf("GOMEMLIMIT=%q: autoAppliedGoMemLimit = %d, want 0", envVal, auto)
 			}
 		}
@@ -596,9 +685,12 @@ func TestApplyContainerGoMemoryLimit(t *testing.T) {
 	})
 
 	t.Run("subsequent custom debug.SetMemoryLimit overrides and is observed by EffectiveMemoryLimit", func(t *testing.T) {
-		resetGoMemoryLimitForTest(t)
 		dyn5GiB := func() (uint64, bool, bool) { return 5 * gib, true, false }
 
+		// Sequence 1: apply -> disable via math.MaxInt64 -> explicitly re-apply 4 GiB.
+		// Disabling must clear the auto-applied marker so the later explicit 4 GiB
+		// limit is observed instead of being ignored as auto-applied.
+		resetGoMemoryLimitForTest(t)
 		applied, ok := applyContainerGoMemoryLimit(
 			noEnv,
 			dyn5GiB,
@@ -607,6 +699,34 @@ func TestApplyContainerGoMemoryLimit(t *testing.T) {
 		)
 		if !ok || applied != int64(4*gib) {
 			t.Fatalf("initial apply = (%d, %v), want (%d, true)", applied, ok, int64(4*gib))
+		}
+		if eff := resolveEffectiveMemoryLimit(phys64, dyn5GiB, currentGoMemoryLimit); !eff.Known || eff.Bytes != 5*gib {
+			t.Fatalf("EffectiveMemoryLimit() after auto-apply = %+v, want 5 GiB", eff)
+		}
+
+		debug.SetMemoryLimit(math.MaxInt64)
+		if effDisabled := resolveEffectiveMemoryLimit(phys64, dyn5GiB, currentGoMemoryLimit); !effDisabled.Known || effDisabled.Bytes != 5*gib {
+			t.Fatalf("EffectiveMemoryLimit() after disabling with MaxInt64 = %+v, want 5 GiB", effDisabled)
+		}
+		if auto := getAutoAppliedGoMemLimitForTest(); auto != 0 {
+			t.Fatalf("autoAppliedGoMemLimit after disabling with MaxInt64 = %d, want 0", auto)
+		}
+
+		debug.SetMemoryLimit(int64(4 * gib))
+		if effExplicit4 := resolveEffectiveMemoryLimit(phys64, dyn5GiB, currentGoMemoryLimit); !effExplicit4.Known || effExplicit4.Bytes != 4*gib {
+			t.Fatalf("EffectiveMemoryLimit() after disable + explicit SetMemoryLimit(4 GiB) = %+v, want 4 GiB", effExplicit4)
+		}
+
+		// Sequence 2: apply -> override to 2 GiB -> explicitly set 4 GiB -> set 0.
+		resetGoMemoryLimitForTest(t)
+		applied, ok = applyContainerGoMemoryLimit(
+			noEnv,
+			dyn5GiB,
+			debug.SetMemoryLimit,
+			0.75, 256*mib, 1*gib, 256*mib,
+		)
+		if !ok || applied != int64(4*gib) {
+			t.Fatalf("second initial apply = (%d, %v), want (%d, true)", applied, ok, int64(4*gib))
 		}
 
 		// Override with explicit 2 GiB limit: must be observed by EffectiveMemoryLimit.
@@ -663,7 +783,7 @@ func TestApplyContainerGoMemoryLimit(t *testing.T) {
 		if current != callerLimit {
 			t.Fatalf("restored limit = %d, want caller limit %d", current, callerLimit)
 		}
-		if auto := autoAppliedGoMemLimit.Load(); auto != 0 {
+		if auto := getAutoAppliedGoMemLimitForTest(); auto != 0 {
 			t.Fatalf("autoAppliedGoMemLimit after race restore = %d, want 0", auto)
 		}
 	})

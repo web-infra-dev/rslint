@@ -1,6 +1,6 @@
 //go:build windows
 
-// cspell:ignore JOBOBJECT unconvert
+// cspell:ignore JOBOBJECT nonpaged unconvert
 
 package sysmem
 
@@ -22,10 +22,44 @@ type memoryStatusEx struct {
 	availExtendedVirtual uint64
 }
 
+type performanceInformation struct {
+	cb                uint32
+	commitTotal       uintptr
+	commitLimit       uintptr
+	commitPeak        uintptr
+	physicalTotal     uintptr
+	physicalAvailable uintptr
+	systemCache       uintptr
+	kernelTotal       uintptr
+	kernelPaged       uintptr
+	kernelNonpaged    uintptr
+	pageSize          uintptr
+	handleCount       uint32
+	processCount      uint32
+	threadCount       uint32
+}
+
 var (
-	modKernel32              = windows.NewLazySystemDLL("kernel32.dll")
-	procGlobalMemoryStatusEx = modKernel32.NewProc("GlobalMemoryStatusEx")
+	modKernel32               = windows.NewLazySystemDLL("kernel32.dll")
+	procGlobalMemoryStatusEx  = modKernel32.NewProc("GlobalMemoryStatusEx")
+	procK32GetPerformanceInfo = modKernel32.NewProc("K32GetPerformanceInfo")
 )
+
+func querySystemCommitLimitBytes() (uint64, bool) {
+	if err := procK32GetPerformanceInfo.Find(); err != nil {
+		return 0, false
+	}
+	var info performanceInformation
+	info.cb = uint32(unsafe.Sizeof(info))
+	r1, _, _ := procK32GetPerformanceInfo.Call(
+		uintptr(unsafe.Pointer(&info)),
+		uintptr(info.cb),
+	)
+	if r1 == 0 {
+		return 0, false
+	}
+	return windowsSystemCommitLimitBytes(uint64(info.commitLimit), uint64(info.pageSize))
+}
 
 func queryMemoryStatusEx() (memoryStatusEx, bool) {
 	var status memoryStatusEx
@@ -94,11 +128,14 @@ func platformContainerMemoryLimit() (uint64, bool, bool) {
 }
 
 func platformContainerMemoryLimitBytes() (uint64, bool) {
-	var totalPhys, totalPageFile uint64
+	// Query the system-wide commit limit before GlobalMemoryStatusEx so dynamic
+	// paging-file growth between the two calls cannot make processCommitLimit
+	// appear smaller than systemCommitLimit.
+	systemCommitLimit, _ := querySystemCommitLimitBytes()
+	var processCommitLimit uint64
 	if status, ok := queryMemoryStatusEx(); ok {
-		totalPhys = status.totalPhys
-		totalPageFile = status.totalPageFile
+		processCommitLimit = status.totalPageFile
 	}
 	jobLimit, hasJobLimit := queryWindowsJobMemoryLimit()
-	return resolveWindowsContainerMemoryLimit(totalPhys, totalPageFile, jobLimit, hasJobLimit)
+	return resolveWindowsContainerMemoryLimit(processCommitLimit, systemCommitLimit, jobLimit, hasJobLimit)
 }

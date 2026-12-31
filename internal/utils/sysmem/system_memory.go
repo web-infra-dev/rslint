@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"math"
+	"math/bits"
 	"os"
 	"path"
 	"runtime/debug"
@@ -13,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 // unlimitedCgroupBytesThreshold treats Linux cgroup v1 PAGE_COUNTER_MAX
@@ -41,7 +41,7 @@ var (
 	physicalMemoryBytes   uint64
 	physicalMemoryKnown   bool
 	goMemLimitMu          sync.Mutex
-	autoAppliedGoMemLimit atomic.Int64
+	autoAppliedGoMemLimit int64
 )
 
 func cachedHostPhysicalMemoryBytes() (uint64, bool) {
@@ -70,9 +70,10 @@ func ContainerMemoryLimit() (uint64, bool, bool) {
 // workstations), or when the detected quota is at or below floor.
 //
 // The auto-applied target is tracked so EffectiveMemoryLimit ignores it and
-// avoids double-discounting the container quota in scheduler memory tiers; any
-// subsequent explicit debug.SetMemoryLimit call with a different value is still
-// observed by EffectiveMemoryLimit.
+// avoids double-discounting the container quota in scheduler memory tiers.
+// Disabling (math.MaxInt64) or overriding debug.SetMemoryLimit clears the
+// marker so any subsequent explicit debug.SetMemoryLimit call is observed by
+// EffectiveMemoryLimit.
 func ApplyContainerGoMemoryLimit(fraction float64, minReserve, maxReserve, floor uint64) (applied int64, ok bool) {
 	return applyContainerGoMemoryLimit(
 		os.LookupEnv,
@@ -142,6 +143,7 @@ func applyContainerGoMemoryLimit(
 	if setMemoryLimit(-1) < math.MaxInt64 {
 		return 0, false
 	}
+	autoAppliedGoMemLimit = 0
 
 	// Strict guard 2: activate only when a dynamic container or job memory
 	// quota is active (no-op on macOS and non-containerized workstations).
@@ -155,16 +157,15 @@ func applyContainerGoMemoryLimit(
 		return 0, false
 	}
 
-	// Record the auto-applied limit before calling setMemoryLimit so a
-	// concurrent EffectiveMemoryLimit call never sees a window where the soft
-	// limit is active without being recognized as auto-applied.
-	autoAppliedGoMemLimit.Store(target)
+	// Update the runtime limit and auto-applied marker while holding
+	// goMemLimitMu so concurrent EffectiveMemoryLimit reads cannot observe the
+	// new limit before the marker is recorded or clear the marker mid-apply.
 	prev := setMemoryLimit(target)
 	if prev < math.MaxInt64 {
-		autoAppliedGoMemLimit.Store(0)
 		setMemoryLimit(prev)
 		return 0, false
 	}
+	autoAppliedGoMemLimit = target
 	return target, true
 }
 
@@ -181,6 +182,9 @@ func EffectiveMemoryLimit() MemoryLimit {
 }
 
 func currentGoMemoryLimit() (uint64, bool) {
+	goMemLimitMu.Lock()
+	defer goMemLimitMu.Unlock()
+
 	var samples [1]metrics.Sample
 	samples[0].Name = "/gc/gomemlimit:bytes"
 	metrics.Read(samples[:])
@@ -189,13 +193,14 @@ func currentGoMemoryLimit() (uint64, bool) {
 	}
 	limit := samples[0].Value.Uint64()
 	if limit >= math.MaxInt64 {
+		autoAppliedGoMemLimit = 0
 		return 0, false
 	}
-	if auto := autoAppliedGoMemLimit.Load(); auto > 0 {
-		if limit == uint64(auto) {
+	if autoAppliedGoMemLimit > 0 {
+		if limit == uint64(autoAppliedGoMemLimit) {
 			return 0, false
 		}
-		autoAppliedGoMemLimit.CompareAndSwap(auto, 0)
+		autoAppliedGoMemLimit = 0
 	}
 	return limit, true
 }
@@ -242,26 +247,41 @@ func parseWindowsJobMemoryLimit(limitFlags uint32, processLimit, jobLimit uint64
 	return limit, found
 }
 
+func windowsSystemCommitLimitBytes(commitLimitPages, pageSize uint64) (uint64, bool) {
+	if commitLimitPages == 0 || pageSize == 0 {
+		return 0, false
+	}
+	hi, lo := bits.Mul64(commitLimitPages, pageSize)
+	if hi != 0 {
+		return 0, false
+	}
+	return lo, true
+}
+
 func resolveWindowsContainerMemoryLimit(
-	totalPhys uint64,
-	totalPageFile uint64,
+	processCommitLimit uint64,
+	systemCommitLimit uint64,
 	jobLimit uint64,
 	hasJobLimit bool,
 ) (uint64, bool) {
+	// On Windows, GlobalMemoryStatusEx().ullTotalPageFile reports the smaller
+	// of the system-wide commit limit and any enclosing Job Object commit limit
+	// (including outer nested Jobs that QueryInformationJobObject cannot
+	// inspect). Comparing against GetPerformanceInfo().CommitLimit * PageSize
+	// distinguishes genuine Job constraints from standalone workstations with
+	// paging files disabled.
+	hasOuterJobCommitLimit := systemCommitLimit > 0 &&
+		processCommitLimit > 0 &&
+		processCommitLimit < systemCommitLimit
+
 	if hasJobLimit && jobLimit > 0 {
-		if totalPageFile > 0 && totalPageFile < jobLimit {
-			return totalPageFile, true
+		if hasOuterJobCommitLimit && processCommitLimit < jobLimit {
+			return processCommitLimit, true
 		}
 		return jobLimit, true
 	}
-	// On Windows without an explicit immediate Job Object limit,
-	// GlobalMemoryStatusEx().ullTotalPageFile reports the system commit limit
-	// (physical RAM + pagefile), clamped by any outer nested Job Object limit.
-	// Treat it as a container/job quota only when strictly tighter than host
-	// physical RAM so unconstrained workstations (totalPageFile >= totalPhys)
-	// report no container quota.
-	if totalPageFile > 0 && totalPhys > 0 && totalPageFile < totalPhys {
-		return totalPageFile, true
+	if hasOuterJobCommitLimit {
+		return processCommitLimit, true
 	}
 	return 0, false
 }
