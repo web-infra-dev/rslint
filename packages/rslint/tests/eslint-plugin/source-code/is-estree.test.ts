@@ -11,7 +11,11 @@
  */
 import { describe, test, expect } from 'rstack/test';
 
-import { createSourceCode } from '../../../src/eslint-plugin/source-code/source-code.js';
+import {
+  createSourceCode,
+  getEngineDisableDirectives,
+  getEngineInlineScopeConfig,
+} from '../../../src/eslint-plugin/source-code/source-code.js';
 import { buildLineStartOffsets } from '../../../src/languages/js/positions.js';
 import { makeScopeManagerFactory } from '../../../src/languages/js/scope-factory.js';
 import type { ESTreeNode } from '../../../src/languages/js/types.js';
@@ -802,5 +806,217 @@ describe('SourceCode lazy comments, backward cursors, padded slices, and scope c
     expect(fromData.isSpaceBetween(aTok, bTok)).toBe(
       withReuse.isSpaceBetween(aTok, bTok),
     );
+  });
+
+  test('class-based SourceCode shares prototype methods and own lazy descriptors across instances and isolates engine directive state privately', () => {
+    const text1 =
+      '/* global Foo:writable */\n/* eslint-disable-next-line no-console */\nFoo();';
+    const text2 = 'const bar = 2;';
+    let scope1Calls = 0;
+    const scope1 = { type: 'global', variables: [] };
+    const sc1 = createSourceCode({
+      text: text1,
+      ast: mkSpanNode('Program', 0, text1.length, { body: [] }),
+      scopeManagerFactory: () => {
+        scope1Calls++;
+        return scope1;
+      },
+      parsedComments: [
+        { type: 'Block', value: ' global Foo:writable ', start: 0, end: 25 },
+        {
+          type: 'Block',
+          value: ' eslint-disable-next-line no-console ',
+          start: 26,
+          end: 65,
+        },
+      ],
+    });
+    const sc2 = createSourceCode({
+      text: text2,
+      ast: mkSpanNode('Program', 0, text2.length, { body: [] }),
+      scopeManagerFactory: () => ({}),
+    });
+
+    // Prototype methods are shared across instances (no per-file closures).
+    expect(Object.getPrototypeOf(sc1)).toBe(Object.getPrototypeOf(sc2));
+    expect(Object.getPrototypeOf(sc1)).not.toBe(Object.prototype);
+    expect(sc1.getText).toBe(sc2.getText);
+    expect(sc1.getFirstToken).toBe(sc2.getFirstToken);
+    expect(sc1.getScope).toBe(sc2.getScope);
+    expect(Object.hasOwn(sc1, 'getText')).toBe(false);
+
+    // ESLint v10 exposes `lines`, `scopeManager`, and `tokensAndComments` as
+    // own enumerable properties so shallow copies (`{ ...sourceCode }`) retain
+    // them; rslint shares one module-level getter function per field and keeps
+    // them lazy until accessed.
+    expect(scope1Calls).toBe(0);
+    for (const key of ['lines', 'scopeManager', 'tokensAndComments'] as const) {
+      const desc1 = Object.getOwnPropertyDescriptor(sc1, key);
+      const desc2 = Object.getOwnPropertyDescriptor(sc2, key);
+      expect(desc1?.enumerable, key).toBe(true);
+      expect(desc1?.configurable, key).toBe(true);
+      expect(typeof desc1?.get, key).toBe('function');
+      expect(desc1?.get, key).toBe(desc2?.get);
+    }
+    expect(scope1Calls).toBe(0);
+    expect(Object.keys(sc1).sort()).toEqual([
+      'ast',
+      'hasBOM',
+      'isESTree',
+      'lines',
+      'parserServices',
+      'scopeManager',
+      'text',
+      'tokensAndComments',
+      'visitorKeys',
+    ]);
+    expect(Object.getOwnPropertyNames(sc1).sort()).toEqual([
+      'ast',
+      'hasBOM',
+      'isESTree',
+      'lines',
+      'parserServices',
+      'scopeManager',
+      'text',
+      'tokensAndComments',
+      'visitorKeys',
+    ]);
+    expect(scope1Calls).toBe(0);
+    expect(Object.getOwnPropertySymbols(Object.getPrototypeOf(sc1))).toEqual(
+      [],
+    );
+
+    // Shallow object spread retains all public ESLint own fields while keeping
+    // the private Symbol state non-enumerable.
+    const spreadCopy = { ...sc1 };
+    expect(scope1Calls).toBe(1);
+    expect(spreadCopy.text).toBe(text1);
+    expect(spreadCopy.ast).toBe(sc1.ast);
+    expect(spreadCopy.hasBOM).toBe(false);
+    expect(spreadCopy.isESTree).toBe(true);
+    expect(spreadCopy.visitorKeys).toBe(sc1.visitorKeys);
+    expect(spreadCopy.parserServices).toBe(sc1.parserServices);
+    expect(spreadCopy.lines).toEqual([
+      '/* global Foo:writable */',
+      '/* eslint-disable-next-line no-console */',
+      'Foo();',
+    ]);
+    expect(spreadCopy.scopeManager).toBe(scope1);
+    expect(spreadCopy.tokensAndComments.map((t) => t.value)).toEqual([
+      ' global Foo:writable ',
+      ' eslint-disable-next-line no-console ',
+    ]);
+    expect(Object.getOwnPropertySymbols(spreadCopy)).toEqual([]);
+
+    // Mutating public getAllComments() output cannot corrupt private engine directives/scope.
+    const publicComments = sc1.getAllComments();
+    publicComments[0].value = ' tampered ';
+    publicComments[1].value = ' tampered ';
+    expect(getEngineDisableDirectives(sc1)).toHaveLength(1);
+    expect(getEngineInlineScopeConfig(sc1).inlineGlobals?.Foo?.value).toBe(
+      'writable',
+    );
+    // Foreign non-SourceCodeImpl objects safely return empty engine state.
+    expect(getEngineDisableDirectives({} as typeof sc1)).toEqual([]);
+    expect(getEngineInlineScopeConfig({} as typeof sc1)).toEqual({});
+  });
+
+  test('SourceCode works transparently through Object.create, frozen Object.create, and Proxy wrappers (compat shims)', () => {
+    const text =
+      '/* header */\n/* eslint-disable-next-line no-console */\nconst x = 1;';
+    const id = mkSpanNode(
+      'Identifier',
+      text.indexOf('x'),
+      text.indexOf('x') + 1,
+      {
+        name: 'x',
+      },
+    );
+    const lit = mkSpanNode(
+      'Literal',
+      text.indexOf('1'),
+      text.indexOf('1') + 1,
+      {
+        value: 1,
+      },
+    );
+    const program = mkSpanNode('Program', 0, text.length, { body: [id, lit] });
+    id.parent = program;
+    lit.parent = program;
+    const globalScope = { type: 'global', set: new Map(), variables: [] };
+    const sc = createSourceCode({
+      text,
+      ast: program,
+      scopeManagerFactory: () => ({
+        scopes: [globalScope],
+        globalScope,
+        acquire: () => globalScope,
+      }),
+      parsedTokens: {
+        types: new Uint8Array([1, 0, 2, 4, 2]),
+        starts: new Uint32Array([
+          text.indexOf('const'),
+          text.indexOf('x'),
+          text.indexOf('='),
+          text.indexOf('1'),
+          text.indexOf(';'),
+        ]),
+        ends: new Uint32Array([
+          text.indexOf('const') + 5,
+          text.indexOf('x') + 1,
+          text.indexOf('=') + 1,
+          text.indexOf('1') + 1,
+          text.indexOf(';') + 1,
+        ]),
+      },
+      parsedComments: [
+        { type: 'Block', value: ' header ', start: 0, end: 12 },
+        {
+          type: 'Block',
+          value: ' eslint-disable-next-line no-console ',
+          start: 13,
+          end: 52,
+        },
+      ],
+    });
+
+    const wrappers: Array<readonly [string, typeof sc]> = [
+      ['Object.create', Object.create(sc) as typeof sc],
+      ['frozen Object.create', Object.freeze(Object.create(sc)) as typeof sc],
+      ['plain Proxy', new Proxy(sc, {})],
+      [
+        '@eslint/compat-style Proxy',
+        new Proxy(sc, {
+          get(target, prop, receiver) {
+            if (prop === 'legacyShim') return () => 'shimmed';
+            return Reflect.get(target, prop, receiver);
+          },
+        }),
+      ],
+    ];
+
+    for (const [label, wrapped] of wrappers) {
+      expect(wrapped.text, label).toBe(text);
+      expect(wrapped.ast, label).toBe(program);
+      expect(wrapped.lines, label).toEqual([
+        '/* header */',
+        '/* eslint-disable-next-line no-console */',
+        'const x = 1;',
+      ]);
+      expect(wrapped.getText(id), label).toBe('x');
+      expect(
+        wrapped.getAllComments().map((c) => c.value),
+        label,
+      ).toEqual([' header ', ' eslint-disable-next-line no-console ']);
+      expect(wrapped.getTokenAfter(id)?.value, label).toBe('=');
+      expect(wrapped.getLastToken(program)?.value, label).toBe(';');
+      expect(
+        wrapped.getTokens(id, 1, 1).map((t) => t.value),
+        label,
+      ).toEqual(['const', 'x', '=']);
+      expect(wrapped.getScope(id), label).toBe(globalScope);
+      expect(wrapped.tokensAndComments.length, label).toBe(7);
+      expect(getEngineDisableDirectives(wrapped), label).toHaveLength(1);
+    }
   });
 });

@@ -178,7 +178,7 @@ console.log(JSON.stringify({ hostBefore, hostAfter: nodeModule.getCompileCacheDi
         }
         expect(state.workers).toHaveLength(8);
         expect(state.workerExits.size).toBe(8);
-        expect(state.pendingQueue).toEqual([]);
+        expect(state.pendingQueue).toHaveLength(0);
         expect(
           state.workers.every((slot: any) => slot.inflight.size === 0),
         ).toBe(true);
@@ -507,7 +507,7 @@ console.log(JSON.stringify({ hostBefore, hostAfter: nodeModule.getCompileCacheDi
           expect(workers).toHaveLength(4);
           expect(state.respawns.size).toBe(0);
           expect(state.workerExits.size).toBe(4);
-          expect(state.pendingQueue).toEqual([]);
+          expect(state.pendingQueue).toHaveLength(0);
           expect(state.cancelPool.slotInUse.some((used: number) => used)).toBe(
             false,
           );

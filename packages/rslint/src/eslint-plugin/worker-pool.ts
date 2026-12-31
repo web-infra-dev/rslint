@@ -215,32 +215,17 @@ interface WorkerSlot {
 
 interface PendingTask {
   taskId: number;
+  filePath: string;
   cancelSlot: number;
   resolve: (r: LintFileResult) => void;
-  /**
-   * Reject this in-flight task with a result-shaped failure. `kind`
-   * encodes the cause so the resolver can stamp the right parseError
-   * prefix:
-   *
-   *   - `'crash'`     → `parseError: 'worker_crashed: <msg>'`
-   *                     (unexpected exit, runtime error, dropped
-   *                     `message`/`error` from the worker)
-   *   - `'shutdown'`  → `parseError: 'shutdown'`
-   *                     (graceful pool.shutdown() while task was
-   *                     in-flight — not a real crash)
-   *
-   * Distinguishing these matters to consumers: 'crash' triggers
-   * compat-dispatch error counters / strict-runner exit codes,
-   * 'shutdown' is the user/runtime expectedly tearing down the
-   * pool and shouldn't be reported as a fault.
-   */
-  reject: (err: Error, kind?: 'crash' | 'shutdown') => void;
-  /** Per-task (or lazy config-init) timeout handle. */
-  timer: NodeJS.Timeout;
+  /** Monotonic `performance.now()` deadline when this task times out. */
+  deadline: number;
+  /** Configured timeout duration (ms) for the active phase. */
+  timeoutMs: number;
+  /** Active timeout phase: lazy config import vs task lint execution. */
+  timeoutPhase: 'init' | 'task';
   /** True while an expansion worker is lazily importing this task's config under workerInitTimeoutMs. */
   awaitingConfigLoad?: boolean;
-  /** Switches `timer` from workerInitTimeoutMs to taskTimeoutMs once the worker reports `config-loaded`. */
-  startTaskTimer?: () => void;
   cancelled: boolean;
   typeServices?: InternalWorkerTypeTransport;
   typeSession?: string;
@@ -344,6 +329,128 @@ interface QueuedTask {
   measureStart: number;
   measureEnd: number;
   waveReleased: boolean;
+}
+
+/**
+ * Head-index FIFO deque for queued lint tasks.
+ *
+ * Replaces `Array.prototype.shift()` (O(Q) per dequeue) with O(1) amortized
+ * enqueue/dequeue, releasing references immediately as the head advances and
+ * compacting when empty or half-consumed. Mid-queue removals shift whichever
+ * half is smaller so bounded prefix scans (<= 256) never move a large tail.
+ */
+class PendingTaskDeque {
+  private items: Array<QueuedTask | undefined> = [];
+  private head = 0;
+  private tail = 0;
+
+  get length(): number {
+    return this.tail - this.head;
+  }
+
+  push(...items: QueuedTask[]): number {
+    for (let i = 0; i < items.length; i++) {
+      this.items[this.tail++] = items[i];
+    }
+    return this.tail - this.head;
+  }
+
+  peek(): QueuedTask | undefined {
+    return this.head < this.tail ? this.items[this.head] : undefined;
+  }
+
+  at(offset: number): QueuedTask | undefined {
+    const idx = this.head + offset;
+    return offset >= 0 && idx < this.tail ? this.items[idx] : undefined;
+  }
+
+  shift(): QueuedTask | undefined {
+    if (this.head >= this.tail) return undefined;
+    const item = this.items[this.head];
+    this.items[this.head++] = undefined;
+    this.maybeCompact();
+    return item;
+  }
+
+  removeAt(offset: number): QueuedTask | undefined {
+    const len = this.tail - this.head;
+    if (offset < 0 || offset >= len) return undefined;
+    if (offset === 0) return this.shift();
+    const target = this.head + offset;
+    const item = this.items[target];
+    if (offset < len >> 1) {
+      for (let i = target; i > this.head; i--) {
+        this.items[i] = this.items[i - 1];
+      }
+      this.items[this.head++] = undefined;
+    } else {
+      const last = this.tail - 1;
+      for (let i = target; i < last; i++) {
+        this.items[i] = this.items[i + 1];
+      }
+      this.tail = last;
+      this.items.length = last;
+    }
+    this.maybeCompact();
+    return item;
+  }
+
+  removeByTaskId(taskId: number): QueuedTask | undefined {
+    for (let i = this.head; i < this.tail; i++) {
+      if (this.items[i]!.taskId === taskId) {
+        return this.removeAt(i - this.head);
+      }
+    }
+    return undefined;
+  }
+
+  extractMatching(predicate: (q: QueuedTask) => boolean): QueuedTask[] {
+    const removed: QueuedTask[] = [];
+    if (this.head >= this.tail) return removed;
+    let write = 0;
+    for (let i = this.head; i < this.tail; i++) {
+      const item = this.items[i]!;
+      if (predicate(item)) {
+        removed.push(item);
+      } else {
+        this.items[write++] = item;
+      }
+    }
+    this.items.length = write;
+    this.head = 0;
+    this.tail = write;
+    return removed;
+  }
+
+  clear(): void {
+    this.head = 0;
+    this.tail = 0;
+    this.items.length = 0;
+  }
+
+  *[Symbol.iterator](): IterableIterator<QueuedTask> {
+    for (let i = this.head; i < this.tail; i++) {
+      yield this.items[i]!;
+    }
+  }
+
+  private maybeCompact(): void {
+    const len = this.tail - this.head;
+    if (len === 0) {
+      this.head = 0;
+      this.tail = 0;
+      this.items.length = 0;
+      return;
+    }
+    if (this.head >= 64 && this.head * 2 >= this.tail) {
+      for (let i = 0; i < len; i++) {
+        this.items[i] = this.items[this.head + i];
+      }
+      this.items.length = len;
+      this.head = 0;
+      this.tail = len;
+    }
+  }
 }
 
 interface WaveState {
@@ -1037,7 +1144,11 @@ export class WorkerPool {
    *  workers makes the last ~12 tasks per worker race a 30 s timer
    *  before the worker even reaches them, terminating the worker and
    *  marking everything else inflight on that worker as `worker_crashed`. */
-  private pendingQueue: QueuedTask[] = [];
+  private readonly pendingQueue = new PendingTaskDeque();
+  /** Total tasks currently tracked in `slot.inflight` across all workers. */
+  private inflightCount = 0;
+  /** Single shared periodic timer sweeping `slot.inflight` deadlines while `inflightCount > 0`. */
+  private timeoutSweepTimer?: NodeJS.Timeout;
   /**
    * In-flight respawn promises. A crashed worker's `'exit'` handler
    * kicks off `spawnWorker(id)` asynchronously; `shutdown()` awaits
@@ -1191,14 +1302,16 @@ export class WorkerPool {
   }
 
   /**
-   * Hint upcoming plugin-lint file demand so initialized adaptive pools can
-   * start additional background workers while Go constructs TypeScript Programs.
+   * Hint upcoming plugin-lint file demand so adaptive pools can start
+   * additional background workers in parallel while worker 0 finishes init
+   * and Go constructs TypeScript Programs.
    */
   prewarm(expectedFiles: number): void {
     if (
       this.closed ||
       !Number.isFinite(expectedFiles) ||
-      this.workers.length === 0
+      (this.workers.length === 0 &&
+        (!this.initStarted || this.startingWorkers.size === 0))
     ) {
       return;
     }
@@ -1533,7 +1646,8 @@ export class WorkerPool {
     if (retained < 64 && this.pendingQueue.length > 0) return;
 
     let queueMinStart = this.congestionTracker.size;
-    for (const q of this.pendingQueue) {
+    for (let i = 0, len = this.pendingQueue.length; i < len; i++) {
+      const q = this.pendingQueue.at(i)!;
       if (q.cancelled || q.measureEpoch !== this.congestionEpoch) continue;
       queueMinStart = q.measureStart;
       break;
@@ -1595,7 +1709,7 @@ export class WorkerPool {
 
   private selectNextQueuedTask(measureCursor: number): QueuedTask | undefined {
     while (this.pendingQueue.length > 0) {
-      const head = this.pendingQueue[0];
+      const head = this.pendingQueue.peek()!;
       if (head.cancelled) {
         this.pendingQueue.shift();
         if (this.adaptiveGrowth && head.measureEpoch === this.congestionEpoch) {
@@ -1670,7 +1784,7 @@ export class WorkerPool {
       let bestInflight = headInflight;
       const scanLimit = Math.min(this.pendingQueue.length, 256);
       for (let i = 1; i < scanLimit; i++) {
-        const cand = this.pendingQueue[i];
+        const cand = this.pendingQueue.at(i)!;
         if (cand.cancelled) continue;
         const candSession =
           cand.task.typeServices && !cand.task.typeServices.syntaxOnly
@@ -1692,7 +1806,7 @@ export class WorkerPool {
       const q =
         bestIdx === 0
           ? this.pendingQueue.shift()!
-          : this.pendingQueue.splice(bestIdx, 1)[0];
+          : this.pendingQueue.removeAt(bestIdx)!;
       if (this.adaptiveGrowth && q.measureEpoch === this.congestionEpoch) {
         q.measureEnd = measureCursor;
       }
@@ -1701,24 +1815,97 @@ export class WorkerPool {
     return undefined;
   }
 
+  private hasIdleWorker(excludedSlots?: ReadonlySet<WorkerSlot>): boolean {
+    for (const slot of this.workers) {
+      if (slot.ready && slot.inflight.size === 0 && !excludedSlots?.has(slot)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private findIdleWorkerForTask(
+    configKey: string,
+    excludedSlots?: ReadonlySet<WorkerSlot>,
+  ): WorkerSlot | undefined {
+    const checkLoadedConfig =
+      this.opts.configs.length > 1 && this.declaredConfigKeys.has(configKey);
+
+    let firstIdle: WorkerSlot | undefined;
+    for (const slot of this.workers) {
+      if (!slot.ready || slot.inflight.size > 0) continue;
+      if (excludedSlots?.has(slot)) continue;
+      if (!checkLoadedConfig) return slot;
+      if (
+        slot.lazyConfigs !== true ||
+        (slot.loadedConfigKeys?.has(configKey) ?? false)
+      ) {
+        return slot;
+      }
+      firstIdle ??= slot;
+    }
+    return firstIdle;
+  }
+
+  private adoptWorkerSlot(slot: WorkerSlot): void {
+    // Keep eager warmup workers ahead of lazy expansion workers (and preserve
+    // ascending slot.id within each tier) so an expansion worker that finishes
+    // fingerprint-only init early never jumps ahead of an eager worker that
+    // already imported all configs.
+    const slotLazy = slot.lazyConfigs === true;
+    let insertAt = this.workers.length;
+    for (let i = 0; i < this.workers.length; i++) {
+      const existing = this.workers[i];
+      const existingLazy = existing.lazyConfigs === true;
+      if (
+        (!slotLazy && existingLazy) ||
+        (slotLazy === existingLazy && slot.id < existing.id)
+      ) {
+        insertAt = i;
+        break;
+      }
+    }
+    if (insertAt === this.workers.length) {
+      this.workers.push(slot);
+    } else {
+      this.workers.splice(insertAt, 0, slot);
+    }
+  }
+
   private kickQueue(arrivalWave?: number, fromBatchEnqueue = false): void {
     if (this.closed) return;
     if (this.pendingQueue.length === 0) {
       this.resetCongestedArrivalsIfQuiescent();
+      if (this.inflightCount === 0) this.stopTimeoutSweep();
       return;
     }
-    const measureCursor = this.adaptiveGrowth ? this.congestionTracker.size : 0;
+    let idleBudget = 0;
     for (const slot of this.workers) {
-      if (this.pendingQueue.length === 0) break;
-      if (!slot.ready) continue;
-      if (slot.inflight.size > 0) continue;
-      const q = this.selectNextQueuedTask(measureCursor);
-      if (q) {
-        this.dispatchToWorker(slot, q);
+      if (slot.ready && slot.inflight.size === 0) idleBudget++;
+    }
+    if (idleBudget > 0) {
+      const measureCursor = this.adaptiveGrowth
+        ? this.congestionTracker.size
+        : 0;
+      let failedSlots: Set<WorkerSlot> | undefined;
+      while (!this.closed && idleBudget > 0 && this.pendingQueue.length > 0) {
+        if (!this.hasIdleWorker(failedSlots)) break;
+        const q = this.selectNextQueuedTask(measureCursor);
+        if (!q) break;
+        const slot = this.findIdleWorkerForTask(
+          q.task.configKey ?? '',
+          failedSlots,
+        );
+        if (!slot) break;
+        idleBudget--;
+        if (!this.dispatchToWorker(slot, q)) {
+          (failedSlots ??= new Set()).add(slot);
+        }
       }
     }
     this.resetCongestedArrivalsIfQuiescent();
     if (this.pendingQueue.length === 0) {
+      if (this.inflightCount === 0) this.stopTimeoutSweep();
       return;
     }
     this.growForQueue(arrivalWave, fromBatchEnqueue);
@@ -1733,7 +1920,7 @@ export class WorkerPool {
           await terminateWorker(slot.worker).catch(() => undefined);
           return;
         }
-        this.workers.push(slot);
+        this.adoptWorkerSlot(slot);
       })
       .finally(() => this.startingWorkers.delete(start));
     this.startingWorkers.add(start);
@@ -2022,14 +2209,16 @@ export class WorkerPool {
         return true;
       }
     }
-    const idx = this.pendingQueue.findIndex((q) => q.taskId === taskId);
-    if (idx >= 0) {
-      const [q] = this.pendingQueue.splice(idx, 1);
+    const q = this.pendingQueue.removeByTaskId(taskId);
+    if (q !== undefined) {
       if (this.adaptiveGrowth && q.measureEpoch === this.congestionEpoch) {
         q.measureEnd = this.congestionTracker.size;
       }
       q.cancelled = true;
       this.resolveCancelledQueued(q);
+      if (this.inflightCount === 0 && this.pendingQueue.length === 0) {
+        this.stopTimeoutSweep();
+      }
       this.resetCongestedArrivalsIfQuiescent();
       return true;
     }
@@ -2041,20 +2230,16 @@ export class WorkerPool {
     this.suppressCompaction = true;
     try {
       if (this.pendingQueue.length > 0) {
-        const kept: QueuedTask[] = [];
-        const cancelled: QueuedTask[] = [];
-        for (const queued of this.pendingQueue) {
+        const cancelled = this.pendingQueue.extractMatching((queued) => {
           if (
             queued.task.typeServices &&
             retired.has(queued.task.typeServices.session)
           ) {
             queued.cancelled = true;
-            cancelled.push(queued);
-          } else {
-            kept.push(queued);
+            return true;
           }
-        }
-        this.pendingQueue = kept;
+          return false;
+        });
         if (cancelled.length > 0) {
           const measureEnd = this.adaptiveGrowth
             ? this.congestionTracker.size
@@ -2092,6 +2277,9 @@ export class WorkerPool {
     if (this.adaptiveGrowth) {
       this.maybeCompactCongestionTracker();
     }
+    if (this.inflightCount === 0 && this.pendingQueue.length === 0) {
+      this.stopTimeoutSweep();
+    }
     this.resetCongestedArrivalsIfQuiescent();
   }
 
@@ -2113,10 +2301,11 @@ export class WorkerPool {
     // 'shutdown' kind keeps the resolver from labelling these as
     // worker crashes (which would inflate strict-runner counters and
     // mislead operators).
+    this.stopTimeoutSweep();
+    this.inflightCount = 0;
     const reason = new Error('WorkerPool: shutdown requested');
     for (const w of this.workers) {
       for (const [, p] of w.inflight) {
-        clearTimeout(p.timer);
         // Each slot is released here or by its worker's exit listener before
         // inflight.clear() drops the task bookkeeping.
         if (p.typeSession && !w.exited) {
@@ -2127,7 +2316,7 @@ export class WorkerPool {
             this.cancelPool.release(p.cancelSlot);
           });
         } else this.cancelPool.release(p.cancelSlot);
-        p.reject(reason, 'shutdown');
+        this.rejectPendingTask(p, reason, 'shutdown');
       }
       w.inflight.clear();
       this.closeSlotTypeBridge(w);
@@ -2136,7 +2325,8 @@ export class WorkerPool {
     // `parseError: 'shutdown'` so callers awaiting `lintBatch` get a
     // result-shaped failure rather than hanging on a Promise that
     // would never settle (no worker will ever pick it up).
-    for (const q of this.pendingQueue) {
+    for (let i = 0, len = this.pendingQueue.length; i < len; i++) {
+      const q = this.pendingQueue.at(i)!;
       this.cancelPool.release(q.cancelSlot);
       if (q.cancelled) {
         // User called `cancelTask(taskId)` between enqueue and drain.
@@ -2162,7 +2352,7 @@ export class WorkerPool {
         });
       }
     }
-    this.pendingQueue = [];
+    this.pendingQueue.clear();
     this.activeWaveCounts.clear();
     this.resetCongestionEpoch();
     // No task can use a worker that is still initializing. Do not make a short
@@ -2444,15 +2634,28 @@ export class WorkerPool {
         return;
       }
       if (msg.kind === 'config-loaded') {
-        if (typeof msg.configKey === 'string') {
-          slot.loadedConfigKeys.add(msg.configKey);
-        }
         const taskId = msg.taskId as number;
         const p = slot.inflight.get(taskId);
-        if (p && p.awaitingConfigLoad) {
-          p.awaitingConfigLoad = false;
-          clearTimeout(p.timer);
-          p.startTaskTimer?.();
+        if (p) {
+          const now = performance.now();
+          // Enforce an elapsed deadline even if the periodic sweep timer has
+          // not fired yet so a late `config-loaded` cannot reset an expired
+          // import deadline into a fresh task deadline.
+          if (now >= p.deadline) {
+            this.handleTaskTimeout(slot, p);
+            return;
+          }
+          if (typeof msg.configKey === 'string') {
+            slot.loadedConfigKeys?.add(msg.configKey);
+          }
+          if (p.awaitingConfigLoad) {
+            p.awaitingConfigLoad = false;
+            p.timeoutPhase = 'task';
+            p.timeoutMs = this.opts.taskTimeoutMs;
+            p.deadline = now + this.opts.taskTimeoutMs;
+          }
+        } else if (typeof msg.configKey === 'string') {
+          slot.loadedConfigKeys?.add(msg.configKey);
         }
         return;
       }
@@ -2471,8 +2674,14 @@ export class WorkerPool {
         // (still-pending) PendingTask or undefined — never some other
         // task that happens to share the id.
         if (!p) return;
+        // Enforce an elapsed deadline before accepting a late result that
+        // arrived between periodic sweep ticks.
+        if (performance.now() >= p.deadline) {
+          this.handleTaskTimeout(slot, p);
+          return;
+        }
         slot.inflight.delete(taskId);
-        clearTimeout(p.timer);
+        this.onInflightRemoved();
         slot.typeBridge?.resetCancelledTask();
         this.cancelPool.release(p.cancelSlot);
         const result = msg.result as LintFileResult;
@@ -2497,13 +2706,19 @@ export class WorkerPool {
 
     slot.worker.on('exit', (code) => {
       // Reject all in-flight tasks on this worker.
+      const clearedInflight = slot.inflight.size;
       for (const [, p] of slot.inflight) {
-        clearTimeout(p.timer);
         this.cancelPool.release(p.cancelSlot);
         this.releaseWave(p, !p.cancelled);
-        p.reject(new Error(`worker exited with code ${code}`));
+        this.rejectPendingTask(p, new Error(`worker exited with code ${code}`));
       }
       slot.inflight.clear();
+      if (clearedInflight > 0) {
+        this.inflightCount = Math.max(0, this.inflightCount - clearedInflight);
+        if (this.inflightCount === 0 && this.pendingQueue.length === 0) {
+          this.stopTimeoutSweep();
+        }
+      }
       this.resetCongestedArrivalsIfQuiescent();
       this.closeSlotTypeBridge(slot);
       releaseSlotRpc(this, slot);
@@ -2691,7 +2906,8 @@ export class WorkerPool {
     if (this.workers.some((s) => s.ready || s.respawning)) return;
     if (this.pendingQueue.length === 0) return;
     const measureEnd = this.adaptiveGrowth ? this.congestionTracker.size : 0;
-    for (const q of this.pendingQueue) {
+    for (let i = 0, len = this.pendingQueue.length; i < len; i++) {
+      const q = this.pendingQueue.at(i)!;
       if (this.adaptiveGrowth && q.measureEpoch === this.congestionEpoch) {
         q.measureEnd = measureEnd;
       }
@@ -2706,8 +2922,152 @@ export class WorkerPool {
         ...(q.cancelled ? {} : { parseError: 'pool_degraded' }),
       });
     }
-    this.pendingQueue = [];
+    this.pendingQueue.clear();
+    if (this.inflightCount === 0) this.stopTimeoutSweep();
     this.resetCongestedArrivalsIfQuiescent();
+  }
+
+  private rejectPendingTask(
+    pending: PendingTask,
+    err: Error,
+    kind: 'crash' | 'shutdown' = 'crash',
+  ): void {
+    // Unify rejection shape with timeout: prefer a result-shaped failure over
+    // a thrown error so callers mark only this file as plugin-lint-failed.
+    // `parseError` prefix distinguishes shutdown from unexpected worker crash.
+    const parseError =
+      kind === 'shutdown' ? 'shutdown' : `worker_crashed: ${err.message}`;
+    pending.resolve({
+      filePath: pending.filePath,
+      diagnostics: [],
+      fixes: [],
+      suggestionsCount: 0,
+      cancelled: false,
+      parseError,
+    });
+  }
+
+  private ensureTimeoutSweep(): void {
+    if (this.timeoutSweepTimer !== undefined || this.closed) return;
+    const minTimeoutMs = Math.min(
+      this.opts.taskTimeoutMs,
+      this.opts.workerInitTimeoutMs,
+    );
+    const intervalMs = Math.min(
+      250,
+      Math.max(10, Math.floor(minTimeoutMs / 4)),
+    );
+    this.timeoutSweepTimer = setInterval(() => {
+      this.sweepTimeouts();
+    }, intervalMs);
+    this.timeoutSweepTimer.unref();
+  }
+
+  private stopTimeoutSweep(): void {
+    if (this.timeoutSweepTimer !== undefined) {
+      clearInterval(this.timeoutSweepTimer);
+      this.timeoutSweepTimer = undefined;
+    }
+  }
+
+  private onInflightRemoved(): void {
+    if (this.inflightCount > 0) {
+      this.inflightCount--;
+    }
+    // Keep the shared sweep timer armed across back-to-back dequeues so a
+    // single-worker pool doesn't clear and recreate setInterval on every file.
+    if (this.inflightCount === 0 && this.pendingQueue.length === 0) {
+      this.stopTimeoutSweep();
+    }
+  }
+
+  private sweepTimeouts(): void {
+    if (this.closed) {
+      this.stopTimeoutSweep();
+      return;
+    }
+    const now = performance.now();
+    let activeCount = 0;
+    let expired: Array<{ slot: WorkerSlot; pending: PendingTask }> | undefined;
+    for (const slot of this.workers) {
+      if (slot.inflight.size === 0) continue;
+      for (const pending of slot.inflight.values()) {
+        activeCount++;
+        if (now >= pending.deadline) {
+          (expired ??= []).push({ slot, pending });
+        }
+      }
+    }
+    if (expired !== undefined) {
+      for (const { slot, pending } of expired) {
+        if (this.closed) break;
+        this.handleTaskTimeout(slot, pending);
+      }
+    } else if (activeCount === 0) {
+      this.inflightCount = 0;
+      this.stopTimeoutSweep();
+    }
+  }
+
+  private handleTaskTimeout(slot: WorkerSlot, pending: PendingTask): void {
+    const { taskId, cancelSlot, timeoutMs, timeoutPhase } = pending;
+    if (!slot.inflight.has(taskId)) return;
+    // Signal cooperative cancellation BEFORE closing bridge / aborting SHM
+    // slot, and defer releasing cancelSlot until the worker exits so a live
+    // synchronous worker call never observes a recycled slot.
+    this.cancelPool.cancel(cancelSlot);
+    this.closeSlotTypeBridge(slot);
+    // Timeout fired: terminate the worker (its exit handler triggers
+    // respawn) and fail just this task. Under the queue model each worker
+    // has concurrency cap = 1, so there are no sibling inflight tasks on
+    // this worker to reject.
+    slot.inflight.delete(taskId);
+    this.onInflightRemoved();
+    this.releaseWave(pending, !pending.cancelled);
+    this.resetCongestedArrivalsIfQuiescent();
+    if (slot.exited) {
+      this.cancelPool.release(cancelSlot);
+    } else {
+      slot.worker.once('exit', () => {
+        this.cancelPool.release(cancelSlot);
+      });
+    }
+    // Mark the slot not-ready SYNCHRONOUSLY before yielding. The
+    // exit handler (which sets ready=false during real cleanup)
+    // runs async on the worker's 'exit' event — until that fires,
+    // kickQueue would see this still-alive-looking slot, hand it
+    // the next queued task, and the postMessage would then fail
+    // because the worker is mid-terminate. The cascade would
+    // mis-tag every task post-terminate as `postMessage_failed`
+    // instead of `worker_crashed`. Setting ready=false here
+    // closes the race window.
+    slot.ready = false;
+    slot.condemnedAtWave = this.batchWave;
+    // Also mark the slot respawning SYNCHRONOUSLY when the exit
+    // handler will actually respawn it. Gate IDENTICALLY to the exit
+    // handler's respawn decision (`crashCount < retryCap` before increment).
+    if (slot.crashCount < this.opts.retryCap) {
+      slot.respawning = true;
+    }
+    this.opts.onLog?.({
+      level: 'warn',
+      source: 'runner',
+      text:
+        timeoutPhase === 'init'
+          ? `worker config init timed out after ${timeoutMs}ms; terminating worker`
+          : `worker task timed out after ${timeoutMs}ms; terminating worker`,
+    });
+    // Reject this task with a "plugin-lint-failed"-shaped result.
+    pending.resolve({
+      filePath: pending.filePath,
+      diagnostics: [],
+      fixes: [],
+      suggestionsCount: 0,
+      cancelled: false,
+      parseError: 'task_timeout',
+    });
+    // Force termination — exit handler respawns.
+    void terminateWorker(slot.worker);
   }
 
   /**
@@ -2716,147 +3076,58 @@ export class WorkerPool {
    * idle. taskId / cancelSlot were allocated at `lintBatch` enqueue
    * time, so cancellation works against queued AND inflight tasks.
    *
-   * The per-task timeout starts HERE — when the worker actually
-   * takes the task off the queue — not at enqueue time. That's the
-   * whole point of the queue model: the previous design ran every
-   * task's timer from `lintBatch` time, so the last task on each
-   * worker (sitting in the worker's postMessage backlog) raced a
-   * 30 s deadline before the worker even reached it.
+   * The per-task deadline starts HERE — when the worker actually
+   * takes the task off the queue — not at enqueue time. A single shared
+   * periodic sweep checks `slot.inflight` deadlines while tasks are active,
+   * avoiding per-file `setTimeout`/`clearTimeout` churn.
+   *
+   * Returns `true` when the message was posted to the worker, or `false`
+   * when `postMessage` threw synchronously (so `kickQueue` does not reuse
+   * the same slot within the same synchronous pass).
    */
-  private dispatchToWorker(slot: WorkerSlot, q: QueuedTask): void {
+  private dispatchToWorker(slot: WorkerSlot, q: QueuedTask): boolean {
     const { task, taskId, cancelSlot, resolve: resolveOk } = q;
 
-    const onTimeout = (timeoutMs: number, phase: 'init' | 'task'): void => {
-      // Signal cooperative cancellation BEFORE closing bridge / aborting SHM
-      // slot, and defer releasing cancelSlot until the worker exits so a live
-      // synchronous worker call never observes a recycled slot.
-      this.cancelPool.cancel(cancelSlot);
-      this.closeSlotTypeBridge(slot);
-      // Timeout fired: terminate the worker (its exit handler triggers
-      // respawn) and fail just this task. Under the queue model each worker
-      // has concurrency cap = 1, so there are no sibling inflight tasks on
-      // this worker to reject.
-      slot.inflight.delete(taskId);
-      this.releaseWave(pending, !pending.cancelled);
-      this.resetCongestedArrivalsIfQuiescent();
-      if (slot.exited) {
-        this.cancelPool.release(cancelSlot);
-      } else {
-        slot.worker.once('exit', () => {
-          this.cancelPool.release(cancelSlot);
-        });
-      }
-      // Mark the slot not-ready SYNCHRONOUSLY before yielding. The
-      // exit handler (which sets ready=false during real cleanup)
-      // runs async on the worker's 'exit' event — until that fires,
-      // kickQueue would see this still-alive-looking slot, hand it
-      // the next queued task, and the postMessage would then fail
-      // because the worker is mid-terminate. The cascade would
-      // mis-tag every task post-terminate as `postMessage_failed`
-      // instead of `worker_crashed`. Setting ready=false here
-      // closes the race window.
-      slot.ready = false;
-      slot.condemnedAtWave = this.batchWave;
-      // Also mark the slot respawning SYNCHRONOUSLY when the exit
-      // handler will actually respawn it. Between this `terminate()`
-      // and the async `'exit'` handler (which is what flips
-      // `respawning = true`), the slot is {ready:false,
-      // respawning:false}; if a sibling slot's respawn rejects in that
-      // window, `drainQueueIfAllSlotsDegraded` (`some(s => s.ready ||
-      // s.respawning)`) would mis-classify this slot as terminally dead
-      // and wrongly drain the pendingQueue with `pool_degraded`. Gate
-      // IDENTICALLY to the exit handler's respawn decision: that handler
-      // respawns iff `crashCount < retryCap` (reading crashCount BEFORE
-      // it increments), so we read the same pre-increment value here.
-      // An unconditional `true` would leave `respawning` stuck true once
-      // the cap is hit (the exit handler then takes the no-respawn
-      // branch and never clears it) → the queue would never drain →
-      // hang. Only set it when a respawn is actually coming.
-      if (slot.crashCount < this.opts.retryCap) {
-        slot.respawning = true;
-      }
-      this.opts.onLog?.({
-        level: 'warn',
-        source: 'runner',
-        text:
-          phase === 'init'
-            ? `worker config init timed out after ${timeoutMs}ms; terminating worker`
-            : `worker task timed out after ${timeoutMs}ms; terminating worker`,
-      });
-      // Reject this task with a "plugin-lint-failed"-shaped result.
-      resolveOk({
-        filePath: task.filePath,
-        diagnostics: [],
-        fixes: [],
-        suggestionsCount: 0,
-        cancelled: false,
-        parseError: 'task_timeout',
-      });
-      // Force termination — exit handler respawns.
-      void terminateWorker(slot.worker);
-    };
-
+    const filePath = task.filePath;
     const taskConfigKey = task.configKey ?? '';
+    const typeSession = task.typeServices?.session;
+    const checkerSession =
+      task.typeServices && !task.typeServices.syntaxOnly
+        ? task.typeServices.session
+        : undefined;
+
     const awaitingConfigLoad =
       slot.lazyConfigs === true &&
       this.declaredConfigKeys.has(taskConfigKey) &&
-      !slot.loadedConfigKeys.has(taskConfigKey);
+      !(slot.loadedConfigKeys?.has(taskConfigKey) ?? false);
 
-    const timer = awaitingConfigLoad
-      ? setTimeout(() => {
-          onTimeout(this.opts.workerInitTimeoutMs, 'init');
-        }, this.opts.workerInitTimeoutMs)
-      : setTimeout(() => {
-          onTimeout(this.opts.taskTimeoutMs, 'task');
-        }, this.opts.taskTimeoutMs);
+    const timeoutPhase: 'init' | 'task' = awaitingConfigLoad ? 'init' : 'task';
+    const timeoutMs = awaitingConfigLoad
+      ? this.opts.workerInitTimeoutMs
+      : this.opts.taskTimeoutMs;
 
     const pending: PendingTask = {
       taskId,
+      filePath,
       cancelSlot,
       cancelled: false,
       awaitingConfigLoad,
-      startTaskTimer: awaitingConfigLoad
-        ? () => {
-            pending.timer = setTimeout(() => {
-              onTimeout(this.opts.taskTimeoutMs, 'task');
-            }, this.opts.taskTimeoutMs);
-          }
-        : undefined,
+      timeoutPhase,
+      timeoutMs,
+      deadline: performance.now() + timeoutMs,
       typeServices: q.typeServices,
-      typeSession: task.typeServices?.session,
-      checkerSession:
-        task.typeServices && !task.typeServices.syntaxOnly
-          ? task.typeServices.session
-          : undefined,
+      typeSession,
+      checkerSession,
       wave: q.wave,
       measureEpoch: q.measureEpoch,
       measureStart: q.measureStart,
       measureEnd: q.measureEnd,
       waveReleased: q.waveReleased,
       resolve: resolveOk,
-      reject: (err, kind = 'crash') => {
-        // Unify rejection shape with timeout: prefer a result-shaped
-        // failure over a thrown error so the caller (internal/linter)
-        // marks this file as plugin-lint-failed instead of letting one
-        // file's crash abort the whole batch.
-        //
-        // `parseError` prefix encodes the kind so consumers can
-        // distinguish: a 'shutdown' is not a crash — counting it
-        // toward strict-runner thresholds would be wrong.
-        const parseError =
-          kind === 'shutdown' ? 'shutdown' : `worker_crashed: ${err.message}`;
-        resolveOk({
-          filePath: task.filePath,
-          diagnostics: [],
-          fixes: [],
-          suggestionsCount: 0,
-          cancelled: false,
-          parseError,
-        });
-      },
-      timer,
     };
     slot.inflight.set(taskId, pending);
+    this.inflightCount++;
+    this.ensureTimeoutSweep();
 
     // postMessage can throw before the message is dispatched:
     //   - structuredClone failure (unserializable field in `task`)
@@ -2962,11 +3233,12 @@ export class WorkerPool {
           slot.internedSettings = settingsCache;
         }
       }
-      if (pending.typeSession && !task.typeServices?.syntaxOnly)
-        slot.typeSessions.add(pending.typeSession);
+      if (pending.checkerSession) slot.typeSessions.add(pending.checkerSession);
+      return true;
     } catch (err) {
-      clearTimeout(timer);
-      slot.inflight.delete(taskId);
+      if (slot.inflight.delete(taskId)) {
+        this.onInflightRemoved();
+      }
       this.releaseWave(pending, !pending.cancelled);
       this.resetCongestedArrivalsIfQuiescent();
       this.cancelPool.release(cancelSlot);
@@ -2992,7 +3264,13 @@ export class WorkerPool {
       //      next round-robin pass would be mis-tagged
       //      `postMessage_failed` instead of `worker_crashed` (which
       //      is what the eventual 'exit' handler stamps).
-      const errName = (err as Error).name;
+      const errName =
+        err instanceof Error
+          ? err.name
+          : typeof err === 'object' && err !== null && 'name' in err
+            ? String((err as { name: unknown }).name)
+            : '';
+      const errMessage = err instanceof Error ? err.message : String(err);
       if (errName !== 'DataCloneError') {
         slot.ready = false;
         if (!slot.exited) {
@@ -3004,12 +3282,12 @@ export class WorkerPool {
         }
       }
       resolveOk({
-        filePath: task.filePath,
+        filePath,
         diagnostics: [],
         fixes: [],
         suggestionsCount: 0,
         cancelled: false,
-        parseError: `postMessage_failed: ${(err as Error).message}`,
+        parseError: `postMessage_failed: ${errMessage}`,
       });
       // Re-drain the queue, DEFERRED via `queueMicrotask` rather than a
       // direct call (#2). For DataCloneError the slot stays ready and
@@ -3024,6 +3302,7 @@ export class WorkerPool {
       queueMicrotask(() => {
         this.kickQueue();
       });
+      return false;
     }
   }
 }

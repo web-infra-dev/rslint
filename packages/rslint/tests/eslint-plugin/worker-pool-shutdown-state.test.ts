@@ -391,7 +391,7 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     await Promise.all(respawns);
     expect(state.workers[1]).toBe(replacementSlot);
     expect(replacementWorker.posted).toHaveLength(1);
-    expect(internals.pendingQueue).toEqual([]);
+    expect(internals.pendingQueue).toHaveLength(0);
 
     const posted = replacementWorker.posted[0] as { taskId: number };
     replacementWorker.emit('message', {
@@ -547,7 +547,7 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     expect(retiredResults).toHaveLength(1);
     expect(retiredResults[0].cancelled).toBe(true);
     expect(retiredResults[0].parseError).toBeUndefined();
-    expect(internals.pendingQueue).toEqual([]);
+    expect(internals.pendingQueue).toHaveLength(0);
 
     // Finish busyWorker task cleanly.
     const busyMsg = busyWorker.posted[0] as { taskId: number };
@@ -795,6 +795,296 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     const withoutPrewarmAttempts = await runSequence(false);
     expect(withoutPrewarmAttempts).toBe(1);
     expect(withPrewarmAttempts).toBe(withoutPrewarmAttempts);
+  });
+
+  test('prewarm spawns expansion workers in parallel while init() is still pending and cleans up on init failure', async () => {
+    const pool = new WorkerPool({
+      configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+    });
+    const internals = pool as any;
+    internals.opts.workerCount = 4;
+    const spawnedIds: number[] = [];
+    const createdWorkers = new Map<number, FakeWorker>();
+    const resolvers = new Map<
+      number,
+      { resolve: (slot: TestSlot) => void; reject: (err: Error) => void }
+    >();
+    internals.spawnWorker = (id: number) => {
+      spawnedIds.push(id);
+      const worker = new FakeWorker([]);
+      worker.onPostMessage = () => {
+        const last = worker.posted.at(-1) as { kind?: string } | undefined;
+        if (last?.kind === 'shutdown') worker.emit('exit', 0);
+      };
+      createdWorkers.set(id, worker);
+      internals.initializingWorkers.add(worker);
+      return new Promise((resolve, reject) => {
+        resolvers.set(id, {
+          resolve: (slot) => {
+            internals.initializingWorkers.delete(worker);
+            resolve(slot);
+          },
+          reject: (err) => {
+            internals.initializingWorkers.delete(worker);
+            reject(err);
+          },
+        });
+      });
+    };
+
+    // Calling prewarm before init() starts is a no-op.
+    pool.prewarm(160);
+    expect(spawnedIds).toEqual([]);
+
+    const initPromise = pool.init();
+    expect(spawnedIds).toEqual([0]);
+
+    // Small demand (< 24) does not spawn extra workers during init().
+    pool.prewarm(12);
+    expect(spawnedIds).toEqual([0]);
+
+    // High demand during init() spawns expansion workers 1..3 in parallel with worker 0.
+    pool.prewarm(160);
+    expect(spawnedIds).toEqual([0, 1, 2, 3]);
+    // Repeated prewarm while all 4 workers are starting is idempotent.
+    pool.prewarm(160);
+    expect(spawnedIds).toEqual([0, 1, 2, 3]);
+
+    // Resolve worker 1 BEFORE worker 0, then resolve worker 0; init() resolves
+    // immediately without waiting for workers 2..3, which join in parallel.
+    for (const id of [1, 0]) {
+      const slot = makeSlot(createdWorkers.get(id)!, id);
+      internals.attachOngoingHandlers(slot);
+      resolvers.get(id)!.resolve(slot);
+    }
+    await initPromise;
+    expect(internals.workers).toHaveLength(2);
+    for (const id of [2, 3]) {
+      const slot = makeSlot(createdWorkers.get(id)!, id);
+      internals.attachOngoingHandlers(slot);
+      resolvers.get(id)!.resolve(slot);
+    }
+    await new Promise<void>((r) => setImmediate(r));
+    expect(internals.workers).toHaveLength(4);
+    await pool.shutdown();
+
+    // Failure path: if worker 0 fails after prewarm spawned workers 1..3 in parallel,
+    // init() terminates all parallel prewarm workers cleanly and rejects with worker 0's error.
+    const failingPool = new WorkerPool({
+      configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+    });
+    const failInternals = failingPool as any;
+    failInternals.opts.workerCount = 4;
+    const failWorkers: FakeWorker[] = [];
+    const failResolvers = new Map<
+      number,
+      { resolve: (slot: TestSlot) => void; reject: (err: Error) => void }
+    >();
+    failInternals.spawnWorker = (id: number) => {
+      const worker = new FakeWorker([]);
+      failWorkers.push(worker);
+      failInternals.initializingWorkers.add(worker);
+      return new Promise((resolve, reject) => {
+        const settleReject = (err: Error) => {
+          failInternals.initializingWorkers.delete(worker);
+          reject(err);
+        };
+        const origTerminate = worker.terminate.bind(worker);
+        worker.terminate = async () => {
+          const code = await origTerminate();
+          settleReject(new Error('terminated'));
+          return code;
+        };
+        failResolvers.set(id, {
+          resolve: (slot) => {
+            failInternals.initializingWorkers.delete(worker);
+            resolve(slot);
+          },
+          reject: settleReject,
+        });
+      });
+    };
+
+    const failedInit = failingPool.init();
+    failingPool.prewarm(160);
+    expect(failWorkers).toHaveLength(4);
+
+    // Reject worker 0 while workers 1..3 are still initializing; close(true)
+    // must actively terminate all parallel prewarm workers.
+    failResolvers.get(0)!.reject(new Error('broken plugin import'));
+    await expect(failedInit).rejects.toThrow('broken plugin import');
+    expect(failWorkers.slice(1).every((w) => w.terminateCalls === 1)).toBe(
+      true,
+    );
+    expect(failInternals.workers).toEqual([]);
+  });
+
+  test('createPluginLintHostWithRpc registers prewarm callback synchronously before init completes', async () => {
+    const prewarmCalls: number[] = [];
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
+    let initStarted = false;
+    const prewarmSpy = rs
+      .spyOn(WorkerPool.prototype, 'prewarm')
+      .mockImplementation((expectedFiles: number) => {
+        prewarmCalls.push(expectedFiles);
+      });
+    const initSpy = rs
+      .spyOn(WorkerPool.prototype, 'init')
+      .mockImplementation(async () => {
+        initStarted = true;
+        await initGate;
+      });
+    try {
+      let earlyPrewarm: ((expectedFiles: number) => void) | undefined;
+      const hostPromise = createPluginLintHostWithRpc(
+        [{ configPath: 'fake', configDirectory: 'fake' }],
+        undefined,
+        false,
+        undefined,
+        (prewarm) => {
+          expect(initStarted).toBe(true);
+          earlyPrewarm = prewarm;
+        },
+      );
+      expect(earlyPrewarm).toBeTypeOf('function');
+      earlyPrewarm!(192);
+      expect(prewarmCalls).toEqual([192]);
+      releaseInit();
+      const host = await hostPromise;
+      await host.shutdown();
+    } finally {
+      initSpy.mockRestore();
+      prewarmSpy.mockRestore();
+    }
+  });
+
+  test('pendingQueue O(1) deque preserves FIFO order, compacts after shifts, and handles front/back mid-queue removals', async () => {
+    const worker = new FakeWorker([]);
+    const { pool, slots } = makePool(worker);
+    const internals = pool as any;
+    internals.attachOngoingHandlers(slots[0]);
+
+    const dispatchedIds: number[] = [];
+    const tasks = Array.from({ length: 150 }, (_, i) => ({
+      filePath: `f${i}.ts`,
+      frame: new Uint8Array(),
+      configKey: '/cfg',
+      rules: {},
+      collectFixes: false,
+      suggestionsMode: 'off' as const,
+    }));
+    const batch = pool.lintBatch(tasks, (id) => dispatchedIds.push(id));
+    expect(internals.pendingQueue).toHaveLength(149);
+
+    // Cancel a task near the front (front-half shift) and near the back (back-half shift).
+    expect(pool.cancelTask(dispatchedIds[3])).toBe(true);
+    expect(pool.cancelTask(dispatchedIds[140])).toBe(true);
+    expect(internals.pendingQueue).toHaveLength(147);
+
+    // Drain every remaining task in order and verify FIFO + compaction when empty.
+    const seenFiles: string[] = [];
+    while (slots[0].inflight.size > 0) {
+      const last = worker.posted.at(-1) as {
+        taskId: number;
+        request: LintTask;
+      };
+      seenFiles.push(last.request.filePath);
+      worker.emit('message', {
+        kind: 'result',
+        taskId: last.taskId,
+        result: {
+          filePath: last.request.filePath,
+          diagnostics: [],
+          fixes: [],
+          suggestionsCount: 0,
+          cancelled: false,
+        },
+      });
+    }
+    const results = await batch;
+    expect(internals.pendingQueue).toHaveLength(0);
+    expect(seenFiles).toHaveLength(148);
+    expect(seenFiles[0]).toBe('f0.ts');
+    expect(seenFiles[2]).toBe('f2.ts');
+    expect(seenFiles[3]).toBe('f4.ts'); // f3 was cancelled
+    expect(seenFiles.at(-1)).toBe('f149.ts');
+    expect(results[3].cancelled).toBe(true);
+    expect(results[140].cancelled).toBe(true);
+    expect(results.filter((r) => !r.cancelled)).toHaveLength(148);
+    await pool.shutdown();
+  });
+
+  test('single shared periodic timeout sweep tracks multiple tasks with one interval, stops on idle, and enforces short timeouts', async () => {
+    const worker = new FakeWorker([]);
+    const { pool, slots } = makePool(worker);
+    const internals = pool as any;
+    internals.opts.taskTimeoutMs = 40;
+    internals.opts.retryCap = 0;
+    internals.attachOngoingHandlers(slots[0]);
+
+    const setIntervalSpy = rs.spyOn(globalThis, 'setInterval');
+    const clearIntervalSpy = rs.spyOn(globalThis, 'clearInterval');
+    const setTimeoutSpy = rs.spyOn(globalThis, 'setTimeout');
+    try {
+      const tasks = Array.from({ length: 5 }, (_, i) => ({
+        filePath: `fast${i}.ts`,
+        frame: new Uint8Array(),
+        configKey: '/cfg',
+        rules: {},
+        collectFixes: false,
+        suggestionsMode: 'off' as const,
+      }));
+      const batch = pool.lintBatch(tasks);
+      // Exactly ONE shared sweep interval for all 5 tasks and ZERO per-task setTimeout calls.
+      expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+      expect(setTimeoutSpy).not.toHaveBeenCalled();
+
+      for (let i = 0; i < 5; i++) {
+        const msg = worker.posted[i] as { taskId: number; request: LintTask };
+        worker.emit('message', {
+          kind: 'result',
+          taskId: msg.taskId,
+          result: {
+            filePath: msg.request.filePath,
+            diagnostics: [],
+            fixes: [],
+            suggestionsCount: 0,
+            cancelled: false,
+          },
+        });
+      }
+      await batch;
+      // Sweep timer stops immediately when inflight drops to 0.
+      expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+      expect(internals.timeoutSweepTimer).toBeUndefined();
+      expect(internals.inflightCount).toBe(0);
+
+      // Short timeout (40ms) fires accurately on a hung task without per-task setTimeout.
+      const hungBatch = pool.lintBatch([
+        {
+          filePath: 'hung.ts',
+          frame: new Uint8Array(),
+          configKey: '/cfg',
+          rules: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(setIntervalSpy).toHaveBeenCalledTimes(2);
+      const [hungResult] = await hungBatch;
+      expect(hungResult.parseError).toBe('task_timeout');
+      expect(worker.terminateCalls).toBe(1);
+      expect(internals.timeoutSweepTimer).toBeUndefined();
+      expect(internals.inflightCount).toBe(0);
+    } finally {
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+      await pool.shutdown();
+    }
   });
 });
 
@@ -1614,5 +1904,277 @@ describe('Worker rule contexts', () => {
       await publicHost.shutdown();
       await cleanupTempDir(dir);
     }
+  });
+
+  test('late config-loaded and result messages enforce expired deadlines before the next sweep tick', async () => {
+    const cfgA = {
+      configPath: '/cfg-a/rslint.config.ts',
+      configDirectory: '/cfg-a',
+    };
+    const cfgB = {
+      configPath: '/cfg-b/rslint.config.ts',
+      configDirectory: '/cfg-b',
+    };
+
+    // 1. Late `config-loaded` arriving after the import deadline elapsed must
+    //    trigger `task_timeout` instead of resetting into a fresh task deadline.
+    {
+      const pool = new WorkerPool({
+        configs: [cfgA, cfgB],
+        workerCount: 1,
+        warmupWorkerCount: 1,
+        workerInitTimeoutMs: 5_000,
+        taskTimeoutMs: 5_000,
+        retryCap: 0,
+      });
+      const worker = new FakeWorker([]);
+      const slot = {
+        ...makeSlot(worker, 0),
+        lazyConfigs: true,
+        loadedConfigKeys: new Set<string>(),
+      };
+      const internals = pool as any;
+      internals.workers = [slot];
+      internals.attachOngoingHandlers(slot);
+
+      const batch = pool.lintBatch([
+        {
+          filePath: 'lazy-import.ts',
+          frame: new Uint8Array(),
+          configKey: cfgA.configDirectory,
+          rules: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(slot.inflight.size).toBe(1);
+      const [taskId, pending] = [
+        ...(slot.inflight as Map<number, any>).entries(),
+      ][0];
+      expect(pending.awaitingConfigLoad).toBe(true);
+      expect(pending.timeoutPhase).toBe('init');
+
+      // Backdate the deadline before the periodic sweep fires.
+      pending.deadline = performance.now() - 1;
+      worker.emit('message', {
+        kind: 'config-loaded',
+        taskId,
+        configKey: cfgA.configDirectory,
+      });
+
+      const results = await batch;
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        filePath: 'lazy-import.ts',
+        parseError: 'task_timeout',
+        cancelled: false,
+      });
+      expect(slot.inflight.size).toBe(0);
+      expect(slot.ready).toBe(false);
+      expect(worker.terminateCalls).toBe(1);
+      expect(slot.loadedConfigKeys.has(cfgA.configDirectory)).toBe(false);
+
+      worker.emit('exit', 1);
+      await pool.shutdown();
+    }
+
+    // 2. Late `result` arriving after the task deadline elapsed must trigger
+    //    `task_timeout` instead of resolving as a late success.
+    {
+      const pool = new WorkerPool({
+        configs: [cfgA],
+        workerCount: 1,
+        warmupWorkerCount: 1,
+        taskTimeoutMs: 5_000,
+        retryCap: 0,
+      });
+      const worker = new FakeWorker([]);
+      const slot = {
+        ...makeSlot(worker, 0),
+        lazyConfigs: false,
+        loadedConfigKeys: new Set([cfgA.configDirectory]),
+      };
+      const internals = pool as any;
+      internals.workers = [slot];
+      internals.attachOngoingHandlers(slot);
+
+      const batch = pool.lintBatch([
+        {
+          filePath: 'late-result.ts',
+          frame: new Uint8Array(),
+          configKey: cfgA.configDirectory,
+          rules: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(slot.inflight.size).toBe(1);
+      const [taskId, pending] = [
+        ...(slot.inflight as Map<number, any>).entries(),
+      ][0];
+      expect(pending.timeoutPhase).toBe('task');
+
+      // Backdate the deadline before the periodic sweep fires.
+      pending.deadline = performance.now() - 1;
+      worker.emit('message', {
+        kind: 'result',
+        taskId,
+        result: {
+          filePath: 'late-result.ts',
+          diagnostics: [],
+          fixes: [],
+          suggestionsCount: 0,
+          cancelled: false,
+        },
+      });
+
+      const results = await batch;
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        filePath: 'late-result.ts',
+        parseError: 'task_timeout',
+        cancelled: false,
+      });
+      expect(slot.inflight.size).toBe(0);
+      expect(slot.ready).toBe(false);
+      expect(worker.terminateCalls).toBe(1);
+
+      worker.emit('exit', 1);
+      await pool.shutdown();
+    }
+  });
+
+  test('parallel prewarm keeps eager worker ahead of faster lazy expansion workers and prefers workers with config already loaded', async () => {
+    const cfgA = {
+      configPath: '/repo/a/rslint.config.ts',
+      configDirectory: '/repo/a',
+    };
+    const cfgB = {
+      configPath: '/repo/b/rslint.config.ts',
+      configDirectory: '/repo/b',
+    };
+    const pool = new WorkerPool({ configs: [cfgA, cfgB] });
+    const internals = pool as any;
+    internals.opts.workerCount = 3;
+
+    const slotsById = new Map<number, any>();
+    const workersById = new Map<number, FakeWorker>();
+    const resolveSpawns = new Map<number, () => void>();
+
+    internals.spawnWorker = (id: number, lazyConfigs = false) =>
+      new Promise((resolve) => {
+        resolveSpawns.set(id, () => {
+          const worker = new FakeWorker([]);
+          worker.onPostMessage = () => {
+            const last = worker.posted.at(-1) as { kind?: string } | undefined;
+            if (last?.kind === 'shutdown') worker.emit('exit', 0);
+          };
+          const slot = {
+            ...makeSlot(worker, id),
+            lazyConfigs,
+            loadedConfigKeys: lazyConfigs
+              ? new Set<string>()
+              : new Set([cfgA.configDirectory, cfgB.configDirectory]),
+          };
+          slotsById.set(id, slot);
+          workersById.set(id, worker);
+          internals.attachOngoingHandlers(slot);
+          resolve(slot);
+        });
+      });
+
+    // Start eager worker 0, then trigger parallel prewarm for lazy expansion
+    // workers 1 and 2 while worker 0 is still importing configs.
+    const initPromise = pool.init();
+    pool.prewarm(160);
+    expect([...resolveSpawns.keys()]).toEqual([0, 1, 2]);
+
+    // Lazy expansion workers 1 and 2 finish fingerprint verification BEFORE
+    // eager worker 0 finishes importing configs A & B.
+    resolveSpawns.get(2)!();
+    resolveSpawns.get(1)!();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(internals.workers.map((s: { id: number }) => s.id)).toEqual([1, 2]);
+
+    // Now eager worker 0 finishes and must be placed ahead of lazy workers.
+    resolveSpawns.get(0)!();
+    await initPromise;
+    expect(internals.workers.map((s: { id: number }) => s.id)).toEqual([
+      0, 1, 2,
+    ]);
+
+    const w0 = workersById.get(0)!;
+    const w1 = workersById.get(1)!;
+    const w2 = workersById.get(2)!;
+    const slot0 = slotsById.get(0)!;
+    const slot2 = slotsById.get(2)!;
+
+    // 1. First cfgA task dispatches to eager worker 0 (already loaded cfgA),
+    //    NOT to either lazy expansion worker (zero duplicate config-A import).
+    const firstBatch = pool.lintBatch([
+      {
+        filePath: '/repo/a/one.ts',
+        frame: new Uint8Array(),
+        configKey: cfgA.configDirectory,
+        rules: {},
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+    ]);
+    expect(w0.posted).toHaveLength(1);
+    expect(w1.posted).toHaveLength(0);
+    expect(w2.posted).toHaveLength(0);
+    const pending0 = [...(slot0.inflight as Map<number, any>).values()][0];
+    expect(pending0.awaitingConfigLoad).toBe(false);
+
+    // 2. While eager worker 0 is busy, mark lazy worker 2 (slot index 2) as
+    //    already having cfgB loaded while lazy worker 1 (slot index 1) does
+    //    not. The next cfgB task must prefer worker 2 over worker 1.
+    slot2.loadedConfigKeys.add(cfgB.configDirectory);
+    const secondBatch = pool.lintBatch([
+      {
+        filePath: '/repo/b/one.ts',
+        frame: new Uint8Array(),
+        configKey: cfgB.configDirectory,
+        rules: {},
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+    ]);
+    expect(w1.posted).toHaveLength(0);
+    expect(w2.posted).toHaveLength(1);
+    const pending2 = [...(slot2.inflight as Map<number, any>).values()][0];
+    expect(pending2.awaitingConfigLoad).toBe(false);
+
+    // Complete both in-flight tasks and shut down cleanly.
+    const msg0 = w0.posted[0] as { taskId: number };
+    w0.emit('message', {
+      kind: 'result',
+      taskId: msg0.taskId,
+      result: {
+        filePath: '/repo/a/one.ts',
+        diagnostics: [],
+        fixes: [],
+        suggestionsCount: 0,
+        cancelled: false,
+      },
+    });
+    const msg2 = w2.posted[0] as { taskId: number };
+    w2.emit('message', {
+      kind: 'result',
+      taskId: msg2.taskId,
+      result: {
+        filePath: '/repo/b/one.ts',
+        diagnostics: [],
+        fixes: [],
+        suggestionsCount: 0,
+        cancelled: false,
+      },
+    });
+
+    const [res1, res2] = await Promise.all([firstBatch, secondBatch]);
+    expect(res1[0].filePath).toBe('/repo/a/one.ts');
+    expect(res2[0].filePath).toBe('/repo/b/one.ts');
+    await pool.shutdown();
   });
 });
