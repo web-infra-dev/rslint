@@ -45,6 +45,26 @@ func hostPhysicalMemoryBytes() (uint64, bool) {
 	return status.totalPhys, true
 }
 
+func queryWindowsJobMemoryLimit() (uint64, bool) {
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	err := windows.QueryInformationJobObject(
+		0,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+		nil,
+	)
+	if err != nil {
+		return 0, false
+	}
+	//nolint:unconvert // ProcessMemoryLimit and JobMemoryLimit are uintptr across architectures.
+	return parseWindowsJobMemoryLimit(
+		info.BasicLimitInformation.LimitFlags,
+		uint64(info.ProcessMemoryLimit),
+		uint64(info.JobMemoryLimit),
+	)
+}
+
 func platformDynamicMemoryLimit() (uint64, bool, bool) {
 	limit, ok := platformDynamicMemoryLimitBytes()
 	return limit, ok, false
@@ -61,24 +81,24 @@ func platformDynamicMemoryLimitBytes() (uint64, bool) {
 		limit = status.totalPageFile
 		found = true
 	}
-	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-	err := windows.QueryInformationJobObject(
-		0,
-		windows.JobObjectExtendedLimitInformation,
-		uintptr(unsafe.Pointer(&info)),
-		uint32(unsafe.Sizeof(info)),
-		nil,
-	)
-	if err == nil {
-		//nolint:unconvert // ProcessMemoryLimit and JobMemoryLimit are uintptr across architectures.
-		if jobLimit, ok := parseWindowsJobMemoryLimit(
-			info.BasicLimitInformation.LimitFlags,
-			uint64(info.ProcessMemoryLimit),
-			uint64(info.JobMemoryLimit),
-		); ok && (!found || jobLimit < limit) {
-			limit = jobLimit
-			found = true
-		}
+	if jobLimit, ok := queryWindowsJobMemoryLimit(); ok && (!found || jobLimit < limit) {
+		limit = jobLimit
+		found = true
 	}
 	return limit, found
+}
+
+func platformContainerMemoryLimit() (uint64, bool, bool) {
+	limit, ok := platformContainerMemoryLimitBytes()
+	return limit, ok, false
+}
+
+func platformContainerMemoryLimitBytes() (uint64, bool) {
+	var totalPhys, totalPageFile uint64
+	if status, ok := queryMemoryStatusEx(); ok {
+		totalPhys = status.totalPhys
+		totalPageFile = status.totalPageFile
+	}
+	jobLimit, hasJobLimit := queryWindowsJobMemoryLimit()
+	return resolveWindowsContainerMemoryLimit(totalPhys, totalPageFile, jobLimit, hasJobLimit)
 }

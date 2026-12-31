@@ -6,11 +6,14 @@ import (
 	"errors"
 	"io/fs"
 	"math"
+	"os"
 	"path"
+	"runtime/debug"
 	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // unlimitedCgroupBytesThreshold treats Linux cgroup v1 PAGE_COUNTER_MAX
@@ -34,9 +37,11 @@ type MemoryLimit struct {
 }
 
 var (
-	physicalMemoryOnce  sync.Once
-	physicalMemoryBytes uint64
-	physicalMemoryKnown bool
+	physicalMemoryOnce    sync.Once
+	physicalMemoryBytes   uint64
+	physicalMemoryKnown   bool
+	goMemLimitMu          sync.Mutex
+	autoAppliedGoMemLimit atomic.Int64
 )
 
 func cachedHostPhysicalMemoryBytes() (uint64, bool) {
@@ -46,8 +51,125 @@ func cachedHostPhysicalMemoryBytes() (uint64, bool) {
 	return physicalMemoryBytes, physicalMemoryKnown
 }
 
+// ContainerMemoryLimit returns the active dynamic container or job memory quota
+// (Linux cgroup v1/v2 or Windows Job Object / stricter commit limit), without
+// including host physical RAM or Go's soft memory limit (GOMEMLIMIT), along
+// with whether an active container memory hierarchy could not be resolved.
+func ContainerMemoryLimit() (uint64, bool, bool) {
+	return platformContainerMemoryLimit()
+}
+
+// ApplyContainerGoMemoryLimit sets Go's soft memory limit
+// (debug.SetMemoryLimit) only when an active container or job memory quota is
+// detected, leaving headroom for non-heap memory, OS overhead, and sibling
+// processes sharing the quota.
+//
+// It is a no-op when GOMEMLIMIT is set in the environment (including
+// GOMEMLIMIT=off), when a Go soft memory limit is already active, when no
+// container/job quota is detected (such as macOS or non-containerized
+// workstations), or when the detected quota is at or below floor.
+//
+// The auto-applied target is tracked so EffectiveMemoryLimit ignores it and
+// avoids double-discounting the container quota in scheduler memory tiers; any
+// subsequent explicit debug.SetMemoryLimit call with a different value is still
+// observed by EffectiveMemoryLimit.
+func ApplyContainerGoMemoryLimit(fraction float64, minReserve, maxReserve, floor uint64) (applied int64, ok bool) {
+	return applyContainerGoMemoryLimit(
+		os.LookupEnv,
+		platformContainerMemoryLimit,
+		debug.SetMemoryLimit,
+		fraction,
+		minReserve,
+		maxReserve,
+		floor,
+	)
+}
+
+func computeContainerGoMemoryLimit(
+	limit uint64,
+	fraction float64,
+	minReserve, maxReserve, floor uint64,
+) (int64, bool) {
+	if math.IsNaN(fraction) || math.IsInf(fraction, 0) || fraction <= 0 || fraction >= 1 {
+		return 0, false
+	}
+	if maxReserve < minReserve {
+		return 0, false
+	}
+	if limit == 0 || limit <= floor || limit >= math.MaxInt64 {
+		return 0, false
+	}
+
+	reserve := uint64(float64(limit) * (1 - fraction))
+	if reserve < minReserve {
+		reserve = minReserve
+	}
+	if reserve > maxReserve {
+		reserve = maxReserve
+	}
+
+	var target uint64
+	if limit > reserve {
+		target = limit - reserve
+	}
+	if target < floor {
+		target = floor
+	}
+	if target == 0 || target >= limit || target >= math.MaxInt64 {
+		return 0, false
+	}
+	return int64(target), true
+}
+
+func applyContainerGoMemoryLimit(
+	lookupEnv func(string) (string, bool),
+	containerLimit func() (uint64, bool, bool),
+	setMemoryLimit func(int64) int64,
+	fraction float64,
+	minReserve, maxReserve, floor uint64,
+) (int64, bool) {
+	// Strict guard 1a: respect any explicit GOMEMLIMIT environment variable
+	// (including GOMEMLIMIT=off).
+	if _, set := lookupEnv("GOMEMLIMIT"); set {
+		return 0, false
+	}
+
+	goMemLimitMu.Lock()
+	defer goMemLimitMu.Unlock()
+
+	// Strict guard 1b: respect any soft memory limit already active in the Go
+	// runtime (via GOMEMLIMIT at startup or an earlier debug.SetMemoryLimit).
+	if setMemoryLimit(-1) < math.MaxInt64 {
+		return 0, false
+	}
+
+	// Strict guard 2: activate only when a dynamic container or job memory
+	// quota is active (no-op on macOS and non-containerized workstations).
+	limit, ok, _ := containerLimit()
+	if !ok || limit == 0 {
+		return 0, false
+	}
+
+	target, ok := computeContainerGoMemoryLimit(limit, fraction, minReserve, maxReserve, floor)
+	if !ok {
+		return 0, false
+	}
+
+	// Record the auto-applied limit before calling setMemoryLimit so a
+	// concurrent EffectiveMemoryLimit call never sees a window where the soft
+	// limit is active without being recognized as auto-applied.
+	autoAppliedGoMemLimit.Store(target)
+	prev := setMemoryLimit(target)
+	if prev < math.MaxInt64 {
+		autoAppliedGoMemLimit.Store(0)
+		setMemoryLimit(prev)
+		return 0, false
+	}
+	return target, true
+}
+
 // EffectiveMemoryLimit returns the process's effective physical, container, or
-// job memory ceiling intersected with any active Go soft memory limit
+// job memory ceiling intersected with any active explicit Go soft memory limit
 // (GOMEMLIMIT via runtime/metrics), along with whether an active container
 // memory hierarchy could not be resolved.
 func EffectiveMemoryLimit() MemoryLimit {
@@ -68,6 +190,12 @@ func currentGoMemoryLimit() (uint64, bool) {
 	limit := samples[0].Value.Uint64()
 	if limit >= math.MaxInt64 {
 		return 0, false
+	}
+	if auto := autoAppliedGoMemLimit.Load(); auto > 0 {
+		if limit == uint64(auto) {
+			return 0, false
+		}
+		autoAppliedGoMemLimit.CompareAndSwap(auto, 0)
 	}
 	return limit, true
 }
@@ -112,6 +240,30 @@ func parseWindowsJobMemoryLimit(limitFlags uint32, processLimit, jobLimit uint64
 		found = true
 	}
 	return limit, found
+}
+
+func resolveWindowsContainerMemoryLimit(
+	totalPhys uint64,
+	totalPageFile uint64,
+	jobLimit uint64,
+	hasJobLimit bool,
+) (uint64, bool) {
+	if hasJobLimit && jobLimit > 0 {
+		if totalPageFile > 0 && totalPageFile < jobLimit {
+			return totalPageFile, true
+		}
+		return jobLimit, true
+	}
+	// On Windows without an explicit immediate Job Object limit,
+	// GlobalMemoryStatusEx().ullTotalPageFile reports the system commit limit
+	// (physical RAM + pagefile), clamped by any outer nested Job Object limit.
+	// Treat it as a container/job quota only when strictly tighter than host
+	// physical RAM so unconstrained workstations (totalPageFile >= totalPhys)
+	// report no container quota.
+	if totalPageFile > 0 && totalPhys > 0 && totalPageFile < totalPhys {
+		return totalPageFile, true
+	}
+	return 0, false
 }
 
 type cgroupMountKind uint8

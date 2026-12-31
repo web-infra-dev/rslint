@@ -14,6 +14,7 @@ func main() {
 const signalEnv = "RSLINT_STOP"
 
 func runMain() int {
+	configureContainerMemoryLimit()
 	waitForDebugSignal(10000 * time.Millisecond)
 	args := os.Args[1:]
 	if len(args) > 0 {
