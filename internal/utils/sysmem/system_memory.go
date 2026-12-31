@@ -71,9 +71,12 @@ func ContainerMemoryLimit() (uint64, bool, bool) {
 //
 // The auto-applied target is tracked so EffectiveMemoryLimit ignores it and
 // avoids double-discounting the container quota in scheduler memory tiers.
-// Disabling (math.MaxInt64) or overriding debug.SetMemoryLimit clears the
-// marker so any subsequent explicit debug.SetMemoryLimit call is observed by
-// EffectiveMemoryLimit.
+// The marker is cleared when a subsequent EffectiveMemoryLimit or runtime-limit
+// read observes a disabled (math.MaxInt64) or different limit value; because
+// Go's /gc/gomemlimit:bytes metric only exposes the current numeric value (with
+// no generation counter), consecutive raw debug.SetMemoryLimit calls that
+// disable and immediately re-apply the exact same byte value without an
+// intervening read remain indistinguishable from the auto-applied limit.
 func ApplyContainerGoMemoryLimit(fraction float64, minReserve, maxReserve, floor uint64) (applied int64, ok bool) {
 	return applyContainerGoMemoryLimit(
 		os.LookupEnv,
@@ -192,6 +195,9 @@ func currentGoMemoryLimit() (uint64, bool) {
 		return 0, false
 	}
 	limit := samples[0].Value.Uint64()
+	// Go's /gc/gomemlimit:bytes metric exposes only the current numeric limit
+	// (no generation counter), so autoAppliedGoMemLimit is cleared when a read
+	// observes a disabled (math.MaxInt64) or different value.
 	if limit >= math.MaxInt64 {
 		autoAppliedGoMemLimit = 0
 		return 0, false

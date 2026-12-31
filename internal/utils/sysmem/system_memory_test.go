@@ -687,9 +687,10 @@ func TestApplyContainerGoMemoryLimit(t *testing.T) {
 	t.Run("subsequent custom debug.SetMemoryLimit overrides and is observed by EffectiveMemoryLimit", func(t *testing.T) {
 		dyn5GiB := func() (uint64, bool, bool) { return 5 * gib, true, false }
 
-		// Sequence 1: apply -> disable via math.MaxInt64 -> explicitly re-apply 4 GiB.
-		// Disabling must clear the auto-applied marker so the later explicit 4 GiB
-		// limit is observed instead of being ignored as auto-applied.
+		// Sequence 1: apply -> disable via math.MaxInt64 -> observe via
+		// EffectiveMemoryLimit -> explicitly re-apply 4 GiB.
+		// Observing the disabled state clears autoAppliedGoMemLimit so a later
+		// explicit 4 GiB limit is honored instead of being ignored as auto-applied.
 		resetGoMemoryLimitForTest(t)
 		applied, ok := applyContainerGoMemoryLimit(
 			noEnv,
