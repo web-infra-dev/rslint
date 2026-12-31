@@ -4909,6 +4909,68 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 			}
 			runtime.KeepAlive(responseASTs)
 		})
+
+		t.Run("retainResponseASTs transfers private weight for checker-free batches without double-charging", func(t *testing.T) {
+			var sampleMu sync.Mutex
+			cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+			sampler := func() heapSample {
+				sampleMu.Lock()
+				defer sampleMu.Unlock()
+				return cur
+			}
+			var calls atomic.Int32
+			adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 256*mib)
+			adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
+			adm.mu.Lock()
+			adm.tracksPending = true
+			adm.pendingUnits = 1
+			hold := adm.reserveLocked(1, 250, false, false)
+			u := adm.reserveLocked(1, 600, false, true)
+			adm.mu.Unlock()
+			defer hold.close()
+
+			asts := make([]*ast.SourceFile, 1200)
+			for i := range asts {
+				asts[i] = &ast.SourceFile{}
+			}
+			// Checker-free load keeps its 600 units in r.memWeight with no programASTs.
+			u.finishBuild(600)
+			adm.mu.Lock()
+			beforeRetain := adm.memUsedLocked()
+			adm.mu.Unlock()
+			if beforeRetain != 850 {
+				t.Fatalf("memUsedLocked() before retain = %d, want 850", beforeRetain)
+			}
+
+			u.retainResponseASTs(asts)
+			adm.mu.Lock()
+			afterRetain := adm.memUsedLocked()
+			adm.mu.Unlock()
+			if afterRetain != 850 {
+				t.Fatalf("memUsedLocked() after retain = %d, want 850 (no double-charge)", afterRetain)
+			}
+
+			sampleMu.Lock()
+			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 2}
+			sampleMu.Unlock()
+
+			u.close()
+			adm.waitBackgroundGC()
+			adm.mu.Lock()
+			afterClose := adm.memUsedLocked()
+			credited := adm.releasedWeightSinceGC
+			adm.mu.Unlock()
+			if got := calls.Load(); got != 0 {
+				t.Fatalf("closing checker-free unit with 1200 retained response ASTs triggered %d GCs, want 0", got)
+			}
+			if credited != 0 {
+				t.Fatalf("releasedWeightSinceGC = %d, want 0 (all ASTs transferred to response)", credited)
+			}
+			if afterClose != 250 {
+				t.Fatalf("memUsedLocked() after close = %d, want 250 (full reservation returned)", afterClose)
+			}
+			runtime.KeepAlive(asts)
+		})
 	})
 
 	t.Run("two 35 MiB close-only releases after same GC preserve cumulative checker threshold", func(t *testing.T) {

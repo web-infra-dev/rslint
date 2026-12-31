@@ -1737,6 +1737,9 @@ func (r *programReservation) setRetainedASTsLocked(retainedASTs []*ast.SourceFil
 // retainResponseASTs registers unique source files transferred to the completed
 // API result so close excludes their weight from GC credit while still
 // returning the full reservation to the admission budget.
+// For loads whose weight lives in the private reservation (such as checker-free
+// source-only batches), transfer the newly added retained-pool weight out of
+// r.memWeight before recording the peak so the same ASTs are never double-charged.
 func (r *programReservation) retainResponseASTs(retainedASTs []*ast.SourceFile) {
 	if r == nil || len(retainedASTs) == 0 {
 		return
@@ -1744,7 +1747,13 @@ func (r *programReservation) retainResponseASTs(retainedASTs []*ast.SourceFile) 
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	prevMemUsed := a.memUsedLocked()
 	r.setRetainedASTsLocked(retainedASTs)
+	if added := a.memUsedLocked() - prevMemUsed; added > 0 && r.memWeight > 0 {
+		transfer := min(r.memWeight, added)
+		a.privateMemUsed -= transfer
+		r.memWeight -= transfer
+	}
 	a.recordWavePeakMemLocked()
 }
 
