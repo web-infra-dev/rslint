@@ -12,7 +12,7 @@ import (
 )
 
 func TestSourceMayUsePromise(t *testing.T) {
-	if !sourceMayUsePromise(nil) || !sourceMayUsePromise(&ast.SourceFile{}) {
+	if !sourceMayUsePromise(rule.RuleContext{}) || !sourceMayUsePromise(rule.RuleContext{SourceFile: &ast.SourceFile{}}) {
 		t.Fatal("missing parser metadata must conservatively keep listeners")
 	}
 
@@ -37,7 +37,7 @@ func TestSourceMayUsePromise(t *testing.T) {
 				FileName: "/source.ts",
 				PathKey:  "/source.ts",
 			}, testCase.code, core.ScriptKindTS)
-			if got := sourceMayUsePromise(sourceFile); got != testCase.want {
+			if got := sourceMayUsePromise(rule.RuleContext{SourceFile: sourceFile}); got != testCase.want {
 				t.Fatalf("sourceMayUsePromise(%q) = %v, want %v", testCase.code, got, testCase.want)
 			}
 			listeners := NoAsyncPromiseExecutorRule.Run(rule.RuleContext{SourceFile: sourceFile}, nil)

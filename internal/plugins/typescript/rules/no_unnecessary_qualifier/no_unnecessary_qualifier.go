@@ -34,10 +34,10 @@ var NoUnnecessaryQualifierRule = rule.CreateRule(rule.Rule{
 })
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	sf := ctx.SourceFile
-	if ctx.TypeChecker == nil || !utils.SourceFileMayHaveAnyIdentifier(sf, "enum", "namespace", "module", "global") {
+	if ctx.TypeChecker == nil || !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "enum", "namespace", "module", "global") {
 		return nil
 	}
+	sf := ctx.SourceFile
 	ruleCtx := ctx
 
 	// namespacesInScope tracks the enum / namespace declaration nodes whose

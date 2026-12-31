@@ -215,12 +215,12 @@ var NoArrayIndexKeyRule = rule.Rule{
 	Name:   "react/no-array-index-key",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "key") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "key") {
 			return nil
 		}
 		hasJSX := ctx.SourceFile == nil || utils.SourceFileMayHaveJSXInContext(ctx)
 		hasCall := ctx.SourceFile == nil ||
-			utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "createElement", "cloneElement", "react")
+			utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "createElement", "cloneElement", "react")
 		if !hasJSX && !hasCall {
 			return nil
 		}

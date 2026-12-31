@@ -38,7 +38,7 @@ var PreferStringTrimStartEndRule = rule.Rule{
 	Name:   "unicorn/prefer-string-trim-start-end",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "trimLeft", "trimRight") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "trimLeft", "trimRight") {
 			return nil
 		}
 		zeroArguments := 0

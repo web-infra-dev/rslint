@@ -30,8 +30,8 @@ var PreferArrayLastMethodsRule = rule.Rule{
 	Name:   "unicorn/prefer-array-last-methods",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, reversingMethods...) ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, outerLastMethods...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, reversingMethods...) ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, outerLastMethods...) {
 			return nil
 		}
 		ruleCtx := ctx

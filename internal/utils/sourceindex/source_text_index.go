@@ -34,9 +34,73 @@ const (
 	syntaxLessThan uint64 = 1 << iota
 	syntaxGreaterThan
 	syntaxSlash
+	syntaxArrow         // "=>"
+	syntaxOptionalChain // "?."
+	syntaxTemplateExpr  // "${"
+	syntaxLineComment   // "//"
+	syntaxBlockComment  // "/*"
+	syntaxDotDot        // ".."
 
 	jsxSyntaxMask = syntaxLessThan | syntaxGreaterThan | syntaxSlash
+
+	hotTokenSlotCount = 1024
+	hotTokenSlotShift = 54
+	hotTokenMix       = uint64(0x9e3779b97f4a8c45)
 )
+
+type hotTokenEntry struct {
+	hash uint64
+	name string
+}
+
+// hotTokenNames lists 128 ubiquitous JS/TS/React/Node/Test keywords and
+// identifiers frequently queried by rule pre-filters. Because scan observes
+// exact ASCII identifier boundaries identical to hasValidVerbatimOccurrence,
+// recording these in hotTokenMask lets MayHaveIdentifier answer both verbatim
+// hits and verbatim misses for hot tokens in O(1) without rescanning text.
+var hotTokenNames = [128]string{
+	// Core JS/TS/DOM/Node/React keywords & identifiers
+	"this", "return", "require", "for", "async", "await", "Promise", "RegExp",
+	"class", "import", "eval", "length", "createElement", "propTypes", "Symbol",
+	"Array", "Object", "Number", "String", "Math", "Date", "Error", "JSON",
+	"Map", "Set", "WeakMap", "WeakSet", "Proxy", "Reflect", "console", "process",
+	"Buffer", "window", "document", "globalThis", "arguments", "super", "prototype",
+	"toString", "valueOf", "then", "catch", "finally", "bind", "call", "apply",
+	"map", "filter", "reduce", "forEach", "push", "slice", "splice", "indexOf",
+	"includes", "startsWith", "endsWith", "match", "test", "replace", "trim",
+	"split", "join", "keys",
+	// Additional top-queried rule pre-filter tokens across presets
+	"var", "let", "function", "while", "do", "else", "get", "set",
+	"export", "exports", "module", "default", "using", "yield", "typeof", "in",
+	"enum", "namespace", "private", "instanceof", "constructor", "from", "flat", "fill",
+	"unshift", "some", "findIndex", "undefined", "NaN", "Infinity", "Boolean", "BigInt",
+	"Function", "global", "self", "parseInt", "setTimeout", "hasOwnProperty", "defineProperty", "defineProperties",
+	"create", "resolve", "reject", "parse", "stringify", "log", "error", "err",
+	"cb", "callback", "state", "setState", "children", "render", "Component", "PureComponent",
+	"React", "ReactDOM", "expect", "describe", "it", "jest", "mock", "fn",
+}
+
+var (
+	hotTokens     [len(hotTokenNames)]hotTokenEntry
+	hotTokenSlots [hotTokenSlotCount]uint8
+)
+
+func init() {
+	for i, name := range hotTokenNames {
+		h := fnvOffset64
+		for j := range len(name) {
+			h ^= uint64(name[j])
+			h *= fnvPrime64
+		}
+		h = finalizeWordHash(h)
+		slot := (h * hotTokenMix) >> hotTokenSlotShift
+		if hotTokenSlots[slot] != 0 {
+			panic("sourceindex: hotTokenSlots hash collision")
+		}
+		hotTokens[i] = hotTokenEntry{hash: h, name: name}
+		hotTokenSlots[slot] = uint8(i + 1)
+	}
+}
 
 var asciiIdentPartTable = func() [256]bool {
 	var t [256]bool
@@ -63,8 +127,6 @@ var (
 	diagnosticsWithLessThanIndex = SourceTextIndex{validFile: true, hasDiagnostics: true, syntaxMask: syntaxLessThan}
 )
 
-type fileCacheKey struct{}
-
 // SourceTextIndex is a sound, single-pass lexical pre-index over one
 // ast.SourceFile's source text.
 //
@@ -72,9 +134,9 @@ type fileCacheKey struct{}
 // the corresponding syntactic construct (an AST identifier/literal matching
 // sf.HasIdentifier, or any JSX syntax node) cannot appear in the file.
 //
-// Obtain a per-file cached instance via [For], which stores the index in the
-// active file's FileCache and discards it automatically when the file finishes
-// linting.
+// Obtain a per-file cached instance via [For], which stores the index directly
+// on the active file's FileCache and discards it automatically when the file
+// finishes linting.
 type SourceTextIndex struct {
 	text string
 
@@ -83,6 +145,10 @@ type SourceTextIndex struct {
 	// numeric tokens are intentionally excluded so large numeric tables cannot
 	// saturate the identifier filter.
 	wordBloom [wordBloomWords]uint64
+
+	// Exact verbatim-presence bitmask for hotTokenNames, populated in the same
+	// linear pass as wordBloom using identical ASCII identifier boundary rules.
+	hotTokenMask [2]uint64
 
 	// ASCII presence and escape summaries built in the same linear pass.
 	asciiSeenMask        [2]uint64
@@ -109,13 +175,32 @@ type SourceTextIndex struct {
 	hasEscapedOtherBytePair   bool
 }
 
+// Peek returns the cached per-file SourceTextIndex from ctx's FileCache if it
+// has already been built, or nil without triggering a build.
+func Peek(ctx rule.RuleContext) *SourceTextIndex {
+	cache := ctx.FileCache()
+	if cache == nil {
+		return nil
+	}
+	idx, _ := cache.SourceIndex().(*SourceTextIndex)
+	return idx
+}
+
 // For returns the per-file SourceTextIndex for ctx.SourceFile, building it
-// lazily on first access and caching it in ctx's FileCache. Contexts without a
-// FileCache build a fresh index directly.
+// lazily on first access and storing it directly on ctx's FileCache without
+// allocating FileCache's generic map. Contexts without a FileCache build a
+// fresh index directly.
 func For(ctx rule.RuleContext) *SourceTextIndex {
-	return rule.CachedByFile(ctx, fileCacheKey{}, func() *SourceTextIndex {
+	cache := ctx.FileCache()
+	if cache == nil {
 		return Build(ctx.SourceFile)
-	})
+	}
+	if idx, ok := cache.SourceIndex().(*SourceTextIndex); ok && idx != nil {
+		return idx
+	}
+	idx := Build(ctx.SourceFile)
+	cache.SetSourceIndex(idx)
+	return idx
 }
 
 // Build constructs a SourceTextIndex for sf in a single linear O(len(text))
@@ -151,9 +236,10 @@ func hasParseDiagnostics(sf *ast.SourceFile) bool {
 
 func (idx *SourceTextIndex) scan(text string, isJS bool) {
 	var (
-		wordHash uint64
-		inWord   bool
-		skipWord bool
+		wordHash  uint64
+		wordStart int
+		inWord    bool
+		skipWord  bool
 
 		decDigits int
 		inHex     bool
@@ -176,6 +262,7 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 					skipWord = true
 				} else {
 					inWord = true
+					wordStart = i
 					wordHash = fnvOffset64
 				}
 			}
@@ -223,7 +310,7 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 		}
 
 		if inWord {
-			idx.addWordHash(finalizeWordHash(wordHash))
+			idx.recordWord(finalizeWordHash(wordHash), text, wordStart, i)
 			inWord = false
 		}
 		skipWord = false
@@ -277,11 +364,31 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 			idx.syntaxMask |= syntaxLessThan
 		case '>':
 			idx.syntaxMask |= syntaxGreaterThan
+			if prev == '=' {
+				idx.syntaxMask |= syntaxArrow
+			}
 		case '/':
 			idx.syntaxMask |= syntaxSlash
+			if prev == '/' {
+				idx.syntaxMask |= syntaxLineComment
+			}
+		case '.':
+			switch prev {
+			case '?':
+				idx.syntaxMask |= syntaxOptionalChain
+			case '.':
+				idx.syntaxMask |= syntaxDotDot
+			}
+		case '{':
+			if prev == '$' {
+				idx.syntaxMask |= syntaxTemplateExpr
+			}
 		case '\r':
 			idx.hasCR = true
 		case '*':
+			if prev == '/' {
+				idx.syntaxMask |= syntaxBlockComment
+			}
 			if prev2 == '/' && prev == '*' {
 				hasJSDocOpen = true
 			}
@@ -299,7 +406,7 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 	}
 
 	if inWord {
-		idx.addWordHash(finalizeWordHash(wordHash))
+		idx.recordWord(finalizeWordHash(wordHash), text, wordStart, n)
 	}
 	if len(text) >= minBytesForBloomSaturation {
 		ones := 0
@@ -424,11 +531,24 @@ func (idx *SourceTextIndex) mayHaveIdentifier(name string, confirmBloom bool) (m
 		h ^= uint64(b)
 		h *= fnvPrime64
 	}
+	h = finalizeWordHash(h)
+	// Fast exact path for hotTokenNames: scan records exact boundary-matched
+	// verbatim occurrences into hotTokenMask, so both hits and verbatim misses
+	// avoid wordBloom and strings.Index scans completely.
+	if slot := hotTokenSlots[(h*hotTokenMix)>>hotTokenSlotShift]; slot != 0 {
+		entry := hotTokens[slot-1]
+		if entry.hash == h && entry.name == name {
+			if idx.hotTokenMask[(slot-1)>>6]&(1<<((slot-1)&63)) != 0 {
+				return true, false
+			}
+			return idx.mayHaveNonVerbatimIdent(name), false
+		}
+	}
 	// Confirm positive Bloom hits against source text when confirmBloom is true
 	// so saturated filters never produce false positives on targeted queries,
 	// while still falling through to escape/normalization checks on miss so
 	// soundness (zero false negatives) is preserved.
-	if idx.hasWordHash(finalizeWordHash(h)) {
+	if idx.hasWordHash(h) {
 		if !confirmBloom {
 			return true, false
 		}
@@ -530,6 +650,43 @@ func (idx *SourceTextIndex) MayHaveJSX(sf *ast.SourceFile) bool {
 		return idx.syntaxMask&syntaxLessThan != 0
 	}
 	return idx.syntaxMask&jsxSyntaxMask == jsxSyntaxMask
+}
+
+// MayHaveArrow reports whether the indexed source text contains "=>" (or true
+// conservatively when the index is invalid or has parse diagnostics).
+func (idx *SourceTextIndex) MayHaveArrow() bool {
+	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.syntaxMask&syntaxArrow != 0
+}
+
+// MayHaveOptionalChain reports whether the indexed source text contains "?."
+// (or true conservatively when the index is invalid or has parse diagnostics).
+func (idx *SourceTextIndex) MayHaveOptionalChain() bool {
+	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.syntaxMask&syntaxOptionalChain != 0
+}
+
+// MayHaveTemplateExpr reports whether the indexed source text contains "${"
+// (or true conservatively when the index is invalid or has parse diagnostics).
+func (idx *SourceTextIndex) MayHaveTemplateExpr() bool {
+	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.syntaxMask&syntaxTemplateExpr != 0
+}
+
+// MayHaveLineComment reports whether the indexed source text contains "//"
+// (or true conservatively when the index is invalid or has parse diagnostics).
+func (idx *SourceTextIndex) MayHaveLineComment() bool {
+	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.syntaxMask&syntaxLineComment != 0
+}
+
+// MayHaveBlockComment reports whether the indexed source text contains "/*"
+// (or true conservatively when the index is invalid or has parse diagnostics).
+func (idx *SourceTextIndex) MayHaveBlockComment() bool {
+	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.syntaxMask&syntaxBlockComment != 0
+}
+
+// MayHaveDotDot reports whether the indexed source text contains ".." (such as
+// spread/rest "..." or relative-path ".."), or true conservatively when the
+// index is invalid or has parse diagnostics.
+func (idx *SourceTextIndex) MayHaveDotDot() bool {
+	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.syntaxMask&syntaxDotDot != 0
 }
 
 func (idx *SourceTextIndex) mayHaveNonVerbatimIdent(name string) bool {
@@ -688,6 +845,16 @@ func finalizeWordHash(h uint64) uint64 {
 	h *= 0x94d049bb133111eb
 	h ^= h >> 31
 	return h
+}
+
+func (idx *SourceTextIndex) recordWord(h uint64, text string, start, end int) {
+	idx.addWordHash(h)
+	if slot := hotTokenSlots[(h*hotTokenMix)>>hotTokenSlotShift]; slot != 0 {
+		entry := hotTokens[slot-1]
+		if entry.hash == h && text[start:end] == entry.name {
+			idx.hotTokenMask[(slot-1)>>6] |= 1 << ((slot - 1) & 63)
+		}
+	}
 }
 
 func (idx *SourceTextIndex) addWordHash(h uint64) {

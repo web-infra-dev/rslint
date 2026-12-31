@@ -31,7 +31,7 @@ var NoSelectorAsDomNameRule = rule.Rule{
 	Name:   "unicorn/no-selector-as-dom-name",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, gateNames...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, gateNames...) {
 			return nil
 		}
 		ruleCtx := ctx

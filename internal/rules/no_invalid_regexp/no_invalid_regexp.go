@@ -34,7 +34,7 @@ var NoInvalidRegexpRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// Check source text before Globals.Access so files without RegExp
 		// do not trigger lazy inline global directive parsing.
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp") ||
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "RegExp") ||
 			!ctx.Globals.Access("RegExp").IsDeclared() {
 			return nil
 		}

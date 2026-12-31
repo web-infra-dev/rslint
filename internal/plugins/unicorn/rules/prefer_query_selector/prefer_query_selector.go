@@ -32,7 +32,7 @@ var PreferQuerySelectorRule = rule.Rule{
 	Name:   "unicorn/prefer-query-selector",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, methods...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, methods...) {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

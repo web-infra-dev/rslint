@@ -18,7 +18,7 @@ func hasPromiseExpectModifier(jestFnCall *jestUtils.ParsedJestFnCall) bool {
 var NoUnneededAsyncExpectFunctionRule = shared.NewRule(shared.Config{
 	Name: "jest/no-unneeded-async-expect-function",
 	MayRun: func(ctx rule.RuleContext) bool {
-		return jestUtils.MayContainJestExpect(ctx) && internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "async")
+		return jestUtils.MayContainJestExpect(ctx) && internalUtils.SourceFileMayHaveIdentifierInContext(ctx, "async")
 	},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)

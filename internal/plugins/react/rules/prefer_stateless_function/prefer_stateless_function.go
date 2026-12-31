@@ -969,8 +969,8 @@ var PreferStatelessFunctionRule = rule.Rule{
 		settings := reactutil.GetReactSettings(ctx)
 		pragma := settings.EffectivePragma(ctx)
 		createClass := settings.CreateClass
-		hasClassComp := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent")
-		hasES5Comp := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, createClass)
+		hasClassComp := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "Component", "PureComponent")
+		hasES5Comp := utils.SourceFileMayHaveIdentifierInContext(ctx, createClass)
 		if !hasClassComp && !hasES5Comp {
 			return nil
 		}
@@ -990,7 +990,7 @@ var PreferStatelessFunctionRule = rule.Rule{
 		// identifier name — covers the common unaliased pattern.
 		// Gate the full-file AST walk on the presence of `childContextTypes`.
 		var externalCCT externalCCT
-		hasExternalCCTInFile := utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "childContextTypes")
+		hasExternalCCTInFile := utils.SourceFileMayHaveIdentifierInContext(ruleCtx, "childContextTypes")
 		if hasExternalCCTInFile {
 			externalCCT = collectExternalChildContextTypes(ruleCtx.SourceFile, ruleCtx.TypeChecker)
 		}

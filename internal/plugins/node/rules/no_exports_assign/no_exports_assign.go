@@ -13,7 +13,7 @@ var NoExportsAssignRule = rule.Rule{
 	Name:   "node/no-exports-assign",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "exports") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "exports") {
 			return nil
 		}
 		exportsAccess := ctx.Globals.Access("exports")

@@ -76,9 +76,9 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 	Name:   "no-unused-private-class-members",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "class") ||
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "class") ||
 			(ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '#') < 0 &&
-				!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "private")) {
+				!utils.SourceFileMayHaveIdentifierInContext(ctx, "private")) {
 			return nil
 		}
 

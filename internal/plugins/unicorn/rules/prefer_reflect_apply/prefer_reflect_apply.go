@@ -24,18 +24,18 @@ var PreferReflectApplyRule = rule.Rule{
 	Name:   "unicorn/prefer-reflect-apply",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, reflectApplyReceivers...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, reflectApplyReceivers...) {
 			return nil
 		}
 		hasBracket := strings.IndexByte(ctx.SourceFile.Text(), '[') >= 0
-		if !hasBracket && !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "arguments") {
+		if !hasBracket && !utils.SourceFileMayHaveIdentifierInContext(ctx, "arguments") {
 			return nil
 		}
-		hasApply := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "apply")
+		hasApply := utils.SourceFileMayHaveIdentifierInContext(ctx, "apply")
 		if !hasApply && !hasBracket {
 			return nil
 		}
-		hasCall := hasApply || utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "call")
+		hasCall := hasApply || utils.SourceFileMayHaveIdentifierInContext(ctx, "call")
 		ruleCtx := ctx
 		// Upstream deliberately does not resolve variables in computed keys.
 		accessName := func(node *ast.Node) (string, bool) {

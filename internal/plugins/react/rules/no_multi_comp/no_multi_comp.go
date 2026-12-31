@@ -262,7 +262,7 @@ var NoMultiCompRule = rule.Rule{
 
 		var entries []componentEntry
 		if opts.IgnoreStateless {
-			if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "class", createClass) {
+			if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "class", createClass) {
 				return nil
 			}
 			pragma := settings.EffectivePragma(ctx)

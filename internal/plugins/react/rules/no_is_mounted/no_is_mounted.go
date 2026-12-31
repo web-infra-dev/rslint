@@ -31,7 +31,7 @@ var NoIsMountedRule = rule.Rule{
 	Name:   "react/no-is-mounted",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "isMounted") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "isMounted") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

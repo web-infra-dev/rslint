@@ -40,8 +40,8 @@ var NoUnnecessaryStringTrimRule = rule.Rule{
 	Name:   "unicorn/" + messageID,
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "trim") ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "startsWith", "endsWith") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "trim") ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "startsWith", "endsWith") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

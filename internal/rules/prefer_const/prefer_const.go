@@ -89,7 +89,7 @@ var PreferConstRule = rule.Rule{
 	Name:   "prefer-const",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "let") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "let") {
 			return nil
 		}
 		ruleCtx := ctx

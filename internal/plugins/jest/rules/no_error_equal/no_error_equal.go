@@ -17,7 +17,7 @@ var NoErrorEqualRule = rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !jestUtils.MayContainJestExpect(ctx) ||
-			!rslintUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, errorEqualMatchers...) {
+			!rslintUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, errorEqualMatchers...) {
 			return nil
 		}
 		ruleCtx := ctx

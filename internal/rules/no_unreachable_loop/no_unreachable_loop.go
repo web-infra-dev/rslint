@@ -31,7 +31,7 @@ var NoUnreachableLoopRule = rule.Rule{
 			return nil
 		}
 
-		if !sourceFileMayHaveActiveLoopKeyword(ctx.SourceFile, opts.ignored) {
+		if !sourceFileMayHaveActiveLoopKeyword(ctx, opts.ignored) {
 			return nil
 		}
 
@@ -67,9 +67,9 @@ var NoUnreachableLoopRule = rule.Rule{
 	},
 }
 
-func sourceFileMayHaveActiveLoopKeyword(sourceFile *ast.SourceFile, ignored loopKindSet) bool {
+func sourceFileMayHaveActiveLoopKeyword(ctx rule.RuleContext, ignored loopKindSet) bool {
 	if ignored == 0 {
-		return utils.SourceFileMayHaveAnyIdentifier(sourceFile, "for", "while", "do")
+		return utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "for", "while", "do")
 	}
 	var keywords [3]string
 	n := 0
@@ -85,7 +85,7 @@ func sourceFileMayHaveActiveLoopKeyword(sourceFile *ast.SourceFile, ignored loop
 		keywords[n] = "do"
 		n++
 	}
-	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, keywords[:n]...)
+	return utils.SourceFileMayHaveAnyIdentifierInContext(ctx, keywords[:n]...)
 }
 
 // loopRootCollector deduplicates code path roots supplied by loop listeners.

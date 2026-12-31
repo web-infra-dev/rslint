@@ -281,7 +281,7 @@ var RequireOptimizationRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		settings := reactutil.GetReactSettings(ctx)
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "class", settings.CreateClass) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "class", settings.CreateClass) {
 			return nil
 		}
 		return runRequireOptimization(ctx, settings, options)

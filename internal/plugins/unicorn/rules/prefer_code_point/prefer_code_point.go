@@ -32,9 +32,9 @@ var PreferCodePointRule = rule.Rule{
 	Name:   "unicorn/prefer-code-point",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		hasCharCodeAt := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "charCodeAt")
-		hasFromCharCode := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "fromCharCode") &&
-			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "String")
+		hasCharCodeAt := utils.SourceFileMayHaveIdentifierInContext(ctx, "charCodeAt")
+		hasFromCharCode := utils.SourceFileMayHaveIdentifierInContext(ctx, "fromCharCode") &&
+			utils.SourceFileMayHaveIdentifierInContext(ctx, "String")
 		if !hasCharCodeAt && !hasFromCharCode {
 			return nil
 		}

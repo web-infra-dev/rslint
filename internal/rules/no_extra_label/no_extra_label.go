@@ -25,7 +25,7 @@ var NoExtraLabelRule = rule.Rule{
 	Name:   "no-extra-label",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "break", "continue") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "break", "continue") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

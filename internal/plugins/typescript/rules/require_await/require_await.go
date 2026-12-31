@@ -432,7 +432,7 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "async") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "async") {
 			return nil
 		}
 		ruleCtx := ctx
@@ -546,16 +546,16 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 			},
 		}
 
-		if utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "await") {
+		if utils.SourceFileMayHaveIdentifierInContext(ruleCtx, "await") {
 			listeners[ast.KindAwaitExpression] = markAsHasAwait
-			if utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "for") {
+			if utils.SourceFileMayHaveIdentifierInContext(ruleCtx, "for") {
 				listeners[ast.KindForOfStatement] = func(node *ast.Node) {
 					if len(scopes) != 0 && node.AsForInOrOfStatement().AwaitModifier != nil {
 						markAsHasAwait(node)
 					}
 				}
 			}
-			if utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "using") {
+			if utils.SourceFileMayHaveIdentifierInContext(ruleCtx, "using") {
 				listeners[ast.KindVariableDeclarationList] = func(node *ast.Node) {
 					if len(scopes) != 0 && ast.IsVarAwaitUsing(node) {
 						markAsHasAwait(node)
@@ -564,7 +564,7 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
-		if utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "yield") {
+		if utils.SourceFileMayHaveIdentifierInContext(ruleCtx, "yield") {
 			listeners[ast.KindYieldExpression] = func(node *ast.Node) {
 				if len(scopes) == 0 {
 					return
@@ -587,7 +587,7 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
-		if utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "return") {
+		if utils.SourceFileMayHaveIdentifierInContext(ruleCtx, "return") {
 			listeners[ast.KindReturnStatement] = func(node *ast.Node) {
 				if len(scopes) == 0 {
 					return

@@ -16,7 +16,7 @@ var NoVarRule = rule.Rule{
 	Name:   "no-var",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "var") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "var") {
 			return nil
 		}
 		ruleCtx := ctx

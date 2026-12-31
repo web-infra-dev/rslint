@@ -25,7 +25,7 @@ var NoThisAssignmentRule = rule.Rule{
 	Name:   "unicorn/no-this-assignment",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "this") {
 			return nil
 		}
 		ruleCtx := ctx

@@ -10,33 +10,165 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/sourceindex"
 )
 
-// SourceFileMayHaveIdentifierInContext is the file-cached equivalent of
-// [SourceFileMayHaveIdentifier], backed by [sourceindex.For].
+// sourceIndexPromoteThreshold is the per-file direct lexical probe count past
+// which context-aware pre-filters promote from zero-allocation SIMD text scans
+// to a shared per-file SourceTextIndex. On typical 10 KB files, one
+// SourceTextIndex.scan pass costs roughly the same as ~8-12 strings.Index
+// misses, so single-rule runs (1-8 probes) stay zero-allocation while
+// multi-rule runs and large candidate-list queries build the index once and
+// serve all remaining probes in O(1).
+const sourceIndexPromoteThreshold = 8
+
+// SourceFileMayHaveIdentifierInContext is the adaptive file-cached equivalent
+// of [SourceFileMayHaveIdentifier]. It uses a zero-allocation direct text scan
+// for low-probe single-rule runs and promotes to [sourceindex.For] once a file
+// exceeds the probe threshold (or immediately when an index is already cached).
 func SourceFileMayHaveIdentifierInContext(ctx rule.RuleContext, name string) bool {
-	return sourceindex.For(ctx).MayHaveIdentifier(name)
+	if cache := ctx.FileCache(); cache != nil {
+		if idx := sourceindex.Peek(ctx); idx != nil {
+			return idx.MayHaveIdentifier(name)
+		}
+		if cache.BumpSourceIndexProbes(1) > sourceIndexPromoteThreshold {
+			return sourceindex.For(ctx).MayHaveIdentifier(name)
+		}
+	}
+	return SourceFileMayHaveIdentifier(ctx.SourceFile, name)
 }
 
-// SourceFileMayHaveAnyIdentifierInContext is the file-cached equivalent of
-// [SourceFileMayHaveAnyIdentifier], backed by [sourceindex.For].
+// SourceFileMayHaveAnyIdentifierInContext is the adaptive file-cached
+// equivalent of [SourceFileMayHaveAnyIdentifier]. On a cold FileCache,
+// candidates consume the direct probe budget one at a time so an early
+// verbatim match returns immediately without building a SourceTextIndex,
+// while misses past the threshold promote once and serve the remainder from
+// the shared per-file index.
 func SourceFileMayHaveAnyIdentifierInContext(ctx rule.RuleContext, names ...string) bool {
-	return sourceindex.For(ctx).MayHaveAnyIdentifier(names...)
+	if len(names) == 0 {
+		return false
+	}
+	if len(names) == 1 {
+		return SourceFileMayHaveIdentifierInContext(ctx, names[0])
+	}
+	sf := ctx.SourceFile
+	if sf == nil || sf.AsNode().Kind != ast.KindSourceFile || hasParseDiagnostics(sf) {
+		return true
+	}
+	cache := ctx.FileCache()
+	if cache == nil {
+		return SourceFileMayHaveAnyIdentifier(sf, names...)
+	}
+	if idx := sourceindex.Peek(ctx); idx != nil {
+		return idx.MayHaveAnyIdentifier(names...)
+	}
+	text := sf.Text()
+	for _, name := range names {
+		if cache.BumpSourceIndexProbes(1) > sourceIndexPromoteThreshold {
+			return sourceindex.For(ctx).MayHaveAnyIdentifier(names...)
+		}
+		if hasValidVerbatimOccurrence(text, name) {
+			return true
+		}
+	}
+	return mayHaveNonVerbatimAny(sf, text, names)
 }
 
-// SourceFileMayHaveMatchingIdentifierInContext is the file-cached equivalent of
-// [SourceFileMayHaveMatchingIdentifier], backed by [sourceindex.For].
+// SourceFileMayHaveMatchingIdentifierInContext is the adaptive file-cached
+// equivalent of [SourceFileMayHaveMatchingIdentifier]. On a cold FileCache,
+// candidates consume the direct probe budget one at a time so an early
+// matching verbatim hit returns immediately without building a
+// SourceTextIndex, while misses past the threshold promote once while still
+// invoking match lazily at most once per candidate.
 func SourceFileMayHaveMatchingIdentifierInContext(ctx rule.RuleContext, names []string, match func(string) bool) bool {
-	return sourceindex.For(ctx).MayHaveMatchingIdentifier(names, match)
+	if len(names) == 0 || match == nil {
+		return false
+	}
+	if len(names) == 1 {
+		return SourceFileMayHaveIdentifierInContext(ctx, names[0]) && match(names[0])
+	}
+	sf := ctx.SourceFile
+	if sf == nil || sf.AsNode().Kind != ast.KindSourceFile || hasParseDiagnostics(sf) {
+		for _, name := range names {
+			if match(name) {
+				return true
+			}
+		}
+		return false
+	}
+	cache := ctx.FileCache()
+	if cache == nil {
+		return SourceFileMayHaveMatchingIdentifier(sf, names, match)
+	}
+	if idx := sourceindex.Peek(ctx); idx != nil {
+		return idx.MayHaveMatchingIdentifier(names, match)
+	}
+	text := sf.Text()
+	state := escapeMaskState{remaining: len(names)}
+	for i, name := range names {
+		if cache.BumpSourceIndexProbes(1) > sourceIndexPromoteThreshold {
+			idx := sourceindex.For(ctx)
+			if state.remaining == len(names) {
+				return idx.MayHaveMatchingIdentifier(names, match)
+			}
+			for j := range i {
+				if !state.isRejected(j) && idx.MayHaveIdentifier(names[j]) && match(names[j]) {
+					return true
+				}
+			}
+			return idx.MayHaveMatchingIdentifier(names[i:], match)
+		}
+		if hasValidVerbatimOccurrence(text, name) {
+			if match(name) {
+				return true
+			}
+			state.reject(i, len(names))
+		}
+	}
+	if state.remaining == 0 {
+		return false
+	}
+	return mayHaveNonVerbatimMatching(sf, text, names, match, &state)
 }
 
 // SourceFileMayHaveJSXInContext reports whether ctx.SourceFile may contain any
-// JSX syntax node, backed by [sourceindex.For]. Non-JSX language variants
-// return false before building a per-file index.
+// JSX syntax node. Non-JSX language variants return false immediately without
+// touching FileCache or building a SourceTextIndex. On JSX-variant files, the
+// result is memoized directly on FileCache, reusing an already-built
+// SourceTextIndex when present or running zero-allocation SIMD byte checks
+// otherwise.
 func SourceFileMayHaveJSXInContext(ctx rule.RuleContext) bool {
 	sf := ctx.SourceFile
 	if sf == nil || sf.LanguageVariant != core.LanguageVariantJSX {
 		return false
 	}
-	return sourceindex.For(ctx).MayHaveJSX(sf)
+	cache := ctx.FileCache()
+	if cache != nil {
+		if mayHave, ok := cache.JSXMayHave(); ok {
+			return mayHave
+		}
+		if idx := sourceindex.Peek(ctx); idx != nil {
+			mayHave := idx.MayHaveJSX(sf)
+			cache.SetJSXMayHave(mayHave)
+			return mayHave
+		}
+	}
+	mayHave := sourceFileMayHaveJSXDirect(sf)
+	if cache != nil {
+		cache.SetJSXMayHave(mayHave)
+	}
+	return mayHave
+}
+
+func sourceFileMayHaveJSXDirect(sf *ast.SourceFile) bool {
+	if sf == nil || sf.LanguageVariant != core.LanguageVariantJSX {
+		return false
+	}
+	text := sf.Text()
+	if strings.IndexByte(text, '<') < 0 {
+		return false
+	}
+	if sf.AsNode().Kind != ast.KindSourceFile || hasParseDiagnostics(sf) {
+		return true
+	}
+	return strings.IndexByte(text, '>') >= 0 && strings.IndexByte(text, '/') >= 0
 }
 
 var asciiIdentPartTable = func() [256]bool {
@@ -107,7 +239,10 @@ func SourceFileMayHaveAnyIdentifier(sourceFile *ast.SourceFile, names ...string)
 			return true
 		}
 	}
+	return mayHaveNonVerbatimAny(sourceFile, text, names)
+}
 
+func mayHaveNonVerbatimAny(sourceFile *ast.SourceFile, text string, names []string) bool {
 	var state escapeMaskState
 	hasCR := false
 	crChecked := false
@@ -183,7 +318,16 @@ func SourceFileMayHaveMatchingIdentifier(sourceFile *ast.SourceFile, names []str
 	if state.remaining == 0 {
 		return false
 	}
+	return mayHaveNonVerbatimMatching(sourceFile, text, names, match, &state)
+}
 
+func mayHaveNonVerbatimMatching(
+	sourceFile *ast.SourceFile,
+	text string,
+	names []string,
+	match func(string) bool,
+	state *escapeMaskState,
+) bool {
 	hasCR := false
 	crChecked := false
 	hasJSDocSig := false
@@ -231,7 +375,7 @@ func SourceFileMayHaveMatchingIdentifier(sourceFile *ast.SourceFile, names []str
 	if state.remaining == 0 || strings.IndexByte(text, '\\') < 0 {
 		return false
 	}
-	return mayContainEscaped(text, "", names, match, &state)
+	return mayContainEscaped(text, "", names, match, state)
 }
 
 // SourceTextMayContainEscapedIdentifier reports whether text (assumed to come

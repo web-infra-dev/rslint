@@ -36,14 +36,14 @@ func (m calleeObjectMode) matches(name string) bool {
 	return false
 }
 
-func (m calleeObjectMode) sourceMayMatch(sf *ast.SourceFile) bool {
+func (m calleeObjectMode) sourceMayMatch(ctx rule.RuleContext) bool {
 	switch m {
 	case calleeModeReactDOM:
-		return utils.SourceFileMayHaveIdentifier(sf, "ReactDOM")
+		return utils.SourceFileMayHaveIdentifierInContext(ctx, "ReactDOM")
 	case calleeModeReactOrDOM:
-		return utils.SourceFileMayHaveAnyIdentifier(sf, "ReactDOM", "React")
+		return utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "ReactDOM", "React")
 	case calleeModeReact:
-		return utils.SourceFileMayHaveIdentifier(sf, "React")
+		return utils.SourceFileMayHaveIdentifierInContext(ctx, "React")
 	}
 	return true
 }
@@ -140,11 +140,11 @@ var NoRenderReturnValueRule = rule.Rule{
 	Name:   "react/no-render-return-value",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "render") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "render") {
 			return nil
 		}
 		mode := selectCalleeObjectMode(reactutil.GetReactSettings(ctx))
-		if !mode.sourceMayMatch(ctx.SourceFile) {
+		if !mode.sourceMayMatch(ctx) {
 			return nil
 		}
 		// Copy after early exits so ctx does not escape on the fast path.

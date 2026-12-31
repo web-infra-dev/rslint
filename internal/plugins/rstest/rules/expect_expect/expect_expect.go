@@ -18,8 +18,8 @@ import (
 // Both names have to be checked. Gating on `expect` alone switched the hook off
 // for a file that asserts only through `assert`, which left every resolved
 // `assert` binding unrecognized however well the analysis could resolve it.
-func sourceMayContainRstestAssertion(sourceFile *ast.SourceFile) bool {
-	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, "expect", "assert")
+func sourceMayContainRstestAssertion(ctx rule.RuleContext) bool {
+	return utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "expect", "assert")
 }
 
 var ExpectExpectRule = shared.NewRule(shared.Config{
@@ -37,7 +37,7 @@ var ExpectExpectRule = shared.NewRule(shared.Config{
 		// same resolution rstest/no-conditional-expect consumes so both rules
 		// agree on what an assertion is.
 		var isAssertion func(node *ast.Node) bool
-		if sourceMayContainRstestAssertion(ctx.SourceFile) {
+		if sourceMayContainRstestAssertion(ctx) {
 			isAssertion = func(node *ast.Node) bool {
 				return analysis.IsExpectCall(node) || analysis.IsAssertCall(node)
 			}

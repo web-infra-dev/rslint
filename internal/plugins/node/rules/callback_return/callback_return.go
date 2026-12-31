@@ -97,7 +97,7 @@ var CallbackReturnRule = rule.Rule{
 		if len(opts.names) == 0 {
 			return nil
 		}
-		if opts.allPlainIdentifiers && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.plainNames...) {
+		if opts.allPlainIdentifiers && !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, opts.plainNames...) {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

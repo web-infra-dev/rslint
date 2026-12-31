@@ -1,8 +1,6 @@
 package no_async_promise_executor
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -17,17 +15,17 @@ var asyncMessage = rule.RuleMessage{
 	Description: "Promise executor functions should not be async.",
 }
 
-func sourceMayUsePromise(sourceFile *ast.SourceFile) bool {
+func sourceMayUsePromise(ctx rule.RuleContext) bool {
 	// Every async executor spells the contextual `async` keyword contiguously;
 	// check it first so non-async files exit before checking `Promise`.
 	// Stay conservative for direct callers that do not provide parser metadata.
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
+	if ctx.SourceFile == nil || ctx.SourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
-	if !strings.Contains(sourceFile.Text(), "async") {
+	if !utils.SourceFileMayHaveIdentifierInContext(ctx, "async") {
 		return false
 	}
-	return utils.SourceFileMayHaveIdentifier(sourceFile, "Promise")
+	return utils.SourceFileMayHaveIdentifierInContext(ctx, "Promise")
 }
 
 func enclosingPromiseScope(node *ast.Node) *ast.Node {
@@ -175,7 +173,7 @@ var NoAsyncPromiseExecutorRule = rule.Rule{
 	Name:   "no-async-promise-executor",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !sourceMayUsePromise(ctx.SourceFile) {
+		if !sourceMayUsePromise(ctx) {
 			return nil
 		}
 		if !ctx.Globals.Access("Promise").IsDeclared() {

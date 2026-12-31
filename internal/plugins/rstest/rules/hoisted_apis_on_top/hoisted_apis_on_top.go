@@ -44,7 +44,7 @@ var HoistedApisOnTopRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !rstestUtils.MayContainRstestUtilities(ctx) ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, hoistedAPINames...) {
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, hoistedAPINames...) {
 			return nil
 		}
 		ruleCtx := ctx

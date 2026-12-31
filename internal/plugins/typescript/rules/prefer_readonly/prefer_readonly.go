@@ -616,9 +616,9 @@ var PreferReadonlyRule = rule.CreateRule(rule.Rule{
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, rawOpts []any) rule.RuleListeners {
 		if ctx.TypeChecker == nil ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "class") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "class") ||
 			(ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '#') < 0 &&
-				!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "private")) {
+				!utils.SourceFileMayHaveIdentifierInContext(ctx, "private")) {
 			return nil
 		}
 

@@ -50,7 +50,7 @@ var HandleCallbackErrRule = rule.Rule{
 		if opts.invalid {
 			return nil
 		}
-		if opts.pattern == nil && !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, opts.name) {
+		if opts.pattern == nil && !utils.SourceFileMayHaveIdentifierInContext(ctx, opts.name) {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

@@ -44,7 +44,7 @@ var NoElseReturnRule = rule.Rule{
 	Name:   "no-else-return",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, ruleOptions []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "else") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "else") {
 			return nil
 		}
 		ruleCtx := ctx

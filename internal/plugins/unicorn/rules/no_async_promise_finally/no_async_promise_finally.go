@@ -24,7 +24,7 @@ var NoAsyncPromiseFinallyRule = rule.Rule{
 	Name:   "unicorn/no-async-promise-finally",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		hasFinally := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "finally")
+		hasFinally := utils.SourceFileMayHaveIdentifierInContext(ctx, "finally")
 		if !hasFinally && ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '[') < 0 {
 			return nil
 		}

@@ -27,7 +27,7 @@ var NoUselessElseRule = rule.Rule{
 	Name:   "unicorn/" + messageID,
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "else") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "else") {
 			return nil
 		}
 		ruleCtx := ctx

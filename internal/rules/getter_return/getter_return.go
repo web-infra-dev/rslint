@@ -152,7 +152,7 @@ func buildGetterReturnListeners(ctx rule.RuleContext, opts Options) rule.RuleLis
 			reportGetterReturn(ctx, node, opts)
 		},
 	}
-	if accessor.MayHavePropertyDescriptorCall(ctx.SourceFile) {
+	if accessor.MayHavePropertyDescriptorCallInContext(ctx) {
 		listeners[ast.KindObjectLiteralExpression] = func(node *ast.Node) {
 			checkPropertyDescriptor(ctx, node, opts)
 		}
@@ -165,7 +165,7 @@ var GetterReturnRule = rule.Rule{
 	Name:   "getter-return",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "get") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "get") {
 			return nil
 		}
 		return buildGetterReturnListeners(ctx, parseOptions(options))

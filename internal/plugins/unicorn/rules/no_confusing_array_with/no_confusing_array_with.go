@@ -41,7 +41,7 @@ var NoConfusingArrayWithRule = rule.Rule{
 	Name:   "unicorn/no-confusing-array-with",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "with") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "with") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

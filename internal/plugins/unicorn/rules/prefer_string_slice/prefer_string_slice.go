@@ -25,7 +25,7 @@ var PreferStringSliceRule = rule.Rule{
 	Name:   "unicorn/prefer-string-slice",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "substr", "substring") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "substr", "substring") {
 			return nil
 		}
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {

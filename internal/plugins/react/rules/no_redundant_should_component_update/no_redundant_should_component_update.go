@@ -53,8 +53,8 @@ var NoRedundantShouldComponentUpdateRule = rule.Rule{
 	Name:   "react/no-redundant-should-component-update",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "shouldComponentUpdate") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "PureComponent") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "shouldComponentUpdate") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "PureComponent") {
 			return nil
 		}
 		ruleCtx := ctx

@@ -107,7 +107,7 @@ var NoRestrictedRstestMethodsRule = rule.Rule{
 			return nil
 		}
 		if len(restricted.names) > 0 &&
-			!internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, restricted.names...) {
+			!internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, restricted.names...) {
 			return nil
 		}
 		return runNoRestrictedRstestMethods(ctx, restricted.methods)

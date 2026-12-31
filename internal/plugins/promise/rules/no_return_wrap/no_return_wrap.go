@@ -157,10 +157,10 @@ var NoReturnWrapRule = rule.Rule{
 		}
 		opts := parseOptions(options)
 		if opts.AllowReject {
-			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "resolve") {
+			if !utils.SourceFileMayHaveIdentifierInContext(ctx, "resolve") {
 				return nil
 			}
-		} else if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "resolve", "reject") {
+		} else if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "resolve", "reject") {
 			return nil
 		}
 		ruleCtx := ctx

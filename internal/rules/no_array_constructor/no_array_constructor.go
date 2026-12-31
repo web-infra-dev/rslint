@@ -209,7 +209,7 @@ var NoArrayConstructorRule = rule.Rule{
 	Name:   "no-array-constructor",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Array") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "Array") {
 			return nil
 		}
 		ruleCtx := ctx

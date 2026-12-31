@@ -51,7 +51,7 @@ func TestSourceMayContainMergePair(t *testing.T) {
 			testCase.source,
 			core.ScriptKindTS,
 		)
-		if got := sourceMayContainMergePair(sourceFile); got != testCase.want {
+		if got := sourceMayContainMergePair(rule.RuleContext{SourceFile: sourceFile}); got != testCase.want {
 			t.Errorf(
 				"sourceMayContainMergePair(%q) = %t, want %t",
 				testCase.source,
@@ -63,7 +63,7 @@ func TestSourceMayContainMergePair(t *testing.T) {
 }
 
 func TestSourceMayContainMergePairKeepsUnknownSourceFile(t *testing.T) {
-	if !sourceMayContainMergePair(nil) {
+	if !sourceMayContainMergePair(rule.RuleContext{}) {
 		t.Error("nil source file must conservatively keep the rule enabled")
 	}
 
@@ -75,7 +75,7 @@ func TestSourceMayContainMergePairKeepsUnknownSourceFile(t *testing.T) {
 		`expect(spy).toHaveBeenCalledOnce(); expect(spy).toHaveBeenCalledWith(value);`,
 		core.ScriptKindTS,
 	)
-	if !sourceMayContainMergePair(sourceFile) {
+	if !sourceMayContainMergePair(rule.RuleContext{SourceFile: sourceFile}) {
 		t.Error("the compiler must collect identifier names before checking an uncached source file")
 	}
 }

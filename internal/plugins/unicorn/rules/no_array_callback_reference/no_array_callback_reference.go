@@ -60,7 +60,7 @@ var NoArrayCallbackReferenceRule = rule.Rule{
 	Name:   "unicorn/no-array-callback-reference",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, iteratorMethods...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, iteratorMethods...) {
 			return nil
 		}
 		ignored := resolveOptions(ctx, options).ignored

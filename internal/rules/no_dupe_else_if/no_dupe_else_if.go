@@ -16,7 +16,7 @@ var NoDupeElseIfRule = rule.Rule{
 	Name:   "no-dupe-else-if",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "else") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "else") {
 			return nil
 		}
 		ruleCtx := ctx

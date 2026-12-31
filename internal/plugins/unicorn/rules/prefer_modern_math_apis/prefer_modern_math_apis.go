@@ -20,12 +20,12 @@ var PreferModernMathApisRule = rule.Rule{
 	Name:   "unicorn/prefer-modern-math-apis",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Math") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "Math") {
 			return nil
 		}
-		hasLog := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "log") &&
-			utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "LOG10E", "LOG2E", "LN10", "LN2")
-		hasSqrt := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "sqrt")
+		hasLog := utils.SourceFileMayHaveIdentifierInContext(ctx, "log") &&
+			utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "LOG10E", "LOG2E", "LN10", "LN2")
+		hasSqrt := utils.SourceFileMayHaveIdentifierInContext(ctx, "sqrt")
 		if !hasLog && !hasSqrt {
 			return nil
 		}

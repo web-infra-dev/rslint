@@ -114,7 +114,7 @@ var NoPromiseInCallbackRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !promiseutil.MayHavePromiseLikeCall(ctx) ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "err", "error") {
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "err", "error") {
 			return nil
 		}
 		ruleCtx := ctx

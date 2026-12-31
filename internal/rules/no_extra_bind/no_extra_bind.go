@@ -72,7 +72,7 @@ var NoExtraBindRule = rule.Rule{
 	Name:   "no-extra-bind",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "bind") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "bind") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

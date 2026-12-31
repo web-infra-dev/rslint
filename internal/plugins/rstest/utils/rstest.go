@@ -4,7 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils/sourceindex"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -185,7 +185,6 @@ const (
 )
 
 type rstestSignals struct {
-	idx      *sourceindex.SourceTextIndex
 	computed uint8
 	present  uint8
 }
@@ -203,16 +202,9 @@ func rstestSignalsForFile(ctx rule.RuleContext) *rstestSignals {
 	})
 }
 
-func (s *rstestSignals) index(ctx rule.RuleContext) *sourceindex.SourceTextIndex {
-	if s.idx == nil {
-		s.idx = sourceindex.For(ctx)
-	}
-	return s.idx
-}
-
 func (s *rstestSignals) hasOne(ctx rule.RuleContext, bit uint8, name string) bool {
 	if s.computed&bit == 0 {
-		if s.index(ctx).MayHaveIdentifier(name) {
+		if internalUtils.SourceFileMayHaveIdentifierInContext(ctx, name) {
 			s.present |= bit
 		}
 		s.computed |= bit
@@ -222,7 +214,7 @@ func (s *rstestSignals) hasOne(ctx rule.RuleContext, bit uint8, name string) boo
 
 func (s *rstestSignals) hasAny(ctx rule.RuleContext, bit uint8, names ...string) bool {
 	if s.computed&bit == 0 {
-		if s.index(ctx).MayHaveAnyIdentifier(names...) {
+		if internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, names...) {
 			s.present |= bit
 		}
 		s.computed |= bit

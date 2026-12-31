@@ -77,7 +77,7 @@ var ConsistentRstestNamespaceRule = rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := resolveOptions(ctx, options)
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, opts.disallowed) {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, opts.disallowed) {
 			return nil
 		}
 		return runConsistentRstestNamespace(ctx, opts.preferred, opts.disallowed)

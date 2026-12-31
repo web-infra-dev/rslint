@@ -12,7 +12,7 @@ import (
 var PreferEachRule = shared.NewRule(shared.Config{
 	Name: "jest/prefer-each",
 	MayRun: func(ctx rule.RuleContext) bool {
-		return jestUtils.MayContainJestCall(ctx) && internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "for")
+		return jestUtils.MayContainJestCall(ctx) && internalUtils.SourceFileMayHaveIdentifierInContext(ctx, "for")
 	},
 	// Jest exposes `it` and `test` everywhere; a single registered test is
 	// always recommended as `it.each`, whichever spelling the loop used.

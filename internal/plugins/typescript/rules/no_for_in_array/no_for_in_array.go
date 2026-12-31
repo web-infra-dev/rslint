@@ -19,7 +19,7 @@ var NoForInArrayRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "for") || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "in") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "for") || !utils.SourceFileMayHaveIdentifierInContext(ctx, "in") {
 			return nil
 		}
 		return buildListeners(ctx)

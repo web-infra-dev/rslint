@@ -27,7 +27,7 @@ var NoMixedEnumsRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "enum") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "enum") {
 			return nil
 		}
 		return buildListeners(ctx)

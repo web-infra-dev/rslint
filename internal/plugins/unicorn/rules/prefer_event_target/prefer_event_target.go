@@ -24,7 +24,7 @@ var PreferEventTargetRule = rule.Rule{
 	Name:   "unicorn/prefer-event-target",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, eventEmitterName) {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, eventEmitterName) {
 			return nil
 		}
 		return newListeners(ctx)

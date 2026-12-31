@@ -35,8 +35,8 @@ var NoArrayFromFillRule = rule.Rule{
 	Name:   "unicorn/no-array-from-fill",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "fill") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "from") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "fill") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "from") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

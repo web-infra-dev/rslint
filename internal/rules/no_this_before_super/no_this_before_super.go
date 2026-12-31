@@ -74,7 +74,7 @@ var NoThisBeforeSuperRule = rule.Rule{
 	Name:   "no-this-before-super",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "extends") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "extends") {
 			return nil
 		}
 		ruleCtx := ctx

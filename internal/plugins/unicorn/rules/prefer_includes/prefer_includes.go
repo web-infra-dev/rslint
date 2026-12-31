@@ -45,8 +45,8 @@ var PreferIncludesRule = rule.Rule{
 	Name:   "unicorn/prefer-includes",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		hasIndexOf := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "indexOf", "lastIndexOf")
-		hasSome := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "some")
+		hasIndexOf := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "indexOf", "lastIndexOf")
+		hasSome := utils.SourceFileMayHaveIdentifierInContext(ctx, "some")
 		if !hasIndexOf && !hasSome {
 			return rule.RuleListeners{}
 		}

@@ -42,7 +42,7 @@ var NoImportModuleExportsRule = rule.Rule{
 	Name:   "import/no-import-module-exports",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "module", "exports") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "module", "exports") {
 			return nil
 		}
 		fileName := tspath.NormalizePath(ctx.SourceFile.FileName().AsString())

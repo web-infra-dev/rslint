@@ -110,8 +110,8 @@ var PreferObjectHasOwnRule = rule.Rule{
 	Name:   "prefer-object-has-own",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "hasOwnProperty") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "call") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "hasOwnProperty") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "call") {
 			return nil
 		}
 		ruleCtx := ctx

@@ -8,15 +8,13 @@ import (
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/no_conditional_expect"
 )
 
-func sourceMayContainConditionalRstestExpect(sourceFile *ast.SourceFile) bool {
-	return utils.SourceFileMayHaveIdentifier(sourceFile, "expect")
+func sourceMayContainConditionalRstestExpect(ctx rule.RuleContext) bool {
+	return utils.SourceFileMayHaveIdentifierInContext(ctx, "expect")
 }
 
 var NoConditionalExpectRule = shared.NewRule(shared.Config{
-	Name: "rstest/no-conditional-expect",
-	MayRun: func(ctx rule.RuleContext) bool {
-		return sourceMayContainConditionalRstestExpect(ctx.SourceFile)
-	},
+	Name:   "rstest/no-conditional-expect",
+	MayRun: sourceMayContainConditionalRstestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{

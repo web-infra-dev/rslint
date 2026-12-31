@@ -45,6 +45,6 @@ var NoNodejsModulesRule = rule.Rule{
 				// Upstream reports the entire declaration/call, with no message ID or edits.
 				ctx.ReportNode(source.Declaration(), rule.RuleMessage{Description: `Do not import Node.js builtin module "` + name + `"`})
 			}
-		}, import_utils.VisitModulesOptions{ESModule: true, Commonjs: true, SourceFile: ctx.SourceFile})
+		}, import_utils.VisitModulesOptions{ESModule: true, Commonjs: true, Context: ctx})
 	},
 }

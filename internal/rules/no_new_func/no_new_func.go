@@ -18,7 +18,7 @@ var NoNewFuncRule = rule.Rule{
 	Name:   "no-new-func",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Function") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "Function") {
 			return nil
 		}
 		ruleCtx := ctx

@@ -50,8 +50,8 @@ var NoInnerDeclarationsRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
-		checkFunctions := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "function")
-		checkVars := opts.both && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "var")
+		checkFunctions := utils.SourceFileMayHaveIdentifierInContext(ctx, "function")
+		checkVars := opts.both && utils.SourceFileMayHaveIdentifierInContext(ctx, "var")
 		if !checkFunctions && !checkVars {
 			return nil
 		}

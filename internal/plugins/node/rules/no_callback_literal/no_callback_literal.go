@@ -11,7 +11,7 @@ var NoCallbackLiteralRule = rule.Rule{
 	Name:   "node/no-callback-literal",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "cb", "callback") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "cb", "callback") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

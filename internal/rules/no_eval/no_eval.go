@@ -16,11 +16,11 @@ var noEvalMessage = rule.RuleMessage{
 	Description: "`eval` can be harmful.",
 }
 
-func sourceMayUseEval(sourceFile *ast.SourceFile) bool {
+func sourceMayUseEval(ctx rule.RuleContext) bool {
 	// Stay conservative for direct callers that do not provide parser metadata.
-	// SourceFileMayHaveIdentifier covers normalized identifiers, string literals,
-	// and no-substitution template literals (including escaped spellings).
-	return utils.SourceFileMayHaveIdentifier(sourceFile, "eval")
+	// SourceFileMayHaveIdentifierInContext covers normalized identifiers, string
+	// literals, and no-substitution template literals (including escaped spellings).
+	return utils.SourceFileMayHaveIdentifierInContext(ctx, "eval")
 }
 
 // parseOptions returns the `allowIndirect` option.
@@ -41,7 +41,7 @@ var NoEvalRule = rule.Rule{
 	Name:   "no-eval",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !sourceMayUseEval(ctx.SourceFile) {
+		if !sourceMayUseEval(ctx) {
 			return nil
 		}
 

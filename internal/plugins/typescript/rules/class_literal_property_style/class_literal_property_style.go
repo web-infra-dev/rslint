@@ -370,7 +370,7 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 	Name:   "class-literal-property-style",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "class") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "class") {
 			return nil
 		}
 
@@ -381,7 +381,7 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
-		if style == "getters" && !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "readonly") {
+		if style == "getters" && !utils.SourceFileMayHaveIdentifierInContext(ctx, "readonly") {
 			return nil
 		}
 

@@ -26,7 +26,7 @@ var NoInterpolationInSnapshotsRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !utils.MayContainJestExpect(ctx) ||
-			!rslintUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, inlineSnapshotMatchers...) ||
+			!rslintUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, inlineSnapshotMatchers...) ||
 			(ctx.SourceFile != nil && !strings.Contains(ctx.SourceFile.Text(), "${")) {
 			return nil
 		}

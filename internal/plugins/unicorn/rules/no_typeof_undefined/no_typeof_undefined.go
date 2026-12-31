@@ -42,8 +42,8 @@ var NoTypeofUndefinedRule = rule.Rule{
 	Name:   "unicorn/no-typeof-undefined",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "typeof") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "undefined") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "typeof") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "undefined") {
 			return nil
 		}
 		checkGlobals := checkGlobalVariables(rawOptions)

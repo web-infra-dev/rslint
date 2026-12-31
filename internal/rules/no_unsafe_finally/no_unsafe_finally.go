@@ -69,7 +69,7 @@ var NoUnsafeFinallyRule = rule.Rule{
 	Name:   "no-unsafe-finally",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "finally") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "finally") {
 			return nil
 		}
 		ruleCtx := ctx

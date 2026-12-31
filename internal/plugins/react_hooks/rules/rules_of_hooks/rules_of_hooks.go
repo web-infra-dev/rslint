@@ -235,8 +235,8 @@ func mayBeHookCallee(node *ast.Node) bool {
 	return false
 }
 
-func sourceMayUseEffectEvent(sourceFile *ast.SourceFile) bool {
-	return utils.SourceFileMayHaveIdentifier(sourceFile, "useEffectEvent")
+func sourceMayUseEffectEvent(ctx rule.RuleContext) bool {
+	return utils.SourceFileMayHaveIdentifierInContext(ctx, "useEffectEvent")
 }
 
 // eeRegistry tracks `const X = useEffectEvent(...)` declarations per enclosing
@@ -558,7 +558,7 @@ func runRulesOfHooks(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	sf := ctx.SourceFile
 	var registry *eeRegistry
 	var additionalRe *esregexp.RegExp
-	if sourceMayUseEffectEvent(sf) {
+	if sourceMayUseEffectEvent(ctx) {
 		registry = collectEffectEventBindings(sf)
 		if registry != nil {
 			additionalRe = resolveAdditionalHooks(ctx, options)

@@ -56,7 +56,7 @@ var NoRelativePackagesRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		visitorOptions := getVisitorOptions(ctx, options)
-		visitorOptions.SourceFile = ctx.SourceFile
+		visitorOptions.Context = ctx
 		settings := import_utils.SettingsFor(ctx)
 		var resolver *import_utils.ImportResolver
 		reportedResolverError := false

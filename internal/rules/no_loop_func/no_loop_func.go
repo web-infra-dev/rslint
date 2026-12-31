@@ -504,7 +504,7 @@ var NoLoopFuncRule = rule.Rule{
 	Name:   "no-loop-func",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "for", "while", "do") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "for", "while", "do") {
 			return nil
 		}
 		ruleCtx := ctx

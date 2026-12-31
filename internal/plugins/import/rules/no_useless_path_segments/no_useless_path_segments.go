@@ -156,7 +156,7 @@ var NoUselessPathSegmentsRule = rule.Rule{
 					report(proposed)
 				}
 			}
-		}, import_utils.VisitModulesOptions{ESModule: true, Commonjs: opts.commonjs, SourceFile: ctx.SourceFile})
+		}, import_utils.VisitModulesOptions{ESModule: true, Commonjs: opts.commonjs, Context: ctx})
 	},
 }
 

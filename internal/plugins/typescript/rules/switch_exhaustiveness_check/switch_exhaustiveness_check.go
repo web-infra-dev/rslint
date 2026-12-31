@@ -127,7 +127,7 @@ type missingCase struct {
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	if ctx.TypeChecker == nil || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "switch") {
+	if ctx.TypeChecker == nil || !utils.SourceFileMayHaveIdentifierInContext(ctx, "switch") {
 		return nil
 	}
 	return buildListeners(ctx, options)

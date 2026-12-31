@@ -18,7 +18,7 @@ var SortDefaultPropsRule = rule.Rule{
 	Name:   "react/sort-default-props",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "defaultProps", "getDefaultProps") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "defaultProps", "getDefaultProps") {
 			return nil
 		}
 		ruleCtx := ctx

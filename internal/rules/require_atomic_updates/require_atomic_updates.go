@@ -1234,7 +1234,7 @@ var RequireAtomicUpdatesRule = rule.Rule{
 	Name:   "require-atomic-updates",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "await", "yield") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "await", "yield") {
 			return nil
 		}
 		ruleCtx := ctx

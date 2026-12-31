@@ -70,8 +70,7 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-			if !utils.SourceFileMayHaveAnyIdentifier(
-				ctx.SourceFile,
+			if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx,
 				implementationMethod,
 				implementationMethod+"Once",
 				returnValueMethod,

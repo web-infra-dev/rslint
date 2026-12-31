@@ -152,7 +152,7 @@ var ForbidForeignPropTypesRule = rule.Rule{
 	Name:   "react/forbid-foreign-prop-types",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "propTypes") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "propTypes") {
 			return nil
 		}
 		ruleCtx := ctx

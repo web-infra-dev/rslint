@@ -16,8 +16,8 @@ var StateInConstructorRule = rule.Rule{
 	Name:   "react/state-in-constructor",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "state") ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "state") ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "Component", "PureComponent") {
 			return nil
 		}
 		ruleCtx := ctx

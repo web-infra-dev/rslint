@@ -142,12 +142,12 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	if opts.rule == nil {
 		return nil
 	}
-	hasBoolean := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "boolean")
-	if !hasBoolean && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.propTypeNamesList...) {
+	hasBoolean := utils.SourceFileMayHaveIdentifierInContext(ctx, "boolean")
+	if !hasBoolean && !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, opts.propTypeNamesList...) {
 		return nil
 	}
 	ruleCtx := ctx
-	hasPropTypes := utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "propTypes")
+	hasPropTypes := utils.SourceFileMayHaveIdentifierInContext(ruleCtx, "propTypes")
 
 	settings := reactutil.GetReactSettings(ruleCtx)
 	pragma := settings.EffectivePragma(ruleCtx)

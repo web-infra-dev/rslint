@@ -56,7 +56,7 @@ var NoUselessCallRule = rule.Rule{
 	Name:   "no-useless-call",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "call", "apply") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "call", "apply") {
 			return nil
 		}
 		ruleCtx := ctx

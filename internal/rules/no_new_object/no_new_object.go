@@ -10,7 +10,7 @@ var NoNewObjectRule = rule.Rule{
 	Name:   "no-new-object",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Object") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "Object") {
 			return nil
 		}
 		ruleCtx := ctx

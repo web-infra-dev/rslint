@@ -17,11 +17,11 @@ var NoCanvasToImageRule = rule.Rule{
 	Name:   "unicorn/no-canvas-to-image",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		mayDrawImage := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "drawImage") &&
-			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "loadImage") &&
-			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "toDataURL")
-		mayPutImageData := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "putImageData") &&
-			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "getImageData")
+		mayDrawImage := utils.SourceFileMayHaveIdentifierInContext(ctx, "drawImage") &&
+			utils.SourceFileMayHaveIdentifierInContext(ctx, "loadImage") &&
+			utils.SourceFileMayHaveIdentifierInContext(ctx, "toDataURL")
+		mayPutImageData := utils.SourceFileMayHaveIdentifierInContext(ctx, "putImageData") &&
+			utils.SourceFileMayHaveIdentifierInContext(ctx, "getImageData")
 		if !mayDrawImage && !mayPutImageData {
 			return nil
 		}

@@ -30,7 +30,7 @@ var NoFocusedTestsRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !rstestUtils.MayContainRstestBlock(ctx) ||
-			!internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "only") {
+			!internalUtils.SourceFileMayHaveIdentifierInContext(ctx, "only") {
 			return nil
 		}
 		ruleCtx := ctx

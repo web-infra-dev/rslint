@@ -24,7 +24,7 @@ var RequireAwaitedExpectPollRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !rstestUtils.MayContainRstestExpect(ctx) ||
-			!internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, awaitedExpectFactories...) {
+			!internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, awaitedExpectFactories...) {
 			return nil
 		}
 		ruleCtx := ctx

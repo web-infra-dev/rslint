@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -84,6 +85,18 @@ func SourceFileMentionsHook(sourceFile *ast.SourceFile, aliases ...string) bool 
 		return true
 	}
 	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, aliases...)
+}
+
+// SourceFileMentionsHookInContext is the adaptive file-cached equivalent of
+// [SourceFileMentionsHook].
+func SourceFileMentionsHookInContext(ctx rule.RuleContext, aliases ...string) bool {
+	if ctx.SourceFile == nil {
+		return false
+	}
+	if utils.SourceFileMayHaveAnyIdentifierInContext(ctx, HooksOrder...) {
+		return true
+	}
+	return utils.SourceFileMayHaveAnyIdentifierInContext(ctx, aliases...)
 }
 
 // HookOrderIndex returns the expected declaration order index for a hook name,

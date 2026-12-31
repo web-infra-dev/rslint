@@ -12,7 +12,7 @@ import (
 var PreferSnapshotHintRule = shared.NewRule(shared.Config{
 	Name: "jest/prefer-snapshot-hint",
 	MayRun: func(ctx rule.RuleContext) bool {
-		return utils.MayContainJestExpect(ctx) && internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "toMatchSnapshot", "toThrowErrorMatchingSnapshot")
+		return utils.MayContainJestExpect(ctx) && internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, "toMatchSnapshot", "toThrowErrorMatchingSnapshot")
 	},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := utils.GetJestCallAnalysis(ctx)

@@ -37,7 +37,7 @@ var PreferAddEventListenerOptionsRule = rule.Rule{
 	Name:   "unicorn/prefer-add-event-listener-options",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "addEventListener") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "addEventListener") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

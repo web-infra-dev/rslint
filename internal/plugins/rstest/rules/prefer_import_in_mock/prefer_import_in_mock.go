@@ -75,7 +75,7 @@ var PreferImportInMockRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		if !rstestUtils.MayContainRstestUtilities(ctx) ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, mockMethodNames...) {
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, mockMethodNames...) {
 			return nil
 		}
 		opts := resolveOptions(ctx, rawOptions)

@@ -232,8 +232,8 @@ var NoDuplicateImportsRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOpts []any) rule.RuleListeners {
 		opts := parseOptions(rawOpts)
-		hasImport := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "import")
-		hasExport := opts.includeExports && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "export")
+		hasImport := utils.SourceFileMayHaveIdentifierInContext(ctx, "import")
+		hasExport := opts.includeExports && utils.SourceFileMayHaveIdentifierInContext(ctx, "export")
 		if !hasImport && !hasExport {
 			return nil
 		}

@@ -188,8 +188,8 @@ func (analysis *JestCallAnalysis) HookCallbacks() map[*ast.Node]bool {
 		return analysis.hookCallbacks
 	}
 	callbacks := map[*ast.Node]bool{}
-	if !testFramework.SourceFileMentionsHook(
-		analysis.ctx.SourceFile,
+	if !testFramework.SourceFileMentionsHookInContext(
+		analysis.ctx,
 		hookGlobalAliases(analysis.ctx.Settings)...,
 	) {
 		analysis.hookCallbacks = callbacks

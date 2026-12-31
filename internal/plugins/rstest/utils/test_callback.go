@@ -106,7 +106,7 @@ func collectRstestTestCallbacks(analysis *RstestCallAnalysis) RstestTestCallback
 // walkRstestCallbackRegistrations.
 func collectRstestHookCallbacks(analysis *RstestCallAnalysis) map[*ast.Node]bool {
 	callbacks := map[*ast.Node]bool{}
-	if !testFramework.SourceFileMentionsHook(analysis.ctx.SourceFile) {
+	if !testFramework.SourceFileMentionsHookInContext(analysis.ctx) {
 		return callbacks
 	}
 	pending := map[string]bool{}

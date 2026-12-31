@@ -69,7 +69,7 @@ func MakeNoMethodSetStateRule(cfg NoMethodSetStateConfig) rule.Rule {
 			if cfg.ShouldBeNoop != nil && cfg.ShouldBeNoop(ctx.Settings) {
 				return nil
 			}
-			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "setState") {
+			if !utils.SourceFileMayHaveIdentifierInContext(ctx, "setState") {
 				return nil
 			}
 			// Copy after early exits so ctx does not escape on the fast path.

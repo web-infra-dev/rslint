@@ -25,7 +25,7 @@ var RequirePostMessageTargetOriginRule = rule.Rule{
 	Name:   "unicorn/require-post-message-target-origin",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "postMessage") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "postMessage") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

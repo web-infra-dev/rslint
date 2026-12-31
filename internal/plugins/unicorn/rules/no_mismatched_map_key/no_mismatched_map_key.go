@@ -16,8 +16,8 @@ var NoMismatchedMapKeyRule = rule.Rule{
 	Name:   "unicorn/no-mismatched-map-key",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "has") ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "get", "set") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "has") ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "get", "set") {
 			return nil
 		}
 		a := analyzer{ctx: ctx}

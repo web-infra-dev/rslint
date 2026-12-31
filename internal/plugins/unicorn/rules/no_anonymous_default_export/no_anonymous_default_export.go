@@ -132,7 +132,7 @@ func suggestionName(ctx rule.RuleContext, node *ast.Node) string {
 		name += "_"
 	}
 	// No scope can conflict with a name absent from both the file and globals.
-	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, name) {
+	if !utils.SourceFileMayHaveIdentifierInContext(ctx, name) {
 		access := ctx.Globals.Access(name)
 		if access != utils.GlobalAccessReadonly && access != utils.GlobalAccessWritable {
 			return name

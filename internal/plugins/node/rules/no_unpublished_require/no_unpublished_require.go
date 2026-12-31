@@ -19,7 +19,7 @@ var NoUnpublishedRequireRule = rule.Rule{
 	Name:   "node/no-unpublished-require",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !nodeutil.MayHaveRequire(ctx.SourceFile) {
+		if !nodeutil.MayHaveRequireInContext(ctx) {
 			return nil
 		}
 		var opts map[string]any

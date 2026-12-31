@@ -45,8 +45,8 @@ var ConsistentDateCloneRule = rule.Rule{
 	Name:   "unicorn/consistent-date-clone",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "getTime") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Date") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "getTime") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "Date") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

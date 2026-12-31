@@ -481,7 +481,7 @@ var JsxNoTargetBlankRule = rule.Rule{
 		// Under default options (warnOnSpreadAttributes=false), a report
 		// requires a JSX `target` attribute. When warnOnSpreadAttributes=true,
 		// a JSX spread (`...`) can also trigger checking without `target`.
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "target") &&
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "target") &&
 			(!opts.warnOnSpreadAttributes || !strings.Contains(ctx.SourceFile.Text(), "...")) {
 			return nil
 		}

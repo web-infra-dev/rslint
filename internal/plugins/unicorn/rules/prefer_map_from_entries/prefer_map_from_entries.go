@@ -68,7 +68,7 @@ func (s *ruleState) hasDirectEval(scopeBlock *ast.Node) bool {
 		return false
 	}
 	if s.evalMayExist == 0 {
-		if utils.SourceFileMayHaveIdentifier(s.ctx.SourceFile, "eval") {
+		if utils.SourceFileMayHaveIdentifierInContext(s.ctx, "eval") {
 			s.evalMayExist = 2
 		} else {
 			s.evalMayExist = 1
@@ -199,7 +199,7 @@ var PreferMapFromEntriesRule = rule.Rule{
 	Name:   "unicorn/prefer-map-from-entries",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "fromEntries") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "fromEntries") {
 			return nil
 		}
 		state := ruleState{ctx: ctx}

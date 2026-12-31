@@ -25,7 +25,7 @@ var NoBooleanSortComparatorRule = rule.Rule{
 	Name:   "unicorn/no-boolean-sort-comparator",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		hasSort := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, sortMethodNames...)
+		hasSort := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, sortMethodNames...)
 		if !hasSort && strings.IndexByte(ctx.SourceFile.Text(), '[') < 0 {
 			return nil
 		}

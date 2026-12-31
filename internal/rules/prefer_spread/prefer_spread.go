@@ -14,7 +14,7 @@ var PreferSpreadRule = rule.Rule{
 		// IsSpecificMemberAccess(..., "", "apply") matches identifiers, string
 		// literals, and no-substitution template literals; SourceFileMayHaveIdentifier
 		// soundly covers verbatim and escaped forms.
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "apply") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "apply") {
 			return nil
 		}
 

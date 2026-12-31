@@ -12,7 +12,7 @@ var PreferDomNodeTextContentRule = rule.Rule{
 	Name:   "unicorn/prefer-dom-node-text-content",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "innerText") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "innerText") {
 			return nil
 		}
 		ruleCtx := ctx

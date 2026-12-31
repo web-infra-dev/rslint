@@ -20,7 +20,7 @@ var NoExtraneousRequireRule = rule.Rule{
 	Name:   "node/no-extraneous-require",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !nodeutil.MayHaveRequire(ctx.SourceFile) {
+		if !nodeutil.MayHaveRequireInContext(ctx) {
 			return nil
 		}
 		p := program.FromContext(&ctx)

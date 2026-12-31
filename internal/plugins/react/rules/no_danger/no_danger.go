@@ -46,7 +46,7 @@ var NoDangerRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !reactutil.SourceFileMayHaveJSXInContext(ctx) ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "dangerouslySetInnerHTML") {
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "dangerouslySetInnerHTML") {
 			return nil
 		}
 		ruleCtx := ctx

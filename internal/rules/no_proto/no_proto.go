@@ -11,7 +11,7 @@ var NoProtoRule = rule.Rule{
 	Name:   "no-proto",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "__proto__") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "__proto__") {
 			return nil
 		}
 		ruleCtx := ctx

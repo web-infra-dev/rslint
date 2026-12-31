@@ -420,8 +420,8 @@ var StaticPropertyPlacementRule = rule.Rule{
 	Name:   "react/static-property-placement",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent") ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, staticPlacementCandidateNames...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "Component", "PureComponent") ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, staticPlacementCandidateNames...) {
 			return nil
 		}
 		ruleCtx := ctx

@@ -74,7 +74,7 @@ var NoLoopFuncRule = rule.CreateRule(rule.Rule{
 		if ctx.TypeChecker == nil {
 			return rule.RuleListeners{}
 		}
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "for", "while", "do") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "for", "while", "do") {
 			return nil
 		}
 		ruleCtx := ctx

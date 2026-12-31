@@ -86,10 +86,10 @@ var ForbidPropTypesRule = rule.Rule{
 		if len(opts.forbid) == 0 {
 			return nil
 		}
-		hasRelevantProp := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "propTypes") ||
-			(opts.checkContextTypes && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "contextTypes")) ||
-			(opts.checkChildContextTypes && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "childContextTypes"))
-		hasShape := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "shape")
+		hasRelevantProp := utils.SourceFileMayHaveIdentifierInContext(ctx, "propTypes") ||
+			(opts.checkContextTypes && utils.SourceFileMayHaveIdentifierInContext(ctx, "contextTypes")) ||
+			(opts.checkChildContextTypes && utils.SourceFileMayHaveIdentifierInContext(ctx, "childContextTypes"))
+		hasShape := utils.SourceFileMayHaveIdentifierInContext(ctx, "shape")
 		if !hasRelevantProp && !hasShape {
 			return nil
 		}

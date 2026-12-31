@@ -12,7 +12,7 @@ import (
 var NoUntypedMockFactoryRule = shared.NewRule(shared.Config{
 	Name: "rstest/no-untyped-mock-factory",
 	MayRun: func(ctx rule.RuleContext) bool {
-		return rstestUtils.MayContainRstestUtilities(ctx) && utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "mock", "doMock", "mockRequire", "doMockRequire")
+		return rstestUtils.MayContainRstestUtilities(ctx) && utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "mock", "doMock", "mockRequire", "doMockRequire")
 	},
 	Unwrap: utils.SkipAssertionsAndParens,
 	CanFixCallee: func(ctx rule.RuleContext, node *ast.Node) bool {

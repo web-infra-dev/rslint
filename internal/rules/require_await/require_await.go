@@ -179,7 +179,7 @@ var RequireAwaitRule = rule.Rule{
 	Name:   "require-await",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "async") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "async") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

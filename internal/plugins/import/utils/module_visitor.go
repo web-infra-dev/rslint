@@ -40,8 +40,13 @@ type VisitModulesOptions struct {
 	CompiledIgnore []*esregexp.RegExp
 	// SourceFile, when provided, allows VisitModules to skip registering
 	// ast.KindCallExpression when the file cannot contain dynamic import(),
-	// require(), or define() calls.
+	// require(), or define() calls. Prefer setting Context when a RuleContext is
+	// available so identifier pre-filters share the per-file adaptive cache.
 	SourceFile *ast.SourceFile
+	// Context, when provided with a non-nil SourceFile, enables file-cached
+	// adaptive identifier pre-filtering for CommonJS require() and AMD
+	// require()/define() calls.
+	Context rule.RuleContext
 }
 
 // MayHaveDynamicImport reports whether sourceFile may contain a runtime
@@ -176,9 +181,19 @@ func VisitModules(visitor func(source modules.Source), options VisitModulesOptio
 		// There is not `ImportExpression` in TypeScript
 	}
 
-	mayHaveImportCall := options.ESModule && (options.SourceFile == nil || MayHaveDynamicImport(options.SourceFile))
-	mayHaveCommon := options.Commonjs && (options.SourceFile == nil || utils.SourceFileMayHaveIdentifier(options.SourceFile, "require"))
-	mayHaveAMD := options.AMD && (options.SourceFile == nil || utils.SourceFileMayHaveAnyIdentifier(options.SourceFile, "require", "define"))
+	sf := options.SourceFile
+	if sf == nil {
+		sf = options.Context.SourceFile
+	}
+	mayHaveImportCall := options.ESModule && (sf == nil || MayHaveDynamicImport(sf))
+	var mayHaveCommon, mayHaveAMD bool
+	if options.Context.SourceFile != nil {
+		mayHaveCommon = options.Commonjs && utils.SourceFileMayHaveIdentifierInContext(options.Context, "require")
+		mayHaveAMD = options.AMD && utils.SourceFileMayHaveAnyIdentifierInContext(options.Context, "require", "define")
+	} else {
+		mayHaveCommon = options.Commonjs && (sf == nil || utils.SourceFileMayHaveIdentifier(sf, "require"))
+		mayHaveAMD = options.AMD && (sf == nil || utils.SourceFileMayHaveAnyIdentifier(sf, "require", "define"))
+	}
 
 	switch {
 	case !mayHaveImportCall && !mayHaveCommon && !mayHaveAMD:

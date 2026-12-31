@@ -164,7 +164,7 @@ var ExtensionsRule = rule.Rule{
 					ctx.ReportNode(source.Specifier(), rule.RuleMessage{Description: "Unexpected use of file extension \"" + extension + "\" for \"" + written + "\""})
 				}
 			}
-		}, import_utils.VisitModulesOptions{ESModule: true, Commonjs: true, SourceFile: ctx.SourceFile})
+		}, import_utils.VisitModulesOptions{ESModule: true, Commonjs: true, Context: ctx})
 	},
 }
 

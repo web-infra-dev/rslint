@@ -64,7 +64,7 @@ var PreferAwaitToCallbacksRule = rule.Rule{
 	Name:   "promise/prefer-await-to-callbacks",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "cb", "callback", "err", "error") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "cb", "callback", "err", "error") {
 			return nil
 		}
 		ruleCtx := ctx

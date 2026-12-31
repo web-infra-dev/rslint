@@ -185,14 +185,14 @@ var RequireRenderReturnRule = rule.Rule{
 	Name:   "react/require-render-return",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "render") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "render") {
 			return nil
 		}
 		settings := reactutil.GetReactSettings(ctx)
 		pragma := settings.EffectivePragma(ctx)
 		createClass := settings.CreateClass
-		hasClassComp := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent")
-		hasCreateClass := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, createClass)
+		hasClassComp := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "Component", "PureComponent")
+		hasCreateClass := utils.SourceFileMayHaveIdentifierInContext(ctx, createClass)
 		if !hasClassComp && !hasCreateClass {
 			return nil
 		}

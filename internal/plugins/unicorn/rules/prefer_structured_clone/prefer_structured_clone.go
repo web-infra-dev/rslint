@@ -56,10 +56,10 @@ var PreferStructuredCloneRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := getStructuredCloneOptions(ctx, rawOptions)
-		hasJSONClone := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "stringify") &&
-			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "parse") &&
-			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "JSON")
-		if !hasJSONClone && opts.canGate && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.gateNames...) {
+		hasJSONClone := utils.SourceFileMayHaveIdentifierInContext(ctx, "stringify") &&
+			utils.SourceFileMayHaveIdentifierInContext(ctx, "parse") &&
+			utils.SourceFileMayHaveIdentifierInContext(ctx, "JSON")
+		if !hasJSONClone && opts.canGate && !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, opts.gateNames...) {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

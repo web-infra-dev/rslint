@@ -77,8 +77,8 @@ var PreferJestMockedRule = rule.Rule{
 	Name:   "jest/prefer-jest-mocked",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "jest") ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, jestMockTypeNames...) {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "jest") ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, jestMockTypeNames...) {
 			return nil
 		}
 		ruleCtx := ctx

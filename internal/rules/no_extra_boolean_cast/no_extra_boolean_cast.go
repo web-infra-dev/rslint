@@ -357,7 +357,7 @@ var NoExtraBooleanCastRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, ruleOptions []any) rule.RuleListeners {
 		mayHaveNegation := ctx.SourceFile == nil || strings.IndexByte(ctx.SourceFile.Text(), '!') >= 0
-		mayHaveBoolean := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Boolean")
+		mayHaveBoolean := utils.SourceFileMayHaveIdentifierInContext(ctx, "Boolean")
 		if !mayHaveNegation && !mayHaveBoolean {
 			return nil
 		}

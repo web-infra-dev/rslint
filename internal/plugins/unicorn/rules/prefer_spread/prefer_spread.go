@@ -82,8 +82,8 @@ var PreferSpreadRule = rule.Rule{
 	Name:   "unicorn/prefer-spread",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		hasCallCandidates := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "from", "concat", "slice", "toSpliced")
-		hasForOfCandidates := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "push", "entries")
+		hasCallCandidates := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "from", "concat", "slice", "toSpliced")
+		hasForOfCandidates := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "push", "entries")
 		if !hasCallCandidates && !hasForOfCandidates {
 			return nil
 		}
@@ -113,7 +113,7 @@ type ruleState struct {
 func (s *ruleState) fileMayHaveIsArray() bool {
 	if !s.isArrayCheckInit {
 		s.isArrayCheckInit = true
-		s.mayHaveIsArray = utils.SourceFileMayHaveIdentifier(s.ctx.SourceFile, "isArray")
+		s.mayHaveIsArray = utils.SourceFileMayHaveIdentifierInContext(s.ctx, "isArray")
 	}
 	return s.mayHaveIsArray
 }

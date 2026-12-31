@@ -44,7 +44,7 @@ var PreferCalledOnceRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !rstestUtils.MayContainRstestExpect(ctx) ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, calledTimesMatcherNames...) {
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, calledTimesMatcherNames...) {
 			return nil
 		}
 		ruleCtx := ctx

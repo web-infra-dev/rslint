@@ -9,9 +9,9 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
-	"github.com/web-infra-dev/rslint/internal/utils/sourceindex"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -429,7 +429,6 @@ const (
 )
 
 type jestFileSignals struct {
-	index *sourceindex.SourceTextIndex
 	known jestSignalMask
 	value jestSignalMask
 }
@@ -442,32 +441,24 @@ func jestSignalsForContext(ctx rule.RuleContext) *jestFileSignals {
 	})
 }
 
-func (s *jestFileSignals) sourceIndex(ctx rule.RuleContext) *sourceindex.SourceTextIndex {
-	if s.index == nil {
-		s.index = sourceindex.For(ctx)
-	}
-	return s.index
-}
-
 func (s *jestFileSignals) hasBit(ctx rule.RuleContext, bit jestSignalMask) bool {
 	if s.known&bit != 0 {
 		return s.value&bit != 0
 	}
-	idx := s.sourceIndex(ctx)
 	var present bool
 	switch bit {
 	case jestSignalDescribe:
-		present = idx.MayHaveAnyIdentifier(jestDescribeGlobalNames[:]...)
+		present = internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, jestDescribeGlobalNames[:]...)
 	case jestSignalTest:
-		present = idx.MayHaveAnyIdentifier(jestTestGlobalNames[:]...)
+		present = internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, jestTestGlobalNames[:]...)
 	case jestSignalHook:
-		present = idx.MayHaveAnyIdentifier(jestHookGlobalNames[:]...)
+		present = internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, jestHookGlobalNames[:]...)
 	case jestSignalExpect:
-		present = idx.MayHaveIdentifier("expect")
+		present = internalUtils.SourceFileMayHaveIdentifierInContext(ctx, "expect")
 	case jestSignalUtilities:
-		present = idx.MayHaveIdentifier("jest")
+		present = internalUtils.SourceFileMayHaveIdentifierInContext(ctx, "jest")
 	case jestSignalGlobalsModule:
-		present = idx.MayHaveIdentifier(JestGlobalsModule)
+		present = internalUtils.SourceFileMayHaveIdentifierInContext(ctx, JestGlobalsModule)
 	}
 	s.known |= bit
 	if present {
@@ -510,7 +501,7 @@ func mayContainJest(ctx rule.RuleContext, mask jestSignalMask, extra jestAliasGr
 	if signals.hasAny(ctx, mask|jestSignalGlobalsModule) {
 		return true
 	}
-	return len(extra.names) > 0 && signals.sourceIndex(ctx).MayHaveAnyIdentifier(extra.names...)
+	return len(extra.names) > 0 && internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, extra.names...)
 }
 
 // MayContainJestCall reports whether ctx.SourceFile may contain any Jest API

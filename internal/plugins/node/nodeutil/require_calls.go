@@ -34,6 +34,12 @@ func MayHaveRequire(file *ast.SourceFile) bool {
 	return utils.SourceFileMayHaveAnyIdentifier(file, requireGlobalNames...)
 }
 
+// MayHaveRequireInContext is the adaptive file-cached equivalent of
+// [MayHaveRequire].
+func MayHaveRequireInContext(ctx rule.RuleContext) bool {
+	return utils.SourceFileMayHaveAnyIdentifierInContext(ctx, requireGlobalNames...)
+}
+
 // CollectRequireCalls returns require() and require.resolve() calls, following
 // aliases and destructuring. Separate alias paths can return duplicate calls.
 func CollectRequireCalls(ctx rule.RuleContext) []*ast.Node {
@@ -123,7 +129,7 @@ func CollectModulePropertyReads(ctx rule.RuleContext, moduleName, propertyName s
 		})
 		return st
 	}
-	if MayHaveRequire(ctx.SourceFile) {
+	if MayHaveRequireInContext(ctx) {
 		ensureSpecTracker().TrackGlobals(requireOnlyLoaderSpec)
 	}
 	inModuleExpr = 1

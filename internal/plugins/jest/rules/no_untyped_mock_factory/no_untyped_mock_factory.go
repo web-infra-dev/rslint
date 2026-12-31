@@ -13,7 +13,7 @@ import (
 var NoUntypedMockFactoryRule = shared.NewRule(shared.Config{
 	Name: "jest/no-untyped-mock-factory",
 	MayRun: func(ctx rule.RuleContext) bool {
-		return jestUtils.MayContainJestUtilities(ctx) && utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "mock", "doMock")
+		return jestUtils.MayContainJestUtilities(ctx) && utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "mock", "doMock")
 	},
 	CanFixCallee: func(ctx rule.RuleContext, node *ast.Node) bool {
 		parsed := jestUtils.GetJestCallAnalysis(ctx).ParseFnCall(node)

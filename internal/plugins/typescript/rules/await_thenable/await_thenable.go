@@ -58,7 +58,7 @@ var AwaitThenableRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		hasAwait := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await")
+		hasAwait := utils.SourceFileMayHaveIdentifierInContext(ctx, "await")
 		listenerCount := 1
 		if hasAwait {
 			listenerCount = 4

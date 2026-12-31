@@ -273,10 +273,10 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "async") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "async") {
 			return nil
 		}
-		hasReturn := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "return")
+		hasReturn := utils.SourceFileMayHaveIdentifierInContext(ctx, "return")
 		hasArrow := ctx.SourceFile == nil ||
 			len(ctx.SourceFile.Diagnostics()) != 0 ||
 			strings.Contains(ctx.SourceFile.Text(), "=>")
@@ -502,7 +502,7 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 			}
 		}
 		if hasReturn {
-			if utils.SourceFileMayHaveIdentifier(sourceFile, "using") {
+			if utils.SourceFileMayHaveIdentifierInContext(ruleCtx, "using") {
 				listeners[ast.KindVariableDeclarationList] = func(node *ast.Node) {
 					if node.Flags&ast.NodeFlagsUsing == 0 {
 						return

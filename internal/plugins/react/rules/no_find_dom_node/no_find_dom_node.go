@@ -41,7 +41,7 @@ var NoFindDomNodeRule = rule.Rule{
 	Name:   "react/no-find-dom-node",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "findDOMNode") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "findDOMNode") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

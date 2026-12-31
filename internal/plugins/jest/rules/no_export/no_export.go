@@ -108,7 +108,7 @@ var NoExportRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !utils.MayContainJestBlock(ctx) ||
-			!rslintUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "export", "exports", "module") {
+			!rslintUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, "export", "exports", "module") {
 			return nil
 		}
 		return runNoExport(ctx)

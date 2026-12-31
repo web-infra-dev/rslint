@@ -97,7 +97,7 @@ var RadixRule = rule.Rule{
 	Name:   "radix",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "parseInt") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "parseInt") {
 			return nil
 		}
 		ruleCtx := ctx

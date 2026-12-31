@@ -21,7 +21,7 @@ var PreferFlatMathMinMaxRule = rule.Rule{
 	Name:   "unicorn/prefer-flat-math-min-max",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Math") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "Math") {
 			return nil
 		}
 		return rule.RuleListeners{

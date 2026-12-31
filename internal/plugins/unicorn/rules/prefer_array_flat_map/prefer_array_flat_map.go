@@ -62,8 +62,8 @@ var PreferArrayFlatMapRule = rule.Rule{
 	Name:   "unicorn/prefer-array-flat-map",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "flat") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "map") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "flat") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "map") {
 			return nil
 		}
 		ruleCtx := ctx

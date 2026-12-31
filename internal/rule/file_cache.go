@@ -13,6 +13,17 @@ type FileCache struct {
 	// Options is shared by files using the same prepared rule set.
 	Options *OptionCache
 
+	// sourceIndex stores the per-file lexical pre-index (owned by
+	// internal/utils/sourceindex) directly on FileCache so multi-rule
+	// pre-filters avoid allocating or hashing the generic values map.
+	// sourceIndexProbes counts direct lexical probes before index promotion so
+	// single-rule runs stay zero-allocation while multi-rule runs promote to
+	// SourceTextIndex once past the break-even probe threshold.
+	// jsxMayHave memoizes SourceFileMayHaveJSXInContext (0=unset, 1=false, 2=true).
+	sourceIndex       any
+	sourceIndexProbes uint16
+	jsxMayHave        uint8
+
 	// verifiedOwnerFile and verifiedNodes memoize deep parent-chain walks for
 	// RuleContext.ReportNode* so deeply nested ASTs stay O(N) overall across
 	// repeated reports. Keyed to verifiedOwnerFile so a mismatched FileCache
@@ -80,6 +91,68 @@ func (ctx RuleContext) Environment() *RuleEnvironment {
 		return nil
 	}
 	return ctx.fileCache.environment
+}
+
+// FileCache returns the per-file cache attached to ctx, or nil when ctx was
+// constructed without one.
+func (ctx RuleContext) FileCache() *FileCache {
+	return ctx.fileCache
+}
+
+// SourceIndex returns the cached per-file lexical pre-index stored directly on
+// FileCache, or nil when none has been built yet.
+func (c *FileCache) SourceIndex() any {
+	if c == nil {
+		return nil
+	}
+	return c.sourceIndex
+}
+
+// SetSourceIndex stores the per-file lexical pre-index directly on FileCache.
+func (c *FileCache) SetSourceIndex(index any) {
+	if c == nil {
+		return
+	}
+	c.sourceIndex = index
+}
+
+// BumpSourceIndexProbes increments the direct lexical probe counter by delta
+// (saturating at math.MaxUint16) and returns the updated count.
+func (c *FileCache) BumpSourceIndexProbes(delta int) uint16 {
+	if c == nil {
+		return 0
+	}
+	if delta <= 0 {
+		return c.sourceIndexProbes
+	}
+	const maxProbes = ^uint16(0)
+	if delta >= int(maxProbes-c.sourceIndexProbes) {
+		c.sourceIndexProbes = maxProbes
+	} else {
+		c.sourceIndexProbes += uint16(delta)
+	}
+	return c.sourceIndexProbes
+}
+
+// JSXMayHave returns the memoized JSX pre-filter result stored on FileCache,
+// with ok=false when it has not been computed yet.
+func (c *FileCache) JSXMayHave() (mayHave bool, ok bool) {
+	if c == nil || c.jsxMayHave == 0 {
+		return false, false
+	}
+	return c.jsxMayHave == 2, true
+}
+
+// SetJSXMayHave memoizes the JSX pre-filter result directly on FileCache.
+func (c *FileCache) SetJSXMayHave(mayHave bool) {
+	if c == nil {
+		return
+	}
+	if mayHave {
+		c.jsxMayHave = 2
+	} else {
+		c.jsxMayHave = 1
+	}
 }
 
 // CachedByFile returns the value stored for the current file under key,

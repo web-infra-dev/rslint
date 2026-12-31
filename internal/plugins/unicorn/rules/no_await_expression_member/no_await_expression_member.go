@@ -21,7 +21,7 @@ var NoAwaitExpressionMemberRule = rule.Rule{
 	Name:   "unicorn/no-await-expression-member",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "await") {
 			return nil
 		}
 		ruleCtx := ctx

@@ -33,7 +33,7 @@ var NoImpliedEvalRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, impliedEvalNames...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, impliedEvalNames...) {
 			return nil
 		}
 		getCalleeName := func(node *ast.Expression) string {

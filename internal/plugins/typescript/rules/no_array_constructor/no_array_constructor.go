@@ -15,8 +15,8 @@ func useLiteralMessage() rule.RuleMessage {
 	}
 }
 
-func sourceMayUseArrayConstructor(sourceFile *ast.SourceFile) bool {
-	return utils.SourceFileMayHaveIdentifier(sourceFile, "Array")
+func sourceMayUseArrayConstructor(ctx rule.RuleContext) bool {
+	return utils.SourceFileMayHaveIdentifierInContext(ctx, "Array")
 }
 
 func buildArrayConstructorFixes(
@@ -115,7 +115,7 @@ var NoArrayConstructorRule = rule.CreateRule(rule.Rule{
 	Name:   "no-array-constructor",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !sourceMayUseArrayConstructor(ctx.SourceFile) {
+		if !sourceMayUseArrayConstructor(ctx) {
 			return nil
 		}
 		return noArrayConstructorListeners(ctx)

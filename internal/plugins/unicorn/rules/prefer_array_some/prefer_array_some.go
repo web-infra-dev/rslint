@@ -49,10 +49,10 @@ var PreferArraySomeRule = rule.Rule{
 	Name:   "unicorn/prefer-array-some",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		hasFind := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "find", "findLast")
-		hasFindIndex := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "findIndex", "findLastIndex")
-		hasFilterLength := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "filter") &&
-			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "length")
+		hasFind := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "find", "findLast")
+		hasFindIndex := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "findIndex", "findLastIndex")
+		hasFilterLength := utils.SourceFileMayHaveIdentifierInContext(ctx, "filter") &&
+			utils.SourceFileMayHaveIdentifierInContext(ctx, "length")
 		if !hasFind && !hasFindIndex && !hasFilterLength {
 			return nil
 		}

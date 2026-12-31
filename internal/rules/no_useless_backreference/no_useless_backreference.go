@@ -80,7 +80,7 @@ func sourceMayUseUntypedRegExp(ctx rule.RuleContext) bool {
 	// requires both the name `"RegExp"` somewhere in the source file and at
 	// least one declared global root. Check source text first so files without
 	// `"RegExp"` never trigger lazy inline `/* global */` directive parsing.
-	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp") {
+	if !utils.SourceFileMayHaveIdentifierInContext(ctx, "RegExp") {
 		return false
 	}
 	for _, name := range [...]string{"RegExp", "globalThis", "window", "self", "global"} {

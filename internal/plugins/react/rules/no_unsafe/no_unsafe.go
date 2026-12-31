@@ -114,7 +114,7 @@ var NoUnsafeRule = rule.Rule{
 			unsafeMap = unsafeWithAliasesMap
 			unsafeNames = unsafeWithAliasesNames
 		}
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, unsafeNames...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, unsafeNames...) {
 			return nil
 		}
 		ruleCtx := ctx

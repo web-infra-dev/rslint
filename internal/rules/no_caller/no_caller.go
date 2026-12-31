@@ -13,8 +13,8 @@ var NoCallerRule = rule.Rule{
 	Name:   "no-caller",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "arguments") ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "callee", "caller") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "arguments") ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "callee", "caller") {
 			return nil
 		}
 		ruleCtx := ctx

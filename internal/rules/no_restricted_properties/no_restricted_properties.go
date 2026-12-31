@@ -500,10 +500,10 @@ var NoRestrictedPropertiesRule = rule.Rule{
 		if r.empty {
 			return nil
 		}
-		if len(r.propertyGateNames) > 0 && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, r.propertyGateNames...) {
+		if len(r.propertyGateNames) > 0 && !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, r.propertyGateNames...) {
 			return nil
 		}
-		if len(r.primaryGateNames) > 0 && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, r.primaryGateNames...) {
+		if len(r.primaryGateNames) > 0 && !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, r.primaryGateNames...) {
 			return nil
 		}
 		ruleCtx := ctx

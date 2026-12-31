@@ -77,7 +77,7 @@ type ReturnChecks struct {
 // may ignore a bare return or classify a precisely undefined expression as an
 // unspecified value without mutating the AST used by other rules.
 func NewListeners(ctx rule.RuleContext, rawOptions []any, checks ReturnChecks) rule.RuleListeners {
-	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "return") {
+	if !utils.SourceFileMayHaveIdentifierInContext(ctx, "return") {
 		return nil
 	}
 	ruleCtx := ctx

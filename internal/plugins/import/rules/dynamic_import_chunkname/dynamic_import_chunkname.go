@@ -137,7 +137,7 @@ var DynamicImportChunknameRule = rule.Rule{
 			return nil
 		}
 		if !mayHaveImportCall(ctx.SourceFile) &&
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.importFunctions...) {
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, opts.importFunctions...) {
 			return nil
 		}
 		ruleCtx := ctx

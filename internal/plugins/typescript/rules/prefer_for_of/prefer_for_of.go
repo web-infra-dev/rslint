@@ -10,7 +10,7 @@ var PreferForOfRule = rule.CreateRule(rule.Rule{
 	Name:   "prefer-for-of",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "for") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "for") {
 			return nil
 		}
 		ruleCtx := ctx

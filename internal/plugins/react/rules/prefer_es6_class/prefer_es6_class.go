@@ -123,7 +123,7 @@ var PreferEs6ClassRule = rule.Rule{
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 
 		if mode == "always" {
-			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, createClass) {
+			if !utils.SourceFileMayHaveIdentifierInContext(ctx, createClass) {
 				return nil
 			}
 			ruleCtx := ctx
@@ -169,7 +169,7 @@ var PreferEs6ClassRule = rule.Rule{
 			}
 		}
 
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "Component", "PureComponent") {
 			return nil
 		}
 		ruleCtx := ctx

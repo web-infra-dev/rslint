@@ -173,7 +173,7 @@ var NoJasmineGlobalsRule = rule.Rule{
 	Name:   "jest/no-jasmine-globals",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !rslintutils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, jasmineGlobalNames...) {
+		if !rslintutils.SourceFileMayHaveAnyIdentifierInContext(ctx, jasmineGlobalNames...) {
 			return nil
 		}
 		ruleCtx := ctx

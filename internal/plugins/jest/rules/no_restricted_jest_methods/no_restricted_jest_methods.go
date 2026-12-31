@@ -133,7 +133,7 @@ var NoRestrictedJestMethodsRule = rule.Rule{
 			return nil
 		}
 		if len(restricted.names) > 0 &&
-			!rslintUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, restricted.names...) {
+			!rslintUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, restricted.names...) {
 			return nil
 		}
 		return runNoRestrictedJestMethods(ctx, restricted.methods)

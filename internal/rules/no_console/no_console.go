@@ -16,7 +16,7 @@ var NoConsoleRule = rule.Rule{
 	Name:   "no-console",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "console") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "console") {
 			return nil
 		}
 		ruleCtx := ctx

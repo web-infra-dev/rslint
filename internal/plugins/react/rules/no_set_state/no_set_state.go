@@ -30,7 +30,7 @@ var NoSetStateRule = rule.Rule{
 	Name:   "react/no-set-state",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "setState") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "setState") {
 			return nil
 		}
 		ruleCtx := ctx

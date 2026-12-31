@@ -458,7 +458,7 @@ var NoUnmodifiedLoopConditionRule = rule.Rule{
 	Name:   "no-unmodified-loop-condition",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "for", "while") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "for", "while") {
 			return nil
 		}
 		ruleCtx := ctx

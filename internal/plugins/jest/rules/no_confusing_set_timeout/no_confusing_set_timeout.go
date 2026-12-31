@@ -75,7 +75,7 @@ var NoConfusingSetTimeoutRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !utils.MayContainJestUtilities(ctx) ||
-			!internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "setTimeout") {
+			!internalUtils.SourceFileMayHaveIdentifierInContext(ctx, "setTimeout") {
 			return nil
 		}
 		ruleCtx := ctx

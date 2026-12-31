@@ -156,20 +156,21 @@ func TestMayHavePromiseSignalsMemoizedLargePrefix(t *testing.T) {
 		// Warm the per-file signal bitmask.
 		checkAll()
 
-		signals := signalsForFile(ctx)
-		if signals.idx == nil {
-			t.Fatal("expected initial signal evaluation to populate SourceTextIndex")
+		cache := ctx.FileCache()
+		if cache.SourceIndex() == nil {
+			t.Fatal("expected initial signal evaluation to promote SourceTextIndex")
 		}
 		// Clear only the cached SourceTextIndex pointer while keeping the
-		// FileCache and signal bitmask intact: cached hits must not re-fetch
-		// sourceindex.For(ctx) or re-search the source string.
-		signals.idx = nil
+		// FileCache and signal bitmask intact: cached hits must not re-probe
+		// or re-build SourceTextIndex.
+		cache.SetSourceIndex(nil)
+		probesBefore := cache.BumpSourceIndexProbes(0)
 
 		allocs := testing.AllocsPerRun(100, func() {
 			checkAll()
 		})
-		if signals.idx != nil {
-			t.Fatal("cached positive promise signal queries re-fetched SourceTextIndex instead of using cached bits")
+		if cache.SourceIndex() != nil || cache.BumpSourceIndexProbes(0) != probesBefore {
+			t.Fatal("cached positive promise signal queries re-probed SourceTextIndex instead of using cached bits")
 		}
 		if allocs != 0 {
 			t.Fatalf("cached promiseutil signal queries allocated %.1f times, want 0", allocs)
@@ -191,15 +192,16 @@ func TestMayHavePromiseSignalsMemoizedLargePrefix(t *testing.T) {
 		}
 
 		checkNone()
-		signals := signalsForFile(ctx)
-		if signals.idx == nil {
-			t.Fatal("expected initial miss evaluation to populate SourceTextIndex")
+		cache := ctx.FileCache()
+		if cache.SourceIndex() == nil {
+			t.Fatal("expected initial miss evaluation to promote SourceTextIndex")
 		}
-		signals.idx = nil
+		cache.SetSourceIndex(nil)
+		probesBefore := cache.BumpSourceIndexProbes(0)
 
 		checkNone()
-		if signals.idx != nil {
-			t.Fatal("cached negative promise signal queries re-fetched SourceTextIndex instead of using cached bits")
+		if cache.SourceIndex() != nil || cache.BumpSourceIndexProbes(0) != probesBefore {
+			t.Fatal("cached negative promise signal queries re-probed SourceTextIndex instead of using cached bits")
 		}
 	})
 }

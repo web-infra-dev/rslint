@@ -25,7 +25,7 @@ var NoRegexSpacesRule = rule.Rule{
 		if sf != nil && !strings.Contains(sf.Text(), "  ") {
 			return nil
 		}
-		mayCallRegExp := utils.SourceFileMayHaveIdentifier(sf, "RegExp")
+		mayCallRegExp := utils.SourceFileMayHaveIdentifierInContext(ctx, "RegExp")
 		mayHaveRegexLiteral := sf == nil || strings.IndexByte(sf.Text(), '/') >= 0
 		if !mayCallRegExp && !mayHaveRegexLiteral {
 			return nil

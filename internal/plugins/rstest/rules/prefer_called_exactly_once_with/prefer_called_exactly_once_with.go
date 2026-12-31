@@ -62,13 +62,14 @@ const (
 // halves of a merge. The zero-alloc pre-filter covers verbatim and escaped
 // spellings of identifiers and literal keys; short-circuit after the first
 // miss when no parenthesized bracket access is present.
-func sourceMayContainMergePair(sourceFile *ast.SourceFile) bool {
+func sourceMayContainMergePair(ctx rule.RuleContext) bool {
+	sourceFile := ctx.SourceFile
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
 
 	roles := mergeMatcherRoles(0)
-	if internalUtils.SourceFileMayHaveAnyIdentifier(sourceFile, onceMatcherNames[:]...) {
+	if internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, onceMatcherNames[:]...) {
 		roles |= mergeMatcherRoleOnce
 	}
 	hasParenthesizedBracket := false
@@ -80,7 +81,7 @@ func sourceMayContainMergePair(sourceFile *ast.SourceFile) bool {
 			return false
 		}
 	}
-	if internalUtils.SourceFileMayHaveAnyIdentifier(sourceFile, combinedMatcherNames[:]...) {
+	if internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, combinedMatcherNames[:]...) {
 		roles |= mergeMatcherRoleWith
 	}
 	if roles == mergeMatcherRolePair {
@@ -1016,7 +1017,7 @@ var PreferCalledExactlyOnceWithRule = rule.Rule{
 	Name:   "rstest/prefer-called-exactly-once-with",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !sourceMayContainMergePair(ctx.SourceFile) {
+		if !sourceMayContainMergePair(ctx) {
 			return nil
 		}
 		ruleCtx := ctx
