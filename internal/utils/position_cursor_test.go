@@ -67,12 +67,21 @@ func TestLineColumnCursorMatchesScanner(t *testing.T) {
 	cursor.Bind(nil)
 	check("after-nil", unicodeFile, len(unicodeFile.Text()))
 
-	// Nil SourceFile queries return zero coordinates without panicking.
+	// Nil SourceFile queries (both untyped nil and typed (*ast.SourceFile)(nil))
+	// return zero coordinates without panicking.
 	if l := cursor.Line(nil, 5); l != 0 {
 		t.Fatalf("Line(nil, 5) = %d, want 0", l)
 	}
 	if l, col := cursor.LineAndUTF16Column(nil, 5); l != 0 || col != 0 {
 		t.Fatalf("LineAndUTF16Column(nil, 5) = (%d,%d), want (0,0)", l, col)
+	}
+	var nilSF *ast.SourceFile
+	cursor.Bind(nilSF)
+	if l := cursor.Line(nilSF, 5); l != 0 {
+		t.Fatalf("Line((*ast.SourceFile)(nil), 5) = %d, want 0", l)
+	}
+	if l, col := cursor.LineAndUTF16Column(nilSF, 5); l != 0 || col != 0 {
+		t.Fatalf("LineAndUTF16Column((*ast.SourceFile)(nil), 5) = (%d,%d), want (0,0)", l, col)
 	}
 }
 
@@ -86,9 +95,15 @@ func TestLineCursorForAndLineMethod(t *testing.T) {
 
 	cache := rule.NewFileCache()
 	c1 := LineCursorFor((rule.RuleContext{SourceFile: sf}).WithFileCache(cache))
+	if c1.hasFile || c1.lineMap != nil {
+		t.Fatal("expected LineCursorFor to defer Bind until the first coordinate query")
+	}
 	c2 := LineCursorFor((rule.RuleContext{SourceFile: sf}).WithFileCache(cache))
 	if c1 != c2 {
 		t.Fatal("expected LineCursorFor to share one cursor within a FileCache")
+	}
+	if c1.hasFile || c1.lineMap != nil {
+		t.Fatal("expected repeated LineCursorFor calls to keep cursor unbound until queried")
 	}
 
 	cOther := LineCursorFor((rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache()))
@@ -100,14 +115,20 @@ func TestLineCursorForAndLineMethod(t *testing.T) {
 	if cUncached == c1 {
 		t.Fatal("expected context without FileCache to return a fresh cursor")
 	}
+	if cUncached.hasFile || cUncached.lineMap != nil {
+		t.Fatal("expected uncached LineCursorFor to remain unbound until queried")
+	}
 
 	// Interleave Line and LineAndUTF16Column in forward, reverse, and jump orders
-	// to verify Line preserves the cursor's UTF-16 invariant.
+	// to verify lazy binding and that Line preserves the cursor's UTF-16 invariant.
 	text := sf.Text()
 	lineMap := sf.ECMALineMap()
 	for pos := 0; pos <= len(text); pos++ {
 		if got, want := c1.Line(sf, pos), scanner.ComputeLineOfPosition(lineMap, pos); got != want {
 			t.Fatalf("fwd Line(%d) = %d, want %d", pos, got, want)
+		}
+		if pos == 0 && (!c1.hasFile || len(c1.lineMap) == 0) {
+			t.Fatal("expected first Line query to lazily bind the cursor")
 		}
 		gotL, gotC := c1.LineAndUTF16Column(sf, pos)
 		wantL, wantC := scanner.GetECMALineAndUTF16CharacterOfPosition(sf, pos)

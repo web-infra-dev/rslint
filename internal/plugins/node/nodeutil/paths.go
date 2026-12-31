@@ -116,13 +116,19 @@ func resolvePathConverter(ctx rule.RuleContext, rawOptions []any, opts map[strin
 			return compilePathConversion(opts["convertPath"])
 		})
 	}
+	if len(ctx.Settings) == 0 {
+		return nil
+	}
+	if env := ctx.Environment(); env != nil && env.Settings != nil {
+		return rule.CachedByEnvironment(ctx, settingsPathConverterKey{}, func() pathConverter {
+			return compilePathConversion(lookupConvertPathSetting(env.Settings))
+		})
+	}
 	conversion := lookupConvertPathSetting(ctx.Settings)
 	if conversion == nil {
 		return nil
 	}
-	return rule.CachedByEnvironment(ctx, settingsPathConverterKey{}, func() pathConverter {
-		return compilePathConversion(conversion)
-	})
+	return compilePathConversion(conversion)
 }
 
 // Compile once when a publication check converts several targets. Matching and

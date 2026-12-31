@@ -89,7 +89,7 @@ var JsxNoLeakedRenderRule = rule.Rule{
 	Name:   "react/jsx-no-leaked-render",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx
@@ -100,7 +100,7 @@ var JsxNoLeakedRenderRule = rule.Rule{
 		}
 		coerceAllowed := hasStrategy(opts.validStrategies, strategyCoerce)
 		ternaryAllowed := hasStrategy(opts.validStrategies, strategyTernary)
-		isReact18Plus := !reactutil.ReactVersionLessThan(ruleCtx.Settings, 18, 0, 0)
+		isReact18Plus := !reactutil.GetReactSettings(ruleCtx).VersionLessThan(18, 0, 0)
 
 		return rule.RuleListeners{
 			ast.KindJsxExpression: func(node *ast.Node) {

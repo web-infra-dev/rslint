@@ -191,6 +191,41 @@ func TestMayContainJestKindPredicates(t *testing.T) {
 	if !MayContainJestDescribe(makeCtx(`it('suite', () => {});`, crossKindSettings)) {
 		t.Fatal("cross-kind alias must pass MayContainJestDescribe")
 	}
+
+	// Unicode-escaped Jest identifiers must never produce false negatives.
+	// cspell:ignore expec
+	escapedExpect := makeCtx("expec\\u0074(1).toBe(1);", nil)
+	if !MayContainJestExpect(escapedExpect) || !MayContainJestCall(escapedExpect) {
+		t.Fatal("escaped expect identifier must pass MayContainJestExpect and MayContainJestCall")
+	}
+}
+
+func TestMayContainJestFileCacheReuseAndZeroAllocs(t *testing.T) {
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/plain.ts", PathKey: "/plain.ts"},
+		"export function add(a: number, b: number) { return a + b; }\n",
+		core.ScriptKindTS,
+	)
+	cache := rule.NewFileCache()
+	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(cache)
+
+	// Warm all signals in the per-file cache.
+	if MayContainJestCall(ctx) || MayContainJestBlock(ctx) || MayContainJestTest(ctx) ||
+		MayContainJestDescribe(ctx) || MayContainJestHook(ctx) || MayContainJestExpect(ctx) ||
+		MayContainJestUtilities(ctx) {
+		t.Fatal("plain file unexpectedly matched a Jest gate")
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		if MayContainJestCall(ctx) || MayContainJestBlock(ctx) || MayContainJestTest(ctx) ||
+			MayContainJestDescribe(ctx) || MayContainJestHook(ctx) || MayContainJestExpect(ctx) ||
+			MayContainJestUtilities(ctx) {
+			t.Fatal("warm cached file unexpectedly matched a Jest gate")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("warm MayContainJest* calls allocated %v times, want 0", allocs)
+	}
 }
 
 func BenchmarkReadJestVersionFromPackageJson(b *testing.B) {

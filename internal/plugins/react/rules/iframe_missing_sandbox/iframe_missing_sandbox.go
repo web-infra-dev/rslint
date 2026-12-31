@@ -122,7 +122,7 @@ var IframeMissingSandboxRule = rule.Rule{
 	Name:   "react/iframe-missing-sandbox",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		hasJSX := reactutil.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasJSX := reactutil.SourceFileMayHaveJSXInContext(ctx)
 		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
 		if (!hasJSX && !hasCreateElement) || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "iframe") {
 			return nil

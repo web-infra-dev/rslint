@@ -198,7 +198,7 @@ func tsconfigAliases(p *program.Program, config *core.CompilerOptions) []moduler
 	if config == nil || config.Paths == nil || config.Paths.Size() == 0 {
 		return nil
 	}
-	configPath := strings.Clone(config.ConfigFilePath.AsString())
+	configPath := config.ConfigFilePath.AsString()
 	build := func() []moduleresolver.Alias {
 		dir := tspath.GetDirectoryPath(configPath)
 		aliases := make([]moduleresolver.Alias, 0, config.Paths.Size())
@@ -251,7 +251,7 @@ func resolvePrepared(p *program.Program, base *moduleresolver.PreparedOptions, n
 	}
 	key := derivedPreparedOptionsKey{
 		baseDigest:   base.Digest(),
-		tsconfigPath: strings.Clone(tsconfigPath),
+		tsconfigPath: tsconfigPath,
 		local:        local,
 		skipRealpath: effectiveSkipRealpath,
 	}

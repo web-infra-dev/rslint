@@ -430,7 +430,7 @@ func BuildRule(name string) rule.Rule {
 
 func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 	return func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx

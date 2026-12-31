@@ -82,6 +82,7 @@ func TestRuleContextFileScopedPreservesFileStateAndDropsReporter(t *testing.T) {
 	bom := &SourceBOM{}
 	prog := &stubProgramBinding{valid: true, owned: sf}
 	tc := new(checker.Checker)
+	checkerCache := NewCheckerCache(tc)
 	ctx := RuleContext{
 		SourceFile:          sf,
 		Settings:            map[string]any{"k": "v"},
@@ -95,7 +96,7 @@ func TestRuleContextFileScopedPreservesFileStateAndDropsReporter(t *testing.T) {
 		TypeChecker:         tc,
 		DisableManager:      &DisableManager{},
 		TypeServicesEnabled: true,
-	}.WithFileCache(cache).WithReporter("test-rule", SeverityWarning, func(RuleDiagnostic) {})
+	}.WithFileCache(cache).WithCheckerCache(checkerCache).WithReporter("test-rule", SeverityWarning, func(RuleDiagnostic) {})
 
 	scoped := ctx.FileScoped()
 	if scoped.SourceFile != sf {
@@ -127,6 +128,9 @@ func TestRuleContextFileScopedPreservesFileStateAndDropsReporter(t *testing.T) {
 	}
 	if scoped.TypeChecker != tc {
 		t.Fatal("FileScoped dropped TypeChecker")
+	}
+	if scoped.CheckerCache() != ctx.CheckerCache() || scoped.CheckerCache() != checkerCache {
+		t.Fatal("FileScoped dropped CheckerCache")
 	}
 	if !scoped.TypeServicesEnabled {
 		t.Fatal("FileScoped dropped TypeServicesEnabled")

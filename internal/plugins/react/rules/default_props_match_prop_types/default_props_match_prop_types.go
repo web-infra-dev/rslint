@@ -399,9 +399,10 @@ var DefaultPropsMatchPropTypesRule = rule.Rule{
 				allowRequired, _ = opts["allowRequiredDefaults"].(bool)
 			}
 		}
-		a := analysis{ctx: ruleCtx, wrappers: reactutil.GetPropWrapperFunctions(ruleCtx.Settings)}
-		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
-		wrappers := reactutil.GetComponentWrapperFunctions(ruleCtx.Settings, pragma)
+		reactSettings := reactutil.GetReactSettings(ruleCtx)
+		a := analysis{ctx: ruleCtx, wrappers: reactSettings.PropWrappers}
+		pragma := reactSettings.EffectivePragma(ruleCtx)
+		wrappers := reactSettings.ComponentWrappers(pragma)
 		scopes := scopeAnalysis.For(ruleCtx)
 		byNode := map[*ast.Node]*component{}
 		byKey := map[componentKey]*component{}

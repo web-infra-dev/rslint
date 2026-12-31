@@ -25,13 +25,14 @@ var NoNamedAsDefaultRule = rule.Rule{
 				return
 			}
 			source := modules.SourceFromSpecifier(declaration.ModuleSpecifier)
-			if !import_utils.MayHaveExport(ctx, source, name.Text()) {
+			query := import_utils.ResolveExportQuery(ctx, source)
+			if !query.MayHaveExport(name.Text()) {
 				return
 			}
 
 			// The shared map supplies module resolution and export metadata.
 			// Parser errors in dependencies are not reproduced as rule reports.
-			exports, ok := import_utils.GetExportMap(ctx, source)
+			exports, ok := query.ExportMap()
 			if !ok || !exports.HasDefault() || exports.Get(name.Text()) == nil {
 				return
 			}

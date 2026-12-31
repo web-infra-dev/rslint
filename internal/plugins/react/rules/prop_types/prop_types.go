@@ -1194,12 +1194,13 @@ var PropTypesRule = rule.Rule{
 	Name: "react/prop-types", Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, raw []any) rule.RuleListeners {
 		o := getOptions(ctx, raw)
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
+		reactSettings := reactutil.GetReactSettings(ctx)
+		pragma := reactSettings.EffectivePragma(ctx)
 		scopes := scopeAnalysis.For(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-		checkAsyncSafe := !reactutil.ReactVersionLessThan(ctx.Settings, 16, 3, 0)
-		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
-		propWrappers := reactutil.GetPropWrapperFunctions(ctx.Settings)
+		createClass := reactSettings.CreateClass
+		checkAsyncSafe := !reactSettings.VersionLessThan(16, 3, 0)
+		wrappers := reactSettings.ComponentWrappers(pragma)
+		propWrappers := reactSettings.PropWrappers
 		resolveSymbol := func(identifier *ast.Node) *ast.Symbol {
 			if identifier == nil || identifier.Kind != ast.KindIdentifier {
 				return nil

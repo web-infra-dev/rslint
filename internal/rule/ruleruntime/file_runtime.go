@@ -31,13 +31,18 @@ func NewFileRuntime(
 	environment *rule.RuleEnvironment,
 	options *rule.OptionCache,
 ) (*FileRuntime, rule.LanguageOptions, rule.Globals, rule.Exported) {
-	var env rule.RuleEnvironment
+	var configuredLanguageOptions rule.LanguageOptions
+	var configuredGlobals map[string]rule.GlobalAccess
 	if environment != nil {
-		env = *environment
+		// Read immutable configuration fields directly rather than copying
+		// *environment by value, which would race with concurrent lazy
+		// atomic initialization of RuleEnvironment.cache.
+		configuredLanguageOptions = environment.LanguageOptions
+		configuredGlobals = environment.Globals
 	}
 	globalsInit, refsInit, languageOptions := ResolveLanguageDefaults(
 		file.FileName().AsString(),
-		env.LanguageOptions,
+		configuredLanguageOptions,
 	)
 
 	rt := &FileRuntime{}
@@ -64,15 +69,15 @@ func NewFileRuntime(
 		options,
 		languageOptions,
 		globalsInit,
-		env.Globals,
+		configuredGlobals,
 		&rt.inlineDirectives,
 		&rt.inlineDirectives,
 	)
 	return rt, languageOptions, globals, exported
 }
 
-func (rt *FileRuntime) Comments() *rule.CommentStore        { return &rt.state.Comments }
+func (rt *FileRuntime) Comments() *rule.CommentStore         { return &rt.state.Comments }
 func (rt *FileRuntime) DisableManager() *rule.DisableManager { return &rt.state.DisableManager }
-func (rt *FileRuntime) Refs() *rule.RefStore                { return &rt.state.Refs }
-func (rt *FileRuntime) BOM() *rule.SourceBOM                { return &rt.state.BOM }
-func (rt *FileRuntime) FileCache() *rule.FileCache          { return &rt.state.FileCache }
+func (rt *FileRuntime) Refs() *rule.RefStore                 { return &rt.state.Refs }
+func (rt *FileRuntime) BOM() *rule.SourceBOM                 { return &rt.state.BOM }
+func (rt *FileRuntime) FileCache() *rule.FileCache           { return &rt.state.FileCache }

@@ -380,7 +380,7 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 	cache := componentCacheFor(scopes)
 	var bucket *statelessComponentBucket
 	if cache != nil {
-		bucket = cache.statelessBucket(pragma, tc, wrappers)
+		bucket = cache.statelessBucket(scopes.Context(), pragma, tc, wrappers)
 		if result, ok := bucket.lookup(fn); ok {
 			return result
 		}

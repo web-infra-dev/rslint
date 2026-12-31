@@ -210,7 +210,7 @@ var AutocompleteValidRule = rule.Rule{
 	Name:   "jsx-a11y/autocomplete-valid",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx

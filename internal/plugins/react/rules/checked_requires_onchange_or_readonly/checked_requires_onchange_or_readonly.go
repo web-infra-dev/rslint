@@ -50,7 +50,7 @@ var CheckedRequiresOnchangeOrReadonlyRule = rule.Rule{
 	Name:   "react/checked-requires-onchange-or-readonly",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		hasJSX := reactutil.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasJSX := reactutil.SourceFileMayHaveJSXInContext(ctx)
 		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
 		if (!hasJSX && !hasCreateElement) || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "checked") {
 			return nil

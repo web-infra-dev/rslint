@@ -34,7 +34,7 @@ var JsxKeyRule = rule.Rule{
 	Name:   "react/jsx-key",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveJSX(ctx.SourceFile) {
+		if !utils.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx

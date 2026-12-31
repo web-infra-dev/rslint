@@ -3,6 +3,7 @@
 package sourceindex
 
 import (
+	"math/bits"
 	"strings"
 	"unicode/utf8"
 
@@ -14,6 +15,21 @@ import (
 const (
 	fnvOffset64 uint64 = 14695981039346656037
 	fnvPrime64  uint64 = 1099511628211
+
+	wordBloomWords              = 64
+	wordBloomBits               = wordBloomWords * 64
+	wordBloomSaturatedBitCutoff = wordBloomBits * 3 / 4 // 75% fill (~42%+ k=3 FP rate)
+	// Minimum source bytes required to hold >= wordBloomSaturatedBitCutoff/3
+	// distinct ASCII identifiers (even 1024 minimal identifiers + separators
+	// exceed 3000 bytes, so files under 2048 bytes can never saturate).
+	minBytesForBloomSaturation = 2048
+
+	// maxMultiNameVerbatimChecks bounds exact source-text confirmations in
+	// multi-name pre-filter queries (MayHaveAnyIdentifier /
+	// MayHaveMatchingIdentifier) so large candidate sets never degrade to
+	// O(len(names) * len(text)) scans on dense files. Candidate lists at or
+	// below this size always confirm every Bloom hit verbatim.
+	maxMultiNameVerbatimChecks = 10
 
 	syntaxLessThan uint64 = 1 << iota
 	syntaxGreaterThan
@@ -66,7 +82,7 @@ type SourceTextIndex struct {
 	// identifier-like [A-Za-z_$][A-Za-z0-9_$]* word in text. Digit-leading
 	// numeric tokens are intentionally excluded so large numeric tables cannot
 	// saturate the identifier filter.
-	wordBloom [64]uint64
+	wordBloom [wordBloomWords]uint64
 
 	// ASCII presence and escape summaries built in the same linear pass.
 	asciiSeenMask        [2]uint64
@@ -80,13 +96,13 @@ type SourceTextIndex struct {
 	validFile                 bool
 	isJS                      bool
 	hasDiagnostics            bool
+	wordBloomSaturated        bool
 	hasNonASCII               bool
 	hasCR                     bool
 	hasDigit                  bool
 	hasFloatOverflowCandidate bool
 	hasJSDocSignature         bool
 	hasBackslash              bool
-	hasUnicodeEscape          bool
 	hasLineContinuation       bool
 	hasEscapedNonASCII        bool
 	hasEscapedIdentBytePair   bool
@@ -285,6 +301,13 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 	if inWord {
 		idx.addWordHash(finalizeWordHash(wordHash))
 	}
+	if len(text) >= minBytesForBloomSaturation {
+		ones := 0
+		for _, w := range idx.wordBloom {
+			ones += bits.OnesCount64(w)
+		}
+		idx.wordBloomSaturated = ones >= wordBloomSaturatedBitCutoff
+	}
 	idx.hasJSDocSignature = isJS && hasJSDocOpen && (hasJSDocSigTagWord || hasBackslashU)
 }
 
@@ -310,7 +333,6 @@ func (idx *SourceTextIndex) recordEscape(text string, runEnd int) {
 		setASCIIMask(&idx.escapedAnyASCIIMask, ch)
 	case 'u':
 		if r, nextPos, ok := decodeUnicodeEscape(text, runEnd+1); ok {
-			idx.hasUnicodeEscape = true
 			idx.recordDecodedRune(r, text, nextPos, true)
 		}
 	case 'x':
@@ -372,44 +394,60 @@ func (idx *SourceTextIndex) recordDecodedASCII(b byte, text string, nextPos int,
 // the indexed source file. Returning false guarantees sf.HasIdentifier(name)
 // is false (zero false negatives).
 func (idx *SourceTextIndex) MayHaveIdentifier(name string) bool {
+	mayHave, _ := idx.mayHaveIdentifier(name, true)
+	return mayHave
+}
+
+func (idx *SourceTextIndex) mayHaveIdentifier(name string, confirmBloom bool) (mayHave bool, checkedVerbatim bool) {
 	if idx == nil || !idx.validFile || idx.hasDiagnostics {
-		return true
+		return true, false
 	}
 	if name == "" {
-		return true
+		return true, false
 	}
 
 	if name[0] >= '0' && name[0] <= '9' {
 		for i := 1; i < len(name); i++ {
 			if !asciiIdentPartTable[name[i]] {
-				return idx.mayHaveNonIdent(name)
+				return idx.mayHaveNonIdent(name, confirmBloom)
 			}
 		}
-		return idx.mayHaveNonVerbatimIdent(name)
+		return idx.mayHaveNonVerbatimIdent(name), false
 	}
 
 	h := fnvOffset64
 	for i := range len(name) {
 		b := name[i]
 		if !asciiIdentPartTable[b] {
-			return idx.mayHaveNonIdent(name)
+			return idx.mayHaveNonIdent(name, confirmBloom)
 		}
 		h ^= uint64(b)
 		h *= fnvPrime64
 	}
-	// Confirm positive Bloom hits against source text so saturated filters
-	// never produce false positives that trigger expensive whole-file AST
-	// walks, while still falling through to escape/normalization checks on
-	// miss so soundness (zero false negatives) is preserved.
-	if idx.hasWordHash(finalizeWordHash(h)) && hasValidVerbatimOccurrence(idx.text, name) {
-		return true
+	// Confirm positive Bloom hits against source text when confirmBloom is true
+	// so saturated filters never produce false positives on targeted queries,
+	// while still falling through to escape/normalization checks on miss so
+	// soundness (zero false negatives) is preserved.
+	if idx.hasWordHash(finalizeWordHash(h)) {
+		if !confirmBloom {
+			return true, false
+		}
+		if hasValidVerbatimOccurrence(idx.text, name) {
+			return true, true
+		}
+		return idx.mayHaveNonVerbatimIdent(name), true
 	}
-	return idx.mayHaveNonVerbatimIdent(name)
+	return idx.mayHaveNonVerbatimIdent(name), false
 }
 
 // MayHaveAnyIdentifier reports whether sf.HasIdentifier(name) could be true
 // for any element of names. Returns false when names is empty (even on a nil
 // or diagnostic index).
+//
+// For large candidate sets (> maxMultiNameVerbatimChecks) on dense files whose
+// word Bloom filter is saturated (or once maxMultiNameVerbatimChecks verbatim
+// scans have run), positive Bloom hits are returned conservatively without
+// further full-text scans so callers can hand off to a single-pass AST index.
 func (idx *SourceTextIndex) MayHaveAnyIdentifier(names ...string) bool {
 	if len(names) == 0 {
 		return false
@@ -417,9 +455,18 @@ func (idx *SourceTextIndex) MayHaveAnyIdentifier(names ...string) bool {
 	if idx == nil || !idx.validFile || idx.hasDiagnostics {
 		return true
 	}
+	confirmBloom := len(names) <= maxMultiNameVerbatimChecks || !idx.wordBloomSaturated
+	verbatimChecks := 0
 	for _, name := range names {
-		if idx.MayHaveIdentifier(name) {
+		mayHave, checkedVerbatim := idx.mayHaveIdentifier(name, confirmBloom)
+		if mayHave {
 			return true
+		}
+		if checkedVerbatim {
+			verbatimChecks++
+			if verbatimChecks >= maxMultiNameVerbatimChecks {
+				confirmBloom = false
+			}
 		}
 	}
 	return false
@@ -429,6 +476,12 @@ func (idx *SourceTextIndex) MayHaveAnyIdentifier(names ...string) bool {
 // as an identifier in the indexed source file AND satisfies match(name). Each
 // candidate is passed to match lazily at most once, only if the lexical index
 // cannot rule it out.
+//
+// For large candidate sets (> maxMultiNameVerbatimChecks) on dense files whose
+// word Bloom filter is saturated (or once maxMultiNameVerbatimChecks verbatim
+// scans have run), positive Bloom hits skip exact verbatim confirmation and
+// test match(name) directly so multi-global pre-filters never degrade to
+// O(len(names) * len(text)) scans.
 func (idx *SourceTextIndex) MayHaveMatchingIdentifier(names []string, match func(string) bool) bool {
 	if len(names) == 0 || match == nil {
 		return false
@@ -441,8 +494,17 @@ func (idx *SourceTextIndex) MayHaveMatchingIdentifier(names []string, match func
 		}
 		return false
 	}
+	confirmBloom := len(names) <= maxMultiNameVerbatimChecks || !idx.wordBloomSaturated
+	verbatimChecks := 0
 	for _, name := range names {
-		if idx.MayHaveIdentifier(name) && match(name) {
+		mayHave, checkedVerbatim := idx.mayHaveIdentifier(name, confirmBloom)
+		if checkedVerbatim {
+			verbatimChecks++
+			if verbatimChecks >= maxMultiNameVerbatimChecks {
+				confirmBloom = false
+			}
+		}
+		if mayHave && match(name) {
 			return true
 		}
 	}
@@ -468,36 +530,6 @@ func (idx *SourceTextIndex) MayHaveJSX(sf *ast.SourceFile) bool {
 		return idx.syntaxMask&syntaxLessThan != 0
 	}
 	return idx.syntaxMask&jsxSyntaxMask == jsxSyntaxMask
-}
-
-// HasBackslash reports whether the indexed source text contains '\' (or true
-// conservatively when the index has diagnostics or is invalid).
-func (idx *SourceTextIndex) HasBackslash() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.hasBackslash
-}
-
-// HasUnicodeEscape reports whether the indexed source text contains a valid
-// \uXXXX or \u{...} escape sequence (or true conservatively on diagnostics).
-func (idx *SourceTextIndex) HasUnicodeEscape() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.hasUnicodeEscape
-}
-
-// HasLineContinuation reports whether the indexed source text contains a
-// backslash line continuation (or true conservatively on diagnostics).
-func (idx *SourceTextIndex) HasLineContinuation() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.hasLineContinuation
-}
-
-// HasNonASCII reports whether the indexed source text contains any non-ASCII
-// byte (or true conservatively on diagnostics).
-func (idx *SourceTextIndex) HasNonASCII() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.hasNonASCII
-}
-
-// HasCR reports whether the indexed source text contains a carriage return
-// byte '\r' (or true conservatively on diagnostics).
-func (idx *SourceTextIndex) HasCR() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.hasCR
 }
 
 func (idx *SourceTextIndex) mayHaveNonVerbatimIdent(name string) bool {
@@ -538,24 +570,31 @@ func (idx *SourceTextIndex) mayHaveNonVerbatimIdent(name string) bool {
 	return false
 }
 
-func (idx *SourceTextIndex) mayHaveNonIdent(name string) bool {
-	if idx.mayHaveNonIdentVerbatim(name) && hasValidVerbatimOccurrence(idx.text, name) {
-		return true
+func (idx *SourceTextIndex) mayHaveNonIdent(name string, confirmBloom bool) (bool, bool) {
+	checkedVerbatim := false
+	if idx.mayHaveNonIdentVerbatim(name) {
+		if !confirmBloom {
+			return true, false
+		}
+		checkedVerbatim = true
+		if hasValidVerbatimOccurrence(idx.text, name) {
+			return true, true
+		}
 	}
 	if idx.hasDigit && name[0] >= '0' && name[0] <= '9' {
-		return true
+		return true, checkedVerbatim
 	}
 	if idx.hasCR && strings.IndexByte(name, '\n') >= 0 {
-		return true
+		return true, checkedVerbatim
 	}
 	if idx.hasJSDocSignature && strings.IndexByte(name, '_') >= 0 {
-		return true
+		return true, checkedVerbatim
 	}
 	if !idx.hasBackslash {
-		return false
+		return false, checkedVerbatim
 	}
 	if idx.hasLineContinuation {
-		return true
+		return true, checkedVerbatim
 	}
 	hasNonASCII := false
 	for i := range len(name) {
@@ -563,14 +602,14 @@ func (idx *SourceTextIndex) mayHaveNonIdent(name string) bool {
 		if b >= utf8.RuneSelf {
 			hasNonASCII = true
 		} else if hasASCIIMask(idx.escapedAnyASCIIMask, b) {
-			return true
+			return true, checkedVerbatim
 		}
 	}
 	if hasNonASCII && idx.hasEscapedNonASCII {
-		return true
+		return true, checkedVerbatim
 	}
 	if last := name[len(name)-1]; last < utf8.RuneSelf && hasASCIIMask(idx.escapedEndASCIIMask, last) {
-		return true
+		return true, checkedVerbatim
 	}
 	if (idx.hasEscapedIdentBytePair || idx.hasEscapedOtherBytePair) && len(name) >= 2 {
 		for i := range len(name) - 1 {
@@ -580,14 +619,14 @@ func (idx *SourceTextIndex) mayHaveNonIdent(name string) bool {
 			}
 			if asciiIdentPartTable[a] && asciiIdentPartTable[b] {
 				if idx.hasEscapedIdentBytePair && idx.hasIdentBytePair(a, b) {
-					return true
+					return true, checkedVerbatim
 				}
 			} else if idx.hasEscapedOtherBytePair && idx.hasOtherBytePair(a, b) {
-				return true
+				return true, checkedVerbatim
 			}
 		}
 	}
-	return false
+	return false, checkedVerbatim
 }
 
 func (idx *SourceTextIndex) mayHaveNonIdentVerbatim(name string) bool {

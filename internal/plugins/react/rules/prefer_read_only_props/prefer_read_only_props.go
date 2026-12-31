@@ -26,7 +26,8 @@ var PreferReadOnlyPropsRule = rule.Rule{
 // runRule mirrors eslint-plugin-react's propTypes collector for the
 // TypeScript shapes understood by tsgo.
 func runRule(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-	pragma := reactutil.GetReactPragmaFromContext(ctx)
+	reactSettings := reactutil.GetReactSettings(ctx)
+	pragma := reactSettings.EffectivePragma(ctx)
 	var scopes scopeAnalysis.Provider
 	scopesLoaded := false
 	getScopes := func() scopeAnalysis.Provider {
@@ -74,7 +75,7 @@ func runRule(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 
 	var genericImports map[string]string
 	var classExpressions []*ast.Node
-	wrapperFunctions := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+	wrapperFunctions := reactSettings.ComponentWrappers(pragma)
 	type reportKey struct {
 		owner *ast.Node
 		name  string

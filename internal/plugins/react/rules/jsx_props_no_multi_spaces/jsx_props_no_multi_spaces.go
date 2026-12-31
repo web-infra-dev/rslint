@@ -16,12 +16,12 @@ var JsxPropsNoMultiSpacesRule = rule.Rule{
 	Name:   "react/jsx-props-no-multi-spaces",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx
 		text := ruleCtx.SourceFile.Text()
-		lineStarts := ruleCtx.SourceFile.ECMALineMap()
+		cursor := utils.LineCursorFor(ruleCtx)
 
 		check := func(node *ast.Node) {
 			var props []*ast.Node
@@ -54,13 +54,13 @@ var JsxPropsNoMultiSpacesRule = rule.Rule{
 			// Check between tag name and first attribute
 			firstTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, props[0])
 			tagDisplayName := getTagDisplayName(ruleCtx, tagName)
-			checkGap(ruleCtx, text, lineStarts, tagNameEnd, firstTrimmed.Pos(), firstTrimmed.End(), props[0], tagDisplayName, getDisplayName(ruleCtx, props[0]))
+			checkGap(ruleCtx, text, cursor, tagNameEnd, firstTrimmed.Pos(), firstTrimmed.End(), props[0], tagDisplayName, getDisplayName(ruleCtx, props[0]))
 
 			// Check between consecutive attributes
 			for i := 1; i < len(props); i++ {
 				prevTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, props[i-1])
 				currTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, props[i])
-				checkGap(ruleCtx, text, lineStarts, prevTrimmed.End(), currTrimmed.Pos(), currTrimmed.End(), props[i], getDisplayName(ruleCtx, props[i-1]), getDisplayName(ruleCtx, props[i]))
+				checkGap(ruleCtx, text, cursor, prevTrimmed.End(), currTrimmed.Pos(), currTrimmed.End(), props[i], getDisplayName(ruleCtx, props[i-1]), getDisplayName(ruleCtx, props[i]))
 			}
 		}
 
@@ -110,22 +110,23 @@ func getDisplayName(ctx rule.RuleContext, node *ast.Node) string {
 // comment before the current attribute, and the current attribute. A comment is
 // one item regardless of newlines inside it, while any ECMAScript whitespace on
 // an otherwise empty intervening line still contributes to the location gap.
-func hasEmptyLines(lineStarts []core.TextPos, comments *rule.CommentStore, startPos, endPos int) bool {
+func hasEmptyLines(sf *ast.SourceFile, cursor *utils.LineColumnCursor, comments *rule.CommentStore, startPos, endPos int) bool {
 	previousEnd := startPos
 	for _, comment := range comments.InRange(startPos, endPos) {
-		if scanner.ComputeLineOfPosition(lineStarts, comment.Pos())-scanner.ComputeLineOfPosition(lineStarts, previousEnd) >= 2 {
+		if cursor.Line(sf, comment.Pos())-cursor.Line(sf, previousEnd) >= 2 {
 			return true
 		}
 		if comment.End() > previousEnd {
 			previousEnd = comment.End()
 		}
 	}
-	return scanner.ComputeLineOfPosition(lineStarts, endPos)-scanner.ComputeLineOfPosition(lineStarts, previousEnd) >= 2
+	return cursor.Line(sf, endPos)-cursor.Line(sf, previousEnd) >= 2
 }
 
-func checkGap(ctx rule.RuleContext, text string, lineStarts []core.TextPos, prevEnd, currStart, currEnd int, reportNode *ast.Node, prevName, currName string) {
-	prevEndLine := scanner.ComputeLineOfPosition(lineStarts, prevEnd)
-	currEndLine := scanner.ComputeLineOfPosition(lineStarts, currEnd)
+func checkGap(ctx rule.RuleContext, text string, cursor *utils.LineColumnCursor, prevEnd, currStart, currEnd int, reportNode *ast.Node, prevName, currName string) {
+	sf := ctx.SourceFile
+	prevEndLine := cursor.Line(sf, prevEnd)
+	currEndLine := cursor.Line(sf, currEnd)
 
 	if prevEndLine == currEndLine {
 		// Same line (both prev end and curr end on same line) - check for multiple spaces
@@ -145,7 +146,7 @@ func checkGap(ctx rule.RuleContext, text string, lineStarts []core.TextPos, prev
 		}
 	} else {
 		// Different lines - comments bridge gaps, but empty lines around them do not.
-		if hasEmptyLines(lineStarts, ctx.Comments, prevEnd, currStart) {
+		if hasEmptyLines(sf, cursor, ctx.Comments, prevEnd, currStart) {
 			ctx.ReportNode(reportNode, rule.RuleMessage{
 				Id:          "noLineGap",
 				Description: fmt.Sprintf("Expected no line gap between \"%s\" and \"%s\"", prevName, currName),

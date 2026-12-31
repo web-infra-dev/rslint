@@ -236,6 +236,37 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 		}
 		check(t, second, "./target", "/import-prepare/other/target.js", true, "")
 	})
+	t.Run("immutable environment shares config across distinct Programs without observing Program", func(t *testing.T) {
+		otherProgram, err := program.NewFromRoots(program.RootOptions{
+			Host: hostfs.CreateCompilerHost("/import-prepare", fs), CompilerOptions: &core.CompilerOptions{},
+			RootFileNames: []string{"/import-prepare/other/input.ts"}, SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		environment := &rule.RuleEnvironment{Settings: map[string]any{
+			"import/resolver": map[string]any{"node": map[string]any{"paths": []any{"."}}},
+		}}
+		var tracker1, tracker2 program.ExternalReadTracker
+		ctx1 := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile("/import-prepare/input.ts"), Settings: environment.Settings}, p.WithExternalReadTracker(&tracker1)).
+			WithFileCache(rule.NewFileCacheWithEnvironment("/import-prepare/a", environment))
+		ctx2 := program.BindContext(rule.RuleContext{SourceFile: otherProgram.GetSourceFile("/import-prepare/other/input.ts"), Settings: environment.Settings}, otherProgram.WithExternalReadTracker(&tracker2)).
+			WithFileCache(rule.NewFileCacheWithEnvironment("/import-prepare/a", environment))
+
+		first := NewImportResolver(ctx1)
+		second := NewImportResolver(ctx2)
+		if first.importResolverConfig != second.importResolverConfig {
+			t.Fatal("distinct Programs sharing RuleEnvironment rebuilt importResolverConfig")
+		}
+		if tracker1.ObservedProgram() || tracker2.ObservedProgram() {
+			t.Fatalf("NewImportResolver with bound RuleEnvironment observed Program: p1=%v p2=%v", tracker1.ObservedProgram(), tracker2.ObservedProgram())
+		}
+		if first.CacheKey() == "" || first.CacheKey() != second.CacheKey() {
+			t.Fatalf("unexpected CacheKey across Programs: %q vs %q", first.CacheKey(), second.CacheKey())
+		}
+		check(t, first, "pkg", "/import-prepare/a/pkg/index.js", true, "")
+		check(t, second, "./target", "/import-prepare/other/target.js", true, "")
+	})
 	t.Run("option presence belongs to configuration identity", func(t *testing.T) {
 		// defaultConfig decides suggestion eligibility in import/no-relative-packages,
 		// so options that do not affect lookup must still separate configurations.

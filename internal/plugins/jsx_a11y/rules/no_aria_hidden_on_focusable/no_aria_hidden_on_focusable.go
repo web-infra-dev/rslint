@@ -47,7 +47,7 @@ var NoAriaHiddenOnFocusableRule = rule.Rule{
 	Name:   "jsx-a11y/no-aria-hidden-on-focusable",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx

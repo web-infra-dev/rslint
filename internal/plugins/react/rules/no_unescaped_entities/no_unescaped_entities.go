@@ -116,7 +116,7 @@ var NoUnescapedEntitiesRule = rule.Rule{
 	Name:   "react/no-unescaped-entities",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		entities := getEntities(ctx, options)

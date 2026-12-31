@@ -22,6 +22,12 @@ func SourceFileMayHaveAnyIdentifierInContext(ctx rule.RuleContext, names ...stri
 	return sourceindex.For(ctx).MayHaveAnyIdentifier(names...)
 }
 
+// SourceFileMayHaveMatchingIdentifierInContext is the file-cached equivalent of
+// [SourceFileMayHaveMatchingIdentifier], backed by [sourceindex.For].
+func SourceFileMayHaveMatchingIdentifierInContext(ctx rule.RuleContext, names []string, match func(string) bool) bool {
+	return sourceindex.For(ctx).MayHaveMatchingIdentifier(names, match)
+}
+
 // SourceFileMayHaveJSXInContext reports whether ctx.SourceFile may contain any
 // JSX syntax node, backed by [sourceindex.For]. Non-JSX language variants
 // return false before building a per-file index.
