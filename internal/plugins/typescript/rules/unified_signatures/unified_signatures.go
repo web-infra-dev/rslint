@@ -673,7 +673,8 @@ func typeText(sourceFile *ast.SourceFile, node *ast.Node) string {
 		return ""
 	}
 	if ast.NodeIsSynthesized(node) ||
-		node.Flags&ast.NodeFlagsJSDoc != 0 || ast.IsJSDocNode(node) {
+		node.Flags&ast.NodeFlagsJSDoc != 0 ||
+		(node.Kind >= ast.KindFirstJSDocNode && node.Kind <= ast.KindLastJSDocNode) {
 		return utils.TrimmedNodeText(sourceFile, node)
 	}
 	start := scanner.GetTokenPosOfNode(node, sourceFile, false)

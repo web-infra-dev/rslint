@@ -17,7 +17,10 @@ func trimNodeTextRange(sourceFile *ast.SourceFile, node *ast.Node) core.TextRang
 	if pos < 0 || pos >= end {
 		return core.NewTextRange(pos, end)
 	}
-	if node.Kind == ast.KindJsxText || node.Kind == ast.KindJsxTextAllWhiteSpaces || ast.IsJSDocNode(node) {
+	// Compare the kind range inline to avoid the out-of-line //go:linkname
+	// ast.IsJSDocNode shim.
+	if node.Kind == ast.KindJsxText || node.Kind == ast.KindJsxTextAllWhiteSpaces ||
+		(node.Kind >= ast.KindFirstJSDocNode && node.Kind <= ast.KindLastJSDocNode) {
 		text := sourceFile.Text()
 		limit := min(end, len(text))
 		for pos < limit {
