@@ -195,17 +195,23 @@ func TestResolveNodePackageEntrySharedFSCache(t *testing.T) {
 		t.Fatal("p1 resolveNodePackageEntry did not record external FS read")
 	}
 
-	// Reset tracker via sibling lookup after package metadata is already warm.
+	// Attach a fresh tracker after FindNearest so ObservedExternalFS verifies
+	// propagation from the warm resolveNodePackageEntry cache hit itself.
 	pkg2 := packagejson.FindNearest(p2, tspath.ResolvePath(root, "src/b.js"))
 	if pkg2 == nil {
 		t.Fatal("p2 package metadata was not found")
 	}
+	if !t2.ObservedExternalFS() {
+		t.Fatal("p2 FindNearest did not record external FS read")
+	}
+	var t2Hit program.ExternalReadTracker
+	p2Hit := p2.WithExternalReadTracker(&t2Hit)
 	fileChecksBefore := counting.fileChecks.Load()
 	realpathBefore := counting.realpathCalls.Load()
-	if got := resolveNodePackageEntry(p2, pkg2); got != entryPath {
+	if got := resolveNodePackageEntry(p2Hit, pkg2); got != entryPath {
 		t.Fatalf("p2 resolveNodePackageEntry() = %q, want %q", got, entryPath)
 	}
-	if !t2.ObservedExternalFS() {
+	if !t2Hit.ObservedExternalFS() {
 		t.Fatal("p2 warm CachedByFS hit did not propagate ObservedExternalFS")
 	}
 	if got := counting.fileChecks.Load(); got != fileChecksBefore {

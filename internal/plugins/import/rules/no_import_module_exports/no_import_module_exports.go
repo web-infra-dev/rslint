@@ -130,9 +130,9 @@ func packageEntryPoint(ctx rule.RuleContext) string {
 
 func resolveNodePackageEntry(p *program.Program, pkg *packagejson.Package) string {
 	windows := runtime.GOOS == "windows"
-	// Detach key and cached result from any caller/AST buffer before storing in SharedFSCache.
-	directory := strings.Clone(pkg.Directory())
-	return program.CachedByFS(p, packageEntryKey{directory: directory, windows: windows}, func() string {
+	// pkg.Directory() is already cloned and owned by packagejson.
+	// Detach the cached result from package.json text before storing in SharedFSCache.
+	return program.CachedByFS(p, packageEntryKey{directory: pkg.Directory(), windows: windows}, func() string {
 		return strings.Clone(resolveNodePackageEntryForPlatform(p, pkg, windows))
 	})
 }

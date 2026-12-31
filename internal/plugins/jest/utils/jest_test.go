@@ -112,11 +112,21 @@ func TestJestVersionPackageLookup(t *testing.T) {
 		if !t1.ObservedExternalFS() {
 			t.Fatal("p1 did not record external FS read")
 		}
+		// Probe the shared key directly on p2 before FindNearest can mask a
+		// bypassed version cache. jestVersionFromPackage itself is pure over pkg,
+		// so ObservedExternalFS is recorded by FindNearest inside the helper.
+		cached := program.CachedByFS(p2, jestVersionKey("/jest-shared/nested"), func() string {
+			t.Fatal("sibling missed the Jest version cached by p1")
+			return ""
+		})
+		if cached != "^29.7.0" {
+			t.Fatalf("unexpected shared version %q", cached)
+		}
 		if got := readJestVersionFromPackageJson(ctx2); got != "^29.7.0" {
 			t.Fatalf("p2 Jest version = %q, want ^29.7.0", got)
 		}
 		if !t2.ObservedExternalFS() {
-			t.Fatal("p2 warm CachedByFS hit did not propagate ObservedExternalFS")
+			t.Fatal("p2 did not record external FS read via FindNearest")
 		}
 
 		isolatedFS := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
