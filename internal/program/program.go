@@ -156,6 +156,7 @@ type typeBackend interface {
 	noEmitDiagnostics(ctx context.Context) []*ast.Diagnostic
 	hasReclaimableCheckerPool() bool
 	configuredCheckerCount() int
+	checkerSlotForFile(file *ast.SourceFile) (int, bool)
 	configureReclaimableTargets(targetCount int, targetPaths []string)
 	shrinkCheckersAfterNative(anchor *ast.SourceFile)
 	enableNativeShardReclamation()
@@ -549,6 +550,16 @@ func (p *Program) ConfiguredCheckerCount() int {
 		return 0
 	}
 	return p.types.configuredCheckerCount()
+}
+
+// CheckerSlotForFile returns the precomputed checker shard slot index for file
+// when p's checker pool supports lock-free slot lookup without materializing
+// checker instances (reporting ok == false for non-reclaimable pools).
+func (p *Program) CheckerSlotForFile(file *ast.SourceFile) (int, bool) {
+	if !p.CanProvideTypeChecker(file) {
+		return 0, false
+	}
+	return p.types.checkerSlotForFile(file)
 }
 
 // ShrinkCheckersAfterNative retains only anchor's checker when p uses a
@@ -1228,6 +1239,12 @@ func (b *compilerBackend) configuredCheckerCount() int {
 		return max(1, *configured)
 	}
 	return defaultMaxCheckers
+}
+func (b *compilerBackend) checkerSlotForFile(file *ast.SourceFile) (int, bool) {
+	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+		return pool.CheckerSlotForFile(file), true
+	}
+	return 0, false
 }
 func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {

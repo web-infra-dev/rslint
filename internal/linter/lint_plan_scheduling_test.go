@@ -18,6 +18,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -3694,6 +3695,240 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		nextRes.close()
 		if got := drainCalls.Load(); got != 1 {
 			t.Fatalf("drainGC calls = %d, want 1", got)
+		}
+	})
+}
+
+func TestRunLinterLazyCheckerSlotGroupingAndConcurrentInit(t *testing.T) {
+	prevProcs := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+
+	const root = "/linter-lazy-slot-grouping"
+	const fileCount = 64
+	files := make(map[string]string, fileCount)
+	names := make([]string, 0, fileCount)
+	for i := range fileCount {
+		p := tspath.ResolvePath(root, fmt.Sprintf("m_%02d.ts", i))
+		files[p] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+		names = append(names, p)
+	}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	four := 4
+	cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+		Module:   core.ModuleKindESNext,
+		NoLib:    core.TSTrue,
+		Checkers: &four,
+	}, names, host)
+
+	buildProgram := func(t *testing.T) *program.Program {
+		t.Helper()
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			cfg,
+			host,
+			false,
+			program.NewReclaimableCheckerPoolFactory(len(names), names),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		return program.NewFromCompiler(raw)
+	}
+
+	t.Run("linting one shard leaves unused checker slots cold", func(t *testing.T) {
+		prog := buildProgram(t)
+		// Group all 64 files via CheckerSlotForFile without materializing checkers
+		// to find one representative file per distinct shard.
+		repBySlot := make(map[int]*ast.SourceFile, 4)
+		for _, name := range names {
+			sf := prog.GetSourceFile(name)
+			slotIdx, ok := prog.CheckerSlotForFile(sf)
+			if !ok {
+				t.Fatalf("CheckerSlotForFile(%q) ok = false, want true", name)
+			}
+			if _, exists := repBySlot[slotIdx]; !exists {
+				repBySlot[slotIdx] = sf
+			}
+		}
+		if len(repBySlot) != 4 {
+			t.Fatalf("expected 4 distinct slots, got %d", len(repBySlot))
+		}
+
+		targetSF := repBySlot[0]
+		var linted int32
+		plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+			Programs:         []*program.Program{prog},
+			TargetsByProgram: [][]string{{targetSF.FileName().AsString()}},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:             "test/lazy-slot-probe",
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						if ctx.TypeChecker == nil {
+							t.Error("expected non-nil TypeChecker for active shard")
+						}
+						atomic.AddInt32(&linted, 1)
+						return nil
+					},
+				}}
+			},
+		})
+		if _, err := RunLinter(RunLinterOptions{LintPlan: plan}); err != nil {
+			t.Fatalf("RunLinter: %v", err)
+		}
+		if atomic.LoadInt32(&linted) != 1 {
+			t.Fatalf("linted = %d, want 1", linted)
+		}
+
+		// Enable reclamation AFTER RunLinter and probe every slot: only slot 0
+		// should have a live materialized checker; slots 1..3 must remain nil.
+		prog.EnableNativeShardReclamation()
+		reclaimedSlots := 0
+		for slotIdx, sf := range repBySlot {
+			reclaimed := prog.ReclaimNativeShardChecker(sf)
+			if slotIdx == 0 && !reclaimed {
+				t.Fatalf("active slot 0 did not have a materialized checker after RunLinter")
+			}
+			if slotIdx != 0 && reclaimed {
+				t.Fatalf("unused slot %d unexpectedly materialized a checker during RunLinter", slotIdx)
+			}
+			if reclaimed {
+				reclaimedSlots++
+			}
+		}
+		if reclaimedSlots != 1 {
+			t.Fatalf("reclaimedSlots = %d, want 1", reclaimedSlots)
+		}
+	})
+
+	t.Run("active shards materialize checkers concurrently inside workers without serial grouping init", func(t *testing.T) {
+		prog := buildProgram(t)
+		prog.EnableNativeShardReclamation()
+
+		// Build a 2-file plan where file 0 needs fresh linting (assigned via
+		// CheckerSlotForFile at index 0) and file 1 hits autofix reuse and fires
+		// consumer.Report inside the grouping loop BEFORE wg.Queue launches.
+		// Inside consumer.Report, slot 0 must NOT be materialized yet.
+		sf0 := prog.GetSourceFile(names[0])
+		sf1 := prog.GetSourceFile(names[1])
+		slot0, ok := prog.CheckerSlotForFile(sf0)
+		if !ok {
+			t.Fatal("expected CheckerSlotForFile ok == true")
+		}
+		var groupedReportChecked atomic.Bool
+		var materializedDuringGrouping atomic.Bool
+		var activeSlotReached atomic.Bool
+
+		checkPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+			Programs:         []*program.Program{prog},
+			TargetsByProgram: [][]string{{names[0], names[1]}},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:             "test/grouping-laziness",
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						if ctx.SourceFile == sf0 && ctx.TypeChecker != nil {
+							activeSlotReached.Store(true)
+						}
+						return nil
+					},
+				}}
+			},
+		})
+		reuseSlot := &autofixProgramSlot{
+			record: &autofixProgramRecord{files: make([]autofixFileRecord, 2)},
+			reusableFiles: []*autofixPureFileRecord{
+				nil,
+				{
+					diagnostics: []cachedRuleDiagnostic{{
+						diagnostic: rule.RuleDiagnostic{
+							RuleName: "test/grouping-laziness",
+							Message:  rule.RuleMessage{Id: "cached", Description: "cached"},
+						},
+						usesBoundFile: true,
+					}},
+				},
+			},
+		}
+		consumer := rule.DiagnosticConsumer{
+			Report: func(d rule.RuleDiagnostic) {
+				if d.SourceFile == sf1 && !activeSlotReached.Load() {
+					groupedReportChecked.Store(true)
+					if prog.ReclaimNativeShardChecker(sf0) {
+						materializedDuringGrouping.Store(true)
+					}
+				}
+			},
+		}
+		runLintRulesInProgramWithAutofix(
+			&checkPlan.programs[0],
+			programRunOptions{},
+			consumer,
+			reuseSlot,
+		)
+		if !groupedReportChecked.Load() {
+			t.Fatalf("expected cached sf1 diagnostic to fire during grouping loop (slot0=%d)", slot0)
+		}
+		if materializedDuringGrouping.Load() {
+			t.Fatal("grouping loop eagerly materialized sf0's checker before shard workers launched")
+		}
+		if !activeSlotReached.Load() {
+			t.Fatal("expected sf0 shard worker to materialize and run with a non-nil checker")
+		}
+
+		// Verify all 4 shards execute concurrently with 4 distinct checker instances.
+		fullProg := buildProgram(t)
+		allEntered := make(chan struct{})
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(unblock)
+
+		var mu sync.Mutex
+		seen := make(map[*checker.Checker]struct{}, 4)
+		fullPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+			Programs:         []*program.Program{fullProg},
+			TargetsByProgram: [][]string{names},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:             "test/concurrent-4-shards",
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						if ctx.TypeChecker == nil {
+							return nil
+						}
+						first := false
+						mu.Lock()
+						if _, ok := seen[ctx.TypeChecker]; !ok {
+							seen[ctx.TypeChecker] = struct{}{}
+							first = true
+							if len(seen) == 4 {
+								close(allEntered)
+							}
+						}
+						mu.Unlock()
+						if first {
+							<-release
+						}
+						return nil
+					},
+				}}
+			},
+		})
+		done := make(chan error, 1)
+		go func() {
+			_, err := RunLinter(RunLinterOptions{LintPlan: fullPlan})
+			done <- err
+		}()
+		select {
+		case <-allEntered:
+		case <-time.After(5 * time.Second):
+			unblock()
+			t.Fatal("all 4 checker shards did not initialize and execute concurrently")
+		}
+		unblock()
+		if err := <-done; err != nil {
+			t.Fatalf("4-shard RunLinter: %v", err)
 		}
 	})
 }
