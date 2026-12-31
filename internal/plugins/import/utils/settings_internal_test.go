@@ -11,12 +11,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -3631,5 +3633,176 @@ func TestIsExternalModuleInFolderSharedFSCache(t *testing.T) {
 	}
 	if !t3.ObservedExternalFS() {
 		t.Fatal("p3 did not record external FS read")
+	}
+}
+
+func TestImportResolverAndResolveTypeScriptDirectoryScopedCaching(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(tmpDir); err == nil {
+		tmpDir = resolved
+	}
+	root := tspath.NormalizePath(tmpDir)
+	write := func(rel, content string) string {
+		full := tspath.ResolvePath(root, rel)
+		if err := os.MkdirAll(filepath.FromSlash(tspath.GetDirectoryPath(full)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.FromSlash(full), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return full
+	}
+
+	write("tsconfig.json", `{
+		"compilerOptions": {
+			"module": "nodenext",
+			"moduleResolution": "nodenext",
+			"noLib": true,
+			"paths": {
+				"@alias/*": ["./src/*"]
+			}
+		},
+		"files": [
+			"src/a.ts",
+			"src/b.ts",
+			"src/c.d.ts",
+			"src/ambient.ts",
+			"src/modes.ts"
+		]
+	}`)
+	write("package.json", `{"name":"app","type":"module","imports":{"#arb":"./src/asset.custom"}}`)
+	write("node_modules/dual/package.json", `{"name":"dual","exports":{".":{"import":"./esm.d.ts","require":"./cjs.d.ts"}}}`)
+	esmDual := write("node_modules/dual/esm.d.ts", `export declare const v: "esm";`)
+	cjsDual := write("node_modules/dual/cjs.d.ts", `export declare const v: "cjs";`)
+	arbDts := write("src/data.d.json.ts", `export declare const data: number;`)
+	customDts := write("src/asset.d.custom.ts", `export declare const asset: string;`)
+	helperTs := write("src/helper.ts", `export const helper = 1;`)
+	helperJs := write("src/helper.js", `export const helper = 2;`)
+
+	aFile := write("src/a.ts", `import "dual"; import "./helper"; import "#arb";`)
+	bFile := write("src/b.ts", `import "dual"; import "./helper"; import "#arb";`)
+	cFile := write("src/c.d.ts", `import "dual"; import "#arb";`)
+	ambientFile := write("src/ambient.ts", `declare module "dual" { export const local: true; } import "dual";`)
+	modesFile := write("src/modes.ts", `import "dual"; const d = (require)("dual");`)
+	_ = arbDts
+	_ = helperTs
+
+	fs := &countingFS{FS: osvfs.FS()}
+	host := hostfs.CreateCompilerHost(root, fs)
+	cp, err := hostfs.CreateProgram(true, fs, root, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	prog := program.NewFromCompiler(cp)
+
+	ctxFor := func(filePath string, settings map[string]any) rule.RuleContext {
+		sf := prog.GetSourceFile(filePath)
+		if sf == nil {
+			t.Fatalf("missing source file %s", filePath)
+		}
+		ctx := rule.RuleContext{
+			SourceFile: sf,
+			Settings:   settings,
+		}
+		return program.BindContext(ctx, prog).WithFileCache(rule.NewFileCacheWithProcessCurrentDirectory(root))
+	}
+
+	firstSpec := func(ctx rule.RuleContext, idx int) modules.Source {
+		refs := modules.Collect(ctx.SourceFile, modules.ESModuleReferences|modules.CommonJSReferences)
+		if idx >= len(refs) {
+			t.Fatalf("expected at least %d module refs in %s, got %d", idx+1, ctx.SourceFile.FileName(), len(refs))
+		}
+		return refs[idx]
+	}
+
+	// 1. Sibling .ts files share directory-scoped ResolveTypeScript and ImportResolver.ResolveName
+	// with zero additional VFS probes on the second file.
+	ctxA := ctxFor(aFile, nil)
+	ctxB := ctxFor(bFile, nil)
+	resA, okA := ResolveTypeScript(ctxA, "dual", firstSpec(ctxA, 0))
+	if !okA || resA != esmDual {
+		t.Fatalf("ResolveTypeScript(a.ts, dual) = (%q, %v), want (%q, true)", resA, okA, esmDual)
+	}
+	fileBefore := fs.fileChecks.Load()
+	dirBefore := fs.dirChecks.Load()
+	realBefore := fs.realpathCalls.Load()
+	resB, okB := ResolveTypeScript(ctxB, "dual", firstSpec(ctxB, 0))
+	if !okB || resB != esmDual {
+		t.Fatalf("ResolveTypeScript(b.ts, dual) = (%q, %v), want (%q, true)", resB, okB, esmDual)
+	}
+	if fs.fileChecks.Load() != fileBefore || fs.dirChecks.Load() != dirBefore || fs.realpathCalls.Load() != realBefore {
+		t.Fatalf("sibling ResolveTypeScript hit performed VFS probes (file:%d->%d dir:%d->%d real:%d->%d)",
+			fileBefore, fs.fileChecks.Load(), dirBefore, fs.dirChecks.Load(), realBefore, fs.realpathCalls.Load())
+	}
+
+	// ImportResolver.ResolveName also shares across sibling files in the same directory.
+	impA := NewImportResolver(ctxA)
+	impB := NewImportResolver(ctxB)
+	gotImpA, okImpA, errImpA := impA.ResolveName("./helper", firstSpec(ctxA, 1))
+	if !okImpA || errImpA != "" || gotImpA != helperJs {
+		t.Fatalf("impA.ResolveName(./helper) = (%q, %v, %q), want (%q, true, \"\")", gotImpA, okImpA, errImpA, helperJs)
+	}
+	fileBefore = fs.fileChecks.Load()
+	dirBefore = fs.dirChecks.Load()
+	realBefore = fs.realpathCalls.Load()
+	gotImpB, okImpB, errImpB := impB.ResolveName("./helper", firstSpec(ctxB, 1))
+	if !okImpB || errImpB != "" || gotImpB != helperJs {
+		t.Fatalf("impB.ResolveName(./helper) = (%q, %v, %q), want (%q, true, \"\")", gotImpB, okImpB, errImpB, helperJs)
+	}
+	if fs.fileChecks.Load() != fileBefore || fs.dirChecks.Load() != dirBefore || fs.realpathCalls.Load() != realBefore {
+		t.Fatalf("sibling ImportResolver.ResolveName hit performed VFS probes (file:%d->%d dir:%d->%d real:%d->%d)",
+			fileBefore, fs.fileChecks.Load(), dirBefore, fs.dirChecks.Load(), realBefore, fs.realpathCalls.Load())
+	}
+
+	// 2. .ts vs .d.ts isolation (declaration files allow arbitrary extensions in #imports).
+	ctxC := ctxFor(cFile, nil)
+	tsRes, tsOk := ResolveTypeScript(ctxA, "#arb", firstSpec(ctxA, 2))
+	dtsRes, dtsOk := ResolveTypeScript(ctxC, "#arb", firstSpec(ctxC, 1))
+	if tsOk || tsRes != "" {
+		t.Fatalf("a.ts should not resolve arbitrary extension #arb without allowArbitraryExtensions, got (%q, %v)", tsRes, tsOk)
+	}
+	if !dtsOk || dtsRes != customDts {
+		t.Fatalf("c.d.ts should resolve arbitrary extension #arb to %q, got (%q, %v)", customDts, dtsRes, dtsOk)
+	}
+
+	// 3. ResolutionMode isolation (ESM import vs parenthesized CJS require in same dir).
+	ctxModes := ctxFor(modesFile, nil)
+	esmPath, esmOk := ResolveTypeScript(ctxModes, "dual", firstSpec(ctxModes, 0))
+	cjsPath, cjsOk := ResolveTypeScript(ctxModes, "dual", firstSpec(ctxModes, 1))
+	if !esmOk || esmPath != esmDual {
+		t.Fatalf("ESM mode ResolveTypeScript(dual) = (%q, %v), want %q", esmPath, esmOk, esmDual)
+	}
+	if !cjsOk || cjsPath != cjsDual {
+		t.Fatalf("CJS mode ResolveTypeScript(dual) = (%q, %v), want %q", cjsPath, cjsOk, cjsDual)
+	}
+
+	// 4. Local ambient module declaration stays isolated from sibling files.
+	ctxAmbient := ctxFor(ambientFile, nil)
+	ambPath, ambOk := ResolveTypeScript(ctxAmbient, "dual", firstSpec(ctxAmbient, 0))
+	// ambient.ts has `declare module "dual"`, so TS resolves it as ambient (empty path)
+	// and falls back to runtime fallback (which finds esm.d.ts via types condition);
+	// verifying it does not panic or corrupt sibling ctxB.
+	_ = ambPath
+	_ = ambOk
+	if gotB, okB := ResolveTypeScript(ctxB, "dual", firstSpec(ctxB, 0)); !okB || gotB != esmDual {
+		t.Fatalf("sibling b.ts after ambient.ts = (%q, %v), want %q", gotB, okB, esmDual)
+	}
+
+	// 5. Distinct resolver configs in same directory stay isolated.
+	tsOnlyCtx := ctxFor(bFile, map[string]any{"import/resolver": "typescript"})
+	tsOnlyPath, tsOnlyOk, tsOnlyErr := NewImportResolver(tsOnlyCtx).ResolveName("./helper", firstSpec(tsOnlyCtx, 1))
+	if !tsOnlyOk || tsOnlyErr != "" || tsOnlyPath != helperTs {
+		t.Fatalf("typescript-only resolver(./helper) = (%q, %v, %q), want (%q, true, \"\")", tsOnlyPath, tsOnlyOk, tsOnlyErr, helperTs)
+	}
+
+	// 6. Custom fsys completely bypasses directory cache.
+	emptyFS := iovfs.From(fstest.MapFS{}, tspath.CaseSensitive)
+	if p, ok := ResolveTypeScriptWithFS(ctxA, emptyFS, "dual", firstSpec(ctxA, 0)); ok || p != "" {
+		t.Fatalf("ResolveTypeScriptWithFS(emptyFS) leaked cached result: (%q, %v)", p, ok)
+	}
+	if p, ok, errMsg := impA.ResolveNameWithFS(emptyFS, "./helper", firstSpec(ctxA, 1)); ok || p != "" || errMsg != "" {
+		t.Fatalf("ResolveNameWithFS(emptyFS) leaked cached result: (%q, %v, %q)", p, ok, errMsg)
 	}
 }
