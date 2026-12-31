@@ -371,11 +371,14 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 // planActiveTypedFileUpperBound returns an upper bound in [0, maxCount] on the
 // number of checker slots plan can use without initializing or partitioning
 // plan.program's checker pool. Used by the serial pre-admission check so queued
-// cold projects defer FENNEL graph partitioning until they are admitted.
+// cold projects defer FENNEL graph partitioning until they are admitted, while
+// non-reclaimable default compiler pools (which eagerly initialize all maxCount
+// checkers on the first eligible file) conservatively return maxCount.
 func planActiveTypedFileUpperBound(plan *programLintPlan, slot *autofixProgramSlot, maxCount int) int {
 	if plan == nil || !plan.program.CanProvideProgramDiagnostics() || maxCount <= 0 {
 		return 0
 	}
+	lazyPool := plan.program.HasReclaimableCheckerPool()
 	activeFiles := 0
 	for fileIndex := range plan.files {
 		filePlan := &plan.files[fileIndex]
@@ -384,6 +387,9 @@ func planActiveTypedFileUpperBound(plan *programLintPlan, slot *autofixProgramSl
 		}
 		if slot != nil && fileIndex < len(slot.reusableFiles) && slot.reusableFiles[fileIndex] != nil {
 			continue
+		}
+		if !lazyPool {
+			return maxCount
 		}
 		activeFiles++
 		if activeFiles >= maxCount {
