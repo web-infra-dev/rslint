@@ -9,6 +9,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 )
 
+const maxSelectiveBuilds = 2
+
 type fileStateKey struct{}
 
 type managerKey struct {
@@ -22,6 +24,7 @@ type fileState struct {
 	managers           map[managerKey]*scope.Manager
 	declarations       *scope.Manager
 	completeReferences *scope.Manager
+	nonJSDocBuilds     int
 }
 
 // Provider owns scope analysis state for one file.
@@ -68,6 +71,7 @@ func (provider Provider) getWithKey(options scope.Options, key managerKey) *scop
 	}
 	provider.state.managers[key] = manager
 	if !options.IncludeJSDoc {
+		provider.state.nonJSDocBuilds++
 		if options.CollectReferences && options.ReferenceNames == nil {
 			provider.state.completeReferences = manager
 			provider.state.declarations = manager
@@ -84,12 +88,12 @@ func References(ctx rule.RuleContext, names map[string]struct{}) *scope.Manager 
 }
 
 // References returns a graph containing at least the requested names.
-// The first non-JSDoc scope build for a file stays lazy so single-rule runs
-// only collect the requested filtered names. Once a file already has a
-// non-JSDoc scope graph and hits a second distinct build miss, References
-// promotes directly to the complete reference graph so later Declarations,
-// References, CachedCompleteReferences, and complete Get queries share one
-// graph with no further scope.Build walks.
+// Up to maxSelectiveBuilds distinct non-JSDoc scope builds on a file stay
+// narrow so 1- or 2-rule runs avoid collecting unrelated references. Once a
+// file hits a third distinct non-JSDoc build miss, References promotes directly
+// to the complete reference graph so later Declarations, References,
+// CachedCompleteReferences, and complete Get queries share one graph with no
+// further scope.Build walks.
 func (provider Provider) References(names map[string]struct{}) *scope.Manager {
 	if provider.state.completeReferences != nil {
 		return provider.state.completeReferences
@@ -102,7 +106,7 @@ func (provider Provider) References(names map[string]struct{}) *scope.Manager {
 	if manager := provider.state.managers[key]; manager != nil {
 		return manager
 	}
-	if provider.state.declarations != nil {
+	if provider.state.nonJSDocBuilds >= maxSelectiveBuilds {
 		return provider.Get(scope.Options{CollectReferences: true})
 	}
 	return provider.getWithKey(opts, key)
