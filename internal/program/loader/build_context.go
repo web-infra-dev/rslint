@@ -300,6 +300,16 @@ func (g *sourceGeneration) retainOnlySourceSnapshots(keep map[string]struct{}) m
 	return retained
 }
 
+// deleteSourceSnapshot removes a single exact-path snapshot from this
+// generation's ParseCache in O(1) without allocating a new snapshot
+// generation or rotating programMetadataFS / parallelFS.
+func (g *sourceGeneration) deleteSourceSnapshot(path string) {
+	if g == nil {
+		return
+	}
+	g.sources.DeleteSourceSnapshot(path)
+}
+
 func (g *sourceGeneration) fs() vfs.FS {
 	if g.metadata != nil {
 		return g.metadata

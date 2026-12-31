@@ -218,116 +218,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			s.ReleaseBuildCache()
 		}
 	}
-	type unboundSnapshotSlot struct {
-		files []target.File
-		done  bool
-	}
-	var (
-		snapshotMu             sync.Mutex
-		remainingConfigured    int
-		activeReadWriteUnbound int
-		snapshotsPruned        bool
-		retainedByPath         map[string]struct{}
-		unboundSlots           []unboundSnapshotSlot
-	)
-	var cwdDir tspath.RootedDirectoryPath
-	if rootedCwd, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
-		cwdDir = tspath.RootedDirectoryPathFromPath(rootedCwd)
-	}
-	normalizeSnapshotPath := func(path string) string {
-		if cwdDir != "" {
-			return tspath.GetNormalizedAbsolutePath(path, cwdDir)
-		}
-		return tspath.ResolvePath(cwd, path)
-	}
-	initialGen := s.context.current.Load()
-	pruneSourceSnapshotsLocked := func() {
-		var keep map[string]struct{}
-		for i := range unboundSlots {
-			if unboundSlots[i].done {
-				continue
-			}
-			for _, file := range unboundSlots[i].files {
-				if keep == nil {
-					keep = make(map[string]struct{}, len(unboundSlots[i].files))
-				}
-				keep[normalizeSnapshotPath(file.Path)] = struct{}{}
-				if file.CanonicalPath != "" && file.CanonicalPath != file.Path {
-					keep[normalizeSnapshotPath(file.CanonicalPath)] = struct{}{}
-				}
-			}
-		}
-		cur := s.context.current.Load()
-		if initialGen != nil && initialGen != cur {
-			initialGen.releaseSourceSnapshots()
-		}
-		retainedByPath = cur.retainOnlySourceSnapshots(keep)
-		snapshotsPruned = true
-	}
-	beginUnboundSnapshotUse := func() unboundSnapshotMode {
-		if !request.OneShot {
-			return unboundSnapshotsReadWrite
-		}
-		snapshotMu.Lock()
-		defer snapshotMu.Unlock()
-		if remainingConfigured > 0 {
-			activeReadWriteUnbound++
-			return unboundSnapshotsReadWrite
-		}
-		if !snapshotsPruned || len(retainedByPath) > 0 {
-			return unboundSnapshotsReadOnly
-		}
-		return unboundSnapshotsNone
-	}
-	endUnboundSnapshotUse := func(slotIdx int, mode unboundSnapshotMode) {
-		if !request.OneShot {
-			return
-		}
-		snapshotMu.Lock()
-		defer snapshotMu.Unlock()
-		if slotIdx >= 0 && slotIdx < len(unboundSlots) {
-			unboundSlots[slotIdx].done = true
-		}
-		if mode == unboundSnapshotsReadWrite {
-			activeReadWriteUnbound--
-		}
-		if remainingConfigured > 0 || activeReadWriteUnbound > 0 {
-			return
-		}
-		if !snapshotsPruned {
-			pruneSourceSnapshotsLocked()
-			return
-		}
-		if len(retainedByPath) > 0 && slotIdx >= 0 && slotIdx < len(unboundSlots) {
-			touchesRetained := false
-			for _, file := range unboundSlots[slotIdx].files {
-				if _, ok := retainedByPath[normalizeSnapshotPath(file.Path)]; ok {
-					touchesRetained = true
-					break
-				}
-				if file.CanonicalPath != "" && file.CanonicalPath != file.Path {
-					if _, ok := retainedByPath[normalizeSnapshotPath(file.CanonicalPath)]; ok {
-						touchesRetained = true
-						break
-					}
-				}
-			}
-			if touchesRetained {
-				pruneSourceSnapshotsLocked()
-			}
-		}
-	}
-	endConfiguredLoad := func() {
-		if !request.OneShot {
-			return
-		}
-		snapshotMu.Lock()
-		defer snapshotMu.Unlock()
-		remainingConfigured--
-		if remainingConfigured == 0 && activeReadWriteUnbound == 0 && !snapshotsPruned {
-			pruneSourceSnapshotsLocked()
-		}
-	}
+	snapshots := newOneShotSnapshotTracker(request.OneShot, s, cwd)
 	configuredLoads := 0
 	var specIndexByConfigPath map[tspath.PathKey]int
 	var memCache lintprogram.MemoryLimitCache
@@ -357,10 +248,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					for i, file := range unboundAllSorted {
 						allRootNames[i] = file.Path
 					}
-					if request.OneShot {
-						universeSlotIdx = len(unboundSlots)
-						unboundSlots = append(unboundSlots, unboundSnapshotSlot{files: unboundAllSorted})
-					}
+					universeSlotIdx = snapshots.registerUnboundSlot(unboundAllSorted)
 				} else {
 					knownUnboundPaths = buildKnownRootPaths(unboundAllSorted, cwd, cs)
 					if !hasCaseCollidingAncestorDirs(unboundAllSorted, cwd, cs) &&
@@ -370,9 +258,8 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				}
 				for _, batch := range unboundBatches {
 					batchSlotIdx := -1
-					if !hasCrossFilePolicy && request.OneShot {
-						batchSlotIdx = len(unboundSlots)
-						unboundSlots = append(unboundSlots, unboundSnapshotSlot{files: batch})
+					if !hasCrossFilePolicy {
+						batchSlotIdx = snapshots.registerUnboundSlot(batch)
 					}
 					var released atomic.Bool
 					loads = append(loads, ProgramLoad{
@@ -381,7 +268,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 						Load: func() (LoadResult, error) {
 							var snapshotMode unboundSnapshotMode
 							if !hasCrossFilePolicy {
-								snapshotMode = beginUnboundSnapshotUse()
+								snapshotMode = snapshots.beginUnbound()
 							}
 							defer func() {
 								if !released.Swap(true) {
@@ -396,7 +283,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								}
 							}()
 							if !hasCrossFilePolicy {
-								defer endUnboundSnapshotUse(batchSlotIdx, snapshotMode)
+								defer snapshots.endUnbound(batchSlotIdx, snapshotMode)
 							}
 							binding := LoadResult{
 								LintTargetBySourcePath: make(map[string]target.File, len(batch)*2),
@@ -407,8 +294,8 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 							var universe *lintprogram.RootUniverse
 							if hasCrossFilePolicy {
 								universeOnce.Do(func() {
-									uMode := beginUnboundSnapshotUse()
-									defer endUnboundSnapshotUse(universeSlotIdx, uMode)
+									uMode := snapshots.beginUnbound()
+									defer snapshots.endUnbound(universeSlotIdx, uMode)
 									g := s.refreshSnapshots()
 									universeHost := s.context.compilerHostForGeneration(g, cwd)
 									switch uMode {
@@ -456,23 +343,19 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			}
 			// Keep all unmatched roots together when compiler-backed API roots
 			// or case-collision partitions apply.
-			singleSlotIdx := -1
-			if request.OneShot {
-				singleSlotIdx = len(unboundSlots)
-				unboundSlots = append(unboundSlots, unboundSnapshotSlot{files: files})
-			}
+			singleSlotIdx := snapshots.registerUnboundSlot(files)
 			var released atomic.Bool
 			loads = append(loads, ProgramLoad{
 				TargetCount:   len(files),
 				RootFileCount: len(files),
 				Load: func() (LoadResult, error) {
-					snapshotMode := beginUnboundSnapshotUse()
+					snapshotMode := snapshots.beginUnbound()
 					defer func() {
 						if !released.Swap(true) {
 							releaseWhenComplete()
 						}
 					}()
-					defer endUnboundSnapshotUse(singleSlotIdx, snapshotMode)
+					defer snapshots.endUnbound(singleSlotIdx, snapshotMode)
 					var err error
 					binding := LoadResult{LintTargetBySourcePath: make(map[string]target.File)}
 					for _, file := range files {
@@ -557,7 +440,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			Load: func() (LoadResult, error) {
 				defer func() {
 					if !released.Swap(true) {
-						endConfiguredLoad()
+						snapshots.endConfigured()
 						releaseWhenComplete()
 					}
 				}()
@@ -630,10 +513,247 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			},
 		})
 	}
-	remainingConfigured = configuredLoads
-	snapshotsPruned = configuredLoads == 0
+	snapshots.setConfiguredLoads(configuredLoads)
 	remainingLoads.Store(int32(len(loads)))
 	return loads, nil
+}
+
+type unboundSnapshotSlot struct {
+	files        []target.File
+	done         bool
+	retainedKeys []string
+}
+
+// oneShotSnapshotTracker coordinates raw source-text snapshot lifetimes across
+// configured projects and unbound loads in a single OneShot PlanLoads call:
+//   - While any configured project remains pending, unbound loads use
+//     read-write snapshots so transitive imports across configured and unbound
+//     loads stay coherent.
+//   - Once all configured projects (and any overlapping read-write unbound
+//     loads) finish, pruneLocked runs once in O(N), retaining only already-
+//     captured snapshots needed by still-pending unbound slots and recording
+//     each slot's deduplicated slice of retained keys plus per-key consumer
+//     reference counts.
+//   - As each subsequent unbound slot completes, endUnbound decrements only
+//     that slot's retained keys and deletes each exhausted key in O(1) without
+//     rescanning remaining batches or rebuilding the snapshot generation.
+type oneShotSnapshotTracker struct {
+	enabled    bool
+	session    *Session
+	initialGen *sourceGeneration
+	cwd        string
+	cwdDir     tspath.RootedDirectoryPath
+
+	mu                     sync.Mutex
+	remainingConfigured    int
+	activeReadWriteUnbound int
+	pruned                 bool
+	prunedGen              *sourceGeneration
+	retainedConsumers      map[string]int
+	slots                  []unboundSnapshotSlot
+	pruneCalls             int
+	slotKeyDeletes         int
+}
+
+func newOneShotSnapshotTracker(enabled bool, s *Session, cwd string) *oneShotSnapshotTracker {
+	t := &oneShotSnapshotTracker{
+		enabled: enabled,
+		session: s,
+		cwd:     cwd,
+	}
+	if enabled {
+		if s != nil && s.context != nil {
+			t.initialGen = s.context.current.Load()
+		}
+		if rootedCwd, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+			t.cwdDir = tspath.RootedDirectoryPathFromPath(rootedCwd)
+		}
+	}
+	return t
+}
+
+func (t *oneShotSnapshotTracker) registerUnboundSlot(files []target.File) int {
+	if !t.enabled {
+		return -1
+	}
+	idx := len(t.slots)
+	t.slots = append(t.slots, unboundSnapshotSlot{files: files})
+	return idx
+}
+
+func (t *oneShotSnapshotTracker) setConfiguredLoads(count int) {
+	if !t.enabled {
+		return
+	}
+	t.remainingConfigured = count
+	t.pruned = count == 0
+	if count == 0 {
+		for i := range t.slots {
+			t.slots[i].files = nil
+		}
+	}
+}
+
+func (t *oneShotSnapshotTracker) normalizePath(path string) string {
+	if t.cwdDir != "" {
+		return tspath.GetNormalizedAbsolutePath(path, t.cwdDir)
+	}
+	return tspath.ResolvePath(t.cwd, path)
+}
+
+func (t *oneShotSnapshotTracker) beginUnbound() unboundSnapshotMode {
+	if !t.enabled {
+		return unboundSnapshotsReadWrite
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.remainingConfigured > 0 {
+		t.activeReadWriteUnbound++
+		return unboundSnapshotsReadWrite
+	}
+	if !t.pruned || len(t.retainedConsumers) > 0 {
+		return unboundSnapshotsReadOnly
+	}
+	return unboundSnapshotsNone
+}
+
+func (t *oneShotSnapshotTracker) endConfigured() {
+	if !t.enabled {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.remainingConfigured--
+	if t.remainingConfigured == 0 && t.activeReadWriteUnbound == 0 && !t.pruned {
+		t.pruneLocked()
+	}
+}
+
+func (t *oneShotSnapshotTracker) endUnbound(slotIdx int, mode unboundSnapshotMode) {
+	if !t.enabled {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	alreadyDone := false
+	if slotIdx >= 0 && slotIdx < len(t.slots) {
+		alreadyDone = t.slots[slotIdx].done
+		t.slots[slotIdx].done = true
+	}
+	if mode == unboundSnapshotsReadWrite {
+		t.activeReadWriteUnbound--
+	}
+	if t.remainingConfigured > 0 || t.activeReadWriteUnbound > 0 {
+		return
+	}
+	if !t.pruned {
+		t.pruneLocked()
+		return
+	}
+	if alreadyDone || slotIdx < 0 || slotIdx >= len(t.slots) {
+		return
+	}
+	slot := &t.slots[slotIdx]
+	if len(slot.retainedKeys) == 0 {
+		return
+	}
+	for _, key := range slot.retainedKeys {
+		remaining := t.retainedConsumers[key] - 1
+		if remaining <= 0 {
+			delete(t.retainedConsumers, key)
+			t.prunedGen.deleteSourceSnapshot(key)
+			t.slotKeyDeletes++
+		} else {
+			t.retainedConsumers[key] = remaining
+		}
+	}
+	slot.retainedKeys = nil
+	if len(t.retainedConsumers) == 0 {
+		t.prunedGen.releaseSourceSnapshots()
+		t.prunedGen = nil
+		t.retainedConsumers = nil
+	}
+}
+
+func (t *oneShotSnapshotTracker) pruneLocked() {
+	t.pruneCalls++
+	pendingFiles := 0
+	for i := range t.slots {
+		if !t.slots[i].done {
+			pendingFiles += len(t.slots[i].files)
+		}
+	}
+	var keep map[string]struct{}
+	if pendingFiles > 0 {
+		keep = make(map[string]struct{}, pendingFiles)
+		for i := range t.slots {
+			if t.slots[i].done {
+				continue
+			}
+			for _, file := range t.slots[i].files {
+				normPath := t.normalizePath(file.Path)
+				keep[normPath] = struct{}{}
+				if file.CanonicalPath != "" && file.CanonicalPath != file.Path {
+					keep[t.normalizePath(file.CanonicalPath)] = struct{}{}
+				}
+			}
+		}
+	}
+	var cur *sourceGeneration
+	if t.session != nil && t.session.context != nil {
+		cur = t.session.context.current.Load()
+	}
+	if t.initialGen != nil && t.initialGen != cur {
+		t.initialGen.releaseSourceSnapshots()
+	}
+	t.initialGen = nil
+	retained := cur.retainOnlySourceSnapshots(keep)
+	t.pruned = true
+	if len(retained) == 0 {
+		for i := range t.slots {
+			t.slots[i].files = nil
+		}
+		return
+	}
+	t.prunedGen = cur
+	t.retainedConsumers = make(map[string]int, len(retained))
+	for i := range t.slots {
+		if t.slots[i].done {
+			t.slots[i].files = nil
+			continue
+		}
+		var slotSeen map[string]struct{}
+		addKey := func(path string) {
+			if _, ok := retained[path]; !ok {
+				return
+			}
+			if slotSeen != nil {
+				if _, dup := slotSeen[path]; dup {
+					return
+				}
+			} else if len(t.slots[i].retainedKeys) == 1 {
+				if t.slots[i].retainedKeys[0] == path {
+					return
+				}
+				slotSeen = map[string]struct{}{t.slots[i].retainedKeys[0]: {}}
+			}
+			if slotSeen != nil {
+				slotSeen[path] = struct{}{}
+			}
+			t.slots[i].retainedKeys = append(t.slots[i].retainedKeys, path)
+			t.retainedConsumers[path]++
+		}
+		for _, file := range t.slots[i].files {
+			normPath := t.normalizePath(file.Path)
+			addKey(normPath)
+			if file.CanonicalPath != "" && file.CanonicalPath != file.Path {
+				if normCanon := t.normalizePath(file.CanonicalPath); normCanon != normPath {
+					addKey(normCanon)
+				}
+			}
+		}
+		t.slots[i].files = nil
+	}
 }
 
 type plannedTargetPolicy struct {

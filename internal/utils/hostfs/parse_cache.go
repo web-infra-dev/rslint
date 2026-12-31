@@ -414,6 +414,20 @@ func (c *ParseCache) RetainOnlySourceSnapshots(keep map[string]struct{}) map[str
 	return retained
 }
 
+// DeleteSourceSnapshot removes a single exact-path snapshot from the current
+// source generation's local entries in O(1) without allocating a new
+// generation or mutating any chained parent base generation. It is safe with
+// concurrent readers; callers must only delete paths that no concurrent or
+// future consumer still depends on.
+func (c *ParseCache) DeleteSourceSnapshot(path string) {
+	if c == nil || path == "" {
+		return
+	}
+	if gen := c.sourceGeneration.Load(); gen != nil {
+		gen.entries.Delete(path)
+	}
+}
+
 func (c *ParseCache) currentSourceGeneration() *sourceSnapshotGeneration {
 	for {
 		if generation := c.sourceGeneration.Load(); generation != nil {

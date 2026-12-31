@@ -1817,4 +1817,74 @@ func TestParseCacheRetainOnlySourceSnapshotsAndReadOnlyHost(t *testing.T) {
 	if text, ok := baseCache.ReadSourceText(baseFS, droppedPath); !ok || text != "export const baseDrop = 1;\n" {
 		t.Fatalf("overlay RetainOnlySourceSnapshots mutated parent base cache: (%q, %v)", text, ok)
 	}
+
+	// DeleteSourceSnapshot deletes a single entry in-place (without swapping
+	// sourceGeneration), releases its raw text buffer for GC, keeps sibling
+	// entries intact, and never mutates a parent base cache on OverlaySources.
+	const (
+		delA = "/del/a.ts"
+		delB = "/del/b.ts"
+	)
+	delFS := newMemoryReadFS(map[string]string{
+		delA: "export const a = \"" + strings.Repeat("a", 64*1024) + "\";\n",
+		delB: "export const b = 2;\n",
+	})
+	delCache := NewParseCache()
+	delHost := WithSourceSnapshots(CreateCompilerHost("/del", delFS), delCache)
+	delARef := func() weak.Pointer[byte] {
+		sf := delHost.GetSourceFile(testParseOpts(delA, ast.ExternalModuleIndicatorOptions{}))
+		if sf == nil || len(sf.Text()) < 64*1024 {
+			t.Fatalf("initial delA = %v", sf)
+		}
+		return weak.Make(unsafe.StringData(sf.Text()))
+	}()
+	if sf := delHost.GetSourceFile(testParseOpts(delB, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const b = 2;\n" {
+		t.Fatalf("initial delB = %v", sf)
+	}
+	delCache.RetainOnlySourceSnapshots(map[string]struct{}{delA: {}, delB: {}})
+	genBeforeDelete := delCache.sourceGeneration.Load()
+	delFS.mu.Lock()
+	delFS.contents[delA] = "export const a = 'new';\n"
+	delFS.contents[delB] = "export const b = 'new';\n"
+	delFS.mu.Unlock()
+
+	delCache.DeleteSourceSnapshot(delA)
+	if delCache.sourceGeneration.Load() != genBeforeDelete {
+		t.Fatal("DeleteSourceSnapshot allocated a new sourceSnapshotGeneration instead of deleting in-place")
+	}
+	delDeadline := time.Now().Add(5 * time.Second)
+	for delARef.Value() != nil {
+		if time.Now().After(delDeadline) {
+			t.Fatal("DeleteSourceSnapshot did not release deleted raw source buffer")
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+	delRO := WithReadOnlySourceSnapshots(CreateCompilerHost("/del", delFS), delCache)
+	if sf := delRO.GetSourceFile(testParseOpts(delB, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const b = 2;\n" {
+		t.Fatalf("sibling delB lost after deleting delA: %v", sf)
+	}
+	if sf := delRO.GetSourceFile(testParseOpts(delA, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const a = 'new';\n" {
+		t.Fatalf("deleted delA still returned stale snapshot: %v", sf)
+	}
+
+	// Deleting from an OverlaySources view never mutates its parent base cache.
+	ovBaseCache := NewParseCache()
+	ovBaseFS := newMemoryReadFS(map[string]string{delA: "export const baseA = 1;\n"})
+	if text, ok := ovBaseCache.ReadSourceText(ovBaseFS, delA); !ok || text != "export const baseA = 1;\n" {
+		t.Fatalf("ovBaseCache seed: (%q, %v)", text, ok)
+	}
+	ovChildFS := NewTypedOverlayVFS(ovBaseFS, map[string]string{delB: "export const childB = 1;\n"})
+	ovChildCache := ovBaseCache.OverlaySources(ovChildFS)
+	if text, ok := ovChildCache.ReadSourceText(ovChildFS, delB); !ok || text != "export const childB = 1;\n" {
+		t.Fatalf("ovChildCache seed: (%q, %v)", text, ok)
+	}
+	ovChildCache.DeleteSourceSnapshot(delA)
+	ovChildCache.DeleteSourceSnapshot(delB)
+	ovBaseFS.mu.Lock()
+	ovBaseFS.contents[delA] = "export const baseA = 2;\n"
+	ovBaseFS.mu.Unlock()
+	if text, ok := ovBaseCache.ReadSourceText(ovBaseFS, delA); !ok || text != "export const baseA = 1;\n" {
+		t.Fatalf("DeleteSourceSnapshot on overlay mutated parent base cache: (%q, %v)", text, ok)
+	}
 }

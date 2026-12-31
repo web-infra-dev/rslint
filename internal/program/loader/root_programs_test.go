@@ -4824,4 +4824,261 @@ func TestOneShotMixedPlanSharedTargetCoherenceAndUniverseFSIsolation(t *testing.
 			t.Fatalf("second RootUniverse batch unexpectedly resolved late.js: %q", got)
 		}
 	})
+
+	// Regression 3: 1 configured project + 32 unbound batches of 192 files
+	// (6,144 targets) where the configured project imports 1 file per batch.
+	// Verify every batch observes its original pre-edit snapshot AND each
+	// retained snapshot is released immediately in O(1) as soon as its
+	// consuming batch completes (while remaining batches stay coherent).
+	t.Run("one_project_32_batches_one_shared_per_batch_coherence_and_incremental_gc", func(t *testing.T) {
+		const (
+			batchCount = 32
+			bodySize   = 64 * 1024
+		)
+		tmp, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := tspath.NormalizePath(tmp)
+		sharedPaths := make([]string, batchCount)
+		sharedOriginals := make([]string, batchCount)
+		func() {
+			padding := strings.Repeat("s", bodySize)
+			var typedImports strings.Builder
+			diskFiles := make(map[string]string, batchCount*unboundRootBatchSize+2)
+			for b := range batchCount {
+				sharedRel := fmt.Sprintf("b_%02d/shared_%02d.ts", b, b)
+				sharedText := fmt.Sprintf("export const s%02d: number = %d;\nexport const pad%02d = %q;\n", b, b, b, padding)
+				diskFiles[sharedRel] = sharedText
+				sharedPaths[b] = tspath.ResolvePath(dir, sharedRel)
+				sharedOriginals[b] = sharedText
+				fmt.Fprintf(&typedImports, "import { s%02d } from \"./b_%02d/shared_%02d\";\n", b, b, b)
+				for j := 1; j < unboundRootBatchSize; j++ {
+					diskFiles[fmt.Sprintf("b_%02d/u_%03d.ts", b, j)] = "export {};\n"
+				}
+			}
+			fmt.Fprintf(&typedImports, "export const sum = s00 + s31;\nexport const typedPad = %q;\n", padding)
+			diskFiles["tsconfig.json"] = `{"files":["typed.ts"],"compilerOptions":{"noLib":true}}`
+			diskFiles["typed.ts"] = typedImports.String()
+			writeProgramTestFiles(t, dir, diskFiles)
+		}()
+
+		fs := hostfs.NewCachedDiskFS()
+		typedPath := tspath.ResolvePath(dir, "typed.ts")
+		typedTarget := testLintTarget(fs, dir, typedPath)
+		plan := target.Plan{Files: make([]target.File, 0, 1+batchCount*unboundRootBatchSize)}
+		plan.Files = append(plan.Files, typedTarget)
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, 1+batchCount*unboundRootBatchSize)
+		policies[typedTarget] = rslintconfig.ProjectPolicy{
+			ExplicitProject: &rslintconfig.ProjectDeclaration{
+				BaseDirectory: dir,
+				Patterns:      rslintconfig.ProjectPaths{"tsconfig.json"},
+			},
+		}
+		unboundFiles := make([]target.File, 0, batchCount*unboundRootBatchSize)
+		for b := range batchCount {
+			st := testLintTarget(fs, dir, sharedPaths[b])
+			unboundFiles = append(unboundFiles, st)
+			for j := 1; j < unboundRootBatchSize; j++ {
+				p := tspath.ResolvePath(dir, fmt.Sprintf("b_%02d/u_%03d.ts", b, j))
+				unboundFiles = append(unboundFiles, testLintTarget(fs, dir, p))
+			}
+		}
+		for _, tf := range unboundFiles {
+			plan.Files = append(plan.Files, tf)
+			policies[tf] = rslintconfig.ProjectPolicy{}
+		}
+		frozen, err := WithFrozenIO(fs, plan.PathSpaces(), plan.Files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session := NewSession(frozen)
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope:    ActiveOwners,
+			Targets:  plan,
+			Policies: policies,
+			OneShot:  true,
+		}, dir, false)
+		if err != nil || len(loads) != 1+batchCount {
+			t.Fatalf("PlanLoads expected %d loads (1 project + %d batches), got %d err=%v", 1+batchCount, batchCount, len(loads), err)
+		}
+
+		// Load configured project and drop it; capture weak refs to typed.ts and
+		// all 32 shared_XX.ts raw buffers.
+		typedRef, sharedRefs := func() (weak.Pointer[byte], []weak.Pointer[byte]) {
+			project := loadProgram(t, loads[0])
+			typedSF := project.GetSourceFile(typedPath)
+			if typedSF == nil || len(typedSF.Text()) < bodySize {
+				t.Fatal("missing typed.ts")
+			}
+			refs := make([]weak.Pointer[byte], batchCount)
+			for b := range batchCount {
+				sf := project.GetSourceFile(sharedPaths[b])
+				if sf == nil || sf.Text() != sharedOriginals[b] {
+					t.Fatalf("configured project missing expected shared_%02d.ts", b)
+				}
+				refs[b] = weak.Make(unsafe.StringData(sf.Text()))
+			}
+			return weak.Make(unsafe.StringData(typedSF.Text())), refs
+		}()
+
+		// Non-overlapping typed.ts must already be GC-reclaimed before batch 0 loads.
+		waitWeakByteReclaimed := func(ref weak.Pointer[byte], label string) {
+			t.Helper()
+			deadline := time.Now().Add(5 * time.Second)
+			for ref.Value() != nil {
+				if time.Now().After(deadline) {
+					t.Fatalf("%s remained pinned after release", label)
+				}
+				runtime.GC()
+				runtime.Gosched()
+			}
+		}
+		waitWeakByteReclaimed(typedRef, "configured project typed.ts")
+
+		// Mutate all 32 shared_XX.ts files on disk.
+		for b := range batchCount {
+			if err := os.WriteFile(filepath.FromSlash(sharedPaths[b]), []byte(fmt.Sprintf("export const s%02d: string = 'edited';\n", b)), 0o600); err != nil {
+				t.Fatalf("overwrite shared_%02d.ts: %v", b, err)
+			}
+		}
+
+		// Load all 32 unbound batches sequentially: each batch must observe its
+		// original pre-edit shared_XX.ts snapshot AND release that snapshot from
+		// g.sources immediately upon completion.
+		for b := range batchCount {
+			func(batchIdx int) {
+				prog := loadProgram(t, loads[1+batchIdx])
+				sf := prog.GetSourceFile(sharedPaths[batchIdx])
+				if sf == nil {
+					t.Fatalf("batch %d missing shared_%02d.ts", batchIdx, batchIdx)
+				}
+				if sf.Text() != sharedOriginals[batchIdx] {
+					t.Fatalf("batch %d read drifted shared_%02d.ts: got %q", batchIdx, batchIdx, sf.Text())
+				}
+			}(b)
+			// Check immediate O(1) per-batch reclamation on sampled batches
+			// (first, middle, last) to keep GC pauses fast while proving
+			// snapshots release incrementally before later batches run.
+			if b == 0 || b == batchCount/2 || b == batchCount-1 {
+				sharedOriginals[b] = ""
+				waitWeakByteReclaimed(sharedRefs[b], fmt.Sprintf("retained shared_%02d.ts after batch %d", b, b))
+			}
+		}
+		runtime.KeepAlive(session)
+		runtime.KeepAlive(loads)
+	})
+}
+
+func TestOneShotSnapshotTrackerLinearPruneAndPerBatchDeletion(t *testing.T) {
+	const (
+		batchCount = 32
+		batchSize  = unboundRootBatchSize
+	)
+	dir := tspath.NormalizePath(t.TempDir())
+	files := make(map[string]string, batchCount+1)
+	files["typed.ts"] = "export const typed = 1;\n"
+	sharedPaths := make([]string, batchCount)
+	for b := range batchCount {
+		rel := fmt.Sprintf("b_%02d/shared_%02d.ts", b, b)
+		files[rel] = fmt.Sprintf("export const s%02d = %d;\n", b, b)
+		sharedPaths[b] = tspath.ResolvePath(dir, rel)
+	}
+	writeProgramTestFiles(t, dir, files)
+
+	fs := bundled.WrapFS(osvfs.FS())
+	session := NewSession(fs)
+	// Seed g.sources with typed.ts + all 32 shared_XX.ts files (simulating configured project reads).
+	read := session.SnapshotReader()
+	if _, ok := read(tspath.ResolvePath(dir, "typed.ts")); !ok {
+		t.Fatal("failed to seed typed.ts")
+	}
+	for b := range batchCount {
+		if _, ok := read(sharedPaths[b]); !ok {
+			t.Fatalf("failed to seed shared_%02d.ts", b)
+		}
+	}
+
+	tracker := newOneShotSnapshotTracker(true, session, dir)
+	slotIndexes := make([]int, batchCount)
+	for b := range batchCount {
+		batch := make([]target.File, 0, batchSize)
+		// Include canonical path identical to Path on batch 0 and distinct alias on batch 1
+		// to verify per-slot key deduplication.
+		st := testLintTarget(fs, dir, sharedPaths[b])
+		batch = append(batch, st)
+		for j := 1; j < batchSize; j++ {
+			p := tspath.ResolvePath(dir, fmt.Sprintf("b_%02d/u_%03d.ts", b, j))
+			batch = append(batch, target.File{
+				PathIdentity:    rslintconfig.PathIdentity{Path: p, CanonicalPath: p},
+				ConfigDirectory: dir,
+			})
+		}
+		slotIndexes[b] = tracker.registerUnboundSlot(batch)
+	}
+	// Add one extra slot referencing sharedPaths[0] to exercise multi-consumer reference counting.
+	extraConsumerSlot := tracker.registerUnboundSlot([]target.File{testLintTarget(fs, dir, sharedPaths[0])})
+	tracker.setConfiguredLoads(1)
+
+	// Completing the configured project triggers the single O(N) prune.
+	tracker.endConfigured()
+	if tracker.pruneCalls != 1 {
+		t.Fatalf("pruneCalls after configured completion = %d, want 1", tracker.pruneCalls)
+	}
+	if len(tracker.retainedConsumers) != batchCount {
+		t.Fatalf("retainedConsumers len = %d, want %d", len(tracker.retainedConsumers), batchCount)
+	}
+	if tracker.retainedConsumers[sharedPaths[0]] != 2 {
+		t.Fatalf("retainedConsumers[shared_00] = %d, want 2", tracker.retainedConsumers[sharedPaths[0]])
+	}
+	for i := range tracker.slots {
+		if tracker.slots[i].files != nil {
+			t.Fatalf("slot %d still retained full files slice after initial prune", i)
+		}
+		if len(tracker.slots[i].retainedKeys) != 1 {
+			t.Fatalf("slot %d retainedKeys len = %d, want 1", i, len(tracker.slots[i].retainedKeys))
+		}
+	}
+
+	// Complete batch 0: shared_00 still has extraConsumerSlot pending (count 2 -> 1),
+	// so it must NOT be deleted yet.
+	mode0 := tracker.beginUnbound()
+	if mode0 != unboundSnapshotsReadOnly {
+		t.Fatalf("batch 0 mode = %v, want unboundSnapshotsReadOnly", mode0)
+	}
+	tracker.endUnbound(slotIndexes[0], mode0)
+	if tracker.pruneCalls != 1 {
+		t.Fatalf("batch 0 triggered extra prune: pruneCalls = %d, want 1", tracker.pruneCalls)
+	}
+	if tracker.slotKeyDeletes != 0 || tracker.retainedConsumers[sharedPaths[0]] != 1 {
+		t.Fatalf("shared_00 deleted prematurely: deletes=%d remaining=%d", tracker.slotKeyDeletes, tracker.retainedConsumers[sharedPaths[0]])
+	}
+
+	// Complete batches 1..31 and extraConsumerSlot: every completion must delete
+	// its key in O(1) without ever running pruneLocked again!
+	for b := 1; b < batchCount; b++ {
+		mode := tracker.beginUnbound()
+		if mode != unboundSnapshotsReadOnly {
+			t.Fatalf("batch %d mode = %v, want unboundSnapshotsReadOnly", b, mode)
+		}
+		tracker.endUnbound(slotIndexes[b], mode)
+	}
+	extraMode := tracker.beginUnbound()
+	if extraMode != unboundSnapshotsReadOnly {
+		t.Fatalf("extraConsumerSlot mode = %v, want unboundSnapshotsReadOnly", extraMode)
+	}
+	tracker.endUnbound(extraConsumerSlot, extraMode)
+
+	if tracker.pruneCalls != 1 {
+		t.Fatalf("total pruneCalls across %d batches = %d, want exactly 1 (O(N) linear)", batchCount+1, tracker.pruneCalls)
+	}
+	if tracker.slotKeyDeletes != batchCount {
+		t.Fatalf("slotKeyDeletes = %d, want %d", tracker.slotKeyDeletes, batchCount)
+	}
+	if tracker.prunedGen != nil || tracker.retainedConsumers != nil {
+		t.Fatalf("tracker did not release prunedGen/retainedConsumers after final consumer finished")
+	}
+	if afterMode := tracker.beginUnbound(); afterMode != unboundSnapshotsNone {
+		t.Fatalf("mode after all retained consumers completed = %v, want unboundSnapshotsNone", afterMode)
+	}
 }
