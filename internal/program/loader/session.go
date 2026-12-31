@@ -118,15 +118,23 @@ func (s *Session) reuseASTsEnabled() bool {
 }
 
 func (s *Session) wrapCompilerPrograms(programs []*compiler.Program) []*lintprogram.Program {
+	return s.wrapCompilerProgramsWithSharedFSCache(programs, nil)
+}
+
+func (s *Session) wrapCompilerProgramsWithSharedFSCache(
+	programs []*compiler.Program,
+	sharedFSCache *lintprogram.SharedFSCache,
+) []*lintprogram.Program {
 	// A plan reuses its parsed command lines only across overlay generations
 	// of the same immutable base. Package changes can affect resolution even
 	// with identical syntax trees and an unchanged project plan.
 	view := s.context.current.Load()
+	var generation *byte
 	if s.reuseASTsEnabled() && view.metadata != nil &&
 		!view.probe.addsNewFileOrPackageJSON() && view.metadata.validateProjectInputs() {
-		return lintprogram.NewOwnedFromProjectPlan(programs, s.reuseState.metadataToken)
+		generation = s.reuseState.metadataToken
 	}
-	return lintprogram.NewOwnedFromCompilers(programs)
+	return lintprogram.NewOwnedFromProjectPlanWithSharedFSCache(programs, generation, sharedFSCache)
 }
 
 func isNilFS(fsys vfs.FS) bool {

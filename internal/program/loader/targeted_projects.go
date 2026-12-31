@@ -331,6 +331,9 @@ func (execution *targetedProjectExecution) projectSet(
 	keep []bool,
 	directProjectByTarget []int,
 	targets []target.File,
+	genBefore *sourceGeneration,
+	versionBefore batchResolverVersion,
+	tracksWrites bool,
 ) ProjectSet {
 	binding := &projectTargetBinding{
 		targets: append([]target.File(nil), targets...),
@@ -358,7 +361,11 @@ func (execution *targetedProjectExecution) projectSet(
 		set.configOrders = append(set.configOrders, execution.plan.specs[index].configOrders)
 		projectSetIndexByPlanIndex[index] = len(set.compilerPrograms) - 1
 	}
-	set.programs = execution.session.wrapCompilerPrograms(set.compilerPrograms)
+	fsCache, targetFS, fsCacheVersion := execution.session.resolveProjectSetFSCache(set.compilerPrograms, genBefore, versionBefore, tracksWrites)
+	set.programs = execution.session.wrapCompilerProgramsWithSharedFSCache(set.compilerPrograms, fsCache)
+	set.fsCache = fsCache
+	set.fsCacheFS = targetFS
+	set.fsCacheVersion = fsCacheVersion
 	for targetIndex, projectIndex := range directProjectByTarget {
 		if projectIndex < 0 || targetIndex >= len(targets) {
 			continue
@@ -552,8 +559,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 		}
 	}
 
-	set := execution.projectSet(keep, directProjectByTarget, targetPlan.Files)
-	s.attachProjectSetFSCache(&set, genBefore, versionBefore, tracksWrites)
+	set := execution.projectSet(keep, directProjectByTarget, targetPlan.Files, genBefore, versionBefore, tracksWrites)
 	if useRightSizedPools && len(set.programs) > 0 {
 		if !singleThreaded && len(set.programs) > 1 && execution.memCache != nil {
 			execution.memCache.SetConcurrentPrograms(len(set.programs))

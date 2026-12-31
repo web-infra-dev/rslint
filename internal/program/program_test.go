@@ -6353,6 +6353,32 @@ func TestCachedByFSSharingAndIsolation(t *testing.T) {
 		t.Fatal("WithSharedFSCache(nil) did not return receiver")
 	}
 
+	// 4b. NewOwnedFromProjectPlanWithSharedFSCache routes single and multi-Program
+	// facades directly through the supplied SharedFSCache without a second copy.
+	directCache := lintprogram.NewSharedFSCache()
+	var directBuilds atomic.Int32
+	type directKey struct{}
+	singleDirect := lintprogram.NewOwnedFromProjectPlanWithSharedFSCache([]*compiler.Program{rawA}, gen, directCache)[0]
+	var dt1, dt2 lintprogram.ExternalReadTracker
+	trackedSingle := singleDirect.WithExternalReadTracker(&dt1)
+	if got := lintprogram.CachedByFS(trackedSingle, directKey{}, func() string {
+		directBuilds.Add(1)
+		text, _ := trackedSingle.FS().ReadFile(tspath.RootedFilePathFromAbsolute(root + "/shared.txt"))
+		return text
+	}); got != "shared-fs-v1" || !dt1.ObservedExternalFS() {
+		t.Fatalf("singleDirect CachedByFS = %q ext=%v", got, dt1.ObservedExternalFS())
+	}
+	pairDirect := lintprogram.NewOwnedFromProjectPlanWithSharedFSCache([]*compiler.Program{rawB}, gen, directCache)[0]
+	if got := lintprogram.CachedByFS(pairDirect.WithExternalReadTracker(&dt2), directKey{}, func() string {
+		directBuilds.Add(1)
+		return "rebuilt"
+	}); got != "shared-fs-v1" || !dt2.ObservedExternalFS() {
+		t.Fatalf("pairDirect CachedByFS = %q ext=%v", got, dt2.ObservedExternalFS())
+	}
+	if directBuilds.Load() != 1 {
+		t.Fatalf("directBuilds = %d, want 1", directBuilds.Load())
+	}
+
 	// 5. Non-comparable vfs.FS implementations must never panic in NewOwnedFromCompilers.
 	ncFS := nonComparableFS{FS: sharedFS, tags: []string{"a"}}
 	rawNC1, err := hostfs.CreateProgramLenient(true, ncFS, root+"/packages/a", "tsconfig.json", hostfs.CreateCompilerHost(root+"/packages/a", ncFS))
