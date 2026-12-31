@@ -1472,3 +1472,111 @@ func BenchmarkBuildResolverMixedParentGlobs(b *testing.B) {
 	raw[0] = "**/fixtures/*.{js,ts}"
 	benchmarkBuildResolverIgnores(b, raw)
 }
+
+func BenchmarkDirBlockIndexVsLinear(b *testing.B) {
+	raw := []string{
+		"**/node_modules/**",
+		"**/dist/**",
+		"**/build/**",
+		"**/coverage/**",
+		"**/{.next,.turbo,.cache,out}/**",
+		"**/__fixtures__",
+		"**/__snapshots__",
+		"packages/legacy-a/generated/**",
+		"packages/legacy-b/generated/**",
+		"packages/legacy-c/vendor/**",
+		"apps/*/dist/**",
+		"tools/*/tmp/**",
+		"**/*.generated.ts",
+		"**/*.{min,bundle}.js",
+	}
+	for i := range 32 {
+		raw = append(raw, fmt.Sprintf("services/svc-%02d/dist/**", i))
+	}
+	dirs := []string{
+		"packages/workbench/src/contrib/chat/browser/actions",
+		"packages/editor/src/browser/widget/diffEditor/components",
+		"packages/platform/src/instantiation/common/extensions",
+		"packages/base/src/common/observableInternal/reactions",
+	}
+
+	for _, caseInsensitive := range []bool{false, true} {
+		parsed := ParseIgnorePatterns(raw)
+		if caseInsensitive {
+			for i := range parsed {
+				parsed[i].CaseInsensitive = true
+			}
+		}
+		prepareIgnorePatterns(parsed)
+		idx := buildDirBlockIndex(parsed)
+		name := "case_sensitive"
+		if caseInsensitive {
+			name = "case_insensitive"
+		}
+
+		b.Run("linear/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				_ = isDirAbsolutelyBlockedAboveFloor(dirs[i&3], parsed, 0)
+			}
+		})
+		b.Run("indexed_full/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				_ = idx.matches(dirs[i&3], 0, false)
+			}
+		})
+		b.Run("indexed_only_self/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				_ = idx.matches(dirs[i&3], 0, true)
+			}
+		})
+	}
+}
+
+func BenchmarkResolverWalkAndMatchDirectoryBlocks(b *testing.B) {
+	ignores := []string{
+		"**/node_modules/**",
+		"**/dist/**",
+		"**/build/**",
+		"**/{coverage,out,.next,.turbo}/**",
+		"packages/legacy/generated/**",
+		"apps/*/dist/**",
+		"**/*.generated.ts",
+	}
+	for i := range 24 {
+		ignores = append(ignores, fmt.Sprintf("services/svc-%02d/dist/**", i))
+	}
+	cfg := RslintConfig{
+		{Ignores: ignores},
+		{Files: []string{"**/*.{ts,tsx}"}, Rules: Rules{"no-console": "error"}},
+	}
+
+	// Build a 6-level directory tree with 4 files per leaf directory.
+	var dirs []string
+	var files []PathIdentity
+	for p := range 8 {
+		d1 := fmt.Sprintf("/repo/packages/pkg-%02d", p)
+		d2 := d1 + "/src"
+		d3 := d2 + "/features"
+		d4 := d3 + "/editor"
+		d5 := d4 + "/components"
+		dirs = append(dirs, d1, d2, d3, d4, d5)
+		for f := range 4 {
+			fp := fmt.Sprintf("%s/file-%02d.ts", d5, f)
+			files = append(files, PathIdentity{Path: fp, CanonicalPath: fp, CanonicalParentPath: d5})
+		}
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		resolver := newConfigTargetResolver(cfg, "/repo", nil)
+		for _, d := range dirs {
+			_ = resolver.canPruneDirectory(d, d)
+		}
+		for _, f := range files {
+			_ = resolver.resolveTarget(f)
+		}
+	}
+}

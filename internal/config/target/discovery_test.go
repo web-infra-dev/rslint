@@ -3345,3 +3345,53 @@ func TestDiscoveryHoistedOwnerAndLeafSymlinkFallback(t *testing.T) {
 		assert.DeepEqual(t, gotOwners, wantOwners)
 	}
 }
+
+func TestResolveDirectoryIgnoreWithCaseAlias(t *testing.T) {
+	fs := osvfs.FS()
+	root, paths := setupDiscoveryFixture(t, []string{
+		"real/rslint.config.js", "external/dist/a.js", "external/dist/b.js",
+	})
+	base := tspath.ResolvePath(root, "Repo")
+	dir := tspath.ResolvePath(root, "repo/alias")
+	if err := os.Symlink(tspath.ResolvePath(root, "real"), base); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tspath.GetDirectoryPath(paths["external/dist/a.js"]), tspath.ResolvePath(base, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Skip("requires a case-insensitive volume")
+	}
+	cfg := rslintconfig.RslintConfig{
+		{Ignores: []string{"**/dist"}},
+		{Files: []string{"**/*.js"}},
+	}
+	dirs := rslintconfig.ResolveDirectoryIdentities([]string{dir}, fs)
+	resolve := func(files []rslintconfig.PathIdentity) []string {
+		plan, err := Resolve(Request{
+			Config: cfg, ConfigDirectory: base, FS: fs, Files: files, Directories: dirs,
+			GitPolicy: rslintconfig.CollectGitPolicy(cfg, base, fs, files, dirs),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, file := range plan.Files {
+			names = append(names, tspath.GetBaseFileName(file.Path))
+		}
+		sort.Strings(names)
+		return names
+	}
+	first := rslintconfig.FreezeFileIdentity(tspath.ResolvePath(dir, "a.js"), fs)
+	walk := resolve(nil)
+	mixed := resolve([]rslintconfig.PathIdentity{first})
+	if strings.Join(walk, ",") != strings.Join(mixed, ",") {
+		t.Fatalf("directory alone %v, directory plus a.js %v", walk, mixed)
+	}
+	// Also verify reverse order (explicit file first, then directory-only walk).
+	mixedFirst := resolve([]rslintconfig.PathIdentity{first})
+	walkAfter := resolve(nil)
+	if strings.Join(mixedFirst, ",") != strings.Join(walkAfter, ",") {
+		t.Fatalf("directory plus a.js %v, directory alone after %v", mixedFirst, walkAfter)
+	}
+}
