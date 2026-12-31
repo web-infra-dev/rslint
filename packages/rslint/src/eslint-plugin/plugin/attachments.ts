@@ -151,10 +151,12 @@ export function resolvePluginAttachments(
         idx >= 0 &&
         idx < attachments.length
       ) {
-        attachmentIndexCounts ??= new Uint32Array(attachments.length);
-        attachmentIndexCounts[idx]++;
         const candidate = attachments[idx];
+        // Defer allocating count tables until a Uint8Array is seen so SHM-only
+        // batches avoid them even after a prior non-SHM `{ bytes }` fallback.
         if (candidate instanceof Uint8Array) {
+          attachmentIndexCounts ??= new Uint32Array(attachments.length);
+          attachmentIndexCounts[idx]++;
           attachmentBufferCounts ??= new Map();
           attachmentBufferCounts.set(
             candidate.buffer,
