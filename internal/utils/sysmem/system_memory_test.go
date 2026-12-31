@@ -4,9 +4,11 @@ package sysmem
 
 import (
 	"io/fs"
+	"math"
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -102,6 +104,738 @@ func TestParseWindowsJobMemoryLimit(t *testing.T) {
 	if got, ok := parseWindowsJobMemoryLimit(both, 4<<30, 2<<30); !ok || got != 2<<30 {
 		t.Fatalf("both limits active = (%d, %v), want tighter (%d, true)", got, ok, uint64(2<<30))
 	}
+}
+
+func TestWindowsSystemCommitLimitBytes(t *testing.T) {
+	const mib = uint64(1) << 20
+	cases := []struct {
+		name             string
+		commitLimitPages uint64
+		pageSize         uint64
+		want             uint64
+		wantOK           bool
+	}{
+		{
+			name:             "zero commit pages",
+			commitLimitPages: 0,
+			pageSize:         4096,
+		},
+		{
+			name:             "zero page size",
+			commitLimitPages: 2095104,
+			pageSize:         0,
+		},
+		{
+			name:             "normal 4 KiB pages",
+			commitLimitPages: 2095104,
+			pageSize:         4096,
+			want:             8184 * mib,
+			wantOK:           true,
+		},
+		{
+			name:             "overflow rejected",
+			commitLimitPages: math.MaxUint64,
+			pageSize:         4096,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := windowsSystemCommitLimitBytes(tc.commitLimitPages, tc.pageSize)
+			if got != tc.want || ok != tc.wantOK {
+				t.Fatalf("windowsSystemCommitLimitBytes(%d, %d) = (%d, %v), want (%d, %v)",
+					tc.commitLimitPages, tc.pageSize, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestResolveWindowsContainerMemoryLimit(t *testing.T) {
+	const (
+		mib = uint64(1) << 20
+		gib = uint64(1) << 30
+	)
+	cases := []struct {
+		name               string
+		processCommitLimit uint64
+		systemCommitLimit  uint64
+		jobLimit           uint64
+		hasJobLimit        bool
+		want               uint64
+		wantOK             bool
+	}{
+		{
+			name:               "standalone workstation with pagefile enabled",
+			processCommitLimit: 48 * gib,
+			systemCommitLimit:  48 * gib,
+			wantOK:             false,
+		},
+		{
+			name:               "standalone workstation with pagefile disabled (process commit equals system commit below 8192 MiB RAM)",
+			processCommitLimit: 8184 * mib,
+			systemCommitLimit:  8184 * mib,
+			wantOK:             false,
+		},
+		{
+			name:               "unavailable system commit limit skips fallback safely",
+			processCommitLimit: 4096 * mib,
+			systemCommitLimit:  0,
+			wantOK:             false,
+		},
+		{
+			name:               "nested restricted job object clamps process commit below system commit",
+			processCommitLimit: 4096 * mib,
+			systemCommitLimit:  8184 * mib,
+			want:               4096 * mib,
+			wantOK:             true,
+		},
+		{
+			name:               "explicit immediate job limit honored directly when system commit is larger",
+			processCommitLimit: 48 * gib,
+			systemCommitLimit:  48 * gib,
+			jobLimit:           4 * gib,
+			hasJobLimit:        true,
+			want:               4 * gib,
+			wantOK:             true,
+		},
+		{
+			name:               "explicit immediate job limit honored directly when system commit is unavailable",
+			processCommitLimit: 2 * gib,
+			systemCommitLimit:  0,
+			jobLimit:           4 * gib,
+			hasJobLimit:        true,
+			want:               4 * gib,
+			wantOK:             true,
+		},
+		{
+			name:               "explicit immediate job limit honored directly on pagefile-disabled workstation",
+			processCommitLimit: 8184 * mib,
+			systemCommitLimit:  8184 * mib,
+			jobLimit:           16 * gib,
+			hasJobLimit:        true,
+			want:               16 * gib,
+			wantOK:             true,
+		},
+		{
+			name:               "explicit immediate job limit tightened by outer nested job commit limit",
+			processCommitLimit: 2 * gib,
+			systemCommitLimit:  8 * gib,
+			jobLimit:           4 * gib,
+			hasJobLimit:        true,
+			want:               2 * gib,
+			wantOK:             true,
+		},
+		{
+			name:   "unknown memory stats without job limit",
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := resolveWindowsContainerMemoryLimit(
+				tc.processCommitLimit,
+				tc.systemCommitLimit,
+				tc.jobLimit,
+				tc.hasJobLimit,
+			)
+			if got != tc.want || ok != tc.wantOK {
+				t.Fatalf("resolveWindowsContainerMemoryLimit(%d, %d, %d, %v) = (%d, %v), want (%d, %v)",
+					tc.processCommitLimit, tc.systemCommitLimit, tc.jobLimit, tc.hasJobLimit, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func getAutoAppliedGoMemLimitForTest() int64 {
+	goMemLimitMu.Lock()
+	defer goMemLimitMu.Unlock()
+	return autoAppliedGoMemLimit
+}
+
+func setAutoAppliedGoMemLimitForTest(limit int64) int64 {
+	goMemLimitMu.Lock()
+	defer goMemLimitMu.Unlock()
+	prev := autoAppliedGoMemLimit
+	autoAppliedGoMemLimit = limit
+	return prev
+}
+
+func TestContainerMemoryLimitExcludesGoMemLimit(t *testing.T) {
+	prev := debug.SetMemoryLimit(-1)
+	prevAuto := getAutoAppliedGoMemLimitForTest()
+	t.Cleanup(func() {
+		setAutoAppliedGoMemLimitForTest(prevAuto)
+		debug.SetMemoryLimit(prev)
+	})
+
+	beforeBytes, beforeOK, beforeUnresolved := ContainerMemoryLimit()
+	if runtime.GOOS == "darwin" && (beforeOK || beforeBytes != 0 || beforeUnresolved) {
+		t.Fatalf("ContainerMemoryLimit() on darwin = (%d, %v, %v), want (0, false, false)",
+			beforeBytes, beforeOK, beforeUnresolved)
+	}
+
+	debug.SetMemoryLimit(64 << 20)
+	afterBytes, afterOK, afterUnresolved := ContainerMemoryLimit()
+	if afterBytes != beforeBytes || afterOK != beforeOK || afterUnresolved != beforeUnresolved {
+		t.Fatalf("ContainerMemoryLimit() changed after SetMemoryLimit(64 MiB): before=(%d, %v, %v) after=(%d, %v, %v)",
+			beforeBytes, beforeOK, beforeUnresolved, afterBytes, afterOK, afterUnresolved)
+	}
+}
+
+func TestComputeContainerGoMemoryLimit(t *testing.T) {
+	const (
+		mib = uint64(1) << 20
+		gib = uint64(1) << 30
+	)
+	cases := []struct {
+		name       string
+		limit      uint64
+		fraction   float64
+		minReserve uint64
+		maxReserve uint64
+		floor      uint64
+		want       int64
+		wantOK     bool
+	}{
+		{
+			name:       "zero limit is no-op",
+			limit:      0,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+		},
+		{
+			name:       "limit below floor is no-op",
+			limit:      128 * mib,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+		},
+		{
+			name:       "limit equal to floor is no-op",
+			limit:      256 * mib,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+		},
+		{
+			name:       "limit slightly above floor clamps to floor below limit",
+			limit:      384 * mib,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+			want:       int64(256 * mib),
+			wantOK:     true,
+		},
+		{
+			name:       "minReserve larger than limit avoids unsigned underflow and clamps to floor",
+			limit:      300 * mib,
+			fraction:   0.75,
+			minReserve: 512 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+			want:       int64(256 * mib),
+			wantOK:     true,
+		},
+		{
+			name:       "512 MiB uses minReserve",
+			limit:      512 * mib,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+			want:       int64(256 * mib),
+			wantOK:     true,
+		},
+		{
+			name:       "1 GiB uses exact 25 percent reserve",
+			limit:      1 * gib,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+			want:       int64(768 * mib),
+			wantOK:     true,
+		},
+		{
+			name:       "2 GiB uses proportional 512 MiB reserve",
+			limit:      2 * gib,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+			want:       int64(1536 * mib),
+			wantOK:     true,
+		},
+		{
+			name:       "4 GiB uses 1 GiB reserve",
+			limit:      4 * gib,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+			want:       int64(3 * gib),
+			wantOK:     true,
+		},
+		{
+			name:       "5 GiB with 1 GiB maxReserve applies 4 GiB",
+			limit:      5 * gib,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+			want:       int64(4 * gib),
+			wantOK:     true,
+		},
+		{
+			name:       "5 GiB with 2 GiB maxReserve applies 3.75 GiB",
+			limit:      5 * gib,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 2 * gib,
+			floor:      256 * mib,
+			want:       int64(3840 * mib),
+			wantOK:     true,
+		},
+		{
+			name:       "8 GiB caps reserve at maxReserve",
+			limit:      8 * gib,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+			want:       int64(7 * gib),
+			wantOK:     true,
+		},
+		{
+			name:       "invalid fraction zero",
+			limit:      4 * gib,
+			fraction:   0,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+		},
+		{
+			name:       "invalid fraction one",
+			limit:      4 * gib,
+			fraction:   1,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+		},
+		{
+			name:       "invalid fraction NaN",
+			limit:      4 * gib,
+			fraction:   math.NaN(),
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+		},
+		{
+			name:       "invalid fraction Inf",
+			limit:      4 * gib,
+			fraction:   math.Inf(1),
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+		},
+		{
+			name:       "invalid reserve bounds",
+			limit:      4 * gib,
+			fraction:   0.75,
+			minReserve: 2 * gib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+		},
+		{
+			name:       "zero maxReserve yields no headroom",
+			limit:      4 * gib,
+			fraction:   0.75,
+			minReserve: 0,
+			maxReserve: 0,
+			floor:      256 * mib,
+		},
+		{
+			name:       "limit at MaxInt64 is rejected",
+			limit:      math.MaxInt64,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+		},
+		{
+			name:       "limit at MaxUint64 is rejected",
+			limit:      math.MaxUint64,
+			fraction:   0.75,
+			minReserve: 256 * mib,
+			maxReserve: 1 * gib,
+			floor:      256 * mib,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := computeContainerGoMemoryLimit(tc.limit, tc.fraction, tc.minReserve, tc.maxReserve, tc.floor)
+			if got != tc.want || ok != tc.wantOK {
+				t.Fatalf("computeContainerGoMemoryLimit(%d, %v, %d, %d, %d) = (%d, %v), want (%d, %v)",
+					tc.limit, tc.fraction, tc.minReserve, tc.maxReserve, tc.floor, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func resetGoMemoryLimitForTest(t *testing.T) {
+	t.Helper()
+	prevLimit := debug.SetMemoryLimit(-1)
+	prevAuto := setAutoAppliedGoMemLimitForTest(0)
+	debug.SetMemoryLimit(math.MaxInt64)
+	t.Cleanup(func() {
+		setAutoAppliedGoMemLimitForTest(prevAuto)
+		debug.SetMemoryLimit(prevLimit)
+	})
+}
+
+func TestApplyContainerGoMemoryLimit(t *testing.T) {
+	const (
+		mib = uint64(1) << 20
+		gib = uint64(1) << 30
+	)
+	noEnv := func(string) (string, bool) { return "", false }
+	phys64 := func() (uint64, bool) { return 64 * gib, true }
+
+	t.Run("explicit GOMEMLIMIT env var is respected (no-op)", func(t *testing.T) {
+		for _, envVal := range []string{"2GiB", "off", ""} {
+			resetGoMemoryLimitForTest(t)
+			probed := false
+			applied, ok := applyContainerGoMemoryLimit(
+				func(key string) (string, bool) {
+					if key == "GOMEMLIMIT" {
+						return envVal, true
+					}
+					return "", false
+				},
+				func() (uint64, bool, bool) {
+					probed = true
+					return 5 * gib, true, false
+				},
+				debug.SetMemoryLimit,
+				0.75, 256*mib, 1*gib, 256*mib,
+			)
+			if ok || applied != 0 || probed {
+				t.Fatalf("GOMEMLIMIT=%q: apply = (%d, %v), probed=%v, want (0, false), probed=false",
+					envVal, applied, ok, probed)
+			}
+			if cur := debug.SetMemoryLimit(-1); cur != math.MaxInt64 {
+				t.Fatalf("GOMEMLIMIT=%q: runtime limit = %d, want MaxInt64", envVal, cur)
+			}
+			if auto := getAutoAppliedGoMemLimitForTest(); auto != 0 {
+				t.Fatalf("GOMEMLIMIT=%q: autoAppliedGoMemLimit = %d, want 0", envVal, auto)
+			}
+		}
+	})
+
+	t.Run("already-set debug.SetMemoryLimit is respected (no-op)", func(t *testing.T) {
+		resetGoMemoryLimitForTest(t)
+		debug.SetMemoryLimit(int64(2 * gib))
+
+		probed := false
+		applied, ok := applyContainerGoMemoryLimit(
+			noEnv,
+			func() (uint64, bool, bool) {
+				probed = true
+				return 5 * gib, true, false
+			},
+			debug.SetMemoryLimit,
+			0.75, 256*mib, 1*gib, 256*mib,
+		)
+		if ok || applied != 0 || probed {
+			t.Fatalf("already-set runtime limit: apply = (%d, %v), probed=%v, want (0, false), probed=false",
+				applied, ok, probed)
+		}
+		if cur := debug.SetMemoryLimit(-1); cur != int64(2*gib) {
+			t.Fatalf("runtime limit = %d, want 2 GiB", cur)
+		}
+		eff := resolveEffectiveMemoryLimit(
+			phys64,
+			func() (uint64, bool, bool) { return 5 * gib, true, false },
+			currentGoMemoryLimit,
+		)
+		if !eff.Known || eff.Bytes != 2*gib {
+			t.Fatalf("EffectiveMemoryLimit() with pre-set 2 GiB limit = %+v, want 2 GiB", eff)
+		}
+	})
+
+	t.Run("non-container host is a no-op", func(t *testing.T) {
+		resetGoMemoryLimitForTest(t)
+		applied, ok := applyContainerGoMemoryLimit(
+			noEnv,
+			func() (uint64, bool, bool) { return 0, false, false },
+			debug.SetMemoryLimit,
+			0.75, 256*mib, 1*gib, 256*mib,
+		)
+		if ok || applied != 0 {
+			t.Fatalf("non-container host: apply = (%d, %v), want (0, false)", applied, ok)
+		}
+		if cur := debug.SetMemoryLimit(-1); cur != math.MaxInt64 {
+			t.Fatalf("non-container host: runtime limit = %d, want MaxInt64", cur)
+		}
+	})
+
+	t.Run("unresolved without byte quota or quota at or below floor is a no-op", func(t *testing.T) {
+		for _, quota := range []struct {
+			bytes      uint64
+			ok         bool
+			unresolved bool
+		}{
+			{0, false, true},
+			{0, true, false},
+			{128 * mib, true, false},
+			{256 * mib, true, false},
+		} {
+			resetGoMemoryLimitForTest(t)
+			applied, ok := applyContainerGoMemoryLimit(
+				noEnv,
+				func() (uint64, bool, bool) { return quota.bytes, quota.ok, quota.unresolved },
+				debug.SetMemoryLimit,
+				0.75, 256*mib, 1*gib, 256*mib,
+			)
+			if ok || applied != 0 {
+				t.Fatalf("quota=%+v: apply = (%d, %v), want (0, false)", quota, applied, ok)
+			}
+			if cur := debug.SetMemoryLimit(-1); cur != math.MaxInt64 {
+				t.Fatalf("quota=%+v: runtime limit = %d, want MaxInt64", quota, cur)
+			}
+		}
+	})
+
+	t.Run("5 GiB container quota applies GOMEMLIMIT without double-discounting EffectiveMemoryLimit", func(t *testing.T) {
+		dyn5GiB := func() (uint64, bool, bool) { return 5 * gib, true, false }
+
+		// Case 1: CLI defaults (fraction=0.75, minReserve=256 MiB, maxReserve=1 GiB, floor=256 MiB)
+		// set GOMEMLIMIT=4 GiB while EffectiveMemoryLimit still reports 5 GiB (above the <=4 GiB tier).
+		resetGoMemoryLimitForTest(t)
+		applied, ok := applyContainerGoMemoryLimit(
+			noEnv,
+			dyn5GiB,
+			debug.SetMemoryLimit,
+			0.75, 256*mib, 1*gib, 256*mib,
+		)
+		if !ok || applied != int64(4*gib) {
+			t.Fatalf("5 GiB container (1 GiB maxReserve): apply = (%d, %v), want (%d, true)", applied, ok, int64(4*gib))
+		}
+		if cur := debug.SetMemoryLimit(-1); cur != int64(4*gib) {
+			t.Fatalf("runtime limit = %d, want 4 GiB", cur)
+		}
+		if soft, hasSoft := currentGoMemoryLimit(); hasSoft || soft != 0 {
+			t.Fatalf("currentGoMemoryLimit() for auto-applied limit = (%d, %v), want (0, false)", soft, hasSoft)
+		}
+		eff := resolveEffectiveMemoryLimit(phys64, dyn5GiB, currentGoMemoryLimit)
+		if !eff.Known || eff.Bytes != 5*gib || eff.UnresolvedConstraint {
+			t.Fatalf("EffectiveMemoryLimit() after auto-apply = %+v, want {Bytes:%d Known:true}", eff, 5*gib)
+		}
+
+		// Calling a second time is an idempotent no-op.
+		if applied2, ok2 := applyContainerGoMemoryLimit(
+			noEnv,
+			dyn5GiB,
+			debug.SetMemoryLimit,
+			0.75, 256*mib, 1*gib, 256*mib,
+		); ok2 || applied2 != 0 {
+			t.Fatalf("second apply = (%d, %v), want (0, false)", applied2, ok2)
+		}
+
+		// Case 2: 2 GiB maxReserve applies 3.75 GiB while EffectiveMemoryLimit still reports 5 GiB.
+		resetGoMemoryLimitForTest(t)
+		applied375, ok375 := applyContainerGoMemoryLimit(
+			noEnv,
+			dyn5GiB,
+			debug.SetMemoryLimit,
+			0.75, 256*mib, 2*gib, 256*mib,
+		)
+		if !ok375 || applied375 != int64(3840*mib) {
+			t.Fatalf("5 GiB container (2 GiB maxReserve): apply = (%d, %v), want (%d, true)",
+				applied375, ok375, int64(3840*mib))
+		}
+		eff375 := resolveEffectiveMemoryLimit(phys64, dyn5GiB, currentGoMemoryLimit)
+		if !eff375.Known || eff375.Bytes != 5*gib || eff375.UnresolvedConstraint {
+			t.Fatalf("EffectiveMemoryLimit() after 3.75 GiB auto-apply = %+v, want {Bytes:%d Known:true}", eff375, 5*gib)
+		}
+
+		// Case 3: Unresolved cgroup with readable 8 GiB ceiling still applies 7 GiB and preserves UnresolvedConstraint.
+		resetGoMemoryLimitForTest(t)
+		dynUnresolved8 := func() (uint64, bool, bool) { return 8 * gib, true, true }
+		applied8, ok8 := applyContainerGoMemoryLimit(
+			noEnv,
+			dynUnresolved8,
+			debug.SetMemoryLimit,
+			0.75, 256*mib, 1*gib, 256*mib,
+		)
+		if !ok8 || applied8 != int64(7*gib) {
+			t.Fatalf("unresolved 8 GiB container: apply = (%d, %v), want (%d, true)", applied8, ok8, int64(7*gib))
+		}
+		eff8 := resolveEffectiveMemoryLimit(phys64, dynUnresolved8, currentGoMemoryLimit)
+		if !eff8.Known || eff8.Bytes != 8*gib || !eff8.UnresolvedConstraint {
+			t.Fatalf("EffectiveMemoryLimit() after unresolved 8 GiB auto-apply = %+v, want {Bytes:%d Known:true UnresolvedConstraint:true}", eff8, 8*gib)
+		}
+	})
+
+	t.Run("subsequent custom debug.SetMemoryLimit overrides and is observed by EffectiveMemoryLimit", func(t *testing.T) {
+		dyn5GiB := func() (uint64, bool, bool) { return 5 * gib, true, false }
+
+		// Sequence 1: apply -> disable via math.MaxInt64 -> observe via
+		// EffectiveMemoryLimit -> explicitly re-apply 4 GiB.
+		// Observing the disabled state clears autoAppliedGoMemLimit so a later
+		// explicit 4 GiB limit is honored instead of being ignored as auto-applied.
+		resetGoMemoryLimitForTest(t)
+		applied, ok := applyContainerGoMemoryLimit(
+			noEnv,
+			dyn5GiB,
+			debug.SetMemoryLimit,
+			0.75, 256*mib, 1*gib, 256*mib,
+		)
+		if !ok || applied != int64(4*gib) {
+			t.Fatalf("initial apply = (%d, %v), want (%d, true)", applied, ok, int64(4*gib))
+		}
+		if eff := resolveEffectiveMemoryLimit(phys64, dyn5GiB, currentGoMemoryLimit); !eff.Known || eff.Bytes != 5*gib {
+			t.Fatalf("EffectiveMemoryLimit() after auto-apply = %+v, want 5 GiB", eff)
+		}
+
+		debug.SetMemoryLimit(math.MaxInt64)
+		if effDisabled := resolveEffectiveMemoryLimit(phys64, dyn5GiB, currentGoMemoryLimit); !effDisabled.Known || effDisabled.Bytes != 5*gib {
+			t.Fatalf("EffectiveMemoryLimit() after disabling with MaxInt64 = %+v, want 5 GiB", effDisabled)
+		}
+		if auto := getAutoAppliedGoMemLimitForTest(); auto != 0 {
+			t.Fatalf("autoAppliedGoMemLimit after disabling with MaxInt64 = %d, want 0", auto)
+		}
+
+		debug.SetMemoryLimit(int64(4 * gib))
+		if effExplicit4 := resolveEffectiveMemoryLimit(phys64, dyn5GiB, currentGoMemoryLimit); !effExplicit4.Known || effExplicit4.Bytes != 4*gib {
+			t.Fatalf("EffectiveMemoryLimit() after disable + explicit SetMemoryLimit(4 GiB) = %+v, want 4 GiB", effExplicit4)
+		}
+
+		// Sequence 2: apply -> override to 2 GiB -> explicitly set 4 GiB -> set 0.
+		resetGoMemoryLimitForTest(t)
+		applied, ok = applyContainerGoMemoryLimit(
+			noEnv,
+			dyn5GiB,
+			debug.SetMemoryLimit,
+			0.75, 256*mib, 1*gib, 256*mib,
+		)
+		if !ok || applied != int64(4*gib) {
+			t.Fatalf("second initial apply = (%d, %v), want (%d, true)", applied, ok, int64(4*gib))
+		}
+
+		// Override with explicit 2 GiB limit: must be observed by EffectiveMemoryLimit.
+		debug.SetMemoryLimit(int64(2 * gib))
+		eff2 := resolveEffectiveMemoryLimit(phys64, dyn5GiB, currentGoMemoryLimit)
+		if !eff2.Known || eff2.Bytes != 2*gib {
+			t.Fatalf("EffectiveMemoryLimit() after custom SetMemoryLimit(2 GiB) = %+v, want 2 GiB", eff2)
+		}
+
+		// Once overridden, an explicit SetMemoryLimit back to 4 GiB is also observed.
+		debug.SetMemoryLimit(int64(4 * gib))
+		eff4 := resolveEffectiveMemoryLimit(phys64, dyn5GiB, currentGoMemoryLimit)
+		if !eff4.Known || eff4.Bytes != 4*gib {
+			t.Fatalf("EffectiveMemoryLimit() after explicit SetMemoryLimit(4 GiB) = %+v, want 4 GiB", eff4)
+		}
+
+		// Explicit SetMemoryLimit(0) is observed as {Bytes:0, Known:true}.
+		debug.SetMemoryLimit(0)
+		eff0 := resolveEffectiveMemoryLimit(phys64, dyn5GiB, currentGoMemoryLimit)
+		if !eff0.Known || eff0.Bytes != 0 {
+			t.Fatalf("EffectiveMemoryLimit() after explicit SetMemoryLimit(0) = %+v, want 0", eff0)
+		}
+	})
+
+	t.Run("concurrent external SetMemoryLimit race restores caller limit", func(t *testing.T) {
+		resetGoMemoryLimitForTest(t)
+		const callerLimit = int64(1 * gib)
+		current := int64(math.MaxInt64)
+		calls := 0
+		fakeSet := func(in int64) int64 {
+			if in < 0 {
+				return current
+			}
+			calls++
+			if calls == 1 {
+				// Simulate an external caller setting callerLimit before our write.
+				current = in
+				return callerLimit
+			}
+			prev := current
+			current = in
+			return prev
+		}
+
+		applied, ok := applyContainerGoMemoryLimit(
+			noEnv,
+			func() (uint64, bool, bool) { return 5 * gib, true, false },
+			fakeSet,
+			0.75, 256*mib, 1*gib, 256*mib,
+		)
+		if ok || applied != 0 {
+			t.Fatalf("raced apply = (%d, %v), want (0, false)", applied, ok)
+		}
+		if current != callerLimit {
+			t.Fatalf("restored limit = %d, want caller limit %d", current, callerLimit)
+		}
+		if auto := getAutoAppliedGoMemLimitForTest(); auto != 0 {
+			t.Fatalf("autoAppliedGoMemLimit after race restore = %d, want 0", auto)
+		}
+	})
+
+	t.Run("concurrent EffectiveMemoryLimit never observes double-discount", func(t *testing.T) {
+		resetGoMemoryLimitForTest(t)
+		dyn5GiB := func() (uint64, bool, bool) { return 5 * gib, true, false }
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan MemoryLimit, 1)
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						eff := resolveEffectiveMemoryLimit(phys64, dyn5GiB, currentGoMemoryLimit)
+						if !eff.Known || eff.Bytes != 5*gib {
+							select {
+							case errCh <- eff:
+							default:
+							}
+							return
+						}
+					}
+				}
+			}()
+		}
+
+		applied, ok := applyContainerGoMemoryLimit(
+			noEnv,
+			dyn5GiB,
+			debug.SetMemoryLimit,
+			0.75, 256*mib, 1*gib, 256*mib,
+		)
+		close(stop)
+		wg.Wait()
+
+		if !ok || applied != int64(4*gib) {
+			t.Fatalf("concurrent apply = (%d, %v), want (%d, true)", applied, ok, int64(4*gib))
+		}
+		select {
+		case bad := <-errCh:
+			t.Fatalf("concurrent EffectiveMemoryLimit() observed double-discount: %+v, want 5 GiB", bad)
+		default:
+		}
+	})
 }
 
 func TestParseCgroupMemoryLimit(t *testing.T) {
