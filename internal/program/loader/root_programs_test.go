@@ -3963,6 +3963,36 @@ func TestBalancedUnboundBatchingAndRightSizedFixPools(t *testing.T) {
 		if got := explicitProg.ConfiguredCheckerCount(); got != 4 {
 			t.Fatalf("post-shrink non-OneShot explicit checkers=4 ConfiguredCheckerCount = %d, want 4", got)
 		}
+
+		// ReclaimCheckers: true with OneShot: false (as used on --fix rounds)
+		// enables ShrinkCheckersAfterNative and per-shard reclamation while
+		// preserving non-OneShot Session AST/snapshot reuse.
+		reclaimSet, err := NewSession(fsys).BuildProjects(ProjectBuildRequest{
+			Scope:                 Targeted,
+			Targets:               target.Plan{Files: allTargets},
+			Policies:              explicitPolicies,
+			OneShot:               false,
+			RightSizeCheckerPools: true,
+			ReclaimCheckers:       true,
+		})
+		if err != nil || reclaimSet.Len() != 1 {
+			t.Fatalf("BuildProjects(ReclaimCheckers=true): len=%d err=%v", reclaimSet.Len(), err)
+		}
+		reclaimProg := reclaimSet.Programs()[0]
+		if got := reclaimProg.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("ReclaimCheckers=true initial ConfiguredCheckerCount = %d, want 4", got)
+		}
+		reclaimProg.EnableNativeShardReclamation()
+		sf0 := reclaimProg.GetSourceFile(paths[0])
+		_, rel := reclaimProg.TypeCheckerForFileExclusive(t.Context(), sf0)
+		rel()
+		if !reclaimProg.ReclaimNativeShardChecker(sf0) {
+			t.Fatal("ReclaimCheckers=true did not reclaim materialized shard checker")
+		}
+		reclaimProg.ShrinkCheckersAfterNative(sf0)
+		if got := reclaimProg.ConfiguredCheckerCount(); got != 1 {
+			t.Fatalf("ReclaimCheckers=true post-shrink ConfiguredCheckerCount = %d, want 1", got)
+		}
 	})
 }
 

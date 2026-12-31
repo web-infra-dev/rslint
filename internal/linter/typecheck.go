@@ -22,6 +22,12 @@ type typeCheckRequest struct {
 	SingleThreaded     bool
 	ProjectSources     bool
 	CheckCheckerBudget bool
+	// RetainsPrograms indicates that prepared Programs and their warmed
+	// checkers remain retained for a subsequent phase (such as Phase-2 native
+	// lint under ProgramPhases / --fix --type-check), so closing a Phase-1
+	// reservation does not release checker memory and must not trigger
+	// pipelined background GC.
+	RetainsPrograms bool
 }
 
 // runTypeCheckAcrossPrograms runs program-scoped semantic diagnostics
@@ -98,12 +104,16 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			// reservations release when each project finishes type-checking so
 			// the phase barrier cannot deadlock while LintPlan retains prepared
 			// Programs and their warmed checkers for Phase-2 native lint.
-			newProgramAdmissionWithCheckerBudget(
+			admission := newProgramAdmissionWithCheckerBudget(
 				budget,
 				maxPrograms,
 				memBudget,
 				checkerBudget,
-			).run(
+			)
+			if req.RetainsPrograms {
+				admission.disablePipelinedGC()
+			}
+			admission.run(
 				estimates,
 				weights,
 				func(slot int, reservation *programReservation) {

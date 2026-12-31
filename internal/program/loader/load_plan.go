@@ -417,9 +417,9 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				// project roots do not inflate the pool's minimum demand; the
 				// factory counts actual checked files in raw.SourceFiles().
 				demand = max(demand, directRoots)
-				poolFactory = lintprogram.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(demand, request.OneShot, &memCache)
+				poolFactory = lintprogram.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(demand, request.allowCheckerPoolShrink(), &memCache)
 			} else {
-				poolFactory = lintprogram.NewRightSizedCheckerPoolFactoryWithMemoryCache(demand, reclaimableTargetPaths(files), request.OneShot, &memCache)
+				poolFactory = lintprogram.NewRightSizedCheckerPoolFactoryWithMemoryCache(demand, reclaimableTargetPaths(files), request.allowCheckerPoolShrink(), &memCache)
 			}
 			plannedCheckers = lintprogram.PlannedCheckerCountWithMemoryCache(
 				request.SingleThreaded,

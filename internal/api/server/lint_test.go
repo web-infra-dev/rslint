@@ -3993,7 +3993,7 @@ func TestSingleFileAPINonFixUsesOneShotSingleCheckerPool(t *testing.T) {
 		}
 	})
 
-	t.Run("fix request right-sizes single-file pool without enabling ShrinkToAnchor", func(t *testing.T) {
+	t.Run("fix request right-sizes single-file pool with checker reclamation enabled", func(t *testing.T) {
 		var observed []*lintprogram.Program
 		h := &Handler{
 			onGenerationPrograms: func(programs []*lintprogram.Program) {

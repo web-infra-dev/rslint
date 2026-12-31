@@ -11,6 +11,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -22,14 +23,15 @@ import (
 // producer slices are borrowed only during preparation, never during execution.
 // Closing a task drops our references without modifying its Program or ASTs.
 type lintExecution struct {
-	ctx                     context.Context
-	programs                []*programLintPlan
-	typeCheckPrograms       []*program.Program
-	autofixRecorder         *autofixObservationRecorder
-	options                 programRunOptions
-	completePrograms        bool
-	typeCheck               bool
-	projectTypeCheckSources bool
+	ctx                      context.Context
+	programs                 []*programLintPlan
+	typeCheckPrograms        []*program.Program
+	autofixRecorder          *autofixObservationRecorder
+	options                  programRunOptions
+	completePrograms         bool
+	typeCheck                bool
+	projectTypeCheckSources  bool
+	retainProgramsForPlugins bool
 }
 
 func prepareLintExecution(opts RunLinterOptions, mode ProgramExecution, projectTypeCheckSources bool) (*lintExecution, error) {
@@ -189,6 +191,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				SingleThreaded:     e.options.SingleThreaded,
 				ProjectSources:     e.projectTypeCheckSources,
 				CheckCheckerBudget: e.options.reservation == nil,
+				RetainsPrograms:    len(e.programs) > 0,
 			})
 		} else {
 			clear(programs)
@@ -327,12 +330,16 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				}
 			}
 			if !e.options.SingleThreaded && needsAdmission {
-				newProgramAdmissionWithCheckerBudget(
+				admission := newProgramAdmissionWithCheckerBudget(
 					budget,
 					maxPrograms,
 					memBudget,
 					checkerBudget,
-				).runWithMetadata(estimates, weights, nil, untypedPrograms, runProgram)
+				)
+				if e.retainProgramsForPlugins {
+					admission.disablePipelinedGC()
+				}
+				admission.runWithMetadata(estimates, weights, nil, untypedPrograms, runProgram)
 			} else {
 				work := newLintWorkGroup(e.options.SingleThreaded)
 				for index := range e.programs {
@@ -800,9 +807,18 @@ func (r liveASTRefs) retainedWeightEighths() int {
 }
 
 type heapSample struct {
-	liveBytes uint64
-	gcCycles  uint64
+	liveBytes    uint64
+	objectsBytes uint64
+	gcCycles     uint64
 }
+
+const (
+	// Minimum released checker bytes since the last GC cycle before a
+	// pipelined unit release may trigger a non-blocking GC (scales down to
+	// checkerMemBudget/4 on small-memory containers).
+	minHeavyReleasedCheckerBytes = 64 << 20
+	defaultBgGCCooldown          = 250 * time.Millisecond
+)
 
 var (
 	hostHeapSample = readHostHeapSample
@@ -810,8 +826,9 @@ var (
 )
 
 func readHostHeapSample() heapSample {
-	samples := [2]metrics.Sample{
+	samples := [3]metrics.Sample{
 		{Name: "/gc/heap/live:bytes"},
+		{Name: "/memory/classes/heap/objects:bytes"},
 		{Name: "/gc/cycles/total:gc-cycles"},
 	}
 	metrics.Read(samples[:])
@@ -820,7 +837,10 @@ func readHostHeapSample() heapSample {
 		out.liveBytes = samples[0].Value.Uint64()
 	}
 	if samples[1].Value.Kind() == metrics.KindUint64 {
-		out.gcCycles = samples[1].Value.Uint64()
+		out.objectsBytes = samples[1].Value.Uint64()
+	}
+	if samples[2].Value.Kind() == metrics.KindUint64 {
+		out.gcCycles = samples[2].Value.Uint64()
 	}
 	return out
 }
@@ -833,41 +853,51 @@ func satSubUint64(a, b uint64) uint64 {
 }
 
 type programAdmission struct {
-	mu                       sync.Mutex
-	cond                     *sync.Cond
-	changed                  chan struct{}
-	limit                    int
-	maxPrograms              int
-	maxUntyped               int
-	maxBuilding              int
-	maxActiveBuilding        int
-	memBudget                int
-	checkerMemBudget         uint64
-	checkerMemUsed           uint64
-	checkerWaiters           int
-	liveHeapSoftBudget       uint64
-	liveHeapHardBudget       uint64
-	heapSampler              func() heapSample
-	drainGC                  func()
-	heapBaseline             uint64
-	trackedLive              uint64
-	lastGCCycle              uint64
-	effMaxPrograms           int
-	needsDrainGC             bool
-	shards                   int
-	programs                 int
-	untypedPrograms          int
-	untypedUnits             int
-	building                 int
-	activeBuilding           int
-	typedBuilding            int
-	activeUnits              int
-	privateMemUsed           int
-	programASTWeightEighths  int
-	retainedASTWeightEighths int
-	wavePeakMemUsed          int
-	wavePeakCheckerUsed      uint64
-	liveASTs                 map[*ast.SourceFile]liveASTRefs
+	mu                          sync.Mutex
+	cond                        *sync.Cond
+	changed                     chan struct{}
+	limit                       int
+	maxPrograms                 int
+	maxUntyped                  int
+	maxBuilding                 int
+	maxActiveBuilding           int
+	memBudget                   int
+	checkerMemBudget            uint64
+	checkerMemUsed              uint64
+	checkerWaiters              int
+	liveHeapSoftBudget          uint64
+	liveHeapHardBudget          uint64
+	heapSampler                 func() heapSample
+	drainGC                     func()
+	now                         func() time.Time
+	bgGCCooldown                time.Duration
+	lastBgGCAt                  time.Time
+	bgGCInFlight                atomic.Bool
+	bgGCGroup                   sync.WaitGroup
+	heapBaseline                uint64
+	heapObjectsBaseline         uint64
+	trackedLive                 uint64
+	lastGCCycle                 uint64
+	releasedCheckerBytesSinceGC uint64
+	pipelinedGCDisabled         bool
+	effMaxPrograms              int
+	needsDrainGC                bool
+	tracksPending               bool
+	pendingUnits                int
+	shards                      int
+	programs                    int
+	untypedPrograms             int
+	untypedUnits                int
+	building                    int
+	activeBuilding              int
+	typedBuilding               int
+	activeUnits                 int
+	privateMemUsed              int
+	programASTWeightEighths     int
+	retainedASTWeightEighths    int
+	wavePeakMemUsed             int
+	wavePeakCheckerUsed         uint64
+	liveASTs                    map[*ast.SourceFile]liveASTRefs
 }
 
 type programReservation struct {
@@ -1010,6 +1040,8 @@ func newProgramAdmissionWithCheckerBudget(limit int, maxPrograms int, memBudget 
 		memBudget:        memBudget,
 		checkerMemBudget: checkerMemBudget,
 		effMaxPrograms:   maxProgs,
+		now:              time.Now,
+		bgGCCooldown:     defaultBgGCCooldown,
 		changed:          make(chan struct{}, 1),
 	}
 	admission.cond = sync.NewCond(&admission.mu)
@@ -1028,10 +1060,12 @@ func newProgramAdmissionWithCheckerBudget(limit int, maxPrograms int, memBudget 
 // controller anchored to the process baseline at admission start. When
 // incremental Go live heap grows across [softBudget, hardBudget], effective
 // Program concurrency ramps smoothly from maxPrograms down to 1 so heavy
-// generic type-inference caches cannot stack unboundedly across siblings. Once
-// a heavy wave (>= softBudget) fully drains (activeUnits == 0) with more work
-// pending, acquireNext triggers one lock-free GC before admitting the next wave
-// so Go reuses freed spans instead of doubling peak RSS.
+// generic type-inference caches cannot stack unboundedly across siblings. It
+// triggers a pressure-gated, rate-limited single-flight non-blocking GC when
+// completed units have released substantial checker memory since the last GC
+// cycle while sibling units keep activeUnits > 0, and triggers one lock-free
+// drain GC when a heavy batch drains to activeUnits == 0 with more work
+// pending so Go reuses freed spans instead of doubling peak RSS.
 func (a *programAdmission) enableLiveHeapFeedback(
 	softBudget uint64,
 	hardBudget uint64,
@@ -1049,22 +1083,67 @@ func (a *programAdmission) enableLiveHeapFeedback(
 	a.liveHeapHardBudget = hardBudget
 	a.heapSampler = sampler
 	a.drainGC = drainGC
+	if a.now == nil {
+		a.now = time.Now
+	}
+	if a.bgGCCooldown <= 0 {
+		a.bgGCCooldown = defaultBgGCCooldown
+	}
 	a.heapBaseline = initial.liveBytes
+	a.heapObjectsBaseline = initial.objectsBytes
 	a.lastGCCycle = initial.gcCycles
 	a.trackedLive = 0
+	a.releasedCheckerBytesSinceGC = 0
 	a.effMaxPrograms = a.maxPrograms
 }
 
-func (a *programAdmission) sampleLiveHeapLocked() uint64 {
+func (a *programAdmission) disablePipelinedGC() {
+	a.mu.Lock()
+	a.pipelinedGCDisabled = true
+	a.mu.Unlock()
+}
+
+func (a *programAdmission) sampleHeapLocked() (heapSample, bool) {
 	s := a.heapSampler()
-	if s.gcCycles != a.lastGCCycle {
+	advanced := s.gcCycles != a.lastGCCycle
+	if advanced {
 		a.lastGCCycle = s.gcCycles
 		if s.liveBytes < a.heapBaseline {
 			a.heapBaseline = s.liveBytes
 		}
 		a.trackedLive = satSubUint64(s.liveBytes, a.heapBaseline)
+		// Clear the released-checker counter on every observed GC cycle advance
+		// so stale pre-cycle releases can never carry into the next cycle across
+		// any sampling path (dispatcher, drain recheck, or background GC worker).
+		a.releasedCheckerBytesSinceGC = 0
 	}
+	if s.objectsBytes < a.heapObjectsBaseline {
+		a.heapObjectsBaseline = s.objectsBytes
+	}
+	return s, advanced
+}
+
+func (a *programAdmission) sampleLiveHeapLocked() uint64 {
+	a.sampleHeapLocked()
 	return a.trackedLive
+}
+
+func (a *programAdmission) isLowPressureLocked(peakMem int, peakChecker uint64) bool {
+	return a.trackedLive < a.liveHeapSoftBudget &&
+		(a.memBudget <= 0 || peakMem < a.memBudget*3/4) &&
+		(a.checkerMemBudget == 0 || peakChecker < a.checkerMemBudget/4)
+}
+
+func (a *programAdmission) hasReleasedCheckerBytesLocked(releasedCheckerBytes uint64) bool {
+	if a.checkerMemBudget == 0 {
+		return false
+	}
+	minReleasedChecker := min(minHeavyReleasedCheckerBytes, max(uint64(1), a.checkerMemBudget/4))
+	return releasedCheckerBytes >= minReleasedChecker
+}
+
+func (a *programAdmission) waitBackgroundGC() {
+	a.bgGCGroup.Wait()
 }
 
 func (a *programAdmission) refreshLiveHeapLocked() uint64 {
@@ -1073,14 +1152,12 @@ func (a *programAdmission) refreshLiveHeapLocked() uint64 {
 		return 0
 	}
 	// Skip runtime/metrics sampling on lightweight workloads whose static
-	// memory and checker reservations (including intra-wave peaks prior to
+	// memory and checker reservations (including intra-batch peaks prior to
 	// checker reclamation or post-native downgrade) stay well below pressure
 	// thresholds.
 	peakMem := max(a.memUsedLocked(), a.wavePeakMemUsed)
 	peakChecker := max(a.checkerMemUsed, a.wavePeakCheckerUsed)
-	if a.trackedLive < a.liveHeapSoftBudget &&
-		(a.memBudget <= 0 || peakMem < a.memBudget*3/4) &&
-		(a.checkerMemBudget == 0 || peakChecker < a.checkerMemBudget/4) {
+	if a.isLowPressureLocked(peakMem, peakChecker) {
 		a.effMaxPrograms = a.maxPrograms
 		return a.trackedLive
 	}
@@ -1099,25 +1176,78 @@ func (a *programAdmission) refreshLiveHeapLocked() uint64 {
 	return live
 }
 
-func (a *programAdmission) onUnitReleasedLocked(prevMemUsed int, prevCheckerUsed uint64) {
+func (a *programAdmission) onUnitReleasedLocked(
+	prevMemUsed int,
+	prevCheckerUsed uint64,
+	justReleasedChecker uint64,
+) {
 	peakMem := max(a.wavePeakMemUsed, prevMemUsed)
 	peakChecker := max(a.wavePeakCheckerUsed, prevCheckerUsed)
 	if a.activeUnits == 0 {
 		a.wavePeakMemUsed = 0
 		a.wavePeakCheckerUsed = 0
+		a.releasedCheckerBytesSinceGC = 0
 		if a.liveHeapHardBudget == 0 || a.heapSampler == nil {
 			return
 		}
-		if a.drainGC != nil && (a.trackedLive >= a.liveHeapSoftBudget ||
-			(a.memBudget > 0 && peakMem >= a.memBudget*3/4) ||
-			(a.checkerMemBudget > 0 && peakChecker >= a.checkerMemBudget/4)) {
+		if a.drainGC != nil && !a.isLowPressureLocked(peakMem, peakChecker) {
 			if a.sampleLiveHeapLocked() >= a.liveHeapSoftBudget {
 				a.needsDrainGC = true
 			}
 		}
 		a.trackedLive = 0
 		a.effMaxPrograms = a.maxPrograms
+		return
 	}
+	// Pipelined multi-project runs keep activeUnits > 0 continuously while
+	// completed heavy Programs drop substantial checker memory. When actual
+	// released checker bytes since the last GC cycle are significant, heap
+	// pressure reaches the admission budget, and more work is pending, trigger
+	// one rate-limited, single-flight non-blocking GC so Go reuses freed spans
+	// instead of climbing toward 2x live heap.
+	if a.pipelinedGCDisabled || a.liveHeapHardBudget == 0 || a.heapSampler == nil || a.drainGC == nil {
+		return
+	}
+	if a.isLowPressureLocked(peakMem, peakChecker) ||
+		(a.tracksPending && a.pendingUnits == 0) ||
+		a.bgGCInFlight.Load() ||
+		(!a.lastBgGCAt.IsZero() && a.now().Sub(a.lastBgGCAt) < a.bgGCCooldown) ||
+		!a.hasReleasedCheckerBytesLocked(a.releasedCheckerBytesSinceGC+justReleasedChecker) {
+		// Synchronize the GC cycle under pressure even on below-threshold
+		// releases so a later dispatch sample cannot erase this contribution.
+		a.recordReleasedCheckerBytesLocked(peakMem, peakChecker, justReleasedChecker)
+		return
+	}
+	// Advance cycle first (clearing only prior pre-cycle releases), then credit
+	// the checker bytes released by the unit completing right now.
+	s, _ := a.sampleHeapLocked()
+	a.releasedCheckerBytesSinceGC += justReleasedChecker
+	if !a.hasReleasedCheckerBytesLocked(a.releasedCheckerBytesSinceGC) {
+		return
+	}
+	incLive := satSubUint64(s.liveBytes, a.heapBaseline)
+	incObjects := satSubUint64(s.objectsBytes, a.heapObjectsBaseline)
+	if incLive < a.liveHeapSoftBudget && incObjects < a.liveHeapHardBudget {
+		return
+	}
+	if !a.bgGCInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	a.releasedCheckerBytesSinceGC = 0
+	drainGC := a.drainGC
+	a.bgGCGroup.Add(1)
+	go func() {
+		defer a.bgGCGroup.Done()
+		defer a.bgGCInFlight.Store(false)
+		drainGC()
+		a.mu.Lock()
+		a.lastBgGCAt = a.now()
+		if a.heapSampler != nil {
+			a.sampleHeapLocked()
+		}
+		a.notify()
+		a.mu.Unlock()
+	}()
 }
 
 func newProgramAdmissionWithBuildCap(limit int, maxPrograms int, maxBuilding int, memBudget int) *programAdmission {
@@ -1209,14 +1339,24 @@ func (a *programAdmission) runWithMetadata(
 			return cmp.Compare(right.weight, left.weight)
 		})
 	}
+	a.mu.Lock()
+	a.tracksPending = true
+	a.pendingUnits = len(pending)
+	a.mu.Unlock()
 	var workers sync.WaitGroup
 	var panics workerPanic
 	for len(pending) > 0 {
 		if panics.aborted.Load() {
+			a.mu.Lock()
+			a.pendingUnits = 0
+			a.mu.Unlock()
 			break
 		}
 		index, reservation := a.acquireNext(&pending)
 		if panics.aborted.Load() {
+			a.mu.Lock()
+			a.pendingUnits = 0
+			a.mu.Unlock()
 			reservation.close()
 			break
 		}
@@ -1228,6 +1368,7 @@ func (a *programAdmission) runWithMetadata(
 		}()
 	}
 	workers.Wait()
+	a.waitBackgroundGC()
 	panics.rethrow()
 }
 
@@ -1351,6 +1492,7 @@ func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (in
 	head := queue[0]
 	if a.canFitLocked(head.weight, head.thinRoot, head.untyped) {
 		*pending = queue[1:]
+		a.pendingUnits = len(*pending)
 		return head.index, a.reserveLocked(head.estimate, head.weight, head.thinRoot, head.untyped), true
 	}
 	// Non-blocking backfill: search for a lighter unit only when candidate-
@@ -1369,6 +1511,7 @@ func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (in
 				chosen := queue[j]
 				queue[0].skipped++
 				*pending = slices.Delete(queue, j, j+1)
+				a.pendingUnits = len(*pending)
 				return chosen.index, a.reserveLocked(chosen.estimate, chosen.weight, chosen.thinRoot, chosen.untyped), true
 			}
 		}
@@ -1382,11 +1525,43 @@ func (a *programAdmission) acquireNext(pending *[]scheduledProgramTask) (int, *p
 		if a.needsDrainGC && a.activeUnits == 0 && a.drainGC != nil {
 			a.needsDrainGC = false
 			drainGC := a.drainGC
+			bgRunning := a.bgGCInFlight.Load()
 			a.mu.Unlock()
-			drainGC()
-			a.mu.Lock()
-			if a.heapSampler != nil {
-				a.sampleLiveHeapLocked()
+			if bgRunning {
+				a.waitBackgroundGC()
+				a.mu.Lock()
+				// The joined background GC may have marked while the final
+				// active unit was still reachable; recheck live heap now that
+				// activeUnits == 0 and run one fresh GC if pressure remains.
+				needsFreshGC := false
+				if a.activeUnits == 0 {
+					if a.heapSampler != nil {
+						s, _ := a.sampleHeapLocked()
+						needsFreshGC = satSubUint64(s.liveBytes, a.heapBaseline) >= a.liveHeapSoftBudget
+					} else {
+						needsFreshGC = true
+					}
+				}
+				if needsFreshGC {
+					a.mu.Unlock()
+					drainGC()
+					a.mu.Lock()
+					if a.now != nil {
+						a.lastBgGCAt = a.now()
+					}
+					if a.heapSampler != nil {
+						a.sampleLiveHeapLocked()
+					}
+				}
+			} else {
+				drainGC()
+				a.mu.Lock()
+				if a.now != nil {
+					a.lastBgGCAt = a.now()
+				}
+				if a.heapSampler != nil {
+					a.sampleLiveHeapLocked()
+				}
 			}
 		}
 		index, res, ok := a.selectNextLocked(pending)
@@ -1795,9 +1970,9 @@ func (r *programReservation) acquireCheckerMemory(ctx context.Context, totalByte
 	return nil
 }
 
-func (r *programReservation) releaseCheckerMemoryBytesLocked(bytes uint64) {
+func (r *programReservation) releaseCheckerMemoryBytesDeltaLocked(bytes uint64) uint64 {
 	if bytes == 0 || r.checkerMemBytes == 0 {
-		return
+		return 0
 	}
 	release := min(r.checkerMemBytes, bytes)
 	r.checkerMemBytes -= release
@@ -1807,18 +1982,59 @@ func (r *programReservation) releaseCheckerMemoryBytesLocked(bytes uint64) {
 	}
 	r.admission.cond.Broadcast()
 	r.admission.notify()
+	return release
+}
+
+func (a *programAdmission) recordReleasedCheckerBytesLocked(
+	prevMemUsed int,
+	prevCheckerUsed uint64,
+	releasedChecker uint64,
+) {
+	if releasedChecker == 0 {
+		return
+	}
+	// Under pressure, synchronize the GC cycle before crediting an early
+	// release so a later close-time sample observing an already-completed cycle
+	// only clears older pre-cycle releases, never this newer release.
+	if a.heapSampler != nil && a.liveHeapHardBudget > 0 && !a.pipelinedGCDisabled &&
+		!a.isLowPressureLocked(max(prevMemUsed, a.wavePeakMemUsed), max(prevCheckerUsed, a.wavePeakCheckerUsed)) {
+		a.sampleHeapLocked()
+	}
+	a.releasedCheckerBytesSinceGC += releasedChecker
+}
+
+func (r *programReservation) releaseCheckerMemoryBytesLocked(bytes uint64) {
+	prevMemUsed := r.admission.memUsedLocked()
+	prevCheckerUsed := r.admission.checkerMemUsed
+	if release := r.releaseCheckerMemoryBytesDeltaLocked(bytes); release > 0 {
+		r.admission.recordReleasedCheckerBytesLocked(prevMemUsed, prevCheckerUsed, release)
+	}
 }
 
 func (r *programReservation) releaseReclaimedChecker() {
-	if r == nil {
+	r.releaseReclaimedCheckersRetaining(1, 0)
+}
+
+func (r *programReservation) releaseReclaimedCheckersRetaining(count int, minRetainedCheckerBytes uint64) {
+	if r == nil || count <= 0 {
 		return
 	}
 	a := r.admission
 	a.mu.Lock()
-	if r.perCheckerBytes > 0 {
-		r.releaseCheckerMemoryBytesLocked(r.perCheckerBytes)
+	if release := r.releaseReclaimedCheckersDeltaLocked(count, minRetainedCheckerBytes); release > 0 {
+		prevMemUsed := a.memUsedLocked()
+		prevCheckerUsed := a.checkerMemUsed + release
+		a.recordReleasedCheckerBytesLocked(prevMemUsed, prevCheckerUsed, release)
 	}
 	a.mu.Unlock()
+}
+
+func (r *programReservation) releaseReclaimedCheckersDeltaLocked(count int, minRetainedCheckerBytes uint64) uint64 {
+	if count > 0 && r.perCheckerBytes > 0 && r.checkerMemBytes > minRetainedCheckerBytes {
+		release := min(uint64(count)*r.perCheckerBytes, r.checkerMemBytes-minRetainedCheckerBytes)
+		return r.releaseCheckerMemoryBytesDeltaLocked(release)
+	}
+	return 0
 }
 
 func (r *programReservation) releaseAllCheckerMemory() {
@@ -1855,6 +2071,8 @@ func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 	if !r.holdsProgram {
 		return
 	}
+	prevMemUsed := a.memUsedLocked()
+	prevCheckerUsed := a.checkerMemUsed
 	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
@@ -1866,10 +2084,8 @@ func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 		a.privateMemUsed -= deduct
 		r.memWeight -= deduct
 	}
-	if reclaimedCheckers > 0 && r.perCheckerBytes > 0 && r.checkerMemBytes > minRetainedCheckerBytes {
-		release := min(uint64(reclaimedCheckers)*r.perCheckerBytes, r.checkerMemBytes-minRetainedCheckerBytes)
-		r.releaseCheckerMemoryBytesLocked(release)
-	}
+	releasedChecker := r.releaseReclaimedCheckersDeltaLocked(reclaimedCheckers, minRetainedCheckerBytes)
+	a.recordReleasedCheckerBytesLocked(prevMemUsed, prevCheckerUsed, releasedChecker)
 	a.notify()
 }
 
@@ -1907,6 +2123,8 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	if !r.holdsProgram {
 		return
 	}
+	prevMemUsed := a.memUsedLocked()
+	prevCheckerUsed := a.checkerMemUsed
 	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
@@ -1915,7 +2133,7 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	r.retained = retainedShards
 	a.privateMemUsed -= r.memWeight
 	r.memWeight = 0
-	r.releaseCheckerMemoryBytesLocked(r.checkerMemBytes)
+	releasedChecker := r.releaseCheckerMemoryBytesDeltaLocked(r.checkerMemBytes)
 	r.releaseRetainedASTsLocked()
 	r.releaseProgramASTsLocked()
 	sizeHint := max(len(r.pluginASTs), len(retainedASTs))
@@ -1939,6 +2157,7 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	// load shared trees before or after this unit finishes native lint.
 	r.pluginBaseWeight = max(0, privateWeight)
 	r.reconcilePluginPrivateLocked()
+	a.recordReleasedCheckerBytesLocked(prevMemUsed, prevCheckerUsed, releasedChecker)
 	a.recordWavePeakMemLocked()
 	a.notify()
 }
@@ -1959,7 +2178,7 @@ func (r *programReservation) close() {
 	r.syntaxWeight = 0
 	r.pluginBaseWeight = 0
 	r.syntaxParsedASTs = 0
-	r.releaseCheckerMemoryBytesLocked(r.checkerMemBytes)
+	justReleasedChecker := r.releaseCheckerMemoryBytesDeltaLocked(r.checkerMemBytes)
 	r.releasePluginASTsLocked()
 	r.releaseProgramASTsLocked()
 	r.releaseRetainedASTsLocked()
@@ -1970,7 +2189,7 @@ func (r *programReservation) close() {
 		a.untypedUnits--
 	}
 	a.activeUnits--
-	a.onUnitReleasedLocked(prevMemUsed, prevCheckerUsed)
+	a.onUnitReleasedLocked(prevMemUsed, prevCheckerUsed, justReleasedChecker)
 	a.notify()
 }
 

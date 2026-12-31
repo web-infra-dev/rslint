@@ -450,7 +450,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 
 	useRightSizedPools := request.usesRightSizedCheckerPools()
 	execution.useRightSizedPools = useRightSizedPools
-	execution.allowPoolShrink = request.OneShot
+	execution.allowPoolShrink = request.allowCheckerPoolShrink()
 	if useRightSizedPools || (!singleThreaded && len(plan.specs) > 1) {
 		execution.memCache = &lintprogram.MemoryLimitCache{}
 	}
