@@ -1996,9 +1996,33 @@ func (r *programReservation) releaseCheckerMemoryBytesDeltaLocked(bytes uint64) 
 	return release
 }
 
+func (a *programAdmission) recordReleasedDeltaLocked(
+	prevMemUsed int,
+	prevCheckerUsed uint64,
+	releasedChecker uint64,
+	releasedWeight int,
+) {
+	if releasedChecker == 0 && releasedWeight <= 0 {
+		return
+	}
+	// Under pressure, synchronize the GC cycle before crediting an early
+	// release so a later close-time sample observing an already-completed cycle
+	// only clears older pre-cycle releases, never this newer release.
+	if a.heapSampler != nil && a.liveHeapHardBudget > 0 && !a.pipelinedGCDisabled &&
+		!a.isLowPressureLocked(max(prevMemUsed, a.wavePeakMemUsed), max(prevCheckerUsed, a.wavePeakCheckerUsed)) {
+		a.sampleHeapLocked()
+	}
+	a.releasedCheckerBytesSinceGC += releasedChecker
+	if releasedWeight > 0 {
+		a.releasedWeightSinceGC += releasedWeight
+	}
+}
+
 func (r *programReservation) releaseCheckerMemoryBytesLocked(bytes uint64) {
+	prevMemUsed := r.admission.memUsedLocked()
+	prevCheckerUsed := r.admission.checkerMemUsed
 	if release := r.releaseCheckerMemoryBytesDeltaLocked(bytes); release > 0 {
-		r.admission.releasedCheckerBytesSinceGC += release
+		r.admission.recordReleasedDeltaLocked(prevMemUsed, prevCheckerUsed, release, 0)
 	}
 }
 
@@ -2012,15 +2036,20 @@ func (r *programReservation) releaseReclaimedCheckersRetaining(count int, minRet
 	}
 	a := r.admission
 	a.mu.Lock()
-	r.releaseReclaimedCheckersLocked(count, minRetainedCheckerBytes)
+	if release := r.releaseReclaimedCheckersDeltaLocked(count, minRetainedCheckerBytes); release > 0 {
+		prevMemUsed := a.memUsedLocked()
+		prevCheckerUsed := a.checkerMemUsed + release
+		a.recordReleasedDeltaLocked(prevMemUsed, prevCheckerUsed, release, 0)
+	}
 	a.mu.Unlock()
 }
 
-func (r *programReservation) releaseReclaimedCheckersLocked(count int, minRetainedCheckerBytes uint64) {
+func (r *programReservation) releaseReclaimedCheckersDeltaLocked(count int, minRetainedCheckerBytes uint64) uint64 {
 	if count > 0 && r.perCheckerBytes > 0 && r.checkerMemBytes > minRetainedCheckerBytes {
 		release := min(uint64(count)*r.perCheckerBytes, r.checkerMemBytes-minRetainedCheckerBytes)
-		r.releaseCheckerMemoryBytesLocked(release)
+		return r.releaseCheckerMemoryBytesDeltaLocked(release)
 	}
+	return 0
 }
 
 func (r *programReservation) releaseAllCheckerMemory() {
@@ -2057,6 +2086,8 @@ func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 	if !r.holdsProgram {
 		return
 	}
+	prevMemUsed := a.memUsedLocked()
+	prevCheckerUsed := a.checkerMemUsed
 	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
@@ -2067,9 +2098,9 @@ func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 		deduct := min(r.memWeight, reclaimedCheckerWeight)
 		a.privateMemUsed -= deduct
 		r.memWeight -= deduct
-		a.releasedWeightSinceGC += deduct
 	}
-	r.releaseReclaimedCheckersLocked(reclaimedCheckers, minRetainedCheckerBytes)
+	releasedChecker := r.releaseReclaimedCheckersDeltaLocked(reclaimedCheckers, minRetainedCheckerBytes)
+	a.recordReleasedDeltaLocked(prevMemUsed, prevCheckerUsed, releasedChecker, prevMemUsed-a.memUsedLocked())
 	a.notify()
 }
 
@@ -2107,6 +2138,8 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	if !r.holdsProgram {
 		return
 	}
+	prevMemUsed := a.memUsedLocked()
+	prevCheckerUsed := a.checkerMemUsed
 	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
@@ -2114,9 +2147,8 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	r.remaining = retainedShards
 	r.retained = retainedShards
 	a.privateMemUsed -= r.memWeight
-	a.releasedWeightSinceGC += r.memWeight
 	r.memWeight = 0
-	r.releaseCheckerMemoryBytesLocked(r.checkerMemBytes)
+	releasedChecker := r.releaseCheckerMemoryBytesDeltaLocked(r.checkerMemBytes)
 	r.releaseRetainedASTsLocked()
 	r.releaseProgramASTsLocked()
 	sizeHint := max(len(r.pluginASTs), len(retainedASTs))
@@ -2140,6 +2172,7 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	// load shared trees before or after this unit finishes native lint.
 	r.pluginBaseWeight = max(0, privateWeight)
 	r.reconcilePluginPrivateLocked()
+	a.recordReleasedDeltaLocked(prevMemUsed, prevCheckerUsed, releasedChecker, prevMemUsed-a.memUsedLocked())
 	a.recordWavePeakMemLocked()
 	a.notify()
 }
@@ -2154,9 +2187,8 @@ func (r *programReservation) close() {
 	r.syntaxSessionClosed = true
 	prevMemUsed := a.memUsedLocked()
 	prevCheckerUsed := a.checkerMemUsed
-	justReleasedWeight := r.memWeight + r.syntaxWeight
 	a.shards -= r.remaining
-	a.privateMemUsed -= justReleasedWeight
+	a.privateMemUsed -= r.memWeight + r.syntaxWeight
 	r.memWeight = 0
 	r.syntaxWeight = 0
 	r.pluginBaseWeight = 0
@@ -2172,6 +2204,7 @@ func (r *programReservation) close() {
 		a.untypedUnits--
 	}
 	a.activeUnits--
+	justReleasedWeight := max(0, prevMemUsed-a.memUsedLocked())
 	a.onUnitReleasedLocked(prevMemUsed, prevCheckerUsed, justReleasedChecker, justReleasedWeight)
 	a.notify()
 }

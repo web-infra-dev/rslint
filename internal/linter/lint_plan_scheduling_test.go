@@ -3667,9 +3667,12 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		admission := newProgramAdmissionWithCheckerBudget(8, 1, 1000, 800*mib)
 		admission.enableLiveHeapFeedback(200*mib, 300*mib, sampler, drainGC)
 
+		// Keep unit 0 heaviest (runs first) and unit 1 unable to co-reside with
+		// unit 0's downgraded 60-weight floor (60 + 950 > 1000) so unit 1 waits
+		// deterministically until unit 0 closes and triggers drainGC.
 		admission.run(
 			[]int{1, 1},
-			[]int{800, 200},
+			[]int{980, 950},
 			func(index int, res *programReservation) {
 				if index != 0 {
 					return
@@ -4622,6 +4625,121 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		if got := calls.Load(); got != 0 {
 			t.Fatalf("autofix with typed plugins forced %d pipelined GCs before plugin dispatch, want 0", got)
 		}
+	})
+
+	t.Run("late GC observation at close preserves newer post-GC shard checker release", func(t *testing.T) {
+		var sampleMu sync.Mutex
+		cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+		sampler := func() heapSample {
+			sampleMu.Lock()
+			defer sampleMu.Unlock()
+			return cur
+		}
+		var calls atomic.Int32
+		adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 128*mib)
+		adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
+		adm.mu.Lock()
+		adm.tracksPending = true
+		adm.pendingUnits = 1
+		hold := adm.reserveLocked(1, 250, false, false)
+		u := adm.reserveLocked(1, 250, false, false)
+		adm.mu.Unlock()
+		defer hold.close()
+		if err := u.acquireCheckerMemory(t.Context(), 80*mib, 80*mib); err != nil {
+			t.Fatalf("acquireCheckerMemory: %v", err)
+		}
+
+		// A GC completes while u's checker is still live; u's shard then reclaims
+		// its checker BEFORE close() runs, so close() must still credit that
+		// post-GC release and trigger 1 background GC.
+		sampleMu.Lock()
+		cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 2}
+		sampleMu.Unlock()
+		u.releaseReclaimedChecker()
+		u.close()
+		adm.waitBackgroundGC()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("post-GC shard checker release followed by close triggered %d GCs, want 1", got)
+		}
+	})
+
+	t.Run("release weight credits pooled ASTs only when dropped and avoids double-counting plugin floor", func(t *testing.T) {
+		t.Run("last owner of unshared pooled ASTs credits full net weight drop", func(t *testing.T) {
+			var sampleMu sync.Mutex
+			cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+			sampler := func() heapSample {
+				sampleMu.Lock()
+				defer sampleMu.Unlock()
+				return cur
+			}
+			var calls atomic.Int32
+			adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 256*mib)
+			adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
+			adm.mu.Lock()
+			adm.tracksPending = true
+			adm.pendingUnits = 1
+			hold := adm.reserveLocked(1, 350, false, false)
+			owner := adm.reserveLocked(1, 650, false, false)
+			adm.mu.Unlock()
+			defer hold.close()
+
+			asts := make([]*ast.SourceFile, 500)
+			for i := range asts {
+				asts[i] = &ast.SourceFile{}
+			}
+			owner.finishBuildWithASTs(650, asts)
+			if err := owner.acquireCheckerMemory(t.Context(), 55*mib, 55*mib); err != nil {
+				t.Fatalf("acquireCheckerMemory: %v", err)
+			}
+			sampleMu.Lock()
+			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 1}
+			sampleMu.Unlock()
+			owner.close()
+			adm.waitBackgroundGC()
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("closing last owner of 500 unshared ASTs (650 net drop >= 600) triggered %d GCs, want 1", got)
+			}
+		})
+
+		t.Run("five 60-weight units downgrading 60 to 60 credit 300 total, not 600", func(t *testing.T) {
+			var sampleMu sync.Mutex
+			cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+			sampler := func() heapSample {
+				sampleMu.Lock()
+				defer sampleMu.Unlock()
+				return cur
+			}
+			var calls atomic.Int32
+			adm := newProgramAdmissionWithCheckerBudget(4, 4, 1200, 256*mib)
+			adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
+			adm.mu.Lock()
+			adm.tracksPending = true
+			adm.pendingUnits = 1
+			hold := adm.reserveLocked(1, 840, false, false)
+			adm.mu.Unlock()
+			defer hold.close()
+
+			sampleMu.Lock()
+			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 1}
+			sampleMu.Unlock()
+			for range 5 {
+				adm.mu.Lock()
+				u := adm.reserveLocked(1, 60, false, false)
+				adm.mu.Unlock()
+				u.downgradeAfterNative(1, 60)
+				u.close()
+			}
+			adm.waitBackgroundGC()
+			adm.mu.Lock()
+			credited := adm.releasedWeightSinceGC
+			adm.mu.Unlock()
+			if got := calls.Load(); got != 0 {
+				t.Fatalf("five 60->60 downgrades triggered %d GCs, want 0 (net drop 300 < 600)", got)
+			}
+			if credited != 300 {
+				t.Fatalf("releasedWeightSinceGC = %d, want 300", credited)
+			}
+		})
 	})
 }
 
