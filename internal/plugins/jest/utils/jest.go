@@ -667,8 +667,10 @@ func readJestVersionFromPackageJson(ctx rule.RuleContext) string {
 	if pkg == nil {
 		return ""
 	}
-	return program.Cached(p, jestVersionKey(pkg.Directory()), func() string {
-		return jestVersionFromPackage(pkg)
+	// Detach key and cached result from any caller/AST buffer before storing in SharedFSCache.
+	directory := strings.Clone(pkg.Directory())
+	return program.CachedByFS(p, jestVersionKey(directory), func() string {
+		return strings.Clone(jestVersionFromPackage(pkg))
 	})
 }
 

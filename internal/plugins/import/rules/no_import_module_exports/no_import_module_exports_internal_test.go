@@ -1,10 +1,12 @@
 package no_import_module_exports
 
 import (
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -133,5 +135,104 @@ func TestResolveNodePackageEntry(t *testing.T) {
 				t.Fatalf("resolveNodePackageEntryForPlatform() = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+type entryCountingFS struct {
+	vfs.FS
+	fileChecks    atomic.Int64
+	realpathCalls atomic.Int64
+}
+
+func (f *entryCountingFS) FileExists(p tspath.RootedFilePath) bool {
+	f.fileChecks.Add(1)
+	return f.FS.FileExists(p)
+}
+
+func (f *entryCountingFS) Realpath(p tspath.RootedPath) tspath.RootedPath {
+	f.realpathCalls.Add(1)
+	return f.FS.Realpath(p)
+}
+
+func TestResolveNodePackageEntrySharedFSCache(t *testing.T) {
+	t.Parallel()
+
+	const root = "/shared-entry"
+	entryPath := tspath.ResolvePath(root, "dist/entry.js")
+	overlay := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+		tspath.ResolvePath(root, "package.json"): `{"main":"dist/entry.js"}`,
+		entryPath:                                `module.exports = 1;`,
+		tspath.ResolvePath(root, "src/a.js"):     ``,
+		tspath.ResolvePath(root, "src/b.js"):     ``,
+	})
+	counting := &entryCountingFS{FS: overlay}
+	newProg := func(cwd string, rootFile string) *program.Program {
+		p, err := program.NewFromRoots(program.RootOptions{
+			Host:            hostfs.CreateCompilerHost(cwd, counting),
+			CompilerOptions: program.SourceOnlyCompilerOptions(),
+			RootFileNames:   []string{rootFile},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	sharedFS := program.NewSharedFSCache()
+	var t1, t2 program.ExternalReadTracker
+	p1 := newProg(root, tspath.ResolvePath(root, "src/a.js")).WithSharedFSCache(sharedFS).WithExternalReadTracker(&t1)
+	p2 := newProg("/other-cwd", tspath.ResolvePath(root, "src/b.js")).WithSharedFSCache(sharedFS).WithExternalReadTracker(&t2)
+
+	pkg1 := packagejson.FindNearest(p1, tspath.ResolvePath(root, "src/a.js"))
+	if pkg1 == nil {
+		t.Fatal("p1 package metadata was not found")
+	}
+	if got := resolveNodePackageEntry(p1, pkg1); got != entryPath {
+		t.Fatalf("p1 resolveNodePackageEntry() = %q, want %q", got, entryPath)
+	}
+	if !t1.ObservedExternalFS() {
+		t.Fatal("p1 resolveNodePackageEntry did not record external FS read")
+	}
+
+	// Reset tracker via sibling lookup after package metadata is already warm.
+	pkg2 := packagejson.FindNearest(p2, tspath.ResolvePath(root, "src/b.js"))
+	if pkg2 == nil {
+		t.Fatal("p2 package metadata was not found")
+	}
+	fileChecksBefore := counting.fileChecks.Load()
+	realpathBefore := counting.realpathCalls.Load()
+	if got := resolveNodePackageEntry(p2, pkg2); got != entryPath {
+		t.Fatalf("p2 resolveNodePackageEntry() = %q, want %q", got, entryPath)
+	}
+	if !t2.ObservedExternalFS() {
+		t.Fatal("p2 warm CachedByFS hit did not propagate ObservedExternalFS")
+	}
+	if got := counting.fileChecks.Load(); got != fileChecksBefore {
+		t.Fatalf("p2 resolveNodePackageEntry re-checked FileExists: %d -> %d", fileChecksBefore, got)
+	}
+	if got := counting.realpathCalls.Load(); got != realpathBefore {
+		t.Fatalf("p2 resolveNodePackageEntry re-called Realpath: %d -> %d", realpathBefore, got)
+	}
+
+	// Isolated Program without SharedFSCache observes its own VFS generation.
+	isolatedEntry := tspath.ResolvePath(root, "index.js")
+	isolatedFS := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+		tspath.ResolvePath(root, "package.json"): `{"main":"index.js"}`,
+		isolatedEntry:                            `module.exports = 2;`,
+		tspath.ResolvePath(root, "src/a.js"):     ``,
+	})
+	isolated, err := program.NewFromRoots(program.RootOptions{
+		Host:            hostfs.CreateCompilerHost(root, isolatedFS),
+		CompilerOptions: program.SourceOnlyCompilerOptions(),
+		RootFileNames:   []string{tspath.ResolvePath(root, "src/a.js")},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolatedPkg := packagejson.FindNearest(isolated, tspath.ResolvePath(root, "src/a.js"))
+	if got := resolveNodePackageEntry(isolated, isolatedPkg); got != isolatedEntry {
+		t.Fatalf("isolated resolveNodePackageEntry() = %q, want %q", got, isolatedEntry)
 	}
 }

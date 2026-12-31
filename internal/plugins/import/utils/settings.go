@@ -512,6 +512,9 @@ func (compiled *ModuleSettings) IsExternalModuleInFolder(
 	if !fs.ValidPath(base) || base == "." || strings.ContainsRune(base, '\\') || tspath.PathIsAbsolute(base) {
 		return false
 	}
+	// Detach cache key strings from caller/AST buffers before storing in SharedFSCache.
+	normalizedPackagePath = strings.Clone(normalizedPackagePath)
+	base = strings.Clone(base)
 	typesBase := ""
 	if !strings.HasPrefix(base, "@types/") {
 		typesBase = module.GetTypesPackageName(base)
@@ -523,9 +526,9 @@ func (compiled *ModuleSettings) IsExternalModuleInFolder(
 		return tspath.PathKey(cs.Canonicalize(hostfs.NormalizeAbsoluteDrive(path)))
 	}
 	// Every subpath of one installed package shares the same external-folder
-	// match. Share this filesystem lookup across files, scoped to the immutable
-	// Program generation.
-	entry := program.Cached(sourceProgram, externalModuleKey{compiled.key, normalizedPackagePath, base}, func() externalModuleMatch {
+	// match. Share this filesystem lookup across sibling Programs sharing an
+	// immutable VFS generation via CachedByFS.
+	entry := program.CachedByFS(sourceProgram, externalModuleKey{compiled.key, normalizedPackagePath, base}, func() externalModuleMatch {
 		var result externalModuleMatch
 		check := func(directory, name string, sawSelfOrEnclosing *bool, recordSelf bool) bool {
 			candidate := tspath.ResolvePath(directory, name)
