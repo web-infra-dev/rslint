@@ -402,6 +402,7 @@ var DefaultPropsMatchPropTypesRule = rule.Rule{
 		reactSettings := reactutil.GetReactSettings(ruleCtx)
 		a := analysis{ctx: ruleCtx, wrappers: reactSettings.PropWrappers}
 		pragma := reactSettings.EffectivePragma(ruleCtx)
+		createClass := reactSettings.CreateClass
 		wrappers := reactSettings.ComponentWrappers(pragma)
 		scopes := scopeAnalysis.For(ruleCtx)
 		byNode := map[*ast.Node]*component{}
@@ -504,7 +505,7 @@ var DefaultPropsMatchPropTypesRule = rule.Rule{
 			ast.KindClassDeclaration: visitClass, ast.KindClassExpression: visitClass,
 			ast.KindFunctionDeclaration: visitFunction, ast.KindFunctionExpression: visitFunction, ast.KindArrowFunction: visitFunction,
 			ast.KindObjectLiteralExpression: func(node *ast.Node) {
-				if reactutil.IsCreateReactClassObjectArg(node, pragma, reactutil.GetReactCreateClass(ruleCtx.Settings)) {
+				if reactutil.IsCreateReactClassObjectArg(node, pragma, createClass) {
 					register(node)
 				}
 			},

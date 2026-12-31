@@ -34,20 +34,20 @@ type observationUnitExecution struct {
 // validation and execution. Only actual fix planning retains a source reader;
 // the executor retains neither the producer Generation nor its LintPlan.
 type preparedObservation struct {
-	native                  *nativeObservationWork
-	plugin                  pluginTask
-	lease                   *releaseLease
-	reservation             *programReservation
-	readFixText             sourceTextReader
-	targetSyntaxBlocked     bool
-	hasLoadedPrograms       bool
-	loadedWeightFiles       int
-	actualCheckerCount      int
+	native                     *nativeObservationWork
+	plugin                     pluginTask
+	lease                      *releaseLease
+	reservation                *programReservation
+	readFixText                sourceTextReader
+	targetSyntaxBlocked        bool
+	hasLoadedPrograms          bool
+	loadedWeightFiles          int
+	actualCheckerCount         int
 	perExtraCheckerWeight      int
 	typedPluginCheckerBytes    uint64
 	typedPluginPerCheckerBytes uint64
 	loadedASTs                 []*ast.SourceFile
-	programRootIdentities   []string
+	programRootIdentities      []string
 }
 
 func prepareObservation(
@@ -538,10 +538,15 @@ func executeConcurrentObservation(
 			// shared Program ASTs and sibling syntax caches accurately accounted.
 			reclaimedCheckers := pluginTask.shrinkCheckersAfterNative()
 			if reservation != nil {
+				minRetainedCheckerBytes := uint64(0)
+				if reclaimedCheckers > 0 {
+					minRetainedCheckerBytes = typedPluginCheckerBytes
+				}
 				reservation.downgradeTypedAfterNativeWithReclaimed(
 					1,
 					reclaimedCheckers*perExtraCheckerWeight,
 					reclaimedCheckers,
+					minRetainedCheckerBytes,
 				)
 			}
 		}

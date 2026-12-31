@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -678,6 +679,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	reconcileBinding := func(
 		session *loader.Session,
 		baseOverlay *hostfs.OverlayVFS,
+		readSnapshot func(string) (string, bool),
 		readTracker *trackingOverlayVFS,
 		binding loader.LoadResult,
 		currentDirect map[string]string,
@@ -722,10 +724,13 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			if len(programTargets) == 0 {
 				continue
 			}
+			if readSnapshot == nil {
+				readSnapshot = session.SnapshotReader()
+			}
 			localFS := newScopedOverrideVFS(
 				frozenSourceFS,
 				baseOverlay,
-				session.SnapshotReader(),
+				readSnapshot,
 				readTracker,
 				mismatches,
 				currentDirect,
@@ -735,7 +740,13 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			subPlan.Files = programTargets
 			subReq := projectRequest
 			subReq.Targets = subPlan
-			reconciled, reconcileErr := buildBindingFor(localSession, subReq, subPlan, false, true)
+			if h != nil && h.onReconcileRebuild != nil {
+				h.onReconcileRebuild()
+			}
+			reconciled, reconcileErr := func() (loader.LoadResult, error) {
+				defer localFS.detachSnapshotReader(sessionFS)
+				return buildBindingFor(localSession, subReq, subPlan, false, true)
+			}()
 			if reconcileErr != nil {
 				return loader.LoadResult{}, nil, reconcileErr
 			}
@@ -772,7 +783,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			if h != nil && h.beforeReconcileInitial != nil {
 				h.beforeReconcileInitial()
 			}
-			binding, reconciledTargets, err := reconcileBinding(programSession, initialOverlayFS, initialOverlay.readTracker, binding, directFileContents)
+			binding, reconciledTargets, err := reconcileBinding(programSession, initialOverlayFS, nil, initialOverlay.readTracker, binding, directFileContents)
 			if err != nil {
 				return linter.Generation{}, err
 			}
@@ -822,7 +833,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 					}
 					roundDirect[targetPath] = text
 				}
-				roundBinding, _, rebuildErr = reconcileBinding(roundSession, roundOverlayFS, nil, roundBinding, roundDirect)
+				roundBinding, _, rebuildErr = reconcileBinding(roundSession, roundOverlayFS, nil, nil, roundBinding, roundDirect)
 				if rebuildErr != nil {
 					return linter.Generation{}, rebuildErr
 				}
@@ -839,18 +850,27 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			if err != nil {
 				return nil, err
 			}
-			if len(directFileContents) > 0 {
-				for index := range loads {
-					loadFn := loads[index].Load
-					loads[index].Load = func() (loader.LoadResult, error) {
-						binding, loadErr := loadFn()
-						if loadErr != nil {
-							return loader.LoadResult{}, loadErr
-						}
-						binding, _, loadErr = reconcileBinding(programSession, initialOverlayFS, nil, binding, directFileContents)
-						return binding, loadErr
-					}
+			if len(directFileContents) > 0 && len(loads) > 0 {
+				var beforeReconcile func()
+				if h != nil {
+					beforeReconcile = h.beforeReconcileLoad
 				}
+				wrapLoadsWithReconciliation(
+					loads,
+					programSession,
+					beforeReconcile,
+					func(binding loader.LoadResult, snapshotReader func(string) (string, bool)) (loader.LoadResult, error) {
+						reconciled, _, loadErr := reconcileBinding(
+							programSession,
+							initialOverlayFS,
+							snapshotReader,
+							nil,
+							binding,
+							directFileContents,
+						)
+						return reconciled, loadErr
+					},
+				)
 			}
 			lintLoader.ReleaseSnapshotsWhenComplete(loads, programSession)
 			return lintLoader.GenerationLoads(loads, programSession.FS(), generationForBinding), nil
@@ -1030,4 +1050,51 @@ func physicalGetwd() (string, error) {
 		}
 	}
 	return os.Getwd()
+}
+
+// wrapLoadsWithReconciliation captures session.SnapshotReader() before any
+// planned one-shot load runs so local alias reconciliation still observes the
+// initial generation's frozen disk snapshots even after the final configured
+// load prunes session snapshots, and clears the pinned reader reference once
+// all planned loads finish.
+func wrapLoadsWithReconciliation(
+	loads []loader.ProgramLoad,
+	session *loader.Session,
+	beforeReconcile func(),
+	reconcile func(loader.LoadResult, func(string) (string, bool)) (loader.LoadResult, error),
+) *atomic.Pointer[func(string) (string, bool)] {
+	if len(loads) == 0 {
+		return nil
+	}
+	pinned := &atomic.Pointer[func(string) (string, bool)]{}
+	if session != nil {
+		reader := session.SnapshotReader()
+		pinned.Store(&reader)
+	}
+	var remaining atomic.Int32
+	remaining.Store(int32(len(loads)))
+	for index := range loads {
+		loadFn := loads[index].Load
+		var finished atomic.Bool
+		loads[index].Load = func() (loader.LoadResult, error) {
+			defer func() {
+				if !finished.Swap(true) && remaining.Add(-1) == 0 {
+					pinned.Store(nil)
+				}
+			}()
+			binding, loadErr := loadFn()
+			if loadErr != nil {
+				return loader.LoadResult{}, loadErr
+			}
+			if beforeReconcile != nil {
+				beforeReconcile()
+			}
+			var snapshotReader func(string) (string, bool)
+			if rp := pinned.Load(); rp != nil {
+				snapshotReader = *rp
+			}
+			return reconcile(binding, snapshotReader)
+		}
+	}
+	return pinned
 }

@@ -47,13 +47,6 @@ func readReference(trace *ReferenceTrace, node *ast.Node) {
 
 var moduleLoaderGlobalNames = []string{"require", "process", "global", "globalThis", "self", "window"}
 
-// MayHaveModuleLoader uses a zero-alloc identifier pre-filter to skip files
-// that cannot reference require or process.getBuiltinModule, including through
-// a computed property on a global object.
-func MayHaveModuleLoader(file *ast.SourceFile) bool {
-	return utils.SourceFileMayHaveAnyIdentifier(file, moduleLoaderGlobalNames...)
-}
-
 // MayHaveAnyDeclaredGlobal reports whether any declared global in names could
 // appear in ctx.SourceFile. Undeclared globals are skipped. Backed by the
 // per-file [sourceindex.SourceTextIndex], it checks each candidate in O(1)

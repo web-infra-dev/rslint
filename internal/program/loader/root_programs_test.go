@@ -574,11 +574,12 @@ func createCompatibilityProgramForTest(
 	currentDirectory string,
 	context *buildContext,
 ) (*compiler.Program, error) {
-	program, err := context.createCompatibilityProgram(
+	program, err := context.createCompatibilityProgramWithSnapshots(
 		singleThreaded,
 		currentDirectory,
 		lintprogram.SourceOnlyCompilerOptions(),
 		rootFileNames,
+		unboundSnapshotsReadWrite,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create compatibility Program for %d lint target(s): %w", len(rootFileNames), err)
@@ -4076,10 +4077,10 @@ func TestPlanLoadsLazyModuleResolutionOptInVsDefaultImmutability(t *testing.T) {
 func TestLazyModuleResolutionSingleBatchBuildProjectsAndLoadCLI(t *testing.T) {
 	dir := tspath.NormalizePath(t.TempDir())
 	writeProgramTestFiles(t, dir, map[string]string{
-		"package.json":                        `{"name":"lazy-single-batch","version":"1.0.0","type":"module"}`,
-		"node_modules/lazy-pkg/package.json":  `{"name":"lazy-pkg","version":"1.0.0","main":"./index.js"}`,
-		"node_modules/lazy-pkg/index.js":      "export const v = 1;\n",
-		"src/a.ts":                            "import { v } from 'lazy-pkg';\nexport const out = v;\n",
+		"package.json":                       `{"name":"lazy-single-batch","version":"1.0.0","type":"module"}`,
+		"node_modules/lazy-pkg/package.json": `{"name":"lazy-pkg","version":"1.0.0","main":"./index.js"}`,
+		"node_modules/lazy-pkg/index.js":     "export const v = 1;\n",
+		"src/a.ts":                           "import { v } from 'lazy-pkg';\nexport const out = v;\n",
 	})
 	base := bundled.WrapFS(osvfs.FS())
 	filePath := tspath.ResolvePath(dir, "src/a.ts")
@@ -5123,5 +5124,21 @@ func TestOneShotSnapshotTrackerLinearPruneAndPerBatchDeletion(t *testing.T) {
 	}
 	if afterMode := tracker.beginUnbound(); afterMode != unboundSnapshotsNone {
 		t.Fatalf("mode after all retained consumers completed = %v, want unboundSnapshotsNone", afterMode)
+	}
+
+	// Purely unbound one-shot plans (configuredLoads == 0) must release
+	// initialGen and slot file slices immediately instead of pinning an old
+	// sourceGeneration struct.
+	unboundOnly := newOneShotSnapshotTracker(true, session, dir)
+	unboundOnly.registerUnboundSlot([]target.File{testLintTarget(fs, dir, sharedPaths[0])})
+	if unboundOnly.initialGen == nil {
+		t.Fatal("expected initialGen to be populated before setConfiguredLoads(0)")
+	}
+	unboundOnly.setConfiguredLoads(0)
+	if unboundOnly.initialGen != nil {
+		t.Fatal("setConfiguredLoads(0) retained initialGen")
+	}
+	if unboundOnly.slots[0].files != nil {
+		t.Fatal("setConfiguredLoads(0) retained slot files")
 	}
 }

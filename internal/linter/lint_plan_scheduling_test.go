@@ -2724,7 +2724,7 @@ func TestProgramAdmissionCheckerMemoryBudget(t *testing.T) {
 
 		// Shrinking resA from 4 -> 1 checkers releases 300 MiB (leaving 100 MiB),
 		// immediately waking resB (100 + 200 = 300 MiB <= 512 MiB).
-		resA.downgradeTypedAfterNativeWithReclaimed(1, 0, 3)
+		resA.downgradeTypedAfterNativeWithReclaimed(1, 0, 3, 100*mib)
 		select {
 		case err := <-bAcquired:
 			if err != nil {
@@ -2732,6 +2732,75 @@ func TestProgramAdmissionCheckerMemoryBudget(t *testing.T) {
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("resB did not wake after resA shrunk from 4 checkers to 1")
+		}
+	})
+
+	t.Run("typed downgrade preserves anchor reservation when native reserved fewer lazy slots", func(t *testing.T) {
+		admission := newProgramAdmissionWithCheckerBudget(8, 2, constrainedProgramMemoryBudget, 512*mib)
+		admission.mu.Lock()
+		resA := admission.reserveLocked(4, 500, false, false)
+		resB := admission.reserveLocked(1, 200, false, false)
+		admission.mu.Unlock()
+		defer resA.close()
+		defer resB.close()
+
+		// Native lint lazily reserved 1 active slot (100 MiB) out of 4 configured slots;
+		// sibling resB fills the remaining 412 MiB of the 512 MiB budget.
+		if err := resA.acquireCheckerMemory(t.Context(), 100*mib, 100*mib); err != nil {
+			t.Fatalf("resA acquire: %v", err)
+		}
+		if err := resB.acquireCheckerMemory(t.Context(), 412*mib, 412*mib); err != nil {
+			t.Fatalf("resB acquire: %v", err)
+		}
+
+		// Shrinking a 4-slot pool to 1 reports reclaimedCheckers=3, but retaining
+		// minRetainedCheckerBytes=100 MiB must keep resA at 100 MiB instead of dropping
+		// to 0 and forcing a blocking re-acquire behind resB.
+		resA.downgradeTypedAfterNativeWithReclaimed(1, 0, 3, 100*mib)
+		admission.mu.Lock()
+		aBytes := resA.checkerMemBytes
+		used := admission.checkerMemUsed
+		admission.mu.Unlock()
+		if aBytes != 100*mib || used != 512*mib {
+			t.Fatalf("after 1-slot lazy downgrade: resA=%d used=%d, want %d and %d", aBytes, used, 100*mib, 512*mib)
+		}
+		if err := resA.acquireCheckerMemory(t.Context(), 100*mib, 100*mib); err != nil {
+			t.Fatalf("idempotent post-downgrade acquire blocked/failed: %v", err)
+		}
+
+		// With 2 lazy slots reserved (200 MiB) and reclaimedCheckers=3, downgrade
+		// releases only the excess 100 MiB above minRetainedCheckerBytes=100 MiB.
+		admission2 := newProgramAdmissionWithCheckerBudget(8, 2, constrainedProgramMemoryBudget, 512*mib)
+		admission2.mu.Lock()
+		resTwo := admission2.reserveLocked(4, 500, false, false)
+		resZero := admission2.reserveLocked(1, 200, false, false)
+		admission2.mu.Unlock()
+		defer resTwo.close()
+		defer resZero.close()
+
+		if err := resTwo.acquireCheckerMemory(t.Context(), 200*mib, 100*mib); err != nil {
+			t.Fatalf("resTwo acquire: %v", err)
+		}
+		resTwo.downgradeTypedAfterNativeWithReclaimed(1, 0, 3, 100*mib)
+		admission2.mu.Lock()
+		twoBytes := resTwo.checkerMemBytes
+		twoUsed := admission2.checkerMemUsed
+		admission2.mu.Unlock()
+		if twoBytes != 100*mib || twoUsed != 100*mib {
+			t.Fatalf("after 2-slot lazy downgrade: resTwo=%d used=%d, want %d and %d", twoBytes, twoUsed, 100*mib, 100*mib)
+		}
+
+		// Pure typed-plugin runs (0 native checker bytes) stay at 0 on downgrade
+		// and acquire the anchor checker normally afterward.
+		resZero.downgradeTypedAfterNativeWithReclaimed(1, 0, 3, 100*mib)
+		admission2.mu.Lock()
+		zeroBytes := resZero.checkerMemBytes
+		admission2.mu.Unlock()
+		if zeroBytes != 0 {
+			t.Fatalf("pure typed-plugin downgrade changed checkerMemBytes to %d, want 0", zeroBytes)
+		}
+		if err := resZero.acquireCheckerMemory(t.Context(), 100*mib, 100*mib); err != nil {
+			t.Fatalf("pure typed-plugin post-downgrade acquire: %v", err)
 		}
 	})
 }
@@ -3931,4 +4000,503 @@ func TestRunLinterLazyCheckerSlotGroupingAndConcurrentInit(t *testing.T) {
 			t.Fatalf("4-shard RunLinter: %v", err)
 		}
 	})
+}
+
+func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
+	prevGOMAXPROCS := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+
+	const root = "/linter-active-slot-accounting"
+	const fileCount = 64
+	files := make(map[string]string, fileCount)
+	names := make([]string, 0, fileCount)
+	for i := range fileCount {
+		p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+		files[p] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+		names = append(names, p)
+	}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	four := 4
+	cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+		Module:   core.ModuleKindESNext,
+		NoLib:    core.TSTrue,
+		Checkers: &four,
+	}, names, host)
+
+	buildReclaimableProg := func(t *testing.T) *program.Program {
+		t.Helper()
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			cfg,
+			host,
+			false,
+			program.NewReclaimableCheckerPoolFactory(len(names), names),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		return program.NewFromCompiler(raw)
+	}
+
+	prog := buildReclaimableProg(t)
+	repNames := make([]string, 4)
+	foundSlots := 0
+	for _, name := range names {
+		sf := prog.GetSourceFile(name)
+		slotIdx, ok := prog.CheckerSlotForFile(sf)
+		if !ok {
+			t.Fatalf("CheckerSlotForFile(%q) ok = false, want true", name)
+		}
+		if slotIdx >= 0 && slotIdx < 4 && repNames[slotIdx] == "" {
+			repNames[slotIdx] = name
+			foundSlots++
+			if foundSlots == 4 {
+				break
+			}
+		}
+	}
+	if foundSlots != 4 {
+		t.Fatalf("found %d distinct slots, want 4", foundSlots)
+	}
+
+	typedRule := rule.ConfiguredRule{
+		Name:             "test/typed",
+		RequiresTypeInfo: true,
+		Run:              func(rule.RuleContext) rule.RuleListeners { return nil },
+	}
+	untypedRule := rule.ConfiguredRule{
+		Name: "test/untyped",
+		Run:  func(rule.RuleContext) rule.RuleListeners { return nil },
+	}
+
+	fullPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         []*program.Program{prog},
+		TargetsByProgram: [][]string{repNames},
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{typedRule}
+		},
+	})
+	if got := planActiveCheckerSlotCount(nil, nil, 4); got != 0 {
+		t.Fatalf("planActiveCheckerSlotCount(nil) = %d, want 0", got)
+	}
+	if got := planActiveCheckerSlotCount(&fullPlan.programs[0], nil, 0); got != 0 {
+		t.Fatalf("planActiveCheckerSlotCount(maxCount=0) = %d, want 0", got)
+	}
+	if got := planActiveCheckerSlotCount(&fullPlan.programs[0], nil, 4); got != 4 {
+		t.Fatalf("planActiveCheckerSlotCount(all 4 slots active) = %d, want 4", got)
+	}
+
+	// Marking 3 of 4 slots as reusable leaves only 1 active slot.
+	partialReuse := &autofixProgramSlot{
+		record: &autofixProgramRecord{files: make([]autofixFileRecord, 4)},
+		reusableFiles: []*autofixPureFileRecord{
+			nil,
+			{},
+			{},
+			{},
+		},
+	}
+	if got := planActiveCheckerSlotCount(&fullPlan.programs[0], partialReuse, 4); got != 1 {
+		t.Fatalf("planActiveCheckerSlotCount(1 non-reusable slot) = %d, want 1", got)
+	}
+
+	// Mix: slot 0 typed, slot 1 typed (will be reused), slot 2 non-typed file
+	// (!hasTypeChecker), slot 3 zero-native (e.g., per-glob 0-native or plugin-only).
+	mixedPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         []*program.Program{prog},
+		TargetsByProgram: [][]string{repNames},
+		GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+			switch sf.FileName().AsString() {
+			case repNames[0], repNames[1]:
+				return []rule.ConfiguredRule{typedRule}
+			case repNames[2]:
+				return []rule.ConfiguredRule{untypedRule}
+			default:
+				return nil
+			}
+		},
+	})
+	mixedPlan.programs[0].files[2].hasTypeChecker = false
+	if got := planActiveCheckerSlotCount(&mixedPlan.programs[0], nil, 4); got != 2 {
+		t.Fatalf("planActiveCheckerSlotCount(2 active typed slots) = %d, want 2", got)
+	}
+	mixedReuse := &autofixProgramSlot{
+		record: &autofixProgramRecord{files: make([]autofixFileRecord, 4)},
+		reusableFiles: []*autofixPureFileRecord{
+			nil,
+			{},
+			nil,
+			nil,
+		},
+	}
+	if got := planActiveCheckerSlotCount(&mixedPlan.programs[0], mixedReuse, 4); got != 1 {
+		t.Fatalf("planActiveCheckerSlotCount(1 active typed slot after reuse/non-typed/zero-native) = %d, want 1", got)
+	}
+
+	// Non-reclaimable default compiler pool conservatively falls back to maxCount.
+	defaultRaw, err := hostfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
+	if err != nil {
+		t.Fatalf("default CreateProgram: %v", err)
+	}
+	defaultProg := program.NewFromCompiler(defaultRaw)
+	defaultPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         []*program.Program{defaultProg},
+		TargetsByProgram: [][]string{{names[0]}},
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{typedRule}
+		},
+	})
+	if got := planActiveCheckerSlotCount(&defaultPlan.programs[0], nil, 4); got != 4 {
+		t.Fatalf("planActiveCheckerSlotCount(non-reclaimable pool) = %d, want conservative fallback 4", got)
+	}
+	if got := planActiveTypedFileUpperBound(&defaultPlan.programs[0], nil, 4); got != 4 {
+		t.Fatalf("planActiveTypedFileUpperBound(non-reclaimable pool) = %d, want conservative fallback 4", got)
+	}
+
+	// End-to-end execution: with only 1 active slot (out of 4 configured)—slot 0
+	// typed, slot 1 zero-native, slot 2 non-typed (!hasTypeChecker), slot 3
+	// zero-native—and native shard reclamation enabled, reservation peaks at
+	// 1*perChecker (not 4*perChecker) and returns to 0 immediately after the
+	// active shard finishes, before res.close().
+	execProg := buildReclaimableProg(t)
+	execProg.EnableNativeShardReclamation()
+	perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(execProg)
+	if perChecker == 0 || configuredCount != 4 {
+		t.Fatalf("EstimatedCheckerMemoryBytes = (%d, %d), want (>0, 4)", perChecker, configuredCount)
+	}
+	execPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         []*program.Program{execProg},
+		TargetsByProgram: [][]string{repNames},
+		GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+			switch sf.FileName().AsString() {
+			case repNames[0]:
+				return []rule.ConfiguredRule{typedRule}
+			case repNames[2]:
+				return []rule.ConfiguredRule{untypedRule}
+			default:
+				return nil
+			}
+		},
+	})
+	execPlan.programs[0].files[2].hasTypeChecker = false
+	execution, err := prepareLintExecution(RunLinterOptions{
+		LintPlan: execPlan,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(rule.RuleDiagnostic) {},
+		},
+	}, ProgramComplete, false)
+	if err != nil {
+		t.Fatalf("prepareLintExecution: %v", err)
+	}
+	admission := newProgramAdmissionWithCheckerBudget(8, 2, defaultProgramMemoryBudget, 16*perChecker)
+	admission.mu.Lock()
+	res := admission.reserveLocked(4, 300, false, false)
+	admission.mu.Unlock()
+	defer res.close()
+
+	execution.ctx = t.Context()
+	execution.options.reservation = res
+	execution.run(rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}})
+
+	admission.mu.Lock()
+	peak := admission.wavePeakCheckerUsed
+	usedAfterRun := admission.checkerMemUsed
+	resBytes := res.checkerMemBytes
+	admission.mu.Unlock()
+	if peak != perChecker {
+		t.Fatalf("wavePeakCheckerUsed = %d, want 1*perChecker (%d), not 4*perChecker (%d)", peak, perChecker, 4*perChecker)
+	}
+	if usedAfterRun != 0 || resBytes != 0 {
+		t.Fatalf("checker memory after active shard reclaimed (before close): used=%d res=%d, want 0/0", usedAfterRun, resBytes)
+	}
+
+	// planActiveTypedFileUpperBound must bound eligible typed files without
+	// initializing or partitioning a cold reclaimable checker pool.
+	coldRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false,
+		cfg,
+		host,
+		false,
+		program.NewReclaimableCheckerPoolFactory(len(names), names),
+	)
+	if err != nil {
+		t.Fatalf("cold CreateProgram: %v", err)
+	}
+	coldProg := program.NewFromCompiler(coldRaw)
+	viewProbe, ok := coldRaw.GetCheckerPool().(interface{ HasInitializedView() bool })
+	if !ok {
+		t.Fatalf("expected checker pool implementing HasInitializedView, got %T", coldRaw.GetCheckerPool())
+	}
+	coldPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         []*program.Program{coldProg},
+		TargetsByProgram: [][]string{names[:6]},
+		GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+			if sf.FileName().AsString() == names[5] {
+				return nil
+			}
+			return []rule.ConfiguredRule{typedRule}
+		},
+	})
+	coldPlan.programs[0].files[4].hasTypeChecker = false
+	if got := planActiveTypedFileUpperBound(nil, nil, 4); got != 0 {
+		t.Fatalf("planActiveTypedFileUpperBound(nil) = %d, want 0", got)
+	}
+	if got := planActiveTypedFileUpperBound(&coldPlan.programs[0], nil, 0); got != 0 {
+		t.Fatalf("planActiveTypedFileUpperBound(maxCount=0) = %d, want 0", got)
+	}
+	if got := planActiveTypedFileUpperBound(&coldPlan.programs[0], nil, 4); got != 4 {
+		t.Fatalf("planActiveTypedFileUpperBound(4 eligible) = %d, want 4", got)
+	}
+	coldReuse := &autofixProgramSlot{
+		record: &autofixProgramRecord{files: make([]autofixFileRecord, 6)},
+		reusableFiles: []*autofixPureFileRecord{
+			nil,
+			{},
+			{},
+			nil,
+			nil,
+			nil,
+		},
+	}
+	if got := planActiveTypedFileUpperBound(&coldPlan.programs[0], coldReuse, 4); got != 2 {
+		t.Fatalf("planActiveTypedFileUpperBound(2 eligible after reuse/non-typed/zero-native) = %d, want 2", got)
+	}
+	if viewProbe.HasInitializedView() {
+		t.Fatal("planActiveTypedFileUpperBound unexpectedly initialized checker pool view")
+	}
+}
+
+func TestMultiProgramPreAdmissionDefersQueuedCheckerPartitioning(t *testing.T) {
+	// Constrain GOMAXPROCS to 2 and host memory to 4 GiB (maxPrograms=2,
+	// budget=2 shards). Each 4-slot project estimates 4 shards (> budget 2), so
+	// admission admits only 1 project at a time and queues the other 3.
+	prevGOMAXPROCS := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+	prevHostLimit := hostMemoryLimit
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}
+	}
+	t.Cleanup(func() { hostMemoryLimit = prevHostLimit })
+
+	const projectCount = 4
+	const filesPerProject = 16
+	four := 4
+
+	type viewChecker interface{ HasInitializedView() bool }
+	rawViews := make([]viewChecker, projectCount)
+	progs := make([]*program.Program, projectCount)
+	targets := make([][]string, projectCount)
+
+	for pIdx := range projectCount {
+		root := fmt.Sprintf("/linter-deferred-partition-%d", pIdx)
+		files := make(map[string]string, filesPerProject)
+		names := make([]string, 0, filesPerProject)
+		for fIdx := range filesPerProject {
+			p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", fIdx))
+			files[p] = fmt.Sprintf("export const v%d_%d: number = %d;\n", pIdx, fIdx, fIdx)
+			names = append(names, p)
+		}
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+			Module:   core.ModuleKindESNext,
+			NoLib:    core.TSTrue,
+			Checkers: &four,
+		}, names, host)
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			cfg,
+			host,
+			false,
+			program.NewReclaimableCheckerPoolFactory(len(names), names),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram %d: %v", pIdx, err)
+		}
+		vc, ok := raw.GetCheckerPool().(viewChecker)
+		if !ok {
+			t.Fatalf("project %d checker pool %T does not implement HasInitializedView", pIdx, raw.GetCheckerPool())
+		}
+		if vc.HasInitializedView() {
+			t.Fatalf("project %d started with initialized view before RunLinter", pIdx)
+		}
+		rawViews[pIdx] = vc
+		progs[pIdx] = program.NewFromCompiler(raw)
+		targets[pIdx] = names
+	}
+
+	var firstObservedOnce sync.Once
+	var unpartitionedAtFirstCallback atomic.Int32
+	var initializedAtFirstCallback atomic.Int32
+
+	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         progs,
+		TargetsByProgram: targets,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             "test/observe-queued-views",
+				RequiresTypeInfo: true,
+				Run: func(rule.RuleContext) rule.RuleListeners {
+					firstObservedOnce.Do(func() {
+						var cold, warm int32
+						for _, vc := range rawViews {
+							if vc.HasInitializedView() {
+								warm++
+							} else {
+								cold++
+							}
+						}
+						unpartitionedAtFirstCallback.Store(cold)
+						initializedAtFirstCallback.Store(warm)
+					})
+					return nil
+				},
+			}}
+		},
+	})
+
+	if _, err := RunLinter(RunLinterOptions{LintPlan: plan}); err != nil {
+		t.Fatalf("RunLinter: %v", err)
+	}
+	if gotCold, gotWarm := unpartitionedAtFirstCallback.Load(), initializedAtFirstCallback.Load(); gotCold != projectCount-1 || gotWarm != 1 {
+		t.Fatalf("at first admitted rule callback: unpartitioned=%d initialized=%d, want %d/%d (queued projects must stay unpartitioned until admitted)",
+			gotCold, gotWarm, projectCount-1, 1)
+	}
+	for pIdx, vc := range rawViews {
+		if !vc.HasInitializedView() {
+			t.Fatalf("project %d still had uninitialized view after RunLinter finished", pIdx)
+		}
+	}
+}
+
+func TestDefaultCompilerPoolPreAdmissionSerializesSingleFileProjectsUnderCheckerBudget(t *testing.T) {
+	// With GOMAXPROCS=4 and a 600 MiB simulated host limit (checkerBudget=150 MiB,
+	// maxPrograms=2, memBudget=1200), two 16-file default-pool 4-checker projects
+	// targeting 1 file each stay below maxPrograms (2<=2), shard budget (2<=4),
+	// and memory weight (~542<=1200), and 2 checkers (~65.5 MiB) would fit in
+	// 150 MiB—while their real eager 8-checker cost (~262 MiB) exceeds 150 MiB.
+	// Pre-admission must count all 4 checkers per default-pool project so
+	// programAdmission engages and serializes the two projects.
+	const limitBytes = uint64(600) << 20
+	prevGOMAXPROCS := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+	prevHostLimit := hostMemoryLimit
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: limitBytes, Known: true}
+	}
+	t.Cleanup(func() { hostMemoryLimit = prevHostLimit })
+
+	four := 4
+	buildDefaultProj := func(pkg string) (*program.Program, string) {
+		root := "/linter-default-pool-budget-" + pkg
+		files := make(map[string]string, 16)
+		names := make([]string, 0, 16)
+		for i := range 16 {
+			p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+			files[p] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+			names = append(names, p)
+		}
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+			Module:   core.ModuleKindESNext,
+			NoLib:    core.TSTrue,
+			Checkers: &four,
+		}, names, host)
+		raw, err := hostfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
+		if err != nil {
+			t.Fatalf("CreateProgram %s: %v", pkg, err)
+		}
+		prog := program.NewFromCompiler(raw)
+		if prog.HasReclaimableCheckerPool() {
+			t.Fatalf("%s unexpectedly reported HasReclaimableCheckerPool == true", pkg)
+		}
+		return prog, names[0]
+	}
+
+	progA, entryA := buildDefaultProj("a")
+	progB, entryB := buildDefaultProj("b")
+
+	firstEntered := make(chan struct{})
+	secondEntered := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(releaseFirst) })
+	t.Cleanup(releaseOnce)
+
+	var active, peak, entered atomic.Int32
+	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         []*program.Program{progA, progB},
+		TargetsByProgram: [][]string{{entryA}, {entryB}},
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             "test/default-pool-serialize",
+				RequiresTypeInfo: true,
+				Run: func(rule.RuleContext) rule.RuleListeners {
+					cur := active.Add(1)
+					for {
+						prev := peak.Load()
+						if cur <= prev || peak.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					defer active.Add(-1)
+					if entered.Add(1) == 1 {
+						close(firstEntered)
+						<-releaseFirst
+					} else {
+						select {
+						case secondEntered <- struct{}{}:
+						default:
+						}
+					}
+					return nil
+				},
+			}}
+		},
+	})
+
+	finished := make(chan struct{})
+	done := make(chan error, 1)
+	t.Cleanup(func() {
+		releaseOnce()
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+	go func() {
+		defer close(finished)
+		_, err := RunLinter(RunLinterOptions{LintPlan: plan})
+		done <- err
+	}()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("neither default-pool project entered rule callback")
+	}
+	select {
+	case <-secondEntered:
+		t.Fatal("second 4-checker default-pool project ran concurrently while first held the 150 MiB checker budget")
+	case <-time.After(40 * time.Millisecond):
+	}
+	if gotActive, gotPeak := active.Load(), peak.Load(); gotActive != 1 || gotPeak != 1 {
+		t.Fatalf("while first project held checker budget: active/peak = %d/%d, want 1/1", gotActive, gotPeak)
+	}
+	releaseOnce()
+	select {
+	case <-secondEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second project did not run after first released checker memory")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunLinter: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunLinter did not finish")
+	}
+	if gotEntered, gotPeak, gotActive := entered.Load(), peak.Load(), active.Load(); gotEntered != 2 || gotPeak != 1 || gotActive != 0 {
+		t.Fatalf("entered/peak/active = %d/%d/%d, want 2/1/0", gotEntered, gotPeak, gotActive)
+	}
 }

@@ -238,10 +238,16 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			// checkers so concurrent Programs sharing external .d.ts ASTs still
 			// stay within the process checker memory budget.
 			preceding := e.typeCheckWork(task.program)
-			if reservation != nil && (preceding > 0 || planNeedsTypeChecker(task, slot)) {
-				perChecker, count := program.EstimatedCheckerMemoryBytes(task.program)
-				if err := reservation.acquireCheckerMemory(e.ctx, perChecker*uint64(count), perChecker); err != nil {
-					return
+			if reservation != nil {
+				perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(task.program)
+				reserveCount := configuredCount
+				if preceding == 0 {
+					reserveCount = planActiveCheckerSlotCount(task, slot, configuredCount)
+				}
+				if reserveCount > 0 && perChecker > 0 {
+					if err := reservation.acquireCheckerMemory(e.ctx, perChecker*uint64(reserveCount), perChecker); err != nil {
+						return
+					}
 				}
 			}
 			// Collect program diagnostics before native lint rules acquire
@@ -295,13 +301,19 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					weights[index] = e.estimateProgramMemoryWeight(task)
 					totalShards += estimates[index]
 					totalWeight += weights[index]
-					if checkerBudget > 0 && (preceding > 0 || planNeedsTypeChecker(task, slot)) {
-						perChecker, count := program.EstimatedCheckerMemoryBytes(task.program)
-						cost := perChecker * uint64(count)
-						if totalCheckerBytes <= math.MaxUint64-cost {
-							totalCheckerBytes += cost
-						} else {
-							totalCheckerBytes = math.MaxUint64
+					if checkerBudget > 0 {
+						perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(task.program)
+						reserveCount := configuredCount
+						if preceding == 0 {
+							reserveCount = planActiveTypedFileUpperBound(task, slot, configuredCount)
+						}
+						if reserveCount > 0 && perChecker > 0 {
+							cost := perChecker * uint64(reserveCount)
+							if totalCheckerBytes <= math.MaxUint64-cost {
+								totalCheckerBytes += cost
+							} else {
+								totalCheckerBytes = math.MaxUint64
+							}
 						}
 					}
 				}
@@ -356,10 +368,18 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 	return result, typeResults
 }
 
-func planNeedsTypeChecker(plan *programLintPlan, slot *autofixProgramSlot) bool {
-	if plan == nil || !plan.program.CanProvideProgramDiagnostics() {
-		return false
+// planActiveTypedFileUpperBound returns an upper bound in [0, maxCount] on the
+// number of checker slots plan can use without initializing or partitioning
+// plan.program's checker pool. Used by the serial pre-admission check so queued
+// cold projects defer FENNEL graph partitioning until they are admitted, while
+// non-reclaimable default compiler pools (which eagerly initialize all maxCount
+// checkers on the first eligible file) conservatively return maxCount.
+func planActiveTypedFileUpperBound(plan *programLintPlan, slot *autofixProgramSlot, maxCount int) int {
+	if plan == nil || !plan.program.CanProvideProgramDiagnostics() || maxCount <= 0 {
+		return 0
 	}
+	lazyPool := plan.program.HasReclaimableCheckerPool()
+	activeFiles := 0
 	for fileIndex := range plan.files {
 		filePlan := &plan.files[fileIndex]
 		if !filePlan.hasTypeChecker || filePlan.rules == nil || len(filePlan.rules.native) == 0 {
@@ -368,9 +388,60 @@ func planNeedsTypeChecker(plan *programLintPlan, slot *autofixProgramSlot) bool 
 		if slot != nil && fileIndex < len(slot.reusableFiles) && slot.reusableFiles[fileIndex] != nil {
 			continue
 		}
-		return true
+		if !lazyPool {
+			return maxCount
+		}
+		activeFiles++
+		if activeFiles >= maxCount {
+			return maxCount
+		}
 	}
-	return false
+	return activeFiles
+}
+
+func planActiveCheckerSlotCount(plan *programLintPlan, slot *autofixProgramSlot, maxCount int) int {
+	if plan == nil || !plan.program.CanProvideProgramDiagnostics() || maxCount <= 0 {
+		return 0
+	}
+	var mask uint64
+	var highSlots map[int]struct{}
+	active := 0
+	for fileIndex := range plan.files {
+		filePlan := &plan.files[fileIndex]
+		if !filePlan.hasTypeChecker || filePlan.rules == nil || len(filePlan.rules.native) == 0 {
+			continue
+		}
+		if slot != nil && fileIndex < len(slot.reusableFiles) && slot.reusableFiles[fileIndex] != nil {
+			continue
+		}
+		slotIdx, ok := plan.program.CheckerSlotForFile(filePlan.file)
+		if !ok {
+			return maxCount
+		}
+		if slotIdx < 0 {
+			slotIdx = 0
+		}
+		if slotIdx < 64 {
+			bit := uint64(1) << uint(slotIdx)
+			if mask&bit != 0 {
+				continue
+			}
+			mask |= bit
+		} else {
+			if highSlots == nil {
+				highSlots = make(map[int]struct{})
+			}
+			if _, exists := highSlots[slotIdx]; exists {
+				continue
+			}
+			highSlots[slotIdx] = struct{}{}
+		}
+		active++
+		if active >= maxCount {
+			return maxCount
+		}
+	}
+	return active
 }
 
 func estimatedProgramsCheckerMemoryBytes(programs []*program.Program) (totalBytes uint64, perCheckerBytes uint64) {
@@ -1766,13 +1837,14 @@ func (r *programReservation) releaseAllCheckerMemory() {
 // keeping any sibling syntax-only cache additive, and deducting only the weight
 // of checker instances actually reclaimed.
 func (r *programReservation) downgradeTypedAfterNative(retainedShards int, reclaimedCheckerWeight int) {
-	r.downgradeTypedAfterNativeWithReclaimed(retainedShards, reclaimedCheckerWeight, 0)
+	r.downgradeTypedAfterNativeWithReclaimed(retainedShards, reclaimedCheckerWeight, 0, 0)
 }
 
 func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 	retainedShards int,
 	reclaimedCheckerWeight int,
 	reclaimedCheckers int,
+	minRetainedCheckerBytes uint64,
 ) {
 	if r == nil {
 		return
@@ -1794,8 +1866,9 @@ func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 		a.privateMemUsed -= deduct
 		r.memWeight -= deduct
 	}
-	if reclaimedCheckers > 0 && r.perCheckerBytes > 0 {
-		r.releaseCheckerMemoryBytesLocked(uint64(reclaimedCheckers) * r.perCheckerBytes)
+	if reclaimedCheckers > 0 && r.perCheckerBytes > 0 && r.checkerMemBytes > minRetainedCheckerBytes {
+		release := min(uint64(reclaimedCheckers)*r.perCheckerBytes, r.checkerMemBytes-minRetainedCheckerBytes)
+		r.releaseCheckerMemoryBytesLocked(release)
 	}
 	a.notify()
 }

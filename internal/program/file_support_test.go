@@ -1,15 +1,20 @@
 package program
 
 import (
+	"context"
 	"fmt"
+	"maps"
 	"math"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -682,4 +687,341 @@ func TestPlannedCheckerCountSkewCap(t *testing.T) {
 	if got != 1 || probes.Load() != 0 {
 		t.Fatalf("ultra-skew plannedCheckerCountLazy = %d (probes=%d), want 1 (probes=0)", got, probes.Load())
 	}
+}
+
+func materializedReclaimableSlotSetForTest(t *testing.T, pool *reclaimableCheckerPool) map[int]bool {
+	t.Helper()
+	v := pool.view.Load()
+	if v == nil {
+		return map[int]bool{}
+	}
+	res := make(map[int]bool, len(v.slots))
+	for i, slot := range v.slots {
+		slot.mu.Lock()
+		if slot.checker != nil {
+			res[i] = true
+		}
+		slot.mu.Unlock()
+	}
+	return res
+}
+
+func TestPrewarmNoEmitCheckers(t *testing.T) {
+	prevGOMAXPROCS := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+	SetCheckerPoolMemoryLimitForTest(t, sysmem.MemoryLimit{Bytes: 16 << 30, Known: true})
+
+	four := 4
+	one := 1
+
+	newParsedConfig := func(opts *core.CompilerOptions, names []string, host compiler.CompilerHost) *tsoptions.ParsedCommandLine {
+		cwd := hostfs.HostCurrentDirectory(host)
+		rooted := make([]tspath.RootedFilePath, len(names))
+		for i, name := range names {
+			rooted[i] = tspath.ToRootedFilePath(name, cwd)
+		}
+		return tsoptions.NewParsedCommandLine(opts, rooted, nil, cwd, host.FS().CaseSensitivity())
+	}
+
+	buildReclaimable := func(
+		t *testing.T,
+		root string,
+		singleThreaded bool,
+		opts *core.CompilerOptions,
+		files map[string]string,
+		names []string,
+	) (*compiler.Program, *reclaimableCheckerPool) {
+		t.Helper()
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		cfg := newParsedConfig(opts, names, host)
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			singleThreaded,
+			cfg,
+			host,
+			false,
+			NewReclaimableCheckerPoolFactory(len(names), names),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		pool, ok := raw.GetCheckerPool().(*reclaimableCheckerPool)
+		if !ok || pool == nil {
+			t.Fatalf("expected *reclaimableCheckerPool, got %T", raw.GetCheckerPool())
+		}
+		return raw, pool
+	}
+
+	t.Run("materializes only semantic slots and keeps standalone GetGlobalDiagnostics single-slot lazy", func(t *testing.T) {
+		// 2 checked .ts files + 2 skipped .d.ts files (SkipLibCheck: true) across
+		// 4 slots -> 1 file per slot, so at least one .d.ts-only non-zero slot
+		// must remain cold after PrewarmNoEmitCheckers.
+		const root = "/prewarm-partial-dts"
+		aPath := tspath.ResolvePath(root, "a.ts")
+		bPath := tspath.ResolvePath(root, "b.ts")
+		d0Path := tspath.ResolvePath(root, "d0.d.ts")
+		d1Path := tspath.ResolvePath(root, "d1.d.ts")
+		names := []string{aPath, bPath, d0Path, d1Path}
+		files := map[string]string{
+			aPath:  "export const a: number = 1;\n",
+			bPath:  "export const b: number = 2;\n",
+			d0Path: "export declare const d0: number;\n",
+			d1Path: "export declare const d1: number;\n",
+		}
+		opts := &core.CompilerOptions{
+			NoLib:        core.TSTrue,
+			SkipLibCheck: core.TSTrue,
+			Checkers:     &four,
+		}
+		raw, pool := buildReclaimable(t, root, false, opts, files, names)
+
+		slotA := pool.CheckerSlotForFile(raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(aPath)))
+		slotB := pool.CheckerSlotForFile(raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(bPath)))
+		if got := MaterializedReclaimableCheckerCountForTest(t, raw); got != 0 {
+			t.Fatalf("CheckerSlotForFile materialized %d checkers, want 0", got)
+		}
+		wantSlots := map[int]bool{0: true, slotA: true, slotB: true}
+		if len(wantSlots) >= 4 {
+			t.Fatalf("expected at least one skipped-only slot, got wantSlots=%v", wantSlots)
+		}
+
+		pool.PrewarmNoEmitCheckers(t.Context())
+
+		gotSlots := materializedReclaimableSlotSetForTest(t, pool)
+		if !maps.Equal(gotSlots, wantSlots) {
+			t.Fatalf("materialized slots after PrewarmNoEmitCheckers = %v, want %v", gotSlots, wantSlots)
+		}
+
+		// With declaration:true and skipLibCheck:true, 1 checked file (heaviest ->
+		// slot 0) with a real TS2322 semantic error + 3 // @ts-nocheck files:
+		// PrewarmNoEmitCheckers must NOT prewarm declaration-only slots, and
+		// collectNoEmitDiagnostics stops after the semantic error leaving the 3
+		// skipped declaration slots cold (nil).
+		const declSkipRoot = "/prewarm-decl-skip-on-semantic-error"
+		errPath := tspath.ResolvePath(declSkipRoot, "bad.ts")
+		nc1Path := tspath.ResolvePath(declSkipRoot, "nc1.ts")
+		nc2Path := tspath.ResolvePath(declSkipRoot, "nc2.ts")
+		nc3Path := tspath.ResolvePath(declSkipRoot, "nc3.ts")
+		declSkipNames := []string{errPath, nc1Path, nc2Path, nc3Path}
+		declSkipFiles := map[string]string{
+			errPath: "export const padA = 1;\nexport const padB = 2;\nexport const padC = 3;\nexport const bad: number = \"err\";\n",
+			nc1Path: "// @ts-nocheck\nexport const n1 = 1;\n",
+			nc2Path: "// @ts-nocheck\nexport const n2 = 2;\n",
+			nc3Path: "// @ts-nocheck\nexport const n3 = 3;\n",
+		}
+		declOpts := &core.CompilerOptions{
+			SkipLibCheck: core.TSTrue,
+			Declaration:  core.TSTrue,
+			Checkers:     &four,
+		}
+		declErrRaw, declErrPool := buildReclaimable(t, declSkipRoot, false, declOpts, declSkipFiles, declSkipNames)
+		if slot := declErrPool.CheckerSlotForFile(declErrRaw.GetSourceFile(tspath.RootedFilePathFromAbsolute(errPath))); slot != 0 {
+			t.Fatalf("expected heaviest bad.ts in slot 0, got slot %d", slot)
+		}
+		declErrDiags := collectNoEmitDiagnostics(t.Context(), &compilerBackend{raw: declErrRaw})
+		if len(declErrDiags) != 1 || declErrDiags[0].Code() != 2322 {
+			t.Fatalf("collectNoEmitDiagnostics(bad.ts) = %d diags (first=%v), want 1 TS2322 error", len(declErrDiags), declErrDiags)
+		}
+		if got := materializedReclaimableSlotSetForTest(t, declErrPool); !maps.Equal(got, map[int]bool{0: true}) {
+			t.Fatalf("declaration:true with semantic error materialized slots = %v, want only {0:true} (declaration-only slots must stay cold)", got)
+		}
+
+		// When semantic checks succeed on the same 4-slot declaration:true layout,
+		// PrewarmNoEmitCheckers leaves declaration-only slots cold while the
+		// declaration pass still runs and matches the default compiler pool.
+		const declOkRoot = "/prewarm-decl-pass-parity"
+		okPath := tspath.ResolvePath(declOkRoot, "ok.ts")
+		dnc1Path := tspath.ResolvePath(declOkRoot, "dnc1.ts")
+		dnc2Path := tspath.ResolvePath(declOkRoot, "dnc2.ts")
+		dnc3Path := tspath.ResolvePath(declOkRoot, "dnc3.ts")
+		declOkNames := []string{okPath, dnc1Path, dnc2Path, dnc3Path}
+		declOkFiles := map[string]string{
+			okPath:   "export const padA = 1;\nexport const padB = 2;\nexport const padC = 3;\nexport const padD = 4;\nexport const padE = 5;\nexport const ok: number = 1;\n",
+			dnc1Path: "// @ts-nocheck\nexport const leak1 = (() => { class Hidden { private secret = 1; } return new Hidden(); })();\n",
+			dnc2Path: "// @ts-nocheck\nexport const leak2 = (() => { class Hidden { private secret = 2; } return new Hidden(); })();\n",
+			dnc3Path: "// @ts-nocheck\nexport const leak3 = (() => { class Hidden { private secret = 3; } return new Hidden(); })();\n",
+		}
+		declOkFsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), declOkFiles)
+		declOkHost := hostfs.CreateCompilerHost(declOkRoot, declOkFsys)
+		declOkCfg := newParsedConfig(declOpts, declOkNames, declOkHost)
+		declOkDefault, err := hostfs.CreateProgramFromParsedConfigLenient(false, declOkCfg, declOkHost)
+		if err != nil {
+			t.Fatalf("default decl CreateProgram: %v", err)
+		}
+		declOkRec, declOkPool := buildReclaimable(t, declOkRoot, false, declOpts, declOkFiles, declOkNames)
+		declOkPool.PrewarmNoEmitCheckers(t.Context())
+		if got := MaterializedReclaimableCheckerCountForTest(t, declOkRec); got != 0 {
+			t.Fatalf("PrewarmNoEmitCheckers materialized %d checkers for single semantic slot + 3 declaration-only slots, want 0", got)
+		}
+		wantDeclDiags := collectNoEmitDiagnostics(t.Context(), &compilerBackend{raw: declOkDefault})
+		gotDeclDiags := collectNoEmitDiagnostics(t.Context(), &compilerBackend{raw: declOkRec})
+		if len(wantDeclDiags) != 3 {
+			t.Fatalf("wantDeclDiags count = %d, want 3 declaration diagnostics", len(wantDeclDiags))
+		}
+		if len(gotDeclDiags) != len(wantDeclDiags) {
+			t.Fatalf("declaration parity count = %d, want %d", len(gotDeclDiags), len(wantDeclDiags))
+		}
+		for i := range wantDeclDiags {
+			if gotDeclDiags[i].Code() == 2318 {
+				t.Fatalf("unexpected TS2318 global error in declaration parity test: %v", gotDeclDiags[i])
+			}
+			if gotDeclDiags[i].Code() != wantDeclDiags[i].Code() ||
+				gotDeclDiags[i].File().FileName() != wantDeclDiags[i].File().FileName() ||
+				gotDeclDiags[i].Pos() != wantDeclDiags[i].Pos() {
+				t.Fatalf("declaration diag[%d] mismatch: got (%s:%d:%d) want (%s:%d:%d)",
+					i,
+					gotDeclDiags[i].File().FileName(), gotDeclDiags[i].Code(), gotDeclDiags[i].Pos(),
+					wantDeclDiags[i].File().FileName(), wantDeclDiags[i].Code(), wantDeclDiags[i].Pos(),
+				)
+			}
+		}
+
+		// All-skipped program (only slot 0 active): PrewarmNoEmitCheckers stays
+		// lazy (0 materialized) and standalone GetGlobalDiagnostics materializes
+		// only slot 0.
+		const allSkippedRoot = "/prewarm-all-skipped"
+		skipNames := make([]string, 4)
+		skipFiles := make(map[string]string, 4)
+		for i := range 4 {
+			p := tspath.ResolvePath(allSkippedRoot, fmt.Sprintf("s%d.d.ts", i))
+			skipNames[i] = p
+			skipFiles[p] = fmt.Sprintf("export declare const s%d: number;\n", i)
+		}
+		skipRaw, skipPool := buildReclaimable(t, allSkippedRoot, false, opts, skipFiles, skipNames)
+		skipPool.PrewarmNoEmitCheckers(t.Context())
+		if got := MaterializedReclaimableCheckerCountForTest(t, skipRaw); got != 0 {
+			t.Fatalf("all-skipped PrewarmNoEmitCheckers materialized %d checkers, want 0", got)
+		}
+		_ = skipPool.GetGlobalDiagnostics()
+		if got := materializedReclaimableSlotSetForTest(t, skipPool); !maps.Equal(got, map[int]bool{0: true}) {
+			t.Fatalf("standalone GetGlobalDiagnostics materialized slots = %v, want {0:true}", got)
+		}
+
+		// Standalone GetGlobalDiagnostics on a fully checked 4-slot program
+		// also stays strictly single-slot lazy.
+		const fullRoot = "/prewarm-standalone-globals"
+		fullNames := make([]string, 4)
+		fullFiles := make(map[string]string, 4)
+		for i := range 4 {
+			p := tspath.ResolvePath(fullRoot, fmt.Sprintf("m%d.ts", i))
+			fullNames[i] = p
+			fullFiles[p] = fmt.Sprintf("export const m%d: number = %d;\n", i, i)
+		}
+		fullOpts := &core.CompilerOptions{SkipLibCheck: core.TSTrue, Checkers: &four}
+		_, fullPool := buildReclaimable(t, fullRoot, false, fullOpts, fullFiles, fullNames)
+		_ = fullPool.GetGlobalDiagnostics()
+		if got := materializedReclaimableSlotSetForTest(t, fullPool); !maps.Equal(got, map[int]bool{0: true}) {
+			t.Fatalf("standalone GetGlobalDiagnostics on full 4-slot pool = %v, want {0:true}", got)
+		}
+	})
+
+	t.Run("collectNoEmitDiagnostics parity and canceled context safety", func(t *testing.T) {
+		const root = "/prewarm-noemit-parity"
+		names := make([]string, 8)
+		files := make(map[string]string, 8)
+		for i := range 8 {
+			p := tspath.ResolvePath(root, fmt.Sprintf("mod_%d.ts", i))
+			names[i] = p
+			if i%2 == 0 {
+				files[p] = fmt.Sprintf("export const bad%d: number = %q;\n", i, "err")
+			} else {
+				files[p] = fmt.Sprintf("export const ok%d: number = %d;\n", i, i)
+			}
+		}
+		opts := &core.CompilerOptions{
+			SkipLibCheck: core.TSTrue,
+			Declaration:  core.TSTrue,
+			Checkers:     &four,
+		}
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		cfg := newParsedConfig(opts, names, host)
+
+		defaultRaw, err := hostfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
+		if err != nil {
+			t.Fatalf("default CreateProgram: %v", err)
+		}
+		recRaw, _ := buildReclaimable(t, root, false, opts, files, names)
+
+		diagSigs := func(diags []*ast.Diagnostic) []string {
+			out := make([]string, len(diags))
+			for i, d := range diags {
+				fileName := ""
+				if d.File() != nil {
+					fileName = d.File().FileName().AsString()
+				}
+				out[i] = fmt.Sprintf("%s:%d:%d:%d", fileName, d.Code(), d.Pos(), d.Len())
+			}
+			return out
+		}
+
+		wantDiags := collectNoEmitDiagnostics(t.Context(), &compilerBackend{raw: defaultRaw})
+		gotDiags := collectNoEmitDiagnostics(t.Context(), &compilerBackend{raw: recRaw})
+		want := diagSigs(wantDiags)
+		got := diagSigs(gotDiags)
+		if !slices.Equal(got, want) {
+			t.Fatalf("collectNoEmitDiagnostics mismatch:\ngot:  %v\nwant: %v", got, want)
+		}
+		wantFiles := []string{names[0], names[2], names[4], names[6]}
+		if len(gotDiags) != len(wantFiles) {
+			t.Fatalf("collectNoEmitDiagnostics count = %d (%v), want exactly %d TS2322 diagnostics", len(gotDiags), got, len(wantFiles))
+		}
+		gotFiles := make([]string, len(gotDiags))
+		for i, d := range gotDiags {
+			if d.Code() != 2322 {
+				t.Fatalf("diag[%d] code = %d (%s), want TS2322 (no TS2318 global errors)", i, d.Code(), got[i])
+			}
+			if d.File() == nil {
+				t.Fatalf("diag[%d] missing source file", i)
+			}
+			gotFiles[i] = d.File().FileName().AsString()
+		}
+		slices.Sort(gotFiles)
+		slices.Sort(wantFiles)
+		if !slices.Equal(gotFiles, wantFiles) {
+			t.Fatalf("TS2322 diagnostic files = %v, want %v", gotFiles, wantFiles)
+		}
+		if count := MaterializedReclaimableCheckerCountForTest(t, recRaw); count != 4 {
+			t.Fatalf("reclaimable materialized checkers after collectNoEmitDiagnostics = %d, want 4", count)
+		}
+
+		// Already-canceled context must skip view initialization and checker construction.
+		canceledRaw, canceledPool := buildReclaimable(t, root, false, opts, files, names)
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		canceledPool.PrewarmNoEmitCheckers(canceledCtx)
+		if HasInitializedReclaimableCheckersForTest(t, canceledRaw) || MaterializedReclaimableCheckerCountForTest(t, canceledRaw) != 0 {
+			t.Fatalf("canceled PrewarmNoEmitCheckers initialized view=%v materialized=%d, want false/0",
+				HasInitializedReclaimableCheckersForTest(t, canceledRaw),
+				MaterializedReclaimableCheckerCountForTest(t, canceledRaw),
+			)
+		}
+	})
+
+	t.Run("single-threaded and 1-slot pools do not materialize extra checkers", func(t *testing.T) {
+		const root = "/prewarm-single"
+		names := make([]string, 4)
+		files := make(map[string]string, 4)
+		for i := range 4 {
+			p := tspath.ResolvePath(root, fmt.Sprintf("f%d.ts", i))
+			names[i] = p
+			files[p] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+		}
+		opts4 := &core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}
+		stRaw, stPool := buildReclaimable(t, root, true, opts4, files, names)
+		stPool.PrewarmNoEmitCheckers(t.Context())
+		if HasInitializedReclaimableCheckersForTest(t, stRaw) || MaterializedReclaimableCheckerCountForTest(t, stRaw) != 0 {
+			t.Fatalf("single-threaded PrewarmNoEmitCheckers initialized view=%v materialized=%d, want false/0",
+				HasInitializedReclaimableCheckersForTest(t, stRaw),
+				MaterializedReclaimableCheckerCountForTest(t, stRaw),
+			)
+		}
+
+		opts1 := &core.CompilerOptions{NoLib: core.TSTrue, Checkers: &one}
+		oneRaw, onePool := buildReclaimable(t, root, false, opts1, files, names)
+		onePool.PrewarmNoEmitCheckers(t.Context())
+		if got := MaterializedReclaimableCheckerCountForTest(t, oneRaw); got != 0 {
+			t.Fatalf("1-slot PrewarmNoEmitCheckers materialized %d checkers, want 0", got)
+		}
+	})
 }

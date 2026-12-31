@@ -533,9 +533,27 @@ func findMismatchedProgramTargets(
 type scopedOverrideVFS struct {
 	vfs.FS
 	baseOverlay  *hostfs.OverlayVFS
-	readSnapshot func(path string) (string, bool)
 	readTracker  *trackingOverlayVFS
 	overrideView hostfs.OverlayVFS
+
+	snapshotMu        sync.RWMutex
+	readSnapshot      func(path string) (string, bool)
+	retainedSnapshots map[string]string
+	fallbackFS        vfs.FS
+}
+
+// detachSnapshotReader drops the request-wide snapshot reader once the
+// reconciled Program finishes building while keeping snapshots actually read
+// for this Program in retainedSnapshots and delegating uncached misses (such as
+// shared manifest caches) to fallbackFS.
+func (f *scopedOverrideVFS) detachSnapshotReader(fallbackFS vfs.FS) {
+	if f == nil {
+		return
+	}
+	f.snapshotMu.Lock()
+	f.readSnapshot = nil
+	f.fallbackFS = fallbackFS
+	f.snapshotMu.Unlock()
 }
 
 var (
@@ -667,14 +685,37 @@ func (f *scopedOverrideVFS) FileExists(path tspath.RootedFilePath) bool {
 }
 
 func (f *scopedOverrideVFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
-	if key, src, fromOverride, ok := f.resolveVirtual(path.AsString()); ok {
+	pathStr := path.AsString()
+	if key, src, fromOverride, ok := f.resolveVirtual(pathStr); ok {
 		if !fromOverride && f.readTracker != nil {
 			f.readTracker.recordReadKey(key)
 		}
 		return strings.TrimPrefix(src, utils.BOM), true
 	}
-	if f.readSnapshot != nil {
-		return f.readSnapshot(path.AsString())
+	f.snapshotMu.RLock()
+	if text, ok := f.retainedSnapshots[pathStr]; ok {
+		f.snapshotMu.RUnlock()
+		return text, true
+	}
+	reader := f.readSnapshot
+	fallbackFS := f.fallbackFS
+	f.snapshotMu.RUnlock()
+	if reader != nil {
+		text, ok := reader(pathStr)
+		if ok {
+			f.snapshotMu.Lock()
+			if f.retainedSnapshots == nil {
+				f.retainedSnapshots = make(map[string]string)
+			}
+			if _, exists := f.retainedSnapshots[pathStr]; !exists {
+				f.retainedSnapshots[pathStr] = text
+			}
+			f.snapshotMu.Unlock()
+		}
+		return text, ok
+	}
+	if fallbackFS != nil {
+		return fallbackFS.ReadFile(path)
 	}
 	return f.FS.ReadFile(path)
 }

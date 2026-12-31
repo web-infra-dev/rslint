@@ -7,11 +7,6 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
-// SourceFileMayHaveJSX reports whether sf can contain any JSX syntax node.
-func SourceFileMayHaveJSX(sf *ast.SourceFile) bool {
-	return utils.SourceFileMayHaveJSX(sf)
-}
-
 // SourceFileMayHaveJSXInContext reports whether ctx.SourceFile can contain any
 // JSX syntax node, reusing the per-file SourceTextIndex. Non-JSX language
 // variants return false without building an index.

@@ -588,6 +588,7 @@ func (t *oneShotSnapshotTracker) setConfiguredLoads(count int) {
 	t.remainingConfigured = count
 	t.pruned = count == 0
 	if count == 0 {
+		t.initialGen = nil
 		for i := range t.slots {
 			t.slots[i].files = nil
 		}

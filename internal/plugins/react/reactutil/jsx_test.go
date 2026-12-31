@@ -13,10 +13,10 @@ import (
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
-func TestSourceFileMayHaveJSX(t *testing.T) {
+func TestSourceFileMayHaveJSXInContext(t *testing.T) {
 	t.Parallel()
-	if SourceFileMayHaveJSX(nil) {
-		t.Fatal("SourceFileMayHaveJSX(nil) = true, want false")
+	if SourceFileMayHaveJSXInContext(rule.RuleContext{}) {
+		t.Fatal("SourceFileMayHaveJSXInContext(empty) = true, want false")
 	}
 
 	cases := []struct {
@@ -109,9 +109,6 @@ func TestSourceFileMayHaveJSX(t *testing.T) {
 				tc.code,
 				tc.scriptKind,
 			)
-			if got := SourceFileMayHaveJSX(sf); got != tc.want {
-				t.Fatalf("SourceFileMayHaveJSX(%s) = %v, want %v (variant=%v)", tc.fileName, got, tc.want, sf.LanguageVariant)
-			}
 			ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
 			if got := SourceFileMayHaveJSXInContext(ctx); got != tc.want {
 				t.Fatalf("SourceFileMayHaveJSXInContext(%s) = %v, want %v (variant=%v)", tc.fileName, got, tc.want, sf.LanguageVariant)
