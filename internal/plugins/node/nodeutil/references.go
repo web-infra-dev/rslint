@@ -58,7 +58,9 @@ func MayHaveModuleLoader(file *ast.SourceFile) bool {
 // appear in ctx.SourceFile. Undeclared globals are skipped. Backed by the
 // per-file [sourceindex.SourceTextIndex], it checks each candidate in O(1)
 // before querying ctx.Globals so lazy inline `/* global */` directives are
-// never parsed on non-matching files regardless of candidate count.
+// never parsed on non-matching sparse files, while bounding verbatim scans on
+// dense files with large candidate sets so callers hand off cleanly to
+// referencetracker's single-pass index.
 func MayHaveAnyDeclaredGlobal(ctx rule.RuleContext, names []string) bool {
 	return utils.SourceFileMayHaveMatchingIdentifierInContext(ctx, names, func(name string) bool {
 		return ctx.Globals.Access(name).IsDeclared()

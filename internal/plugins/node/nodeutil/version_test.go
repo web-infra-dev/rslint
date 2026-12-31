@@ -378,6 +378,74 @@ func TestMayHaveAnyDeclaredGlobalSkipsLazyInlineGlobals(t *testing.T) {
 	}
 }
 
+func TestMayHaveAnyDeclaredGlobalDenseFileBoundsScans(t *testing.T) {
+	var sb strings.Builder
+	for i := range 4096 {
+		fmt.Fprintf(&sb, "fn%d();\n", i)
+	}
+	dense := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/dense.ts",
+		PathKey:  "/dense.ts",
+	}, sb.String(), core.ScriptKindTS)
+
+	largeAbsentGlobals := []string{
+		"AbortController", "AbortSignal", "AggregateError", "Blob", "BroadcastChannel",
+		"DOMException", "Event", "EventTarget", "FinalizationRegistry", "FormData",
+		"Headers", "MessageChannel", "Request", "Response", "WeakRef",
+	}
+	declaredMap := make(map[string]rule.GlobalAccess, len(largeAbsentGlobals))
+	disabledMap := make(map[string]rule.GlobalAccess, len(largeAbsentGlobals))
+	for _, name := range largeAbsentGlobals {
+		declaredMap[name] = rule.GlobalAccessReadonly
+		disabledMap[name] = rule.GlobalAccessOff
+	}
+
+	cache := rule.NewFileCache()
+	declaredCtx := (rule.RuleContext{
+		SourceFile: dense,
+		Globals:    rule.NewGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, declaredMap, nil, nil),
+	}).WithFileCache(cache)
+
+	// On a dense 4096-identifier file with a saturated Bloom filter and >10
+	// declared absent globals, MayHaveAnyDeclaredGlobal short-circuits
+	// conservatively without performing O(len(names)) full-file verbatim scans.
+	if !MayHaveAnyDeclaredGlobal(declaredCtx, largeAbsentGlobals) {
+		t.Fatal("expected conservative true on dense file with >10 declared globals")
+	}
+
+	// Warm lookups on the dense file must allocate 0 bytes and stay O(1).
+	if allocs := testing.AllocsPerRun(50, func() {
+		if !MayHaveAnyDeclaredGlobal(declaredCtx, largeAbsentGlobals) {
+			t.Fatal("expected conservative true on warm dense file")
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm dense MayHaveAnyDeclaredGlobal allocated %.1f times, want 0", allocs)
+	}
+
+	// Small candidate sets (<= 10) still confirm verbatim on dense files without
+	// waking lazy inline globals.
+	loader := &countingInlineGlobalsLoader{}
+	smallCtx := (rule.RuleContext{
+		SourceFile: dense,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.CommonJSGlobalsInit(), nil, loader),
+	}).WithFileCache(cache)
+	if MayHaveAnyDeclaredGlobal(smallCtx, moduleLoaderGlobalNames) {
+		t.Fatal("small candidate set unexpectedly matched absent globals on dense file")
+	}
+	if loader.calls != 0 {
+		t.Fatalf("LoadInlineGlobals called %d times for absent small set on dense file, want 0", loader.calls)
+	}
+
+	// When all >10 candidates are undeclared/off, still returns false.
+	disabledCtx := (rule.RuleContext{
+		SourceFile: dense,
+		Globals:    rule.NewGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, disabledMap, nil, nil),
+	}).WithFileCache(cache)
+	if MayHaveAnyDeclaredGlobal(disabledCtx, largeAbsentGlobals) {
+		t.Fatal("MayHaveAnyDeclaredGlobal returned true when all >10 globals are off")
+	}
+}
+
 func TestPerFileModuleLoaderAndRequireTargetCaches(t *testing.T) {
 	t.Parallel()
 

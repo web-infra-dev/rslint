@@ -585,6 +585,50 @@ func TestSourceTextIndex_DenseAndNumericTablesNoFalsePositives(t *testing.T) {
 		if !escapedIdx.MayHaveIdentifier("Math") {
 			t.Fatal("FALSE NEGATIVE for escaped Math on dense 4096-identifier file")
 		}
+
+		// Small multi-name sets (<= 10) still confirm verbatim hits on a dense
+		// file so targeted pre-filters keep zero false positives.
+		smallAbsent := []string{"Math", "JSON", "Reflect", "Atomics", "Intl", "window", "self", "global", "globalThis"}
+		smallMatchCalls := 0
+		if idx.MayHaveMatchingIdentifier(smallAbsent, func(string) bool {
+			smallMatchCalls++
+			return true
+		}) {
+			t.Fatal("unexpected false positive for <=10 absent names on dense 4096-identifier file")
+		}
+		if smallMatchCalls != 0 {
+			t.Fatalf("match called %d times for <=10 absent names on dense file, want 0", smallMatchCalls)
+		}
+
+		// Large multi-name sets (> 10) on a saturated Bloom filter skip per-name
+		// full-text confirmation and delegate conservatively to match(name) on
+		// the first Bloom-hitting candidate.
+		largeAbsent := []string{
+			"AbortController", "AbortSignal", "AggregateError", "Blob", "BroadcastChannel",
+			"DOMException", "Event", "EventTarget", "FinalizationRegistry", "FormData",
+			"Headers", "MessageChannel", "Request", "Response", "WeakRef",
+		}
+		largeMatchCalls := 0
+		if !idx.MayHaveMatchingIdentifier(largeAbsent, func(string) bool {
+			largeMatchCalls++
+			return true
+		}) {
+			t.Fatal("expected large candidate set on saturated Bloom filter to short-circuit conservatively")
+		}
+		if largeMatchCalls != 1 {
+			t.Fatalf("match called %d times before conservative short-circuit, want 1", largeMatchCalls)
+		}
+		// When match rejects every candidate, MayHaveMatchingIdentifier must still return false.
+		rejectedCalls := 0
+		if idx.MayHaveMatchingIdentifier(largeAbsent, func(string) bool {
+			rejectedCalls++
+			return false
+		}) {
+			t.Fatal("MayHaveMatchingIdentifier returned true even though match rejected every candidate")
+		}
+		if rejectedCalls == 0 {
+			t.Fatal("expected Bloom-hitting candidates on saturated filter to consult match without verbatim rejection")
+		}
 	})
 }
 
