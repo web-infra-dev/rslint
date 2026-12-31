@@ -58,7 +58,8 @@ type sourceGeneration struct {
 	input               vfs.FS
 	baseSources         *hostfs.ParseCache
 	sources             *hostfs.ParseCache
-	read                func(string) (string, bool)
+	readMu              sync.Mutex
+	read                atomic.Pointer[func(string) (string, bool)]
 	probe               *overlayProbe
 	epoch               uint64
 	overlayManifestOnce sync.Once
@@ -257,8 +258,56 @@ func (c *buildContext) newGeneration(fs vfs.FS, cacheMetadata bool, overlay *hos
 		}
 		g.metadata = newMetadataView(g.programSourceFS, base, g.probe)
 	}
-	g.read = g.sources.SnapshotReader(g.fs())
 	return g
+}
+
+func (g *sourceGeneration) snapshotReader() func(string) (string, bool) {
+	if reader := g.read.Load(); reader != nil {
+		return *reader
+	}
+	g.readMu.Lock()
+	defer g.readMu.Unlock()
+	if reader := g.read.Load(); reader != nil {
+		return *reader
+	}
+	reader := g.sources.SnapshotReader(g.fs())
+	g.read.Store(&reader)
+	return reader
+}
+
+// releaseSourceSnapshots drops all raw source-text snapshots pinned by this
+// generation's ParseCache and cached SnapshotReader without rotating
+// programMetadataFS, parallelFS, or the Session's generation epoch.
+func (g *sourceGeneration) releaseSourceSnapshots() {
+	g.retainOnlySourceSnapshots(nil)
+}
+
+// retainOnlySourceSnapshots drops all raw source-text snapshots pinned by this
+// generation except paths in keep, returning the subset of paths that were
+// actually retained. It does not rotate programMetadataFS, parallelFS, or the
+// Session's generation epoch.
+func (g *sourceGeneration) retainOnlySourceSnapshots(keep map[string]struct{}) map[string]struct{} {
+	if g == nil {
+		return nil
+	}
+	g.readMu.Lock()
+	defer g.readMu.Unlock()
+	g.read.Store(nil)
+	retained := g.sources.RetainOnlySourceSnapshots(keep)
+	if g.root == nil && g.baseSources != nil && g.baseSources != g.sources {
+		g.baseSources.InvalidateSourceSnapshots()
+	}
+	return retained
+}
+
+// deleteSourceSnapshot removes a single exact-path snapshot from this
+// generation's ParseCache in O(1) without allocating a new snapshot
+// generation or rotating programMetadataFS / parallelFS.
+func (g *sourceGeneration) deleteSourceSnapshot(path string) {
+	if g == nil {
+		return
+	}
+	g.sources.DeleteSourceSnapshot(path)
 }
 
 func (g *sourceGeneration) fs() vfs.FS {
@@ -552,6 +601,14 @@ func (c *buildContext) parsePlanConfig(cwd, tsconfigPath string, deps *configDep
 	return config, nil
 }
 
+type unboundSnapshotMode uint8
+
+const (
+	unboundSnapshotsNone unboundSnapshotMode = iota
+	unboundSnapshotsReadWrite
+	unboundSnapshotsReadOnly
+)
+
 // createCompatibilityProgram creates a source-only compiler Program using the
 // same source/metadata view as configured projects. The loader adapts it to the
 // same rslint Program facade before returning a result.
@@ -561,11 +618,30 @@ func (c *buildContext) createCompatibilityProgram(
 	compilerOptions *core.CompilerOptions,
 	rootFileNames []string,
 ) (*compiler.Program, error) {
+	return c.createCompatibilityProgramWithSnapshots(singleThreaded, cwd, compilerOptions, rootFileNames, unboundSnapshotsReadWrite)
+}
+
+func (c *buildContext) createCompatibilityProgramWithSnapshots(
+	singleThreaded bool,
+	cwd string,
+	compilerOptions *core.CompilerOptions,
+	rootFileNames []string,
+	snapshotMode unboundSnapshotMode,
+) (*compiler.Program, error) {
+	host, sources := c.compilerHost(cwd)
+	switch snapshotMode {
+	case unboundSnapshotsReadWrite:
+		host = hostfs.WithCompilerCaches(host, c.parseCache, sources)
+	case unboundSnapshotsReadOnly:
+		host = hostfs.WithReadOnlyCompilerCaches(host, c.parseCache, sources)
+	default:
+		host = hostfs.WithASTCache(host, c.parseCache)
+	}
 	return hostfs.CreateProgramFromOptionsLenient(
 		singleThreaded,
 		compilerOptions,
 		rootFileNames,
-		c.newCompilerHostWithCache(cwd),
+		host,
 	)
 }
 

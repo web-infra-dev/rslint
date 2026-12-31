@@ -52,13 +52,18 @@ type ProgramLoad struct {
 // Config validation and root identity ranking are shared with BuildProjects.
 // By default, planned units reuse and populate immutable metadata and source
 // snapshots across the Session's source generation without retaining completed
-// Programs or ASTs. When request.OneShot is true on a purely source-only plan,
-// streamed batches without RequiresCrossFileAST rules read directly from the
-// compiler filesystem view so each batch releases both ASTs and raw source text
-// upon completion, while streamed batches with RequiresCrossFileAST rules
-// release parsed+bound ASTs between batches and share one RootUniverse raw-text
-// snapshot that is released once the final batch completes. AST construction
-// caches are released once the final planned unit finishes loading.
+// Programs or ASTs. When request.OneShot is true, once no configured projects
+// remain pending (immediately on purely source-only plans, or after the final
+// configured project and any overlapping snapshot-using unbound loads finish on
+// mixed plans), raw source-text snapshots in the Session's ParseCache are
+// released and subsequent streamed batches without RequiresCrossFileAST rules
+// read directly from the compiler filesystem view so each batch releases both
+// ASTs and raw source text upon completion, while streamed batches with
+// RequiresCrossFileAST rules release parsed+bound ASTs between batches and
+// share one RootUniverse raw-text snapshot that is released once the final
+// batch completes. AST construction caches and shared pure-FS cache
+// coordination references are released once the final planned unit finishes
+// loading.
 func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoots bool) ([]ProgramLoad, error) {
 	s.refreshSnapshots()
 	if s != nil {
@@ -206,12 +211,15 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	}
 	loads := make([]ProgramLoad, 0, loadsCap)
 	var remainingLoads atomic.Int32
+	sharedFSCaches := &sharedFSCacheState{}
 	releaseWhenComplete := func() {
 		if remainingLoads.Add(-1) == 0 {
+			sharedFSCaches.release()
 			s.ReleaseBuildCache()
 		}
 	}
-	cacheBatchSnapshots := !request.OneShot || projectCount > 0
+	snapshots := newOneShotSnapshotTracker(request.OneShot, s, cwd)
+	configuredLoads := 0
 	var specIndexByConfigPath map[tspath.PathKey]int
 	var memCache lintprogram.MemoryLimitCache
 	if !request.SingleThreaded && projectCount > 1 {
@@ -234,11 +242,13 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				)
 				remainingUnbound.Store(int32(len(unboundBatches)))
 				var allRootNames []string
+				universeSlotIdx := -1
 				if hasCrossFilePolicy {
 					allRootNames = make([]string, len(unboundAllSorted))
 					for i, file := range unboundAllSorted {
 						allRootNames[i] = file.Path
 					}
+					universeSlotIdx = snapshots.registerUnboundSlot(unboundAllSorted)
 				} else {
 					knownUnboundPaths = buildKnownRootPaths(unboundAllSorted, cwd, cs)
 					if !hasCaseCollidingAncestorDirs(unboundAllSorted, cwd, cs) &&
@@ -247,11 +257,19 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					}
 				}
 				for _, batch := range unboundBatches {
+					batchSlotIdx := -1
+					if !hasCrossFilePolicy {
+						batchSlotIdx = snapshots.registerUnboundSlot(batch)
+					}
 					var released atomic.Bool
 					loads = append(loads, ProgramLoad{
 						TargetCount:   len(batch),
 						RootFileCount: len(batch),
 						Load: func() (LoadResult, error) {
+							var snapshotMode unboundSnapshotMode
+							if !hasCrossFilePolicy {
+								snapshotMode = snapshots.beginUnbound()
+							}
 							defer func() {
 								if !released.Swap(true) {
 									if remainingUnbound.Add(-1) == 0 {
@@ -264,6 +282,9 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 									releaseWhenComplete()
 								}
 							}()
+							if !hasCrossFilePolicy {
+								defer snapshots.endUnbound(batchSlotIdx, snapshotMode)
+							}
 							binding := LoadResult{
 								LintTargetBySourcePath: make(map[string]target.File, len(batch)*2),
 							}
@@ -273,10 +294,15 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 							var universe *lintprogram.RootUniverse
 							if hasCrossFilePolicy {
 								universeOnce.Do(func() {
+									uMode := snapshots.beginUnbound()
+									defer snapshots.endUnbound(universeSlotIdx, uMode)
 									g := s.refreshSnapshots()
 									universeHost := s.context.compilerHostForGeneration(g, cwd)
-									if cacheBatchSnapshots {
+									switch uMode {
+									case unboundSnapshotsReadWrite:
 										universeHost = hostfs.WithSourceSnapshots(universeHost, g.sources)
+									case unboundSnapshotsReadOnly:
+										universeHost = hostfs.WithReadOnlySourceSnapshots(universeHost, g.sources)
 									}
 									var built *lintprogram.RootUniverse
 									built, universeErr = lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
@@ -301,10 +327,11 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								batch,
 								universe,
 								sharedResolvers,
+								sharedFSCaches,
 								knownUnboundPaths,
 								cwd,
 								request.SingleThreaded,
-								cacheBatchSnapshots,
+								snapshotMode,
 								request.LazyModuleResolution,
 							)
 							finalizeResult(&binding)
@@ -316,32 +343,38 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			}
 			// Keep all unmatched roots together when compiler-backed API roots
 			// or case-collision partitions apply.
+			singleSlotIdx := snapshots.registerUnboundSlot(files)
 			var released atomic.Bool
 			loads = append(loads, ProgramLoad{
 				TargetCount:   len(files),
 				RootFileCount: len(files),
 				Load: func() (LoadResult, error) {
+					snapshotMode := snapshots.beginUnbound()
 					defer func() {
 						if !released.Swap(true) {
 							releaseWhenComplete()
 						}
 					}()
+					defer snapshots.endUnbound(singleSlotIdx, snapshotMode)
 					var err error
 					binding := LoadResult{LintTargetBySourcePath: make(map[string]target.File)}
 					for _, file := range files {
 						storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
 					}
-					if !compilerRoots && allRootsSupportedByParser(files, hostfs.VFSCaseSensitivity(s.FS())) {
+					cs := hostfs.VFSCaseSensitivity(s.FS())
+					groups := groupUnboundTargets(files, cwd, cs)
+					if !compilerRoots && allRootsSupportedByParser(files, cs) {
 						err = s.appendRootProgramsWithOptions(
 							&binding,
-							groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())),
+							groups,
 							cwd,
 							request.SingleThreaded,
-							cacheBatchSnapshots,
+							snapshotMode,
 							request.LazyModuleResolution,
+							sharedFSCaches,
 						)
 					} else {
-						err = s.appendCompatibilityPrograms(&binding, files, cwd, request.SingleThreaded)
+						err = s.appendCompatibilityProgramsWithOptions(&binding, groups, cwd, request.SingleThreaded, snapshotMode, sharedFSCaches)
 					}
 					finalizeResult(&binding)
 					return binding, err
@@ -397,6 +430,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			)
 		}
 		var released atomic.Bool
+		configuredLoads++
 		loads = append(loads, ProgramLoad{
 			TargetCount:   len(files),
 			RootFileCount: rootFileCount,
@@ -406,9 +440,21 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			Load: func() (LoadResult, error) {
 				defer func() {
 					if !released.Swap(true) {
+						snapshots.endConfigured()
 						releaseWhenComplete()
 					}
 				}()
+				genBefore := s.refreshSnapshots()
+				versionBefore := genBefore.resolverVersion()
+				tracksWrites := genBefore.tracksWrites()
+				var sharedFS *lintprogram.SharedFSCache
+				if tracksWrites {
+					if versionBefore.writeInFlight() {
+						sharedFSCaches.evict(nil, versionBefore)
+					} else {
+						sharedFS = sharedFSCaches.get(genBefore.compilerFS(), versionBefore)
+					}
+				}
 				cp, err := s.context.createProjectProgramFromParsedConfigWithPool(
 					request.SingleThreaded,
 					spec.programCwd,
@@ -416,11 +462,26 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					spec.sourceReferences,
 					poolFactory,
 				)
+				if sharedFS != nil {
+					afterGen := s.refreshSnapshots()
+					afterVersion := afterGen.resolverVersion()
+					fsMismatch := cp != nil && (cp.Host() == nil || !sameComparableFS(cp.Host().FS(), genBefore.compilerFS()))
+					if afterGen != genBefore || afterVersion != versionBefore || fsMismatch {
+						sharedFSCaches.evict(sharedFS, afterVersion)
+						sharedFS = nil
+					}
+				}
 				if err != nil {
 					return LoadResult{}, fmt.Errorf("create TypeScript Program from %q: %w", spec.tsconfigPath, err)
 				}
 				compilerPrograms := []*compiler.Program{cp}
-				binding := LoadResult{Programs: s.wrapCompilerPrograms(compilerPrograms)}
+				programs := s.wrapCompilerPrograms(compilerPrograms)
+				if sharedFS != nil {
+					for i, prog := range programs {
+						programs[i] = prog.WithSharedFSCache(sharedFS)
+					}
+				}
+				binding := LoadResult{Programs: programs}
 				if request.SkipLintBinding {
 					for _, file := range validationFiles {
 						if err := validateProjectSource(cp, s.FS(), file); err != nil {
@@ -452,8 +513,247 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			},
 		})
 	}
+	snapshots.setConfiguredLoads(configuredLoads)
 	remainingLoads.Store(int32(len(loads)))
 	return loads, nil
+}
+
+type unboundSnapshotSlot struct {
+	files        []target.File
+	done         bool
+	retainedKeys []string
+}
+
+// oneShotSnapshotTracker coordinates raw source-text snapshot lifetimes across
+// configured projects and unbound loads in a single OneShot PlanLoads call:
+//   - While any configured project remains pending, unbound loads use
+//     read-write snapshots so transitive imports across configured and unbound
+//     loads stay coherent.
+//   - Once all configured projects (and any overlapping read-write unbound
+//     loads) finish, pruneLocked runs once in O(N), retaining only already-
+//     captured snapshots needed by still-pending unbound slots and recording
+//     each slot's deduplicated slice of retained keys plus per-key consumer
+//     reference counts.
+//   - As each subsequent unbound slot completes, endUnbound decrements only
+//     that slot's retained keys and deletes each exhausted key in O(1) without
+//     rescanning remaining batches or rebuilding the snapshot generation.
+type oneShotSnapshotTracker struct {
+	enabled    bool
+	session    *Session
+	initialGen *sourceGeneration
+	cwd        string
+	cwdDir     tspath.RootedDirectoryPath
+
+	mu                     sync.Mutex
+	remainingConfigured    int
+	activeReadWriteUnbound int
+	pruned                 bool
+	prunedGen              *sourceGeneration
+	retainedConsumers      map[string]int
+	slots                  []unboundSnapshotSlot
+	pruneCalls             int
+	slotKeyDeletes         int
+}
+
+func newOneShotSnapshotTracker(enabled bool, s *Session, cwd string) *oneShotSnapshotTracker {
+	t := &oneShotSnapshotTracker{
+		enabled: enabled,
+		session: s,
+		cwd:     cwd,
+	}
+	if enabled {
+		if s != nil && s.context != nil {
+			t.initialGen = s.context.current.Load()
+		}
+		if rootedCwd, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+			t.cwdDir = tspath.RootedDirectoryPathFromPath(rootedCwd)
+		}
+	}
+	return t
+}
+
+func (t *oneShotSnapshotTracker) registerUnboundSlot(files []target.File) int {
+	if !t.enabled {
+		return -1
+	}
+	idx := len(t.slots)
+	t.slots = append(t.slots, unboundSnapshotSlot{files: files})
+	return idx
+}
+
+func (t *oneShotSnapshotTracker) setConfiguredLoads(count int) {
+	if !t.enabled {
+		return
+	}
+	t.remainingConfigured = count
+	t.pruned = count == 0
+	if count == 0 {
+		for i := range t.slots {
+			t.slots[i].files = nil
+		}
+	}
+}
+
+func (t *oneShotSnapshotTracker) normalizePath(path string) string {
+	if t.cwdDir != "" {
+		return tspath.GetNormalizedAbsolutePath(path, t.cwdDir)
+	}
+	return tspath.ResolvePath(t.cwd, path)
+}
+
+func (t *oneShotSnapshotTracker) beginUnbound() unboundSnapshotMode {
+	if !t.enabled {
+		return unboundSnapshotsReadWrite
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.remainingConfigured > 0 {
+		t.activeReadWriteUnbound++
+		return unboundSnapshotsReadWrite
+	}
+	if !t.pruned || len(t.retainedConsumers) > 0 {
+		return unboundSnapshotsReadOnly
+	}
+	return unboundSnapshotsNone
+}
+
+func (t *oneShotSnapshotTracker) endConfigured() {
+	if !t.enabled {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.remainingConfigured--
+	if t.remainingConfigured == 0 && t.activeReadWriteUnbound == 0 && !t.pruned {
+		t.pruneLocked()
+	}
+}
+
+func (t *oneShotSnapshotTracker) endUnbound(slotIdx int, mode unboundSnapshotMode) {
+	if !t.enabled {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	alreadyDone := false
+	if slotIdx >= 0 && slotIdx < len(t.slots) {
+		alreadyDone = t.slots[slotIdx].done
+		t.slots[slotIdx].done = true
+	}
+	if mode == unboundSnapshotsReadWrite {
+		t.activeReadWriteUnbound--
+	}
+	if t.remainingConfigured > 0 || t.activeReadWriteUnbound > 0 {
+		return
+	}
+	if !t.pruned {
+		t.pruneLocked()
+		return
+	}
+	if alreadyDone || slotIdx < 0 || slotIdx >= len(t.slots) {
+		return
+	}
+	slot := &t.slots[slotIdx]
+	if len(slot.retainedKeys) == 0 {
+		return
+	}
+	for _, key := range slot.retainedKeys {
+		remaining := t.retainedConsumers[key] - 1
+		if remaining <= 0 {
+			delete(t.retainedConsumers, key)
+			t.prunedGen.deleteSourceSnapshot(key)
+			t.slotKeyDeletes++
+		} else {
+			t.retainedConsumers[key] = remaining
+		}
+	}
+	slot.retainedKeys = nil
+	if len(t.retainedConsumers) == 0 {
+		t.prunedGen.releaseSourceSnapshots()
+		t.prunedGen = nil
+		t.retainedConsumers = nil
+	}
+}
+
+func (t *oneShotSnapshotTracker) pruneLocked() {
+	t.pruneCalls++
+	pendingFiles := 0
+	for i := range t.slots {
+		if !t.slots[i].done {
+			pendingFiles += len(t.slots[i].files)
+		}
+	}
+	var keep map[string]struct{}
+	if pendingFiles > 0 {
+		keep = make(map[string]struct{}, pendingFiles)
+		for i := range t.slots {
+			if t.slots[i].done {
+				continue
+			}
+			for _, file := range t.slots[i].files {
+				normPath := t.normalizePath(file.Path)
+				keep[normPath] = struct{}{}
+				if file.CanonicalPath != "" && file.CanonicalPath != file.Path {
+					keep[t.normalizePath(file.CanonicalPath)] = struct{}{}
+				}
+			}
+		}
+	}
+	var cur *sourceGeneration
+	if t.session != nil && t.session.context != nil {
+		cur = t.session.context.current.Load()
+	}
+	if t.initialGen != nil && t.initialGen != cur {
+		t.initialGen.releaseSourceSnapshots()
+	}
+	t.initialGen = nil
+	retained := cur.retainOnlySourceSnapshots(keep)
+	t.pruned = true
+	if len(retained) == 0 {
+		for i := range t.slots {
+			t.slots[i].files = nil
+		}
+		return
+	}
+	t.prunedGen = cur
+	t.retainedConsumers = make(map[string]int, len(retained))
+	for i := range t.slots {
+		if t.slots[i].done {
+			t.slots[i].files = nil
+			continue
+		}
+		var slotSeen map[string]struct{}
+		addKey := func(path string) {
+			if _, ok := retained[path]; !ok {
+				return
+			}
+			if slotSeen != nil {
+				if _, dup := slotSeen[path]; dup {
+					return
+				}
+			} else if len(t.slots[i].retainedKeys) == 1 {
+				if t.slots[i].retainedKeys[0] == path {
+					return
+				}
+				slotSeen = map[string]struct{}{t.slots[i].retainedKeys[0]: {}}
+			}
+			if slotSeen != nil {
+				slotSeen[path] = struct{}{}
+			}
+			t.slots[i].retainedKeys = append(t.slots[i].retainedKeys, path)
+			t.retainedConsumers[path]++
+		}
+		for _, file := range t.slots[i].files {
+			normPath := t.normalizePath(file.Path)
+			addKey(normPath)
+			if file.CanonicalPath != "" && file.CanonicalPath != file.Path {
+				if normCanon := t.normalizePath(file.CanonicalPath); normCanon != normPath {
+					addKey(normCanon)
+				}
+			}
+		}
+		t.slots[i].files = nil
+	}
 }
 
 type plannedTargetPolicy struct {

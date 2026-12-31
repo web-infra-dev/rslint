@@ -794,6 +794,8 @@ type programAdmission struct {
 	privateMemUsed           int
 	programASTWeightEighths  int
 	retainedASTWeightEighths int
+	wavePeakMemUsed          int
+	wavePeakCheckerUsed      uint64
 	liveASTs                 map[*ast.SourceFile]liveASTRefs
 }
 
@@ -823,6 +825,18 @@ func (a *programAdmission) memUsedLocked() int {
 	return a.privateMemUsed +
 		(7*a.programASTWeightEighths)/(8*sourceFileWeightUnitEighths) +
 		(a.retainedASTWeightEighths+2*sourceFileWeightUnitEighths-1)/(2*sourceFileWeightUnitEighths)
+}
+
+func (a *programAdmission) recordWavePeakMemLocked() {
+	if used := a.memUsedLocked(); used > a.wavePeakMemUsed {
+		a.wavePeakMemUsed = used
+	}
+}
+
+func (a *programAdmission) recordWavePeakCheckerLocked() {
+	if a.checkerMemUsed > a.wavePeakCheckerUsed {
+		a.wavePeakCheckerUsed = a.checkerMemUsed
+	}
 }
 
 func (a *programAdmission) updateASTRefsLocked(sf *ast.SourceFile, oldRefs, newRefs liveASTRefs) {
@@ -988,10 +1002,14 @@ func (a *programAdmission) refreshLiveHeapLocked() uint64 {
 		return 0
 	}
 	// Skip runtime/metrics sampling on lightweight workloads whose static
-	// memory and checker reservations are well below pressure thresholds.
+	// memory and checker reservations (including intra-wave peaks prior to
+	// checker reclamation or post-native downgrade) stay well below pressure
+	// thresholds.
+	peakMem := max(a.memUsedLocked(), a.wavePeakMemUsed)
+	peakChecker := max(a.checkerMemUsed, a.wavePeakCheckerUsed)
 	if a.trackedLive < a.liveHeapSoftBudget &&
-		(a.memBudget <= 0 || a.memUsedLocked() < a.memBudget*3/4) &&
-		(a.checkerMemBudget == 0 || a.checkerMemUsed < a.checkerMemBudget/4) {
+		(a.memBudget <= 0 || peakMem < a.memBudget*3/4) &&
+		(a.checkerMemBudget == 0 || peakChecker < a.checkerMemBudget/4) {
 		a.effMaxPrograms = a.maxPrograms
 		return a.trackedLive
 	}
@@ -1011,13 +1029,17 @@ func (a *programAdmission) refreshLiveHeapLocked() uint64 {
 }
 
 func (a *programAdmission) onUnitReleasedLocked(prevMemUsed int, prevCheckerUsed uint64) {
-	if a.liveHeapHardBudget == 0 || a.heapSampler == nil {
-		return
-	}
+	peakMem := max(a.wavePeakMemUsed, prevMemUsed)
+	peakChecker := max(a.wavePeakCheckerUsed, prevCheckerUsed)
 	if a.activeUnits == 0 {
+		a.wavePeakMemUsed = 0
+		a.wavePeakCheckerUsed = 0
+		if a.liveHeapHardBudget == 0 || a.heapSampler == nil {
+			return
+		}
 		if a.drainGC != nil && (a.trackedLive >= a.liveHeapSoftBudget ||
-			(a.memBudget > 0 && prevMemUsed >= a.memBudget*3/4) ||
-			(a.checkerMemBudget > 0 && prevCheckerUsed >= a.checkerMemBudget/4)) {
+			(a.memBudget > 0 && peakMem >= a.memBudget*3/4) ||
+			(a.checkerMemBudget > 0 && peakChecker >= a.checkerMemBudget/4)) {
 			if a.sampleLiveHeapLocked() >= a.liveHeapSoftBudget {
 				a.needsDrainGC = true
 			}
@@ -1220,6 +1242,7 @@ func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool
 	}
 	a.activeUnits++
 	a.privateMemUsed += weight
+	a.recordWavePeakMemLocked()
 	return &programReservation{
 		admission:      a,
 		remaining:      estimate,
@@ -1520,6 +1543,7 @@ func (r *programReservation) recordSyntaxSessionParse() {
 	if !r.holdsProgram && r.pluginBaseWeight > 0 {
 		r.reconcilePluginPrivateLocked()
 	}
+	a.recordWavePeakMemLocked()
 }
 
 func (r *programReservation) releaseSyntaxSession() {
@@ -1612,6 +1636,7 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 		privateWeight := max(0, actualFullWeight-poolShare)
 		a.privateMemUsed += privateWeight - r.memWeight
 		r.memWeight = privateWeight
+		a.recordWavePeakMemLocked()
 		if a.memUsedLocked() < prevTotal {
 			woke = true
 		}
@@ -1677,6 +1702,7 @@ func (r *programReservation) acquireCheckerMemory(ctx context.Context, totalByte
 		}
 		a.checkerWaiters--
 		a.checkerMemUsed += need
+		a.recordWavePeakCheckerLocked()
 		r.checkerMemBytes = totalBytes
 		if perCheckerBytes > 0 {
 			r.perCheckerBytes = perCheckerBytes
@@ -1689,6 +1715,7 @@ func (r *programReservation) acquireCheckerMemory(ctx context.Context, totalByte
 		return nil
 	}
 	a.checkerMemUsed += need
+	a.recordWavePeakCheckerLocked()
 	r.checkerMemBytes = totalBytes
 	if perCheckerBytes > 0 {
 		r.perCheckerBytes = perCheckerBytes
@@ -1839,6 +1866,7 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	// load shared trees before or after this unit finishes native lint.
 	r.pluginBaseWeight = max(0, privateWeight)
 	r.reconcilePluginPrivateLocked()
+	a.recordWavePeakMemLocked()
 	a.notify()
 }
 

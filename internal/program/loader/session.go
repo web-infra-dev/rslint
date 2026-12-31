@@ -159,7 +159,7 @@ func (s *Session) FS() vfs.FS {
 // SnapshotReader binds a local rebuild to the original source view.
 func (s *Session) SnapshotReader() func(string) (string, bool) {
 	if view := s.refreshSnapshots(); view != nil {
-		return view.read
+		return view.snapshotReader()
 	}
 	return func(string) (string, bool) { return "", false }
 }

@@ -7901,3 +7901,303 @@ func TestOneShotSnapshotCoherenceAcrossTransitiveProjectAndUnboundLoads(t *testi
 		})
 	}
 }
+
+func TestOneShotMixedPlanReleasesSourceSnapshotsAfterConfiguredProjectsComplete(t *testing.T) {
+	const (
+		unboundCount = unboundRootBatchSize + 8 // 200 -> 2 streamed unbound batches
+		bodySize     = 64 * 1024
+	)
+	padding := strings.Repeat("z", bodySize)
+
+	waitTextsReclaimed := func(t *testing.T, refs []weak.Pointer[byte], label string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			live := 0
+			for _, ref := range refs {
+				if ref.Value() != nil {
+					live++
+				}
+			}
+			if live == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s retained %d/%d raw source-text buffers", label, live, len(refs))
+			}
+			runtime.GC()
+			runtime.Gosched()
+		}
+	}
+
+	t.Run("configured_first_releases_snapshots_before_unbound_batches_load", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		diskFiles := map[string]string{
+			"a/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+			"a/a.ts":          fmt.Sprintf("export const a = %q;\n", padding),
+			"b/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+			"b/b.ts":          fmt.Sprintf("export const b = %q;\n", padding),
+		}
+		for i := range unboundCount {
+			diskFiles[fmt.Sprintf("unbound/u_%03d.ts", i)] = fmt.Sprintf("export const u%d = %q;\n", i, padding)
+		}
+		writeProgramTestFiles(t, dir, diskFiles)
+
+		fsys := bundled.WrapFS(osvfs.FS())
+		aPath := tspath.ResolvePath(dir, "a/a.ts")
+		bPath := tspath.ResolvePath(dir, "b/b.ts")
+		declA := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"a/tsconfig.json"}}
+		declB := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"b/tsconfig.json"}}
+		targetA := testLintTarget(fsys, dir, aPath)
+		targetB := testLintTarget(fsys, dir, bPath)
+		targets := make([]target.File, 0, 2+unboundCount)
+		targets = append(targets, targetA, targetB)
+		policies := map[target.File]rslintconfig.ProjectPolicy{
+			targetA: {ExplicitProject: declA},
+			targetB: {ExplicitProject: declB},
+		}
+		for i := range unboundCount {
+			p := tspath.ResolvePath(dir, fmt.Sprintf("unbound/u_%03d.ts", i))
+			tf := testLintTarget(fsys, dir, p)
+			targets = append(targets, tf)
+			policies[tf] = rslintconfig.ProjectPolicy{}
+		}
+
+		session := NewSession(fsys)
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        target.Plan{Files: targets},
+			Policies:       policies,
+			OneShot:        true,
+			SingleThreaded: true,
+		}, dir, false)
+		if err != nil || len(loads) != 4 {
+			t.Fatalf("PlanLoads expected 4 loads (2 configured + 2 unbound), got %d err=%v", len(loads), err)
+		}
+
+		// Load both configured projects first, then drop their LoadResults.
+		// Once remainingConfigured == 0, g.sources must release their 64 KiB
+		// raw source-text buffers BEFORE any unbound batch loads.
+		configuredTextRefs := func() []weak.Pointer[byte] {
+			refs := make([]weak.Pointer[byte], 0, 2)
+			for i := range 2 {
+				res, lErr := loads[i].Load()
+				if lErr != nil || len(res.Programs) != 1 {
+					t.Fatalf("configured load[%d]: %v", i, lErr)
+				}
+				for _, sf := range res.Programs[0].SourceFiles() {
+					if len(sf.Text()) >= bodySize {
+						refs = append(refs, weak.Make(unsafe.StringData(sf.Text())))
+					}
+				}
+			}
+			return refs
+		}()
+		if len(configuredTextRefs) != 2 {
+			t.Fatalf("captured %d configured text refs, want 2", len(configuredTextRefs))
+		}
+		waitTextsReclaimed(t, configuredTextRefs, "configured project g.sources snapshots")
+
+		// Subsequent unbound batch 0 must skip WithSourceSnapshots so its ASTs
+		// AND 64 KiB raw source buffers reclaim BEFORE unbound batch 1 loads.
+		batch0ASTs, batch0Texts := func() ([]weak.Pointer[ast.SourceFile], []weak.Pointer[byte]) {
+			res, lErr := loads[2].Load()
+			if lErr != nil || len(res.Programs) != 1 {
+				t.Fatalf("unbound batch 0: %v", lErr)
+			}
+			sfs := res.Programs[0].SourceFiles()
+			asts := make([]weak.Pointer[ast.SourceFile], 0, len(sfs))
+			texts := make([]weak.Pointer[byte], 0, len(sfs))
+			for _, sf := range sfs {
+				asts = append(asts, weak.Make(sf))
+				texts = append(texts, weak.Make(unsafe.StringData(sf.Text())))
+			}
+			return asts, texts
+		}()
+		waitTextsReclaimed(t, batch0Texts, "post-configured unbound batch 0 raw texts")
+		for i, ref := range batch0ASTs {
+			waitWeakSourceReclaimed(t, ref, fmt.Sprintf("unbound batch 0 AST[%d]", i))
+		}
+
+		res3, err := loads[3].Load()
+		if err != nil || len(res3.Programs) != 1 {
+			t.Fatalf("unbound batch 1: %v", err)
+		}
+		runtime.KeepAlive(session)
+		runtime.KeepAlive(loads)
+	})
+
+	t.Run("unbound_before_configured_preserves_coherence_then_releases_for_remaining_batches", func(t *testing.T) {
+		const (
+			xOriginal = "export const x: number = 1;\n"
+			xMutated  = "export const x: string = \"broken\";\n"
+		)
+		dir := tspath.NormalizePath(t.TempDir())
+		diskFiles := map[string]string{
+			"a/x.ts":          xOriginal + fmt.Sprintf("export const padX = %q;\n", padding),
+			"b/tsconfig.json": `{"compilerOptions":{"strict":true,"noLib":true},"files":["b.ts"]}`,
+			"b/b.ts":          fmt.Sprintf("import { x } from \"../a/x\";\nexport const y: number = x;\nexport const padB = %q;\n", padding),
+		}
+		for i := 1; i < unboundCount; i++ {
+			diskFiles[fmt.Sprintf("unbound/u_%03d.ts", i)] = fmt.Sprintf("export const u%d = %q;\n", i, padding)
+		}
+		writeProgramTestFiles(t, dir, diskFiles)
+
+		fsys := bundled.WrapFS(osvfs.FS())
+		aXPath := tspath.ResolvePath(dir, "a/x.ts")
+		bPath := tspath.ResolvePath(dir, "b/b.ts")
+		declB := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"b/tsconfig.json"}}
+		targetX := testLintTarget(fsys, dir, aXPath)
+		targetB := testLintTarget(fsys, dir, bPath)
+
+		targets := make([]target.File, 0, 1+unboundCount)
+		targets = append(targets, targetX, targetB)
+		policies := map[target.File]rslintconfig.ProjectPolicy{
+			targetX: {},
+			targetB: {ExplicitProject: declB},
+		}
+		for i := 1; i < unboundCount; i++ {
+			p := tspath.ResolvePath(dir, fmt.Sprintf("unbound/u_%03d.ts", i))
+			tf := testLintTarget(fsys, dir, p)
+			targets = append(targets, tf)
+			policies[tf] = rslintconfig.ProjectPolicy{}
+		}
+
+		session := NewSession(fsys)
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        target.Plan{Files: targets},
+			Policies:       policies,
+			OneShot:        true,
+			SingleThreaded: true,
+		}, dir, false)
+		if err != nil || len(loads) != 3 {
+			t.Fatalf("PlanLoads expected 3 loads (1 configured + 2 unbound), got %d err=%v", len(loads), err)
+		}
+
+		// Load unbound batch 0 (contains a/x.ts, sorted before unbound/u_*) while
+		// configured project B is still pending.
+		batch0Texts := func() []weak.Pointer[byte] {
+			res, lErr := loads[1].Load()
+			if lErr != nil || len(res.Programs) != 1 {
+				t.Fatalf("unbound batch 0: %v", lErr)
+			}
+			if sf := res.Programs[0].GetSourceFile(aXPath); sf == nil || !strings.HasPrefix(sf.Text(), xOriginal) {
+				t.Fatalf("batch 0 missing expected a/x.ts")
+			}
+			refs := make([]weak.Pointer[byte], 0, len(res.Programs[0].SourceFiles()))
+			for _, sf := range res.Programs[0].SourceFiles() {
+				refs = append(refs, weak.Make(unsafe.StringData(sf.Text())))
+			}
+			return refs
+		}()
+
+		// Mutate a/x.ts on disk before project B loads: project B must still observe xOriginal.
+		if err := os.WriteFile(filepath.FromSlash(aXPath), []byte(xMutated), 0o600); err != nil {
+			t.Fatalf("mutate a/x.ts: %v", err)
+		}
+
+		projectBTexts := func() []weak.Pointer[byte] {
+			resB, lErr := loads[0].Load()
+			if lErr != nil || len(resB.Programs) != 1 {
+				t.Fatalf("project B: %v", lErr)
+			}
+			if sf := resB.Programs[0].GetSourceFile(aXPath); sf == nil || !strings.HasPrefix(sf.Text(), xOriginal) {
+				t.Fatalf("project B observed drifted a/x.ts snapshot")
+			}
+			if diags := collectProgramTypeDiagnostics(t, resB.Programs); containsTSDiagnostic(diags, "2322") {
+				t.Fatalf("project B reported unexpected TS2322: %+v", diags)
+			}
+			refs := make([]weak.Pointer[byte], 0, len(resB.Programs[0].SourceFiles()))
+			for _, sf := range resB.Programs[0].SourceFiles() {
+				if len(sf.Text()) >= bodySize {
+					refs = append(refs, weak.Make(unsafe.StringData(sf.Text())))
+				}
+			}
+			return refs
+		}()
+
+		// Now that the sole configured project finished, BOTH batch 0's AND project B's
+		// raw source texts in g.sources must reclaim before batch 1 loads!
+		waitTextsReclaimed(t, batch0Texts, "early unbound batch 0 snapshots after configured project finished")
+		waitTextsReclaimed(t, projectBTexts, "configured project B snapshots after completion")
+
+		// Remaining unbound batch 1 must not pin its raw texts in g.sources either.
+		batch1Texts := func() []weak.Pointer[byte] {
+			res, lErr := loads[2].Load()
+			if lErr != nil || len(res.Programs) != 1 {
+				t.Fatalf("unbound batch 1: %v", lErr)
+			}
+			refs := make([]weak.Pointer[byte], 0, len(res.Programs[0].SourceFiles()))
+			for _, sf := range res.Programs[0].SourceFiles() {
+				refs = append(refs, weak.Make(unsafe.StringData(sf.Text())))
+			}
+			return refs
+		}()
+		waitTextsReclaimed(t, batch1Texts, "post-configured unbound batch 1 raw texts")
+
+		runtime.KeepAlive(session)
+		runtime.KeepAlive(loads)
+	})
+
+	t.Run("concurrent_mixed_one_shot_loads_race_free", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		diskFiles := map[string]string{
+			"a/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+			"a/a.ts":          "export const a = 1;\n",
+			"b/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+			"b/b.ts":          "export const b = 2;\n",
+		}
+		for i := range unboundCount {
+			diskFiles[fmt.Sprintf("unbound/u_%03d.ts", i)] = fmt.Sprintf("export const u%d = %d;\n", i, i)
+		}
+		writeProgramTestFiles(t, dir, diskFiles)
+
+		fsys := bundled.WrapFS(osvfs.FS())
+		aPath := tspath.ResolvePath(dir, "a/a.ts")
+		bPath := tspath.ResolvePath(dir, "b/b.ts")
+		declA := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"a/tsconfig.json"}}
+		declB := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"b/tsconfig.json"}}
+		targetA := testLintTarget(fsys, dir, aPath)
+		targetB := testLintTarget(fsys, dir, bPath)
+
+		targets := make([]target.File, 0, 2+unboundCount)
+		targets = append(targets, targetA, targetB)
+		policies := map[target.File]rslintconfig.ProjectPolicy{
+			targetA: {ExplicitProject: declA},
+			targetB: {ExplicitProject: declB},
+		}
+		for i := range unboundCount {
+			p := tspath.ResolvePath(dir, fmt.Sprintf("unbound/u_%03d.ts", i))
+			tf := testLintTarget(fsys, dir, p)
+			targets = append(targets, tf)
+			policies[tf] = rslintconfig.ProjectPolicy{}
+		}
+
+		loads, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+			Scope:    ActiveOwners,
+			Targets:  target.Plan{Files: targets},
+			Policies: policies,
+			OneShot:  true,
+		}, dir, false)
+		if err != nil || len(loads) != 4 {
+			t.Fatalf("PlanLoads: len=%d err=%v", len(loads), err)
+		}
+		var wg sync.WaitGroup
+		errCh := make(chan error, len(loads))
+		for _, load := range loads {
+			wg.Add(1)
+			go func(l ProgramLoad) {
+				defer wg.Done()
+				if _, lErr := l.Load(); lErr != nil {
+					errCh <- lErr
+				}
+			}(load)
+		}
+		wg.Wait()
+		close(errCh)
+		for lErr := range errCh {
+			t.Fatal(lErr)
+		}
+	})
+}

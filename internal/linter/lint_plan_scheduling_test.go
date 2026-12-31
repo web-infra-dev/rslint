@@ -3496,4 +3496,204 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		thinA.close()
 		thinB.close()
 	})
+
+	t.Run("wave-drain GC still triggers after all shard checkers are reclaimed before close", func(t *testing.T) {
+		var mu sync.Mutex
+		var sampleCalls atomic.Int32
+		curSample := heapSample{liveBytes: 100 * mib, gcCycles: 1}
+		sampler := func() heapSample {
+			sampleCalls.Add(1)
+			mu.Lock()
+			defer mu.Unlock()
+			return curSample
+		}
+		var drainCalls atomic.Int32
+		drainGC := func() {
+			drainCalls.Add(1)
+			mu.Lock()
+			curSample = heapSample{liveBytes: 100 * mib, gcCycles: curSample.gcCycles + 1}
+			mu.Unlock()
+		}
+
+		// memBudget = 2000 so weight 200 stays well below memBudget*3/4 (1500);
+		// checkerMemBudget = 800 MiB (threshold 1/4 = 200 MiB), soft = 200 MiB, hard = 300 MiB.
+		// maxPrograms = 1 forces waves 0, 1, 2 to drain cleanly between units.
+		admission := newProgramAdmissionWithCheckerBudget(8, 1, 2000, 800*mib)
+		admission.enableLiveHeapFeedback(200*mib, 300*mib, sampler, drainGC)
+
+		admission.run(
+			[]int{1, 1, 1},
+			[]int{200, 200, 200},
+			func(index int, res *programReservation) {
+				switch index {
+				case 0:
+					// Reserve 300 MiB across 3 shards (>= 200 MiB threshold), then reclaim ALL 3
+					// shards so checkerMemUsed == 0 at close().
+					if err := res.acquireCheckerMemory(t.Context(), 300*mib, 100*mib); err != nil {
+						t.Errorf("wave 0 acquireCheckerMemory: %v", err)
+						return
+					}
+					for range 3 {
+						res.releaseReclaimedChecker()
+					}
+					admission.mu.Lock()
+					usedAtClose := admission.checkerMemUsed
+					peakAtClose := admission.wavePeakCheckerUsed
+					admission.mu.Unlock()
+					if usedAtClose != 0 || peakAtClose != 300*mib {
+						t.Errorf("wave 0 before close: checkerMemUsed=%d peak=%d, want 0 and %d", usedAtClose, peakAtClose, 300*mib)
+					}
+					mu.Lock()
+					curSample = heapSample{liveBytes: 350 * mib, gcCycles: curSample.gcCycles + 1}
+					mu.Unlock()
+				case 1:
+					// Wave 1 must start with peaks reset to 0; keep weight/checkers light
+					// so wave 1 does NOT sample or trigger drain GC before wave 2.
+					admission.mu.Lock()
+					if admission.wavePeakCheckerUsed != 0 {
+						t.Errorf("wave 1 started with stale wavePeakCheckerUsed=%d", admission.wavePeakCheckerUsed)
+					}
+					admission.mu.Unlock()
+					beforeWave1Samples := sampleCalls.Load()
+					// Even if heap jumped, light wave below both peak thresholds skips sampling.
+					mu.Lock()
+					curSample = heapSample{liveBytes: 350 * mib, gcCycles: curSample.gcCycles + 1}
+					mu.Unlock()
+					if sampleCalls.Load() != beforeWave1Samples {
+						t.Errorf("unexpected extra sample during light wave 1")
+					}
+				case 2:
+					// Wave 2 verifies wave 1 did not trigger a second drain GC.
+					if got := drainCalls.Load(); got != 1 {
+						t.Errorf("at wave 2 start: drainGC calls = %d, want 1", got)
+					}
+				}
+			},
+		)
+
+		if got := drainCalls.Load(); got != 1 {
+			t.Fatalf("drainGC calls = %d, want exactly 1 (triggered by wave 0 peak despite 0 checkerMemUsed at close)", got)
+		}
+	})
+
+	t.Run("wave-drain GC and live-heap refresh still observe wave peak after downgradeAfterNativeWithRetainedASTs", func(t *testing.T) {
+		var mu sync.Mutex
+		curSample := heapSample{liveBytes: 100 * mib, gcCycles: 1}
+		sampler := func() heapSample {
+			mu.Lock()
+			defer mu.Unlock()
+			return curSample
+		}
+		var drainCalls atomic.Int32
+		drainGC := func() {
+			drainCalls.Add(1)
+			mu.Lock()
+			curSample = heapSample{liveBytes: 100 * mib, gcCycles: curSample.gcCycles + 1}
+			mu.Unlock()
+		}
+
+		// Unit 0 reserves weight 800 (>= 1000*3/4) + 250 MiB checkers (>= 800/4),
+		// then downgrades after native lint to weight 60 and 0 checkerMemUsed.
+		admission := newProgramAdmissionWithCheckerBudget(8, 1, 1000, 800*mib)
+		admission.enableLiveHeapFeedback(200*mib, 300*mib, sampler, drainGC)
+
+		admission.run(
+			[]int{1, 1},
+			[]int{800, 200},
+			func(index int, res *programReservation) {
+				if index != 0 {
+					return
+				}
+				if err := res.acquireCheckerMemory(t.Context(), 250*mib, 125*mib); err != nil {
+					t.Errorf("acquireCheckerMemory: %v", err)
+					return
+				}
+				res.downgradeAfterNativeWithRetainedASTs(1, untypedProgramMinWeight, nil)
+				mu.Lock()
+				curSample = heapSample{liveBytes: 420 * mib, gcCycles: curSample.gcCycles + 1}
+				mu.Unlock()
+
+				// While downgraded unit is still active (memUsed=60, checkerMemUsed=0),
+				// refreshLiveHeapLocked must still sample because wave peaks crossed pressure.
+				admission.mu.Lock()
+				memNow := admission.memUsedLocked()
+				checkerNow := admission.checkerMemUsed
+				live := admission.refreshLiveHeapLocked()
+				eff := admission.effMaxPrograms
+				admission.mu.Unlock()
+				if memNow != untypedProgramMinWeight || checkerNow != 0 {
+					t.Errorf("post-downgrade state: memUsed=%d checkerMemUsed=%d, want %d and 0", memNow, checkerNow, untypedProgramMinWeight)
+				}
+				if live != 320*mib || eff != 1 {
+					t.Errorf("post-downgrade refreshLiveHeapLocked: live=%d effMaxPrograms=%d, want %d and 1", live, eff, 320*mib)
+				}
+			},
+		)
+
+		if got := drainCalls.Load(); got != 1 {
+			t.Fatalf("drainGC calls after downgraded wave = %d, want 1", got)
+		}
+	})
+
+	t.Run("wave-drain GC triggers when heavy sibling closes before light sibling drains the wave", func(t *testing.T) {
+		var mu sync.Mutex
+		curSample := heapSample{liveBytes: 100 * mib, gcCycles: 1}
+		sampler := func() heapSample {
+			mu.Lock()
+			defer mu.Unlock()
+			return curSample
+		}
+		var drainCalls atomic.Int32
+		drainGC := func() {
+			drainCalls.Add(1)
+			mu.Lock()
+			curSample = heapSample{liveBytes: 100 * mib, gcCycles: curSample.gcCycles + 1}
+			mu.Unlock()
+		}
+
+		// Two overlapping units in Wave 0: heavy (800) + light (100) -> wavePeakMemUsed = 900 (>= 1000*3/4).
+		// Heavy closes first while light holds activeUnits == 1; light closes last with prevMemUsed == 100 (< 750).
+		admission := newProgramAdmissionWithCheckerBudget(8, 2, 1000, 800*mib)
+		admission.enableLiveHeapFeedback(200*mib, 300*mib, sampler, drainGC)
+
+		admission.mu.Lock()
+		heavy := admission.reserveLocked(1, 800, false, false)
+		light := admission.reserveLocked(1, 100, false, false)
+		admission.mu.Unlock()
+
+		mu.Lock()
+		curSample = heapSample{liveBytes: 360 * mib, gcCycles: curSample.gcCycles + 1}
+		mu.Unlock()
+
+		// Heavy closes while light is still active -> wave has not drained yet.
+		heavy.close()
+		admission.mu.Lock()
+		if admission.needsDrainGC || admission.wavePeakMemUsed != 900 {
+			admission.mu.Unlock()
+			t.Fatalf("after heavy close: needsDrainGC=%v wavePeakMemUsed=%d, want false and 900", admission.needsDrainGC, admission.wavePeakMemUsed)
+		}
+		admission.mu.Unlock()
+
+		// Light closes last with prevMemUsed=100 -> must still trigger needsDrainGC via wavePeakMemUsed=900 and reset peaks.
+		light.close()
+		admission.mu.Lock()
+		needsDrain := admission.needsDrainGC
+		peakMemAfter := admission.wavePeakMemUsed
+		peakCheckerAfter := admission.wavePeakCheckerUsed
+		admission.mu.Unlock()
+		if !needsDrain {
+			t.Fatal("light sibling draining a heavy wave did not set needsDrainGC")
+		}
+		if peakMemAfter != 0 || peakCheckerAfter != 0 {
+			t.Fatalf("wave peaks not reset after drain: mem=%d checker=%d", peakMemAfter, peakCheckerAfter)
+		}
+
+		// Next acquireNext runs drainGC outside the lock before admitting the follow-up unit.
+		pending := []scheduledProgramTask{{index: 0, estimate: 1, weight: 100}}
+		_, nextRes := admission.acquireNext(&pending)
+		nextRes.close()
+		if got := drainCalls.Load(); got != 1 {
+			t.Fatalf("drainGC calls = %d, want 1", got)
+		}
+	})
 }

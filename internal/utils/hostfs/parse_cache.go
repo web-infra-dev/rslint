@@ -84,10 +84,20 @@ type SourceSnapshotFSProvider interface {
 }
 
 type sourceSnapshotGeneration struct {
-	overlay  *OverlayVFS
-	base     *sourceSnapshotGeneration
-	entries  sync.Map // exact opts.FileName -> sourceSnapshot
-	inflight sync.Map // exact opts.FileName -> *sourceSnapshotFlight
+	overlay      *OverlayVFS
+	base         *sourceSnapshotGeneration
+	entries      sync.Map // exact opts.FileName -> sourceSnapshot
+	inflight     sync.Map // exact opts.FileName -> *sourceSnapshotFlight
+	pinMu        sync.Mutex
+	readerPinned bool
+}
+
+func (g *sourceSnapshotGeneration) pin() {
+	for cur := g; cur != nil; cur = cur.base {
+		cur.pinMu.Lock()
+		cur.readerPinned = true
+		cur.pinMu.Unlock()
+	}
 }
 
 type sourceSnapshot struct {
@@ -381,6 +391,58 @@ func (c *ParseCache) InvalidateSourceSnapshots() {
 	c.sourceGeneration.Store(&sourceSnapshotGeneration{})
 }
 
+// RetainOnlySourceSnapshots atomically installs a fresh source generation
+// carrying over only already-captured snapshots whose exact path is present in
+// keep, returning the subset of paths that were actually retained. When keep
+// is empty, this clears all source snapshots like InvalidateSourceSnapshots.
+// Because the new generation holds no base-chain pointer, non-retained entries
+// (including base entries on overlay views) become immediately eligible for GC
+// without mutating any parent ParseCache.
+func (c *ParseCache) RetainOnlySourceSnapshots(keep map[string]struct{}) map[string]struct{} {
+	if c == nil {
+		return nil
+	}
+	if len(keep) == 0 {
+		c.InvalidateSourceSnapshots()
+		return nil
+	}
+	old := c.sourceGeneration.Load()
+	next := &sourceSnapshotGeneration{}
+	var retained map[string]struct{}
+	if old != nil {
+		for path := range keep {
+			if snapshot, ok := old.lookup(path); ok {
+				next.entries.Store(path, snapshot)
+				if retained == nil {
+					retained = make(map[string]struct{})
+				}
+				retained[path] = struct{}{}
+			}
+		}
+	}
+	c.sourceGeneration.Store(next)
+	return retained
+}
+
+// DeleteSourceSnapshot removes a single exact-path snapshot from the current
+// source generation's local entries in O(1) without allocating a new
+// generation or mutating any chained parent base generation. If any
+// SnapshotReader or OverlaySources view has pinned the current generation,
+// DeleteSourceSnapshot leaves entries intact so retained readers keep an
+// immutable first-read view.
+func (c *ParseCache) DeleteSourceSnapshot(path string) {
+	if c == nil || path == "" {
+		return
+	}
+	if gen := c.sourceGeneration.Load(); gen != nil {
+		gen.pinMu.Lock()
+		if !gen.readerPinned {
+			gen.entries.Delete(path)
+		}
+		gen.pinMu.Unlock()
+	}
+}
+
 func (c *ParseCache) currentSourceGeneration() *sourceSnapshotGeneration {
 	for {
 		if generation := c.sourceGeneration.Load(); generation != nil {
@@ -433,8 +495,9 @@ func (c *ParseCache) bindSourceSnapshotFS(fs vfs.FS) bool {
 // GetResolvedProjectReference) are delegated through interface embedding.
 type cachingCompilerHost struct {
 	compiler.CompilerHost
-	asts    *ParseCache
-	sources *ParseCache
+	asts            *ParseCache
+	sources         *ParseCache
+	readOnlySources bool
 }
 
 func (h *cachingCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
@@ -447,6 +510,12 @@ func (h *cachingCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
 func (h *cachingCompilerHost) ReadSourceText(path tspath.RootedFilePath) (string, bool) {
 	if h.sources != nil {
 		generation := h.sources.currentSourceGeneration()
+		if h.readOnlySources {
+			if snapshot, ok := generation.lookup(path.AsString()); ok {
+				return snapshot.text, true
+			}
+			return h.FS().ReadFile(path)
+		}
 		snapshot, ok := h.sources.acquireSourceSnapshot(h.FS(), generation, path)
 		return snapshot.text, ok
 	}
@@ -466,13 +535,33 @@ func WithParseCache(host compiler.CompilerHost, cache *ParseCache) compiler.Comp
 // WithCompilerCaches allows a request to reuse content-keyed ASTs across
 // distinct source views. The source cache binds to exactly one filesystem.
 func WithCompilerCaches(host compiler.CompilerHost, asts, sources *ParseCache) compiler.CompilerHost {
+	return withCompilerCaches(host, asts, sources, false)
+}
+
+// WithReadOnlyCompilerCaches wraps host with asts and a read-only view of
+// sources: already-captured source snapshots are returned without reading from
+// disk, while misses fall back to host.FS() without inserting new entries into
+// sources.
+func WithReadOnlyCompilerCaches(host compiler.CompilerHost, asts, sources *ParseCache) compiler.CompilerHost {
+	return withCompilerCaches(host, asts, sources, true)
+}
+
+func withCompilerCaches(host compiler.CompilerHost, asts, sources *ParseCache, readOnlySources bool) compiler.CompilerHost {
 	if asts == nil && sources == nil {
 		return host
 	}
 	if sources != nil && !sources.bindSourceSnapshotFS(host.FS()) {
 		sources = nil
 	}
-	return &cachingCompilerHost{CompilerHost: host, asts: asts, sources: sources}
+	if asts == nil && sources == nil {
+		return host
+	}
+	return &cachingCompilerHost{
+		CompilerHost:    host,
+		asts:            asts,
+		sources:         sources,
+		readOnlySources: readOnlySources,
+	}
 }
 
 // WithASTCache shares parsed sources while reading every version from the
@@ -535,18 +624,34 @@ func WithSourceSnapshots(host compiler.CompilerHost, cache *ParseCache) compiler
 	return WithCompilerCaches(host, nil, cache)
 }
 
+// WithReadOnlySourceSnapshots serves already-captured source snapshots from
+// cache without retaining parsed ASTs or inserting misses into cache.
+func WithReadOnlySourceSnapshots(host compiler.CompilerHost, cache *ParseCache) compiler.CompilerHost {
+	return WithReadOnlyCompilerCaches(host, nil, cache)
+}
+
 // ReadSourceText lets construction preflight share the same immutable bytes
 // later consumed by compiler hosts. It does not parse or retain an AST.
 func (c *ParseCache) ReadSourceText(fsys vfs.FS, fileName string) (string, bool) {
-	return c.SnapshotReader(fsys)(fileName)
+	rooted, ok := tspath.TryRootedFilePathFromAbsolute(fileName)
+	if !ok {
+		return "", false
+	}
+	if c == nil || !c.bindSourceSnapshotFS(fsys) {
+		return fsys.ReadFile(rooted)
+	}
+	snapshot, ok := c.acquireSourceSnapshot(fsys, c.currentSourceGeneration(), rooted)
+	return snapshot.text, ok
 }
 
 // SnapshotReader binds a batch of reads to a single source generation.
-// Retained readers keep that generation alive when the cache moves on.
+// Retained readers keep that generation alive and immutable when the cache
+// moves on or deletes unpinned per-path snapshots.
 func (c *ParseCache) SnapshotReader(fsys vfs.FS) func(string) (string, bool) {
 	var generation *sourceSnapshotGeneration
 	if c != nil && c.bindSourceSnapshotFS(fsys) {
 		generation = c.currentSourceGeneration()
+		generation.pin()
 	}
 	return func(fileName string) (string, bool) {
 		rooted, ok := tspath.TryRootedFilePathFromAbsolute(fileName)
@@ -569,22 +674,48 @@ func (c *ParseCache) OverlaySources(overlay *OverlayVFS) *ParseCache {
 	}
 	view := &ParseCache{sourceFS: overlay}
 	if c.bindSourceSnapshotFS(overlay.BaseFS()) {
-		view.sourceGeneration.Store(&sourceSnapshotGeneration{base: c.currentSourceGeneration(), overlay: overlay})
+		base := c.currentSourceGeneration()
+		base.pin()
+		view.sourceGeneration.Store(&sourceSnapshotGeneration{base: base, overlay: overlay})
 	}
 	return view
+}
+
+func (g *sourceSnapshotGeneration) lookup(fileName string) (sourceSnapshot, bool) {
+	if g == nil {
+		return sourceSnapshot{}, false
+	}
+	if g.base != nil && !g.overlay.HasVirtualFile(fileName) {
+		g = g.base
+	}
+	if value, ok := g.entries.Load(fileName); ok {
+		if snapshot, ok := value.(sourceSnapshot); ok {
+			return snapshot, true
+		}
+	}
+	return sourceSnapshot{}, false
 }
 
 func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
 	if h.sources != nil {
 		generation := h.sources.currentSourceGeneration() // I7: capture exactly one generation
-		snapshot, ok := h.sources.acquireSourceSnapshot(h.FS(), generation, opts.FileName)
-		if !ok {
-			return nil // I1: failed reads are never published
+		if h.readOnlySources {
+			if snapshot, ok := generation.lookup(opts.FileName.AsString()); ok {
+				if h.asts != nil {
+					return h.asts.acquireSnapshot(opts, snapshot)
+				}
+				return parser.ParseSourceFile(opts, snapshot.text, core.EnsureScriptKindFromFileName(opts.FileName))
+			}
+		} else {
+			snapshot, ok := h.sources.acquireSourceSnapshot(h.FS(), generation, opts.FileName)
+			if !ok {
+				return nil // I1: failed reads are never published
+			}
+			if h.asts != nil {
+				return h.asts.acquireSnapshot(opts, snapshot)
+			}
+			return parser.ParseSourceFile(opts, snapshot.text, core.EnsureScriptKindFromFileName(opts.FileName))
 		}
-		if h.asts != nil {
-			return h.asts.acquireSnapshot(opts, snapshot)
-		}
-		return parser.ParseSourceFile(opts, snapshot.text, core.EnsureScriptKindFromFileName(opts.FileName))
 	}
 
 	text, ok := h.FS().ReadFile(opts.FileName)

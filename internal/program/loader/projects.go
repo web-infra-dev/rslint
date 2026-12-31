@@ -75,11 +75,14 @@ type ProjectBuildRequest struct {
 	// both ASTs and raw source text between batches; with RequiresCrossFileAST
 	// rules completed batches release parsed+bound ASTs between batches while
 	// sharing a RootUniverse raw-text snapshot that is released once the final
-	// batch completes. Implies RightSizeCheckerPools. Leave false (the default)
-	// for reusable Sessions so every file count populates the Session's
-	// source-snapshot generation until InvalidateSourceSnapshots. Mixed plans
-	// with configured projects still share Session source snapshots within the
-	// run.
+	// batch completes. On mixed plans with configured projects, source snapshots
+	// stay coherent across configured projects and any overlapping unbound loads
+	// while configured projects remain pending, and are released once all
+	// configured projects (and any in-flight snapshot-caching unbound loads)
+	// finish so subsequent unbound batches stop pinning raw source text. Implies
+	// RightSizeCheckerPools. Leave false (the default) for reusable Sessions so
+	// every file count populates the Session's source-snapshot generation until
+	// InvalidateSourceSnapshots.
 	OneShot bool
 	// RightSizeCheckerPools creates right-sized checker pools scaled to target
 	// or full-program demand independently of OneShot (for example, so --fix
@@ -112,6 +115,9 @@ type ProjectSet struct {
 	// ordered candidate list; an empty list explicitly leaves a target unbound.
 	targetProjects       map[target.File][]int
 	lazyModuleResolution bool
+	fsCache              *lintprogram.SharedFSCache
+	fsCacheFS            vfs.FS
+	fsCacheVersion       batchResolverVersion
 }
 
 // Programs returns the configured rslint Programs in stable project-plan order.
@@ -324,6 +330,9 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		}
 		return ProjectSet{targetProjects: plan.targetProjects}, nil
 	}
+	genBefore := s.refreshSnapshots()
+	versionBefore := genBefore.resolverVersion()
+	tracksWrites := genBefore.tracksWrites()
 	compilerPrograms := make([]*compiler.Program, len(plan.specs))
 	var parsedConfigs []*tsoptions.ParsedCommandLine
 	if recordParsed {
@@ -434,12 +443,57 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		}
 		plan.specs = specs
 	}
-	return ProjectSet{
+	set := ProjectSet{
 		compilerPrograms: compilerPrograms,
 		programs:         s.wrapCompilerPrograms(compilerPrograms),
 		configOrders:     orders,
 		targetProjects:   plan.targetProjects,
-	}, nil
+	}
+	s.attachProjectSetFSCache(&set, genBefore, versionBefore, tracksWrites)
+	return set, nil
+}
+
+// attachProjectSetFSCache attaches one generation-guarded SharedFSCache to all
+// configured Programs in set when they were built on a single write-tracked,
+// unchanged filesystem generation, allowing LoadCLI / LoadAPI to share the same
+// pure-FS CachedByFS tables with sibling unbound Programs on that generation.
+func (s *Session) attachProjectSetFSCache(
+	set *ProjectSet,
+	genBefore *sourceGeneration,
+	versionBefore batchResolverVersion,
+	tracksWrites bool,
+) {
+	if set == nil || len(set.programs) == 0 || len(set.compilerPrograms) == 0 ||
+		genBefore == nil || !tracksWrites || versionBefore.writeInFlight() {
+		return
+	}
+	afterGen := s.refreshSnapshots()
+	afterVersion := afterGen.resolverVersion()
+	if afterGen != genBefore || afterVersion != versionBefore {
+		return
+	}
+	targetFS := afterGen.compilerFS()
+	if isNilFS(targetFS) || !isComparableFS(targetFS) {
+		return
+	}
+	for _, cp := range set.compilerPrograms {
+		if cp == nil {
+			continue
+		}
+		host := cp.Host()
+		if host == nil || !sameComparableFS(host.FS(), targetFS) {
+			return
+		}
+	}
+	fsCache := lintprogram.NewSharedFSCache()
+	for i, prog := range set.programs {
+		if prog != nil {
+			set.programs[i] = prog.WithSharedFSCache(fsCache)
+		}
+	}
+	set.fsCache = fsCache
+	set.fsCacheFS = targetFS
+	set.fsCacheVersion = versionBefore
 }
 
 // BuildProjects prepares explicit and discovered configs in one project plan,

@@ -21,6 +21,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
@@ -44,7 +45,10 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
+	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
+	"github.com/web-infra-dev/rslint/internal/utils/tsconfig"
 )
 
 func rootProgramTestPlan(dir string, names ...string) target.Plan {
@@ -4151,4 +4155,973 @@ func TestLazyModuleResolutionSingleBatchBuildProjectsAndLoadCLI(t *testing.T) {
 			t.Fatal("default LazyModuleResolution=false did not eagerly resolve lazy-pkg during LoadCLI")
 		}
 	})
+}
+
+func TestSharedFSCachePlanLoadsAndLoadCLISharingAndSoundness(t *testing.T) {
+	t.Run("plan_loads_shares_across_configured_projects_and_unbound_batches", func(t *testing.T) {
+		const unboundCount = unboundRootBatchSize + 8
+		dir := tspath.NormalizePath(t.TempDir())
+		diskFiles := map[string]string{
+			"package.json":        `{"name":"shared-fs-mono","version":"1.0.0"}`,
+			"tsconfig.base.json":  `{"compilerOptions":{"strict":true,"jsx":"react-jsx"}}`,
+			"tsconfig.query.json": `{"extends":"./tsconfig.base.json","compilerOptions":{"target":"es2022"}}`,
+			"a/tsconfig.json":     `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+			"a/a.ts":              "export const a = 1;\n",
+			"b/tsconfig.json":     `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+			"b/b.ts":              "export const b = 2;\n",
+		}
+		for i := range unboundCount {
+			diskFiles[fmt.Sprintf("unbound/u_%03d.ts", i)] = fmt.Sprintf("export const u%d = %d;\n", i, i)
+		}
+		writeProgramTestFiles(t, dir, diskFiles)
+
+		baseFS := bundled.WrapFS(osvfs.FS())
+		aPath := tspath.ResolvePath(dir, "a/a.ts")
+		bPath := tspath.ResolvePath(dir, "b/b.ts")
+		declA := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"a/tsconfig.json"}}
+		declB := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"b/tsconfig.json"}}
+		targetA := testLintTarget(baseFS, dir, aPath)
+		targetB := testLintTarget(baseFS, dir, bPath)
+
+		targets := make([]target.File, 0, 2+unboundCount)
+		targets = append(targets, targetA, targetB)
+		policies := map[target.File]rslintconfig.ProjectPolicy{
+			targetA: {ExplicitProject: declA},
+			targetB: {ExplicitProject: declB},
+		}
+		for i := range unboundCount {
+			p := tspath.ResolvePath(dir, fmt.Sprintf("unbound/u_%03d.ts", i))
+			tf := testLintTarget(baseFS, dir, p)
+			targets = append(targets, tf)
+			policies[tf] = rslintconfig.ProjectPolicy{}
+		}
+
+		session := NewSession(baseFS)
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        target.Plan{Files: targets},
+			Policies:       policies,
+			OneShot:        true,
+			SingleThreaded: true,
+		}, dir, false)
+		if err != nil || len(loads) != 4 {
+			t.Fatalf("PlanLoads expected 4 loads (2 configured + 2 unbound), got %d err=%v", len(loads), err)
+		}
+
+		type customFSKey struct{}
+		var builds atomic.Int32
+		progs := make([]*lintprogram.Program, 0, len(loads))
+		for i, load := range loads {
+			res, loadErr := load.Load()
+			if loadErr != nil || len(res.Programs) != 1 {
+				t.Fatalf("load[%d]: programs=%d err=%v", i, len(res.Programs), loadErr)
+			}
+			progs = append(progs, res.Programs[0])
+		}
+
+		var firstTracker lintprogram.ExternalReadTracker
+		queryConfigPath := tspath.ResolvePath(dir, "tsconfig.query.json")
+		firstOpts := tsconfig.Read(progs[0].WithExternalReadTracker(&firstTracker), queryConfigPath)
+		if firstOpts == nil || firstOpts.Jsx != core.JsxEmitReactJSX || !firstTracker.ObservedExternalFS() || firstTracker.ObservedProgram() {
+			t.Fatalf("prog[0] tsconfig.Read = %#v ext=%v prog=%v", firstOpts, firstTracker.ObservedExternalFS(), firstTracker.ObservedProgram())
+		}
+		firstPkg := packagejson.Read(progs[0], dir)
+		if firstPkg == nil {
+			t.Fatal("prog[0] packagejson.Read returned nil")
+		}
+		firstVal := lintprogram.CachedByFS(progs[0], customFSKey{}, func() string {
+			builds.Add(1)
+			return "shared-payload"
+		})
+		if firstVal != "shared-payload" || builds.Load() != 1 {
+			t.Fatalf("prog[0] CachedByFS = %q builds=%d", firstVal, builds.Load())
+		}
+
+		// Every sibling Program (second configured project AND both streamed
+		// unbound batches) must hit the exact same SharedFSCache entries.
+		for i := 1; i < len(progs); i++ {
+			var tracker lintprogram.ExternalReadTracker
+			tracked := progs[i].WithExternalReadTracker(&tracker)
+			if got := tsconfig.Read(tracked, queryConfigPath); got != firstOpts {
+				t.Fatalf("prog[%d] tsconfig.Read did not share SharedFSCache with prog[0]", i)
+			}
+			if !tracker.ObservedExternalFS() || tracker.ObservedProgram() {
+				t.Fatalf("prog[%d] tracker: ext=%v prog=%v", i, tracker.ObservedExternalFS(), tracker.ObservedProgram())
+			}
+			if got := packagejson.Read(progs[i], dir); got != firstPkg {
+				t.Fatalf("prog[%d] packagejson.Read did not share SharedFSCache with prog[0]", i)
+			}
+			if got := lintprogram.CachedByFS(progs[i], customFSKey{}, func() string {
+				builds.Add(1)
+				return "rebuilt"
+			}); got != "shared-payload" {
+				t.Fatalf("prog[%d] CachedByFS = %q, want shared-payload", i, got)
+			}
+		}
+		if got := builds.Load(); got != 1 {
+			t.Fatalf("CachedByFS built %d times across 4 sibling Programs, want 1", got)
+		}
+	})
+
+	t.Run("plan_loads_isolates_root_universe_batches_from_configured_projects", func(t *testing.T) {
+		const unboundCount = unboundRootBatchSize + 4
+		dir := tspath.NormalizePath(t.TempDir())
+		diskFiles := map[string]string{
+			"package.json":    `{"name":"univ-isolated-fs","version":"1.0.0"}`,
+			"a/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+			"a/a.ts":          "export const a = 1;\n",
+		}
+		for i := range unboundCount {
+			diskFiles[fmt.Sprintf("unbound/u_%03d.ts", i)] = fmt.Sprintf("export const u%d = %d;\n", i, i)
+		}
+		writeProgramTestFiles(t, dir, diskFiles)
+
+		baseFS := bundled.WrapFS(osvfs.FS())
+		aPath := tspath.ResolvePath(dir, "a/a.ts")
+		declA := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"a/tsconfig.json"}}
+		targetA := testLintTarget(baseFS, dir, aPath)
+
+		targets := make([]target.File, 0, 1+unboundCount)
+		targets = append(targets, targetA)
+		policies := map[target.File]rslintconfig.ProjectPolicy{
+			targetA: {ExplicitProject: declA},
+		}
+		for i := range unboundCount {
+			p := tspath.ResolvePath(dir, fmt.Sprintf("unbound/u_%03d.ts", i))
+			tf := testLintTarget(baseFS, dir, p)
+			targets = append(targets, tf)
+			policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: true}
+		}
+
+		loads, err := NewSession(baseFS).PlanLoads(ProjectBuildRequest{
+			Scope:    ActiveOwners,
+			Targets:  target.Plan{Files: targets},
+			Policies: policies,
+			OneShot:  true,
+		}, dir, false)
+		if err != nil || len(loads) != 3 {
+			t.Fatalf("PlanLoads expected 3 loads (1 configured + 2 RootUniverse batches), got %d err=%v", len(loads), err)
+		}
+
+		progs := make([]*lintprogram.Program, len(loads))
+		var wg sync.WaitGroup
+		errCh := make(chan error, len(loads))
+		for i, load := range loads {
+			wg.Add(1)
+			go func(idx int, l ProgramLoad) {
+				defer wg.Done()
+				res, lErr := l.Load()
+				if lErr != nil {
+					errCh <- lErr
+					return
+				}
+				progs[idx] = res.Programs[0]
+			}(i, load)
+		}
+		wg.Wait()
+		close(errCh)
+		for lErr := range errCh {
+			t.Fatal(lErr)
+		}
+
+		// Sibling RootUniverse batches still share CachedByFS through universeCache,
+		// while remaining isolated from the configured project's live-FS SharedFSCache.
+		pkgConfigured := packagejson.Read(progs[0], dir)
+		pkgBatch0 := packagejson.Read(progs[1], dir)
+		pkgBatch1 := packagejson.Read(progs[2], dir)
+		if pkgConfigured == nil || pkgBatch0 == nil || pkgBatch1 == nil {
+			t.Fatalf("unexpected nil package.json: configured=%v batch0=%v batch1=%v", pkgConfigured, pkgBatch0, pkgBatch1)
+		}
+		if pkgBatch0 != pkgBatch1 {
+			t.Fatal("sibling RootUniverse batches did not share CachedByFS via universeCache")
+		}
+		if pkgBatch0 == pkgConfigured {
+			t.Fatal("RootUniverse batch shared live-FS SharedFSCache with configured project")
+		}
+	})
+
+	t.Run("load_cli_shares_across_configured_and_unbound_and_isolates_after_mutation", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		writeProgramTestFiles(t, dir, map[string]string{
+			"package.json":    `{"name":"load-cli-shared-v1","version":"1.0.0"}`,
+			"a/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+			"a/a.ts":          "export const a = 1;\n",
+			"unbound.ts":      "export const u = 2;\n",
+		})
+		baseFS := bundled.WrapFS(osvfs.FS())
+		aPath := tspath.ResolvePath(dir, "a/a.ts")
+		uPath := tspath.ResolvePath(dir, "unbound.ts")
+		declA := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"a/tsconfig.json"}}
+		targetA := testLintTarget(baseFS, dir, aPath)
+		targetU := testLintTarget(baseFS, dir, uPath)
+		plan := target.Plan{Files: []target.File{targetA, targetU}}
+		policies := map[target.File]rslintconfig.ProjectPolicy{
+			targetA: {ExplicitProject: declA},
+			targetU: {},
+		}
+
+		// Same immutable generation: single configured project + unbound root share SharedFSCache.
+		session := NewSession(baseFS)
+		set, err := session.BuildProjects(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        plan,
+			Policies:       policies,
+			OneShot:        true,
+			SingleThreaded: true,
+		})
+		if err != nil || set.Len() != 1 {
+			t.Fatalf("BuildProjects: len=%d err=%v", set.Len(), err)
+		}
+		binding, err := session.LoadCLI(set, plan, dir, true)
+		if err != nil || len(binding.Programs) != 2 {
+			t.Fatalf("LoadCLI: programs=%d err=%v", len(binding.Programs), err)
+		}
+		pkg0 := packagejson.Read(binding.Programs[0], dir)
+		pkg1 := packagejson.Read(binding.Programs[1], dir)
+		if pkg0 == nil || pkg0 != pkg1 {
+			t.Fatalf("LoadCLI configured and unbound Programs did not share SharedFSCache: pkg0=%p pkg1=%p", pkg0, pkg1)
+		}
+
+		// Mutate package.json through Session.FS().WriteFile between BuildProjects and LoadCLI:
+		// unbound Program must NOT reuse set's pre-write SharedFSCache and must observe v2!
+		pkgPath := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(dir, "package.json"))
+		if err := session.FS().WriteFile(pkgPath, `{"name":"load-cli-shared-v2","version":"2.0.0"}`); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		bindingAfterWrite, err := session.LoadCLI(set, plan, dir, true)
+		if err != nil || len(bindingAfterWrite.Programs) != 2 {
+			t.Fatalf("LoadCLI after write: programs=%d err=%v", len(bindingAfterWrite.Programs), err)
+		}
+		// Configured program still holds pre-write v1 entry in set.fsCache; newly built unbound program sees v2.
+		if got := packagejson.Read(bindingAfterWrite.Programs[0], dir); got != pkg0 {
+			t.Fatalf("pre-write configured Program lost its cached v1 manifest: %v", got)
+		}
+		pkgAfterWrite := packagejson.Read(bindingAfterWrite.Programs[1], dir)
+		if pkgAfterWrite == nil || pkgAfterWrite == pkg0 || pkgAfterWrite.Field("name") != "load-cli-shared-v2" {
+			t.Fatalf("post-write unbound Program observed stale manifest: %#v", pkgAfterWrite)
+		}
+
+		// InvalidateSourceSnapshots between BuildProjects and LoadCLI also isolates caches.
+		if err := os.WriteFile(filepath.FromSlash(pkgPath.AsString()), []byte(`{"name":"load-cli-shared-v3","version":"3.0.0"}`), 0o600); err != nil {
+			t.Fatalf("os.WriteFile: %v", err)
+		}
+		session.InvalidateSourceSnapshots()
+		bindingAfterInv, err := session.LoadCLI(set, plan, dir, true)
+		if err != nil || len(bindingAfterInv.Programs) != 2 {
+			t.Fatalf("LoadCLI after invalidate: programs=%d err=%v", len(bindingAfterInv.Programs), err)
+		}
+		pkgAfterInv := packagejson.Read(bindingAfterInv.Programs[1], dir)
+		if pkgAfterInv == nil || pkgAfterInv == pkg0 || pkgAfterInv.Field("name") != "load-cli-shared-v3" {
+			t.Fatalf("post-invalidate unbound Program observed stale manifest: %#v", pkgAfterInv)
+		}
+	})
+
+	t.Run("plan_loads_mutation_and_invalidation_soundness", func(t *testing.T) {
+		for _, tc := range []struct {
+			name                 string
+			disableMetadataCache bool
+			useSessionFSWrite    bool
+			useSourceViewFS      bool
+		}{
+			{name: "invalidate_default"},
+			{name: "session_fs_write_default", useSessionFSWrite: true},
+			{name: "session_fs_write_metadata_disabled_raw_fs", disableMetadataCache: true, useSessionFSWrite: true},
+			{name: "session_fs_write_metadata_disabled_source_view", disableMetadataCache: true, useSessionFSWrite: true, useSourceViewFS: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.disableMetadataCache {
+					t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
+				}
+				dir := tspath.NormalizePath(t.TempDir())
+				writeProgramTestFiles(t, dir, map[string]string{
+					"package.json":    `{"name":"manifest-v1","version":"1.0.0"}`,
+					"a/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+					"a/a.ts":          "export const a = 1;\n",
+					"b/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+					"b/b.ts":          "export const b = 2;\n",
+				})
+				var fsys vfs.FS
+				if tc.useSourceViewFS {
+					fsys = hostfs.NewCachedDiskFS()
+				} else {
+					fsys = bundled.WrapFS(osvfs.FS())
+				}
+				aPath := tspath.ResolvePath(dir, "a/a.ts")
+				bPath := tspath.ResolvePath(dir, "b/b.ts")
+				declA := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"a/tsconfig.json"}}
+				declB := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"b/tsconfig.json"}}
+				targetA := testLintTarget(fsys, dir, aPath)
+				targetB := testLintTarget(fsys, dir, bPath)
+
+				session := NewSession(fsys)
+				loads, err := session.PlanLoads(ProjectBuildRequest{
+					Scope:   ActiveOwners,
+					Targets: target.Plan{Files: []target.File{targetA, targetB}},
+					Policies: map[target.File]rslintconfig.ProjectPolicy{
+						targetA: {ExplicitProject: declA},
+						targetB: {ExplicitProject: declB},
+					},
+					OneShot:        true,
+					SingleThreaded: true,
+				}, dir, false)
+				if err != nil || len(loads) != 2 {
+					t.Fatalf("PlanLoads: len=%d err=%v", len(loads), err)
+				}
+
+				res0, err := loads[0].Load()
+				if err != nil {
+					t.Fatalf("loads[0]: %v", err)
+				}
+				pkg0 := packagejson.Read(res0.Programs[0], dir)
+				if pkg0 == nil || pkg0.Field("name") != "manifest-v1" {
+					t.Fatalf("loads[0] manifest = %#v, want manifest-v1", pkg0)
+				}
+
+				pkgPath := tspath.ResolvePath(dir, "package.json")
+				const v2JSON = `{"name":"manifest-v2","version":"2.0.0"}`
+				if tc.useSessionFSWrite {
+					if err := session.FS().WriteFile(tspath.RootedFilePathFromAbsolute(pkgPath), v2JSON); err != nil {
+						t.Fatalf("Session.FS().WriteFile: %v", err)
+					}
+				} else {
+					if err := os.WriteFile(filepath.FromSlash(pkgPath), []byte(v2JSON), 0o600); err != nil {
+						t.Fatalf("os.WriteFile: %v", err)
+					}
+					session.InvalidateSourceSnapshots()
+				}
+
+				res1, err := loads[1].Load()
+				if err != nil {
+					t.Fatalf("loads[1]: %v", err)
+				}
+				pkg1 := packagejson.Read(res1.Programs[0], dir)
+				if pkg1 == nil || pkg1.Field("name") != "manifest-v2" {
+					t.Fatalf("loads[1] observed stale manifest %#v, want manifest-v2", pkg1)
+				}
+			})
+		}
+	})
+
+	t.Run("shared_fs_cache_state_invariants_concurrent_race_and_gc_release", func(t *testing.T) {
+		baseFS := bundled.WrapFS(osvfs.FS())
+		type nonCompFS struct {
+			vfs.FS
+			tags []string
+		}
+		wrapped := struct{ vfs.FS }{nonCompFS{FS: baseFS, tags: []string{"x"}}}
+
+		state := &sharedFSCacheState{}
+		if got := state.get(wrapped, batchResolverVersion{epoch: 1}); got != nil {
+			t.Fatalf("non-comparable FS unexpectedly obtained SharedFSCache: %p", got)
+		}
+		v1 := batchResolverVersion{epoch: 2, writeStarts: 1, writeCompletions: 1, writeEpoch: 1, metaEpoch: 1}
+		v2InFlight := batchResolverVersion{epoch: 2, writeStarts: 2, writeCompletions: 1, writeEpoch: 1, metaEpoch: 1}
+		v2Settled := batchResolverVersion{epoch: 2, writeStarts: 2, writeCompletions: 2, writeEpoch: 2, metaEpoch: 2}
+		if got := state.get(baseFS, v2InFlight); got != nil {
+			t.Fatalf("in-flight write version unexpectedly obtained SharedFSCache: %p", got)
+		}
+		c1 := state.get(baseFS, v1)
+		if c1 == nil {
+			t.Fatal("expected SharedFSCache for v1")
+		}
+		if same := state.get(baseFS, v1); same != c1 {
+			t.Fatalf("v1 did not reuse SharedFSCache: %p != %p", same, c1)
+		}
+		// Evicting via in-flight observation clears c1 and blocks regression to v1.
+		state.evict(nil, v2InFlight)
+		if stale := state.get(baseFS, v1); stale != nil {
+			t.Fatalf("older v1 repopulated cache after in-flight eviction: %p", stale)
+		}
+		c2 := state.get(baseFS, v2Settled)
+		if c2 == nil || c2 == c1 {
+			t.Fatalf("expected fresh SharedFSCache for v2Settled, got %p (old %p)", c2, c1)
+		}
+		state.release()
+		if after := state.get(baseFS, v2Settled); after != nil {
+			t.Fatalf("closed sharedFSCacheState returned %p", after)
+		}
+
+		// Verify completed PlanLoads releases coordinator's SharedFSCache reference so
+		// cached payloads GC cleanly even while Session and loads slice stay alive.
+		dir := tspath.NormalizePath(t.TempDir())
+		writeProgramTestFiles(t, dir, map[string]string{
+			"a/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+			"a/a.ts":          "export const a = 1;\n",
+			"b/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+			"b/b.ts":          "export const b = 2;\n",
+		})
+		aPath := tspath.ResolvePath(dir, "a/a.ts")
+		bPath := tspath.ResolvePath(dir, "b/b.ts")
+		declA := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"a/tsconfig.json"}}
+		declB := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"b/tsconfig.json"}}
+		targetA := testLintTarget(baseFS, dir, aPath)
+		targetB := testLintTarget(baseFS, dir, bPath)
+
+		session := NewSession(baseFS)
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope:   ActiveOwners,
+			Targets: target.Plan{Files: []target.File{targetA, targetB}},
+			Policies: map[target.File]rslintconfig.ProjectPolicy{
+				targetA: {ExplicitProject: declA},
+				targetB: {ExplicitProject: declB},
+			},
+			OneShot: true,
+		}, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads: len=%d err=%v", len(loads), err)
+		}
+
+		type gcPayload struct{ id int }
+		type gcKey struct{}
+		payloadRef := func() weak.Pointer[gcPayload] {
+			var wg sync.WaitGroup
+			results := make([]LoadResult, len(loads))
+			errs := make([]error, len(loads))
+			for i, l := range loads {
+				wg.Add(1)
+				go func(idx int, load ProgramLoad) {
+					defer wg.Done()
+					results[idx], errs[idx] = load.Load()
+				}(i, l)
+			}
+			wg.Wait()
+			for i, lErr := range errs {
+				if lErr != nil {
+					t.Fatalf("concurrent load[%d]: %v", i, lErr)
+				}
+			}
+			p0 := lintprogram.CachedByFS(results[0].Programs[0], gcKey{}, func() *gcPayload { return &gcPayload{id: 1} })
+			p1 := lintprogram.CachedByFS(results[1].Programs[0], gcKey{}, func() *gcPayload { return &gcPayload{id: 2} })
+			if p0 != p1 || p0.id != 1 {
+				t.Fatal("concurrent PlanLoads projects did not share SharedFSCache")
+			}
+			return weak.Make(p0)
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for payloadRef.Value() != nil {
+			if time.Now().After(deadline) {
+				t.Fatal("SharedFSCache payload remained pinned after all PlanLoads completed")
+			}
+			runtime.GC()
+			runtime.Gosched()
+		}
+		runtime.KeepAlive(session)
+		runtime.KeepAlive(loads)
+
+		// Concurrent multi-project PlanLoads overlapping Session.FS().WriteFile under -race.
+		concDir := tspath.NormalizePath(t.TempDir())
+		concDisk := map[string]string{
+			"package.json": `{"name":"conc-v1","version":"1.0.0"}`,
+		}
+		concTargets := make([]target.File, 0, 4)
+		concPolicies := make(map[target.File]rslintconfig.ProjectPolicy, 4)
+		for i := range 4 {
+			sub := fmt.Sprintf("p%d", i)
+			concDisk[sub+"/tsconfig.json"] = fmt.Sprintf(`{"compilerOptions":{"noLib":true},"files":["%s.ts"]}`, sub)
+			concDisk[sub+"/"+sub+".ts"] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+		}
+		writeProgramTestFiles(t, concDir, concDisk)
+		for i := range 4 {
+			sub := fmt.Sprintf("p%d", i)
+			p := tspath.ResolvePath(concDir, sub+"/"+sub+".ts")
+			tf := testLintTarget(baseFS, concDir, p)
+			concTargets = append(concTargets, tf)
+			concPolicies[tf] = rslintconfig.ProjectPolicy{
+				ExplicitProject: &rslintconfig.ProjectDeclaration{
+					BaseDirectory: concDir,
+					Patterns:      rslintconfig.ProjectPaths{sub + "/tsconfig.json"},
+				},
+			}
+		}
+		concSession := NewSession(baseFS)
+		concLoads, err := concSession.PlanLoads(ProjectBuildRequest{
+			Scope:    ActiveOwners,
+			Targets:  target.Plan{Files: concTargets},
+			Policies: concPolicies,
+			OneShot:  true,
+		}, concDir, false)
+		if err != nil || len(concLoads) != 4 {
+			t.Fatalf("concurrent PlanLoads: len=%d err=%v", len(concLoads), err)
+		}
+		concPkgPath := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(concDir, "package.json"))
+		var concWG sync.WaitGroup
+		concErrCh := make(chan error, len(concLoads)+1)
+		for _, l := range concLoads[:3] {
+			concWG.Add(1)
+			go func(load ProgramLoad) {
+				defer concWG.Done()
+				res, lErr := load.Load()
+				if lErr != nil {
+					concErrCh <- lErr
+					return
+				}
+				_ = packagejson.Read(res.Programs[0], concDir)
+			}(l)
+		}
+		concWG.Add(1)
+		go func() {
+			defer concWG.Done()
+			if wErr := concSession.FS().WriteFile(concPkgPath, `{"name":"conc-v2","version":"2.0.0"}`); wErr != nil {
+				concErrCh <- wErr
+			}
+		}()
+		concWG.Wait()
+		close(concErrCh)
+		for cErr := range concErrCh {
+			t.Fatal(cErr)
+		}
+		// Final load started strictly after the write must observe conc-v2, never stale conc-v1.
+		finalRes, err := concLoads[3].Load()
+		if err != nil {
+			t.Fatalf("final concurrent load: %v", err)
+		}
+		if pkg := packagejson.Read(finalRes.Programs[0], concDir); pkg == nil || pkg.Field("name") != "conc-v2" {
+			t.Fatalf("post-concurrent-write load observed stale manifest %#v, want conc-v2", pkg)
+		}
+	})
+}
+
+func TestOneShotMixedPlanSharedTargetCoherenceAndUniverseFSIsolation(t *testing.T) {
+	planMixed := func(t *testing.T, crossFile bool, typedBody string) (string, *Session, []ProgramLoad) {
+		t.Helper()
+		tmp, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := tspath.NormalizePath(tmp)
+		files := map[string]string{
+			"tsconfig.json": `{"files":["typed.ts"],"compilerOptions":{"noLib":true}}`,
+			"typed.ts":      typedBody,
+			"shared.ts":     "export const x: number = 1;",
+		}
+		names := []string{"typed.ts", "shared.ts"}
+		for i := range unboundRootBatchSize {
+			name := fmt.Sprintf("u%03d.ts", i)
+			files[name] = "export {};"
+			names = append(names, name)
+		}
+		writeProgramTestFiles(t, dir, files)
+		fs := hostfs.NewCachedDiskFS()
+		plan := target.Plan{}
+		policies := make(map[target.File]rslintconfig.ProjectPolicy)
+		for _, name := range names {
+			f := testLintTarget(fs, dir, tspath.ResolvePath(dir, name))
+			plan.Files = append(plan.Files, f)
+			policies[f] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: crossFile}
+		}
+		policies[plan.Files[0]] = rslintconfig.ProjectPolicy{
+			ExplicitProject: &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"tsconfig.json"}},
+		}
+		frozen, err := WithFrozenIO(fs, plan.PathSpaces(), plan.Files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session := NewSession(frozen)
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope: ActiveOwners, Targets: plan, Policies: policies, OneShot: true, SingleThreaded: true,
+		}, dir, false)
+		if err != nil || len(loads) != 3 {
+			t.Fatalf("expected one project and two batches, got %d loads, err=%v", len(loads), err)
+		}
+		return dir, session, loads
+	}
+
+	loadProgram := func(t *testing.T, load ProgramLoad) *lintprogram.Program {
+		t.Helper()
+		result, err := load.Load()
+		if err != nil || len(result.Programs) != 1 {
+			t.Fatalf("expected one Program, got %d, err=%v", len(result.Programs), err)
+		}
+		return result.Programs[0]
+	}
+
+	// Regression 1: configured project transitively imports shared.ts which is
+	// also an unbound lint target in a later batch. After configured projects
+	// complete, non-overlapping configured raw texts (typed.ts) must still be
+	// reclaimed immediately, while shared.ts stays coherent across disk edits
+	// for both crossFile=false and crossFile=true, and is released once its
+	// consuming batch completes.
+	for _, crossFile := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shared_target_coherence_crossFile=%v", crossFile), func(t *testing.T) {
+			padding := strings.Repeat("p", 64*1024)
+			typedBody := fmt.Sprintf("import { x } from \"./shared\";\nexport const y: number = x;\nexport const pad = %q;\n", padding)
+			dir, session, loads := planMixed(t, crossFile, typedBody)
+			typedPath := tspath.ResolvePath(dir, "typed.ts")
+			sharedPath := tspath.ResolvePath(dir, "shared.ts")
+
+			var originalShared string
+			typedTextRef := func() weak.Pointer[byte] {
+				project := loadProgram(t, loads[0])
+				imported := project.GetSourceFile(sharedPath)
+				if imported == nil || imported.Text() != "export const x: number = 1;" {
+					t.Fatal("missing original import")
+				}
+				originalShared = strings.Clone(imported.Text())
+				typedSF := project.GetSourceFile(typedPath)
+				if typedSF == nil {
+					t.Fatal("missing typed.ts")
+				}
+				return weak.Make(unsafe.StringData(typedSF.Text()))
+			}()
+
+			// Non-overlapping configured project raw source text must already be
+			// released from g.sources before unbound batches load.
+			deadline := time.Now().Add(5 * time.Second)
+			for typedTextRef.Value() != nil {
+				if time.Now().After(deadline) {
+					t.Fatal("non-overlapping configured project typed.ts remained pinned in g.sources")
+				}
+				runtime.GC()
+				runtime.Gosched()
+			}
+
+			if err := os.WriteFile(filepath.FromSlash(sharedPath), []byte("export const x: string = 'edit';"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			batch0 := loadProgram(t, loads[1])
+			root := batch0.GetSourceFile(sharedPath)
+			if root == nil {
+				t.Fatal("missing unbound target shared.ts")
+			}
+			if root.Text() != originalShared {
+				t.Fatalf("same load plan read two versions of shared.ts, project=%q batch=%q", originalShared, root.Text())
+			}
+			loadProgram(t, loads[2])
+			runtime.KeepAlive(session)
+		})
+	}
+
+	// Regression 2: RootUniverse snapshot FS hides files created after capture
+	// (late.js). Configured projects observing the live FS must never pollute
+	// RootUniverse batches via SharedFSCache.
+	t.Run("root_universe_fs_isolated_from_configured_project_shared_fs_cache", func(t *testing.T) {
+		dir, _, loads := planMixed(t, true, `import { x } from "./shared"; export const y: number = x;`)
+		project := loadProgram(t, loads[0])
+		batch0 := loadProgram(t, loads[1])
+		latePath := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(dir, "late.js"))
+		if err := os.WriteFile(filepath.FromSlash(latePath.AsString()), []byte("export {};"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if batch0.FS().FileExists(latePath) || !project.FS().FileExists(latePath) {
+			t.Fatal("expected late.js to be visible only to the configured project")
+		}
+		resolve := func(p *lintprogram.Program, from string) string {
+			return moduleresolver.ResolveModule(p, "./late.js", tspath.ResolvePath(dir, from), moduleresolver.Options{})
+		}
+		isolated := batch0.WithSharedFSCache(lintprogram.NewSharedFSCache())
+		if got := resolve(isolated, "shared.ts"); got != "" {
+			t.Fatalf("expected an isolated miss, got %q", got)
+		}
+		if got := resolve(project, "typed.ts"); got != latePath.AsString() {
+			t.Fatalf("configured lookup got %q, want %q", got, latePath)
+		}
+		if got := resolve(batch0, "shared.ts"); got != "" {
+			t.Fatalf("batch FS and isolated lookup both miss, shared lookup resolved %q", got)
+		}
+		batch1 := loadProgram(t, loads[2])
+		if got := resolve(batch1, "u191.ts"); got != "" {
+			t.Fatalf("second RootUniverse batch unexpectedly resolved late.js: %q", got)
+		}
+	})
+
+	t.Run("retained_reader_during_one_shot", func(t *testing.T) {
+		dir, session, loads := planMixed(t, false, "import './shared'; import './u191';")
+		path := tspath.ResolvePath(dir, "shared.ts")
+		project := loadProgram(t, loads[0])
+		imported := project.GetSourceFile(path)
+		if imported == nil || imported.Text() != "export const x: number = 1;" {
+			t.Fatal("missing original import")
+		}
+		other := tspath.ResolvePath(dir, "u191.ts")
+		if project.GetSourceFile(other) == nil {
+			t.Fatal("missing the second batch's import")
+		}
+		reader := session.SnapshotReader()
+		before, ok := reader(path)
+		if !ok || before != imported.Text() {
+			t.Fatalf("reader did not capture the original import, got %q", before)
+		}
+		if err := os.WriteFile(filepath.FromSlash(path), []byte("export const x: string = 'edit';"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if text, ok := reader(path); !ok || text != before {
+			t.Fatalf("reader changed before the batch ran, got %q", text)
+		}
+		batch := loadProgram(t, loads[1])
+		if root := batch.GetSourceFile(path); root == nil || root.Text() != before {
+			t.Fatal("batch lost the original text")
+		}
+		if batch.GetSourceFile(other) != nil {
+			t.Fatal("u191.ts must be in the second batch")
+		}
+		// The second batch still needs u191.ts, so the pruned generation remains active;
+		// the pinned SnapshotReader must stay immutable across both batch completions.
+		if after, ok := reader(path); !ok || after != before {
+			t.Fatalf("same reader changed from %q to %q after the first batch", before, after)
+		}
+		if loadProgram(t, loads[2]).GetSourceFile(other) == nil {
+			t.Fatal("second batch did not include u191.ts")
+		}
+		if afterFinal, ok := reader(path); !ok || afterFinal != before {
+			t.Fatalf("same reader changed from %q to %q after the final batch", before, afterFinal)
+		}
+	})
+
+	// Regression 3: 1 configured project + 32 unbound batches of 192 files
+	// (6,144 targets) where the configured project imports 1 file per batch.
+	// Verify every batch observes its original pre-edit snapshot AND each
+	// retained snapshot is released immediately in O(1) as soon as its
+	// consuming batch completes (while remaining batches stay coherent).
+	t.Run("one_project_32_batches_one_shared_per_batch_coherence_and_incremental_gc", func(t *testing.T) {
+		const (
+			batchCount = 32
+			bodySize   = 64 * 1024
+		)
+		tmp, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := tspath.NormalizePath(tmp)
+		sharedPaths := make([]string, batchCount)
+		sharedOriginals := make([]string, batchCount)
+		func() {
+			padding := strings.Repeat("s", bodySize)
+			var typedImports strings.Builder
+			diskFiles := make(map[string]string, batchCount*unboundRootBatchSize+2)
+			for b := range batchCount {
+				sharedRel := fmt.Sprintf("b_%02d/shared_%02d.ts", b, b)
+				sharedText := fmt.Sprintf("export const s%02d: number = %d;\nexport const pad%02d = %q;\n", b, b, b, padding)
+				diskFiles[sharedRel] = sharedText
+				sharedPaths[b] = tspath.ResolvePath(dir, sharedRel)
+				sharedOriginals[b] = sharedText
+				fmt.Fprintf(&typedImports, "import { s%02d } from \"./b_%02d/shared_%02d\";\n", b, b, b)
+				for j := 1; j < unboundRootBatchSize; j++ {
+					diskFiles[fmt.Sprintf("b_%02d/u_%03d.ts", b, j)] = "export {};\n"
+				}
+			}
+			fmt.Fprintf(&typedImports, "export const sum = s00 + s31;\nexport const typedPad = %q;\n", padding)
+			diskFiles["tsconfig.json"] = `{"files":["typed.ts"],"compilerOptions":{"noLib":true}}`
+			diskFiles["typed.ts"] = typedImports.String()
+			writeProgramTestFiles(t, dir, diskFiles)
+		}()
+
+		fs := hostfs.NewCachedDiskFS()
+		typedPath := tspath.ResolvePath(dir, "typed.ts")
+		typedTarget := testLintTarget(fs, dir, typedPath)
+		plan := target.Plan{Files: make([]target.File, 0, 1+batchCount*unboundRootBatchSize)}
+		plan.Files = append(plan.Files, typedTarget)
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, 1+batchCount*unboundRootBatchSize)
+		policies[typedTarget] = rslintconfig.ProjectPolicy{
+			ExplicitProject: &rslintconfig.ProjectDeclaration{
+				BaseDirectory: dir,
+				Patterns:      rslintconfig.ProjectPaths{"tsconfig.json"},
+			},
+		}
+		unboundFiles := make([]target.File, 0, batchCount*unboundRootBatchSize)
+		for b := range batchCount {
+			st := testLintTarget(fs, dir, sharedPaths[b])
+			unboundFiles = append(unboundFiles, st)
+			for j := 1; j < unboundRootBatchSize; j++ {
+				p := tspath.ResolvePath(dir, fmt.Sprintf("b_%02d/u_%03d.ts", b, j))
+				unboundFiles = append(unboundFiles, testLintTarget(fs, dir, p))
+			}
+		}
+		for _, tf := range unboundFiles {
+			plan.Files = append(plan.Files, tf)
+			policies[tf] = rslintconfig.ProjectPolicy{}
+		}
+		frozen, err := WithFrozenIO(fs, plan.PathSpaces(), plan.Files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session := NewSession(frozen)
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope:    ActiveOwners,
+			Targets:  plan,
+			Policies: policies,
+			OneShot:  true,
+		}, dir, false)
+		if err != nil || len(loads) != 1+batchCount {
+			t.Fatalf("PlanLoads expected %d loads (1 project + %d batches), got %d err=%v", 1+batchCount, batchCount, len(loads), err)
+		}
+
+		// Load configured project and drop it; capture weak refs to typed.ts and
+		// all 32 shared_XX.ts raw buffers.
+		typedRef, sharedRefs := func() (weak.Pointer[byte], []weak.Pointer[byte]) {
+			project := loadProgram(t, loads[0])
+			typedSF := project.GetSourceFile(typedPath)
+			if typedSF == nil || len(typedSF.Text()) < bodySize {
+				t.Fatal("missing typed.ts")
+			}
+			refs := make([]weak.Pointer[byte], batchCount)
+			for b := range batchCount {
+				sf := project.GetSourceFile(sharedPaths[b])
+				if sf == nil || sf.Text() != sharedOriginals[b] {
+					t.Fatalf("configured project missing expected shared_%02d.ts", b)
+				}
+				refs[b] = weak.Make(unsafe.StringData(sf.Text()))
+			}
+			return weak.Make(unsafe.StringData(typedSF.Text())), refs
+		}()
+
+		// Non-overlapping typed.ts must already be GC-reclaimed before batch 0 loads.
+		waitWeakByteReclaimed := func(ref weak.Pointer[byte], label string) {
+			t.Helper()
+			deadline := time.Now().Add(5 * time.Second)
+			for ref.Value() != nil {
+				if time.Now().After(deadline) {
+					t.Fatalf("%s remained pinned after release", label)
+				}
+				runtime.GC()
+				runtime.Gosched()
+			}
+		}
+		waitWeakByteReclaimed(typedRef, "configured project typed.ts")
+
+		// Mutate all 32 shared_XX.ts files on disk.
+		for b := range batchCount {
+			if err := os.WriteFile(filepath.FromSlash(sharedPaths[b]), []byte(fmt.Sprintf("export const s%02d: string = 'edited';\n", b)), 0o600); err != nil {
+				t.Fatalf("overwrite shared_%02d.ts: %v", b, err)
+			}
+		}
+
+		// Load all 32 unbound batches sequentially: each batch must observe its
+		// original pre-edit shared_XX.ts snapshot AND release that snapshot from
+		// g.sources immediately upon completion.
+		for b := range batchCount {
+			func(batchIdx int) {
+				prog := loadProgram(t, loads[1+batchIdx])
+				sf := prog.GetSourceFile(sharedPaths[batchIdx])
+				if sf == nil {
+					t.Fatalf("batch %d missing shared_%02d.ts", batchIdx, batchIdx)
+				}
+				if sf.Text() != sharedOriginals[batchIdx] {
+					t.Fatalf("batch %d read drifted shared_%02d.ts: got %q", batchIdx, batchIdx, sf.Text())
+				}
+			}(b)
+			// Check immediate O(1) per-batch reclamation on sampled batches
+			// (first, middle, last) to keep GC pauses fast while proving
+			// snapshots release incrementally before later batches run.
+			if b == 0 || b == batchCount/2 || b == batchCount-1 {
+				sharedOriginals[b] = ""
+				waitWeakByteReclaimed(sharedRefs[b], fmt.Sprintf("retained shared_%02d.ts after batch %d", b, b))
+			}
+		}
+		runtime.KeepAlive(session)
+		runtime.KeepAlive(loads)
+	})
+}
+
+func TestOneShotSnapshotTrackerLinearPruneAndPerBatchDeletion(t *testing.T) {
+	const (
+		batchCount = 32
+		batchSize  = unboundRootBatchSize
+	)
+	dir := tspath.NormalizePath(t.TempDir())
+	files := make(map[string]string, batchCount+1)
+	files["typed.ts"] = "export const typed = 1;\n"
+	sharedPaths := make([]string, batchCount)
+	for b := range batchCount {
+		rel := fmt.Sprintf("b_%02d/shared_%02d.ts", b, b)
+		files[rel] = fmt.Sprintf("export const s%02d = %d;\n", b, b)
+		sharedPaths[b] = tspath.ResolvePath(dir, rel)
+	}
+	writeProgramTestFiles(t, dir, files)
+
+	fs := bundled.WrapFS(osvfs.FS())
+	session := NewSession(fs)
+	// Seed g.sources with typed.ts + all 32 shared_XX.ts files (simulating configured project reads).
+	read := session.SnapshotReader()
+	if _, ok := read(tspath.ResolvePath(dir, "typed.ts")); !ok {
+		t.Fatal("failed to seed typed.ts")
+	}
+	for b := range batchCount {
+		if _, ok := read(sharedPaths[b]); !ok {
+			t.Fatalf("failed to seed shared_%02d.ts", b)
+		}
+	}
+
+	tracker := newOneShotSnapshotTracker(true, session, dir)
+	slotIndexes := make([]int, batchCount)
+	for b := range batchCount {
+		batch := make([]target.File, 0, batchSize)
+		// Include canonical path identical to Path on batch 0 and distinct alias on batch 1
+		// to verify per-slot key deduplication.
+		st := testLintTarget(fs, dir, sharedPaths[b])
+		batch = append(batch, st)
+		for j := 1; j < batchSize; j++ {
+			p := tspath.ResolvePath(dir, fmt.Sprintf("b_%02d/u_%03d.ts", b, j))
+			batch = append(batch, target.File{
+				PathIdentity:    rslintconfig.PathIdentity{Path: p, CanonicalPath: p},
+				ConfigDirectory: dir,
+			})
+		}
+		slotIndexes[b] = tracker.registerUnboundSlot(batch)
+	}
+	// Add one extra slot referencing sharedPaths[0] to exercise multi-consumer reference counting.
+	extraConsumerSlot := tracker.registerUnboundSlot([]target.File{testLintTarget(fs, dir, sharedPaths[0])})
+	tracker.setConfiguredLoads(1)
+
+	// Completing the configured project triggers the single O(N) prune.
+	tracker.endConfigured()
+	if tracker.pruneCalls != 1 {
+		t.Fatalf("pruneCalls after configured completion = %d, want 1", tracker.pruneCalls)
+	}
+	if len(tracker.retainedConsumers) != batchCount {
+		t.Fatalf("retainedConsumers len = %d, want %d", len(tracker.retainedConsumers), batchCount)
+	}
+	if tracker.retainedConsumers[sharedPaths[0]] != 2 {
+		t.Fatalf("retainedConsumers[shared_00] = %d, want 2", tracker.retainedConsumers[sharedPaths[0]])
+	}
+	for i := range tracker.slots {
+		if tracker.slots[i].files != nil {
+			t.Fatalf("slot %d still retained full files slice after initial prune", i)
+		}
+		if len(tracker.slots[i].retainedKeys) != 1 {
+			t.Fatalf("slot %d retainedKeys len = %d, want 1", i, len(tracker.slots[i].retainedKeys))
+		}
+	}
+
+	// Complete batch 0: shared_00 still has extraConsumerSlot pending (count 2 -> 1),
+	// so it must NOT be deleted yet.
+	mode0 := tracker.beginUnbound()
+	if mode0 != unboundSnapshotsReadOnly {
+		t.Fatalf("batch 0 mode = %v, want unboundSnapshotsReadOnly", mode0)
+	}
+	tracker.endUnbound(slotIndexes[0], mode0)
+	if tracker.pruneCalls != 1 {
+		t.Fatalf("batch 0 triggered extra prune: pruneCalls = %d, want 1", tracker.pruneCalls)
+	}
+	if tracker.slotKeyDeletes != 0 || tracker.retainedConsumers[sharedPaths[0]] != 1 {
+		t.Fatalf("shared_00 deleted prematurely: deletes=%d remaining=%d", tracker.slotKeyDeletes, tracker.retainedConsumers[sharedPaths[0]])
+	}
+
+	// Complete batches 1..31 and extraConsumerSlot: every completion must delete
+	// its key in O(1) without ever running pruneLocked again!
+	for b := 1; b < batchCount; b++ {
+		mode := tracker.beginUnbound()
+		if mode != unboundSnapshotsReadOnly {
+			t.Fatalf("batch %d mode = %v, want unboundSnapshotsReadOnly", b, mode)
+		}
+		tracker.endUnbound(slotIndexes[b], mode)
+	}
+	extraMode := tracker.beginUnbound()
+	if extraMode != unboundSnapshotsReadOnly {
+		t.Fatalf("extraConsumerSlot mode = %v, want unboundSnapshotsReadOnly", extraMode)
+	}
+	tracker.endUnbound(extraConsumerSlot, extraMode)
+
+	if tracker.pruneCalls != 1 {
+		t.Fatalf("total pruneCalls across %d batches = %d, want exactly 1 (O(N) linear)", batchCount+1, tracker.pruneCalls)
+	}
+	if tracker.slotKeyDeletes != batchCount {
+		t.Fatalf("slotKeyDeletes = %d, want %d", tracker.slotKeyDeletes, batchCount)
+	}
+	if tracker.prunedGen != nil || tracker.retainedConsumers != nil {
+		t.Fatalf("tracker did not release prunedGen/retainedConsumers after final consumer finished")
+	}
+	if afterMode := tracker.beginUnbound(); afterMode != unboundSnapshotsNone {
+		t.Fatalf("mode after all retained consumers completed = %v, want unboundSnapshotsNone", afterMode)
+	}
 }
