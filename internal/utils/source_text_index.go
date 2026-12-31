@@ -1,6 +1,4 @@
-// Package sourceindex provides a lazy, single-pass, per-file lexical pre-index
-// for sound zero-false-negative identifier and JSX pre-filtering.
-package sourceindex
+package utils
 
 import (
 	"math/bits"
@@ -31,15 +29,17 @@ const (
 	// below this size always confirm every Bloom hit verbatim.
 	maxMultiNameVerbatimChecks = 10
 
-	syntaxLessThan uint64 = 1 << iota
+	hotTokenSlotCount = 1024
+	hotTokenSlotShift = 54
+	hotTokenMix       = uint64(0x9e3779b97f4a8c45)
+)
+
+const (
+	syntaxLessThan uint8 = 1 << iota
 	syntaxGreaterThan
 	syntaxSlash
 
 	jsxSyntaxMask = syntaxLessThan | syntaxGreaterThan | syntaxSlash
-
-	hotTokenSlotCount = 1024
-	hotTokenSlotShift = 54
-	hotTokenMix       = uint64(0x9e3779b97f4a8c45)
 )
 
 type hotTokenEntry struct {
@@ -89,28 +89,12 @@ func init() {
 		h = finalizeWordHash(h)
 		slot := (h * hotTokenMix) >> hotTokenSlotShift
 		if hotTokenSlots[slot] != 0 {
-			panic("sourceindex: hotTokenSlots hash collision")
+			panic("utils: hotTokenSlots hash collision")
 		}
 		hotTokens[i] = hotTokenEntry{hash: h, name: name}
 		hotTokenSlots[slot] = uint8(i + 1)
 	}
 }
-
-var asciiIdentPartTable = func() [256]bool {
-	var t [256]bool
-	for c := 'a'; c <= 'z'; c++ {
-		t[c] = true
-	}
-	for c := 'A'; c <= 'Z'; c++ {
-		t[c] = true
-	}
-	for c := '0'; c <= '9'; c++ {
-		t[c] = true
-	}
-	t['_'] = true
-	t['$'] = true
-	return t
-}()
 
 var (
 	// Shared zero-allocation sentinels for nil/invalid, empty, and
@@ -128,9 +112,9 @@ var (
 // the corresponding syntactic construct (an AST identifier/literal matching
 // sf.HasIdentifier, or any JSX syntax node) cannot appear in the file.
 //
-// Obtain a per-file cached instance via [For], which stores the index directly
-// on the active file's FileCache and discards it automatically when the file
-// finishes linting.
+// Obtain a per-file cached instance via [SourceTextIndexFor], which stores the
+// index directly on the active file's FileCache and discards it automatically
+// when the file finishes linting.
 type SourceTextIndex struct {
 	text string
 
@@ -151,7 +135,7 @@ type SourceTextIndex struct {
 	escapedIdentBytePair [4]uint64
 	escapedOtherBytePair [4]uint64
 
-	syntaxMask uint64
+	syntaxMask uint8
 
 	validFile                 bool
 	isJS                      bool
@@ -169,9 +153,9 @@ type SourceTextIndex struct {
 	hasEscapedOtherBytePair   bool
 }
 
-// Peek returns the cached per-file SourceTextIndex from ctx's FileCache if it
-// has already been built, or nil without triggering a build.
-func Peek(ctx rule.RuleContext) *SourceTextIndex {
+// PeekSourceTextIndex returns the cached per-file SourceTextIndex from ctx's
+// FileCache if it has already been built, or nil without triggering a build.
+func PeekSourceTextIndex(ctx rule.RuleContext) *SourceTextIndex {
 	cache := ctx.FileCache()
 	if cache == nil {
 		return nil
@@ -180,26 +164,26 @@ func Peek(ctx rule.RuleContext) *SourceTextIndex {
 	return idx
 }
 
-// For returns the per-file SourceTextIndex for ctx.SourceFile, building it
-// lazily on first access and storing it directly on ctx's FileCache without
-// allocating FileCache's generic map. Contexts without a FileCache build a
-// fresh index directly.
-func For(ctx rule.RuleContext) *SourceTextIndex {
+// SourceTextIndexFor returns the per-file SourceTextIndex for ctx.SourceFile,
+// building it lazily on first access and storing it directly on ctx's FileCache
+// without allocating FileCache's generic map. Contexts without a FileCache
+// build a fresh index directly.
+func SourceTextIndexFor(ctx rule.RuleContext) *SourceTextIndex {
 	cache := ctx.FileCache()
 	if cache == nil {
-		return Build(ctx.SourceFile)
+		return BuildSourceTextIndex(ctx.SourceFile)
 	}
 	if idx, ok := cache.SourceIndex().(*SourceTextIndex); ok && idx != nil {
 		return idx
 	}
-	idx := Build(ctx.SourceFile)
+	idx := BuildSourceTextIndex(ctx.SourceFile)
 	cache.SetSourceIndex(idx)
 	return idx
 }
 
-// Build constructs a SourceTextIndex for sf in a single linear O(len(text))
-// pass without walking the AST or calling sf.HasIdentifier.
-func Build(sf *ast.SourceFile) *SourceTextIndex {
+// BuildSourceTextIndex constructs a SourceTextIndex for sf in a single linear
+// O(len(text)) pass without walking the AST or calling sf.HasIdentifier.
+func BuildSourceTextIndex(sf *ast.SourceFile) *SourceTextIndex {
 	if sf == nil || sf.AsNode().Kind != ast.KindSourceFile {
 		return &conservativeIndex
 	}
@@ -222,10 +206,6 @@ func Build(sf *ast.SourceFile) *SourceTextIndex {
 	}
 	idx.scan(text, isJS)
 	return idx
-}
-
-func hasParseDiagnostics(sf *ast.SourceFile) bool {
-	return len(sf.Diagnostics()) != 0 || len(sf.JSDocDiagnostics()) != 0
 }
 
 func (idx *SourceTextIndex) scan(text string, isJS bool) {
@@ -849,109 +829,6 @@ func setASCIIMask(mask *[2]uint64, b byte) {
 	mask[b>>6] |= 1 << (b & 63)
 }
 
-func hasASCIIMask(mask [2]uint64, b byte) bool {
-	return mask[b>>6]&(1<<(b&63)) != 0
-}
-
-func hasValidVerbatimOccurrence(text string, name string) bool {
-	if name == "" {
-		return true
-	}
-	checkLeft := asciiIdentPartTable[name[0]]
-	checkRight := asciiIdentPartTable[name[len(name)-1]]
-	offset := 0
-	for {
-		rel := strings.Index(text[offset:], name)
-		if rel < 0 {
-			return false
-		}
-		idx := offset + rel
-		end := idx + len(name)
-		if (!checkRight || end == len(text) || !asciiIdentPartTable[text[end]]) &&
-			(!checkLeft || idx == 0 || !asciiIdentPartTable[text[idx-1]]) {
-			return true
-		}
-		offset = idx + 1
-	}
-}
-
 func isHexDigit(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-}
-
-func hexDigitValue(b byte) (rune, bool) {
-	switch {
-	case b >= '0' && b <= '9':
-		return rune(b - '0'), true
-	case b >= 'a' && b <= 'f':
-		return rune(b-'a') + 10, true
-	case b >= 'A' && b <= 'F':
-		return rune(b-'A') + 10, true
-	default:
-		return 0, false
-	}
-}
-
-func decodeHexEscape(text string, pos int) (rune, int, bool) {
-	if pos+2 > len(text) {
-		return 0, 0, false
-	}
-	h1, ok1 := hexDigitValue(text[pos])
-	h2, ok2 := hexDigitValue(text[pos+1])
-	if !ok1 || !ok2 {
-		return 0, 0, false
-	}
-	return (h1 << 4) | h2, pos + 2, true
-}
-
-func decodeUnicodeEscape(text string, pos int) (rune, int, bool) {
-	if pos >= len(text) {
-		return 0, 0, false
-	}
-	if text[pos] == '{' {
-		pos++
-		var val rune
-		digits := 0
-		for pos < len(text) {
-			d, ok := hexDigitValue(text[pos])
-			if !ok {
-				break
-			}
-			digits++
-			if val <= 0x10FFFF {
-				val = (val << 4) | d
-			}
-			pos++
-		}
-		if digits == 0 || pos >= len(text) || text[pos] != '}' || val > 0x10FFFF {
-			return 0, 0, false
-		}
-		return val, pos + 1, true
-	}
-	if pos+4 > len(text) {
-		return 0, 0, false
-	}
-	h1, ok1 := hexDigitValue(text[pos])
-	h2, ok2 := hexDigitValue(text[pos+1])
-	h3, ok3 := hexDigitValue(text[pos+2])
-	h4, ok4 := hexDigitValue(text[pos+3])
-	if !ok1 || !ok2 || !ok3 || !ok4 {
-		return 0, 0, false
-	}
-	return (h1 << 12) | (h2 << 8) | (h3 << 4) | h4, pos + 4, true
-}
-
-func decodeOctalEscape(text string, pos int) (rune, int) {
-	ch := text[pos]
-	val := rune(ch - '0')
-	pos++
-	if ch <= '3' && pos < len(text) && text[pos] >= '0' && text[pos] <= '7' {
-		val = val*8 + rune(text[pos]-'0')
-		pos++
-	}
-	if pos < len(text) && text[pos] >= '0' && text[pos] <= '7' {
-		val = val*8 + rune(text[pos]-'0')
-		pos++
-	}
-	return val, pos
 }

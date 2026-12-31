@@ -7,7 +7,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils/sourceindex"
 )
 
 // sourceIndexPromoteThreshold is the per-file direct lexical probe count past
@@ -21,15 +20,15 @@ const sourceIndexPromoteThreshold = 8
 
 // SourceFileMayHaveIdentifierInContext is the adaptive file-cached equivalent
 // of [SourceFileMayHaveIdentifier]. It uses a zero-allocation direct text scan
-// for low-probe single-rule runs and promotes to [sourceindex.For] once a file
+// for low-probe single-rule runs and promotes to [SourceTextIndexFor] once a file
 // exceeds the probe threshold (or immediately when an index is already cached).
 func SourceFileMayHaveIdentifierInContext(ctx rule.RuleContext, name string) bool {
 	if cache := ctx.FileCache(); cache != nil {
-		if idx := sourceindex.Peek(ctx); idx != nil {
+		if idx := PeekSourceTextIndex(ctx); idx != nil {
 			return idx.MayHaveIdentifier(name)
 		}
 		if cache.BumpSourceIndexProbes(1) > sourceIndexPromoteThreshold {
-			return sourceindex.For(ctx).MayHaveIdentifier(name)
+			return SourceTextIndexFor(ctx).MayHaveIdentifier(name)
 		}
 	}
 	return SourceFileMayHaveIdentifier(ctx.SourceFile, name)
@@ -56,13 +55,13 @@ func SourceFileMayHaveAnyIdentifierInContext(ctx rule.RuleContext, names ...stri
 	if cache == nil {
 		return SourceFileMayHaveAnyIdentifier(sf, names...)
 	}
-	if idx := sourceindex.Peek(ctx); idx != nil {
+	if idx := PeekSourceTextIndex(ctx); idx != nil {
 		return idx.MayHaveAnyIdentifier(names...)
 	}
 	text := sf.Text()
 	for _, name := range names {
 		if cache.BumpSourceIndexProbes(1) > sourceIndexPromoteThreshold {
-			return sourceindex.For(ctx).MayHaveAnyIdentifier(names...)
+			return SourceTextIndexFor(ctx).MayHaveAnyIdentifier(names...)
 		}
 		if hasValidVerbatimOccurrence(text, name) {
 			return true
@@ -97,14 +96,14 @@ func SourceFileMayHaveMatchingIdentifierInContext(ctx rule.RuleContext, names []
 	if cache == nil {
 		return SourceFileMayHaveMatchingIdentifier(sf, names, match)
 	}
-	if idx := sourceindex.Peek(ctx); idx != nil {
+	if idx := PeekSourceTextIndex(ctx); idx != nil {
 		return idx.MayHaveMatchingIdentifier(names, match)
 	}
 	text := sf.Text()
 	state := escapeMaskState{remaining: len(names)}
 	for i, name := range names {
 		if cache.BumpSourceIndexProbes(1) > sourceIndexPromoteThreshold {
-			idx := sourceindex.For(ctx)
+			idx := SourceTextIndexFor(ctx)
 			if state.remaining == len(names) {
 				return idx.MayHaveMatchingIdentifier(names, match)
 			}
@@ -144,7 +143,7 @@ func SourceFileMayHaveJSXInContext(ctx rule.RuleContext) bool {
 		if mayHave, ok := cache.JSXMayHave(); ok {
 			return mayHave
 		}
-		if idx := sourceindex.Peek(ctx); idx != nil {
+		if idx := PeekSourceTextIndex(ctx); idx != nil {
 			mayHave := idx.MayHaveJSX(sf)
 			cache.SetJSXMayHave(mayHave)
 			return mayHave

@@ -3,9 +3,7 @@ package moduleresolver
 import (
 	"encoding/binary"
 	"maps"
-	"reflect"
 	"slices"
-	"unsafe"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -35,7 +33,6 @@ type PreparedOptions struct {
 // and empty lists retain distinct identities, including when defaults apply.
 // Later mutations to the caller's options do not change this snapshot.
 func PrepareOptions(options Options) *PreparedOptions {
-	options.prepared = nil
 	options.Extensions = slices.Clone(options.Extensions)
 	options.Modules = slices.Clone(options.Modules)
 	options.Paths = slices.Clone(options.Paths)
@@ -270,66 +267,14 @@ func (options *PreparedOptions) Digest() OptionsDigest {
 	return options.key
 }
 
-// SnapshotOptions returns a read-only Options value bound to this snapshot so
-// callers that pass Options by value into Resolve skip option hashing and
-// alias compilation. Callers must not mutate the elements of returned slices
-// or maps in place; replacing any field value invalidates the binding.
-func (options *PreparedOptions) SnapshotOptions() Options {
+// RawOptions returns a plain copy of the un-defaulted Options captured by this
+// snapshot (for deriving a modified snapshot via PrepareOptions). Callers must
+// not mutate elements of returned slices or maps in place.
+func (options *PreparedOptions) RawOptions() Options {
 	if options == nil {
 		return Options{}
 	}
-	snapshot := options.raw
-	snapshot.prepared = options
-	return snapshot
-}
-
-// Prepared returns the bound *PreparedOptions snapshot when options still
-// matches the snapshot's field headers, or nil otherwise.
-func (options Options) Prepared() *PreparedOptions {
-	if options.prepared == nil || !options.matchesPrepared() {
-		return nil
-	}
-	return options.prepared
-}
-
-func sameSliceHeader[T any](a, b []T) bool {
-	if (a == nil) != (b == nil) || len(a) != len(b) {
-		return false
-	}
-	return len(a) == 0 || unsafe.SliceData(a) == unsafe.SliceData(b)
-}
-
-func sameExtensionAliasesHeader(a, b map[string][]string) bool {
-	if (a == nil) != (b == nil) || len(a) != len(b) {
-		return false
-	}
-	if len(a) == 0 {
-		return true
-	}
-	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
-}
-
-func (options Options) matchesPrepared() bool {
-	raw := &options.prepared.raw
-	return options.FullySpecified == raw.FullySpecified &&
-		options.IgnoreExports == raw.IgnoreExports &&
-		options.LiteralPaths == raw.LiteralPaths &&
-		options.PreserveSymlinks == raw.PreserveSymlinks &&
-		options.NoDirectory == raw.NoDirectory &&
-		options.NodeMain == raw.NodeMain &&
-		options.NodeExports == raw.NodeExports &&
-		options.AliasPackageTargets == raw.AliasPackageTargets &&
-		options.NoSelfReference == raw.NoSelfReference &&
-		sameSliceHeader(options.Extensions, raw.Extensions) &&
-		sameSliceHeader(options.Modules, raw.Modules) &&
-		sameSliceHeader(options.Paths, raw.Paths) &&
-		sameSliceHeader(options.Conditions, raw.Conditions) &&
-		sameSliceHeader(options.Aliases, raw.Aliases) &&
-		sameSliceHeader(options.Fallbacks, raw.Fallbacks) &&
-		sameSliceHeader(options.MainFields, raw.MainFields) &&
-		sameSliceHeader(options.MainFiles, raw.MainFiles) &&
-		sameSliceHeader(options.AliasFields, raw.AliasFields) &&
-		sameExtensionAliasesHeader(options.ExtensionAliases, raw.ExtensionAliases)
+	return options.raw
 }
 
 // Resolve uses the same generation cache and resolution semantics as Resolve,

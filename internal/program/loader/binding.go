@@ -533,21 +533,9 @@ func (s *Session) appendCompatibilityProgramsWithOptions(
 		for _, target := range group {
 			rootFileNames = append(rootFileNames, target.Path)
 		}
-		var (
-			genBefore     *sourceGeneration
-			versionBefore batchResolverVersion
-			sharedFS      *lintprogram.SharedFSCache
-		)
+		var fsLease sharedFSCacheLease
 		if sharedFSCaches != nil {
-			genBefore = s.refreshSnapshots()
-			versionBefore = genBefore.resolverVersion()
-			if genBefore.tracksWrites() {
-				if versionBefore.writeInFlight() {
-					sharedFSCaches.evict(nil, versionBefore)
-				} else {
-					sharedFS = sharedFSCaches.get(genBefore.compilerFS(), versionBefore)
-				}
-			}
+			_, fsLease = s.beginSharedFSCache(sharedFSCaches)
 		}
 		compilerProgram, err := s.context.createCompatibilityProgramWithSnapshots(
 			singleThreaded,
@@ -556,15 +544,7 @@ func (s *Session) appendCompatibilityProgramsWithOptions(
 			rootFileNames,
 			snapshotMode,
 		)
-		if sharedFS != nil {
-			afterGen := s.refreshSnapshots()
-			afterVersion := afterGen.resolverVersion()
-			fsMismatch := compilerProgram != nil && (compilerProgram.Host() == nil || !sameComparableFS(compilerProgram.Host().FS(), genBefore.compilerFS()))
-			if afterGen != genBefore || afterVersion != versionBefore || fsMismatch {
-				sharedFSCaches.evict(sharedFS, afterVersion)
-				sharedFS = nil
-			}
-		}
+		sharedFS := fsLease.commit(s, compilerProgram)
 		if err != nil {
 			return fmt.Errorf("create Program for %d lint target(s): %w", len(rootFileNames), err)
 		}
@@ -878,6 +858,75 @@ func (c *sharedFSCacheState) release() {
 	c.mu.Unlock()
 }
 
+// sharedFSCacheLease tracks one generation-guarded SharedFSCache acquisition
+// across a Program build and evicts the cache if the session's filesystem
+// generation, write version, or effective compiler FS changes before completion.
+type sharedFSCacheLease struct {
+	state         *sharedFSCacheState
+	genBefore     *sourceGeneration
+	versionBefore batchResolverVersion
+	fs            vfs.FS
+	cache         *lintprogram.SharedFSCache
+}
+
+func (c *sharedFSCacheState) begin(
+	gen *sourceGeneration,
+	version batchResolverVersion,
+	fs vfs.FS,
+) sharedFSCacheLease {
+	if c == nil || gen == nil || !gen.tracksWrites() {
+		return sharedFSCacheLease{}
+	}
+	if version.writeInFlight() {
+		c.evict(nil, version)
+		return sharedFSCacheLease{}
+	}
+	return sharedFSCacheLease{
+		state:         c,
+		genBefore:     gen,
+		versionBefore: version,
+		fs:            fs,
+		cache:         c.get(fs, version),
+	}
+}
+
+func (s *Session) beginSharedFSCache(state *sharedFSCacheState) (*sourceGeneration, sharedFSCacheLease) {
+	gen := s.refreshSnapshots()
+	if state == nil || gen == nil {
+		return gen, sharedFSCacheLease{}
+	}
+	return gen, state.begin(gen, gen.resolverVersion(), gen.compilerFS())
+}
+
+func (l sharedFSCacheLease) active() bool {
+	return l.cache != nil
+}
+
+func (l sharedFSCacheLease) commitWithSnapshot(
+	afterGen *sourceGeneration,
+	afterVersion batchResolverVersion,
+	fsMismatch bool,
+) *lintprogram.SharedFSCache {
+	if l.cache == nil {
+		return nil
+	}
+	if afterGen != l.genBefore || afterVersion != l.versionBefore || fsMismatch {
+		l.state.evict(l.cache, afterVersion)
+		return nil
+	}
+	return l.cache
+}
+
+func (l sharedFSCacheLease) commit(s *Session, cp *compiler.Program) *lintprogram.SharedFSCache {
+	if l.cache == nil {
+		return nil
+	}
+	afterGen := s.refreshSnapshots()
+	afterVersion := afterGen.resolverVersion()
+	fsMismatch := cp != nil && (cp.Host() == nil || !sameComparableFS(cp.Host().FS(), l.fs))
+	return l.commitWithSnapshot(afterGen, afterVersion, fsMismatch)
+}
+
 func (s *Session) sharedFSCacheForProjectSet(set ProjectSet, unboundGroupCount int) *sharedFSCacheState {
 	if unboundGroupCount <= 0 {
 		return nil
@@ -1015,19 +1064,13 @@ func (s *Session) appendSortedRootGroupWithCache(
 		gen, host, versionBefore, tracksWrites = s.rootBatchCompilerHost(currentDirectory, snapshotMode, cacheASTs)
 	}
 	var sharedResolver *lintprogram.SharedResolver
-	var sharedFS *lintprogram.SharedFSCache
+	var fsLease sharedFSCacheLease
 	if universe == nil {
 		if sharedResolvers != nil && tracksWrites && !versionBefore.writeInFlight() &&
 			!gen.hasCaseInsensitiveOverlayManifest(hostfs.VFSCaseSensitivity(gen.fs())) {
 			sharedResolver = sharedResolvers.get(host, options, versionBefore)
 		}
-		if sharedFSCaches != nil && tracksWrites {
-			if versionBefore.writeInFlight() {
-				sharedFSCaches.evict(nil, versionBefore)
-			} else {
-				sharedFS = sharedFSCaches.get(host.FS(), versionBefore)
-			}
-		}
+		fsLease = sharedFSCaches.begin(gen, versionBefore, host.FS())
 	}
 	// Resolve imports eagerly during batch construction by default so published
 	// Programs stay frozen after Load() returns unless the caller opted into
@@ -1047,19 +1090,15 @@ func (s *Session) appendSortedRootGroupWithCache(
 		KnownRootPaths:       knownRootPaths,
 		LazyModuleResolution: lazyModuleResolution,
 	})
-	if universe == nil && (sharedResolver != nil || sharedFS != nil) {
+	var sharedFS *lintprogram.SharedFSCache
+	if universe == nil && (sharedResolver != nil || fsLease.active()) {
 		afterGen := s.refreshSnapshots()
 		afterVersion := afterGen.resolverVersion()
-		fsMismatch := sharedFS != nil && !sameComparableFS(afterGen.compilerFS(), host.FS())
-		if afterGen != gen || afterVersion != versionBefore || fsMismatch {
-			if sharedResolver != nil {
-				sharedResolvers.evict(sharedResolver, afterVersion)
-			}
-			if sharedFS != nil {
-				sharedFSCaches.evict(sharedFS, afterVersion)
-				sharedFS = nil
-			}
+		fsMismatch := fsLease.active() && !sameComparableFS(afterGen.compilerFS(), fsLease.fs)
+		if sharedResolver != nil && (afterGen != gen || afterVersion != versionBefore || fsMismatch) {
+			sharedResolvers.evict(sharedResolver, afterVersion)
 		}
+		sharedFS = fsLease.commitWithSnapshot(afterGen, afterVersion, fsMismatch)
 	}
 	if err != nil {
 		return err

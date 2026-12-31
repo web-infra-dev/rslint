@@ -14,7 +14,7 @@ type FileCache struct {
 	Options *OptionCache
 
 	// sourceIndex stores the per-file lexical pre-index (owned by
-	// internal/utils/sourceindex) directly on FileCache so multi-rule
+	// internal/utils) directly on FileCache so multi-rule
 	// pre-filters avoid allocating or hashing the generic values map.
 	// sourceIndexProbes counts direct lexical probes before index promotion so
 	// single-rule runs stay zero-allocation while multi-rule runs promote to

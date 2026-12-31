@@ -117,10 +117,6 @@ func (s *Session) reuseASTsEnabled() bool {
 	return s != nil && s.reuseState != nil
 }
 
-func (s *Session) wrapCompilerPrograms(programs []*compiler.Program) []*lintprogram.Program {
-	return s.wrapCompilerProgramsWithSharedFSCache(programs, nil, nil)
-}
-
 func (s *Session) wrapCompilerProgramsWithSharedFSCache(
 	programs []*compiler.Program,
 	expectedGen *sourceGeneration,

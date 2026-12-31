@@ -1,4 +1,4 @@
-package sourceindex_test
+package utils
 
 // cspell:ignore romise omise Promis allback llback erload mred ntch ilter
 
@@ -14,8 +14,6 @@ import (
 	tsparser "github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/sourceindex"
 )
 
 func parseSource(src string, fileName string, scriptKind core.ScriptKind) *ast.SourceFile {
@@ -303,7 +301,7 @@ func TestSourceTextIndex_IdentifierSoundness(t *testing.T) {
 				scriptKind = core.ScriptKindTS
 			}
 			sf := parseSource(tc.code, fileName, scriptKind)
-			idx := sourceindex.Build(sf)
+			idx := BuildSourceTextIndex(sf)
 
 			gotSingle := idx.MayHaveIdentifier(tc.target)
 			gotAny := idx.MayHaveAnyIdentifier("nonexistent_sentinel_name", tc.target)
@@ -315,7 +313,7 @@ func TestSourceTextIndex_IdentifierSoundness(t *testing.T) {
 					return name == tc.target
 				},
 			)
-			refSingle := utils.SourceFileMayHaveIdentifier(sf, tc.target)
+			refSingle := SourceFileMayHaveIdentifier(sf, tc.target)
 			exact := sf.HasIdentifier(tc.target)
 
 			if exact != tc.wantExact {
@@ -388,7 +386,7 @@ func TestSourceTextIndex_JSXSoundnessAndPrecision(t *testing.T) {
 			if hasJSX != tc.wantJSX {
 				t.Fatalf("unexpected AST JSX oracle = %v, want %v (code: %q)", hasJSX, tc.wantJSX, tc.code)
 			}
-			idx := sourceindex.Build(sf)
+			idx := BuildSourceTextIndex(sf)
 			got := idx.MayHaveJSX(sf)
 			if hasJSX && !got {
 				t.Fatalf("FALSE NEGATIVE: MayHaveJSX = false, but AST contains JSX (code: %q)", tc.code)
@@ -398,7 +396,7 @@ func TestSourceTextIndex_JSXSoundnessAndPrecision(t *testing.T) {
 			}
 			// Verify context helper matches.
 			ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
-			if gotCtx := utils.SourceFileMayHaveJSXInContext(ctx); gotCtx != got {
+			if gotCtx := SourceFileMayHaveJSXInContext(ctx); gotCtx != got {
 				t.Fatalf("SourceFileMayHaveJSXInContext = %v, want %v", gotCtx, got)
 			}
 		})
@@ -409,7 +407,7 @@ func TestSourceTextIndex_PrecisionAndNilSafety(t *testing.T) {
 	t.Parallel()
 
 	// Nil receiver and nil SourceFile safety
-	var nilIdx *sourceindex.SourceTextIndex
+	var nilIdx *SourceTextIndex
 	if !nilIdx.MayHaveIdentifier("Promise") {
 		t.Fatal("nil index must conservatively return true for MayHaveIdentifier")
 	}
@@ -422,19 +420,19 @@ func TestSourceTextIndex_PrecisionAndNilSafety(t *testing.T) {
 	if nilIdx.MayHaveJSX(nil) {
 		t.Fatal("nil index with nil SourceFile must return false for MayHaveJSX")
 	}
-	if !sourceindex.Build(nil).MayHaveIdentifier("Promise") {
+	if !BuildSourceTextIndex(nil).MayHaveIdentifier("Promise") {
 		t.Fatal("Build(nil) must conservatively return true for MayHaveIdentifier")
 	}
-	if sourceindex.Build(nil).MayHaveAnyIdentifier() {
+	if BuildSourceTextIndex(nil).MayHaveAnyIdentifier() {
 		t.Fatal("Build(nil) must return false for empty MayHaveAnyIdentifier")
 	}
-	if sourceindex.Build(nil).MayHaveJSX(nil) {
+	if BuildSourceTextIndex(nil).MayHaveJSX(nil) {
 		t.Fatal("Build(nil).MayHaveJSX(nil) must return false")
 	}
 
 	// Empty diagnostic-free file
 	emptySF := parseSource("", "/empty.ts", core.ScriptKindTS)
-	emptyIdx := sourceindex.Build(emptySF)
+	emptyIdx := BuildSourceTextIndex(emptySF)
 	if emptyIdx.MayHaveIdentifier("Promise") {
 		t.Fatal("empty file should not match Promise")
 	}
@@ -477,7 +475,7 @@ func TestSourceTextIndex_PrecisionAndNilSafety(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			sf := parseSource(tc.code, "/cold.ts", core.ScriptKindTS)
-			idx := sourceindex.Build(sf)
+			idx := BuildSourceTextIndex(sf)
 			if got := idx.MayHaveIdentifier(tc.target); got != tc.want {
 				t.Fatalf("MayHaveIdentifier(%q) = %v, want %v", tc.target, got, tc.want)
 			}
@@ -499,19 +497,19 @@ export function formatPath(lineNumber: number, globalThisRef: unknown) {
 	ctx1 := (rule.RuleContext{SourceFile: sf}).WithFileCache(cache)
 	ctx2 := (rule.RuleContext{SourceFile: sf}).WithFileCache(cache)
 
-	idx1 := sourceindex.For(ctx1)
-	idx2 := sourceindex.For(ctx2)
+	idx1 := SourceTextIndexFor(ctx1)
+	idx2 := SourceTextIndexFor(ctx2)
 	if idx1 != idx2 {
-		t.Fatal("expected sourceindex.For to share one instance per FileCache")
+		t.Fatal("expected SourceTextIndexFor to share one instance per FileCache")
 	}
 
-	other := sourceindex.For((rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache()))
+	other := SourceTextIndexFor((rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache()))
 	if other == idx1 {
 		t.Fatal("expected distinct FileCache instances not to share a SourceTextIndex")
 	}
 
 	// Context without FileCache builds cleanly without panicking.
-	uncached := sourceindex.For(rule.RuleContext{SourceFile: sf})
+	uncached := SourceTextIndexFor(rule.RuleContext{SourceFile: sf})
 	if uncached == nil || uncached.MayHaveIdentifier("Promise") {
 		t.Fatal("expected uncached For(ctx) to return a working index")
 	}
@@ -544,7 +542,7 @@ func TestSourceTextIndex_DenseAndNumericTablesNoFalsePositives(t *testing.T) {
 			fmt.Fprintf(&sb, "emit(%d);\n", i)
 		}
 		sf := parseSource(sb.String(), "/numeric_table.ts", core.ScriptKindTS)
-		idx := sourceindex.Build(sf)
+		idx := BuildSourceTextIndex(sf)
 
 		for _, absent := range []string{"Math", "JSON", "it", "test", "describe", "window", "Promise"} {
 			if idx.MayHaveIdentifier(absent) {
@@ -565,7 +563,7 @@ func TestSourceTextIndex_DenseAndNumericTablesNoFalsePositives(t *testing.T) {
 			fmt.Fprintf(&sb, "fn%d();\n", i)
 		}
 		sf := parseSource(sb.String(), "/dense_identifiers.ts", core.ScriptKindTS)
-		idx := sourceindex.Build(sf)
+		idx := BuildSourceTextIndex(sf)
 
 		for _, absent := range []string{"Math", "JSON", "it", "test", "describe", "window", "Promise"} {
 			if idx.MayHaveIdentifier(absent) {
@@ -581,7 +579,7 @@ func TestSourceTextIndex_DenseAndNumericTablesNoFalsePositives(t *testing.T) {
 		// Even when the Bloom filter is saturated, escaped identifiers must never be missed.
 		sb.WriteString("const escaped = M\\u0061th;\n")
 		escapedSF := parseSource(sb.String(), "/dense_escaped.ts", core.ScriptKindTS)
-		escapedIdx := sourceindex.Build(escapedSF)
+		escapedIdx := BuildSourceTextIndex(escapedSF)
 		if !escapedIdx.MayHaveIdentifier("Math") {
 			t.Fatal("FALSE NEGATIVE for escaped Math on dense 4096-identifier file")
 		}
@@ -639,7 +637,7 @@ func TestSourceFileMayHaveJSXInContext_SkipsIndexOnNonJSXFiles(t *testing.T) {
 	ctx := rule.RuleContext{SourceFile: sf}
 
 	allocs := testing.AllocsPerRun(10, func() {
-		if utils.SourceFileMayHaveJSXInContext(ctx) {
+		if SourceFileMayHaveJSXInContext(ctx) {
 			t.Fatal("expected false for plain .ts file")
 		}
 	})
@@ -652,7 +650,7 @@ func TestSourceTextIndex_MayHaveMatchingIdentifierLazy(t *testing.T) {
 	t.Parallel()
 
 	sf := parseSource("window; globalThis; self;\n", "/lazy.ts", core.ScriptKindTS)
-	idx := sourceindex.Build(sf)
+	idx := BuildSourceTextIndex(sf)
 	names := []string{"Math", "JSON", "window", "globalThis", "self"}
 	var checked []string
 	got := idx.MayHaveMatchingIdentifier(names, func(name string) bool {
@@ -668,7 +666,7 @@ func TestSourceTextIndex_MayHaveMatchingIdentifierLazy(t *testing.T) {
 
 	// Diagnostics fall back to checking match in order.
 	broken := parseSource("const = ;", "/broken.ts", core.ScriptKindTS)
-	brokenIdx := sourceindex.Build(broken)
+	brokenIdx := BuildSourceTextIndex(broken)
 	checked = nil
 	if !brokenIdx.MayHaveMatchingIdentifier([]string{"a", "b", "c"}, func(name string) bool {
 		checked = append(checked, name)
@@ -745,7 +743,7 @@ func TestSourceTextIndex_RandomizedSoundness(t *testing.T) {
 		}
 		src := sb.String()
 		sf := parseSource(src, fmt.Sprintf("/fuzz_%d%s", iter, k.ext), k.kind)
-		idx := sourceindex.Build(sf)
+		idx := BuildSourceTextIndex(sf)
 
 		// Collect every AST identifier/literal text directly as the ground-truth set.
 		var oracleNames []string
@@ -801,7 +799,7 @@ func BenchmarkSourceTextIndex_MultiRuleMisses(b *testing.B) {
 	b.Run("SourceTextIndex_BuildAndQueryAll", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			idx := sourceindex.Build(sf)
+			idx := BuildSourceTextIndex(sf)
 			for _, set := range querySets {
 				if idx.MayHaveAnyIdentifier(set...) {
 					for _, name := range set {
@@ -819,7 +817,7 @@ func BenchmarkSourceTextIndex_MultiRuleMisses(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			for _, set := range querySets {
-				if utils.SourceFileMayHaveAnyIdentifier(sf, set...) {
+				if SourceFileMayHaveAnyIdentifier(sf, set...) {
 					b.Fatal("unexpected match")
 				}
 			}
@@ -830,7 +828,7 @@ func BenchmarkSourceTextIndex_MultiRuleMisses(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
-			if utils.SourceFileMayHaveIdentifierInContext(ctx, "Promise") {
+			if SourceFileMayHaveIdentifierInContext(ctx, "Promise") {
 				b.Fatal("unexpected match")
 			}
 		}
@@ -841,7 +839,7 @@ func BenchmarkSourceTextIndex_MultiRuleMisses(b *testing.B) {
 		for b.Loop() {
 			ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
 			for _, set := range querySets {
-				if utils.SourceFileMayHaveAnyIdentifierInContext(ctx, set...) {
+				if SourceFileMayHaveAnyIdentifierInContext(ctx, set...) {
 					b.Fatal("unexpected match")
 				}
 			}
@@ -858,14 +856,14 @@ func BenchmarkSourceTextIndex_MultiRuleMisses(b *testing.B) {
 		for b.Loop() {
 			var cache rule.FileCache
 			ctx := (rule.RuleContext{SourceFile: earlySF}).WithFileCache(&cache)
-			if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, methods...) {
+			if !SourceFileMayHaveAnyIdentifierInContext(ctx, methods...) {
 				b.Fatal("expected early match")
 			}
 		}
 	})
 
 	b.Run("HotToken_PresentHit", func(b *testing.B) {
-		idx := sourceindex.Build(sf)
+		idx := BuildSourceTextIndex(sf)
 		b.ReportAllocs()
 		for b.Loop() {
 			if !idx.MayHaveIdentifier("return") || !idx.MayHaveIdentifier("function") || !idx.MayHaveIdentifier("export") {
@@ -875,7 +873,7 @@ func BenchmarkSourceTextIndex_MultiRuleMisses(b *testing.B) {
 	})
 
 	b.Run("HotToken_AbsentMiss", func(b *testing.B) {
-		idx := sourceindex.Build(sf)
+		idx := BuildSourceTextIndex(sf)
 		b.ReportAllocs()
 		for b.Loop() {
 			if idx.MayHaveIdentifier("Promise") || idx.MayHaveIdentifier("await") || idx.MayHaveIdentifier("require") {
@@ -895,31 +893,31 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	// 1..8 single probes stay zero-alloc and do NOT build SourceTextIndex.
 	cache := rule.NewFileCache()
 	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(cache)
-	if sourceindex.Peek(ctx) != nil {
+	if PeekSourceTextIndex(ctx) != nil {
 		t.Fatal("fresh FileCache must have nil Peek(ctx)")
 	}
 	probes := []string{"Promise", "RegExp", "eval", "Symbol", "Proxy", "Reflect", "WeakMap", "WeakSet"}
 	for i, name := range probes {
-		if utils.SourceFileMayHaveIdentifierInContext(ctx, name) {
+		if SourceFileMayHaveIdentifierInContext(ctx, name) {
 			t.Fatalf("unexpected hit for %q", name)
 		}
-		if sourceindex.Peek(ctx) != nil {
+		if PeekSourceTextIndex(ctx) != nil {
 			t.Fatalf("probe #%d (%q) promoted SourceTextIndex early", i+1, name)
 		}
 	}
 	// Probe #9 exceeds threshold and promotes to SourceTextIndex.
-	if utils.SourceFileMayHaveIdentifierInContext(ctx, "Map") {
+	if SourceFileMayHaveIdentifierInContext(ctx, "Map") {
 		t.Fatal("unexpected hit for Map")
 	}
-	idx := sourceindex.Peek(ctx)
+	idx := PeekSourceTextIndex(ctx)
 	if idx == nil {
 		t.Fatal("probe #9 did not promote SourceTextIndex")
 	}
-	if sourceindex.For(ctx) != idx {
+	if SourceTextIndexFor(ctx) != idx {
 		t.Fatal("For(ctx) did not return promoted SourceTextIndex")
 	}
 	// Subsequent probes hit the promoted index.
-	if !utils.SourceFileMayHaveIdentifierInContext(ctx, "return") {
+	if !SourceFileMayHaveIdentifierInContext(ctx, "return") {
 		t.Fatal("expected hit for present hot token return after promotion")
 	}
 
@@ -928,20 +926,20 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	largeCache := rule.NewFileCache()
 	largeCtx := (rule.RuleContext{SourceFile: sf}).WithFileCache(largeCache)
 	largeNames := []string{"Promise", "RegExp", "eval", "Symbol", "Proxy", "Reflect", "WeakMap", "WeakSet", "Map"}
-	if utils.SourceFileMayHaveAnyIdentifierInContext(largeCtx, largeNames...) {
+	if SourceFileMayHaveAnyIdentifierInContext(largeCtx, largeNames...) {
 		t.Fatal("unexpected hit for largeNames")
 	}
-	if sourceindex.Peek(largeCtx) == nil {
+	if PeekSourceTextIndex(largeCtx) == nil {
 		t.Fatal("9-name all-miss MayHaveAnyIdentifierInContext did not promote")
 	}
 
 	// Matching multi-name query (>8 names) where all candidates miss also promotes.
 	matchCache := rule.NewFileCache()
 	matchCtx := (rule.RuleContext{SourceFile: sf}).WithFileCache(matchCache)
-	if utils.SourceFileMayHaveMatchingIdentifierInContext(matchCtx, largeNames, func(string) bool { return true }) {
+	if SourceFileMayHaveMatchingIdentifierInContext(matchCtx, largeNames, func(string) bool { return true }) {
 		t.Fatal("unexpected hit for MayHaveMatchingIdentifierInContext")
 	}
-	if sourceindex.Peek(matchCtx) == nil {
+	if PeekSourceTextIndex(matchCtx) == nil {
 		t.Fatal("9-name all-miss MayHaveMatchingIdentifierInContext did not promote")
 	}
 
@@ -955,10 +953,10 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	earlyHitSF := parseSource("xs.every(fn);\n"+sb.String(), "/early_hit.ts", core.ScriptKindTS)
 	earlyCache := rule.NewFileCache()
 	earlyCtx := (rule.RuleContext{SourceFile: earlyHitSF}).WithFileCache(earlyCache)
-	if !utils.SourceFileMayHaveAnyIdentifierInContext(earlyCtx, twelveNames...) {
+	if !SourceFileMayHaveAnyIdentifierInContext(earlyCtx, twelveNames...) {
 		t.Fatal("expected early hit for \"every\"")
 	}
-	if sourceindex.Peek(earlyCtx) != nil {
+	if PeekSourceTextIndex(earlyCtx) != nil {
 		t.Fatal("12-name cold call with candidate-0 hit unexpectedly built SourceTextIndex")
 	}
 	if got := earlyCache.BumpSourceIndexProbes(0); got != 1 {
@@ -967,10 +965,10 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	earlyAllocs := testing.AllocsPerRun(50, func() {
 		var localCache rule.FileCache
 		localCtx := (rule.RuleContext{SourceFile: earlyHitSF}).WithFileCache(&localCache)
-		if !utils.SourceFileMayHaveAnyIdentifierInContext(localCtx, twelveNames...) {
+		if !SourceFileMayHaveAnyIdentifierInContext(localCtx, twelveNames...) {
 			t.Fatal("expected early hit")
 		}
-		if sourceindex.Peek(localCtx) != nil {
+		if PeekSourceTextIndex(localCtx) != nil {
 			t.Fatal("unexpected SourceTextIndex build on early hit")
 		}
 	})
@@ -981,10 +979,10 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	// Same 12 names when all 12 miss promotes after the 8th miss (on probe #9).
 	allMissCache := rule.NewFileCache()
 	allMissCtx := (rule.RuleContext{SourceFile: sf}).WithFileCache(allMissCache)
-	if utils.SourceFileMayHaveAnyIdentifierInContext(allMissCtx, twelveNames...) {
+	if SourceFileMayHaveAnyIdentifierInContext(allMissCtx, twelveNames...) {
 		t.Fatal("unexpected hit when all 12 names are absent")
 	}
-	if sourceindex.Peek(allMissCtx) == nil {
+	if PeekSourceTextIndex(allMissCtx) == nil {
 		t.Fatal("12-name all-miss cold call did not promote SourceTextIndex")
 	}
 	if got := allMissCache.BumpSourceIndexProbes(0); got != 9 {
@@ -995,10 +993,10 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	// negative even though candidates 0..7 miss verbatim before promotion.
 	escapedEarlySF := parseSource("const x = \\u0065very;\n"+sb.String(), "/escaped_early.ts", core.ScriptKindTS)
 	escapedEarlyCtx := (rule.RuleContext{SourceFile: escapedEarlySF}).WithFileCache(rule.NewFileCache())
-	if !utils.SourceFileMayHaveAnyIdentifierInContext(escapedEarlyCtx, twelveNames...) {
+	if !SourceFileMayHaveAnyIdentifierInContext(escapedEarlyCtx, twelveNames...) {
 		t.Fatal("FALSE NEGATIVE for escaped candidate 0 in 12-name cold call")
 	}
-	if sourceindex.Peek(escapedEarlyCtx) == nil {
+	if PeekSourceTextIndex(escapedEarlyCtx) == nil {
 		t.Fatal("expected escaped candidate 0 in 12-name cold call to promote after 8 verbatim misses")
 	}
 
@@ -1008,10 +1006,10 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	partialHitCache := rule.NewFileCache()
 	partialHitCache.BumpSourceIndexProbes(6)
 	partialHitCtx := (rule.RuleContext{SourceFile: partialHitSF}).WithFileCache(partialHitCache)
-	if !utils.SourceFileMayHaveAnyIdentifierInContext(partialHitCtx, twelveNames...) {
+	if !SourceFileMayHaveAnyIdentifierInContext(partialHitCtx, twelveNames...) {
 		t.Fatal("expected hit on candidate 1 within remaining cold budget")
 	}
-	if sourceindex.Peek(partialHitCtx) != nil {
+	if PeekSourceTextIndex(partialHitCtx) != nil {
 		t.Fatal("hit at exact threshold probe #8 unexpectedly promoted SourceTextIndex")
 	}
 
@@ -1022,12 +1020,12 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	earlyMatchAllocs := testing.AllocsPerRun(50, func() {
 		var localCache rule.FileCache
 		localCtx := (rule.RuleContext{SourceFile: earlyHitSF}).WithFileCache(&localCache)
-		if !utils.SourceFileMayHaveMatchingIdentifierInContext(localCtx, twelveNames, func(name string) bool {
+		if !SourceFileMayHaveMatchingIdentifierInContext(localCtx, twelveNames, func(name string) bool {
 			return name == "every"
 		}) {
 			t.Fatal("expected early matching hit")
 		}
-		if sourceindex.Peek(localCtx) != nil {
+		if PeekSourceTextIndex(localCtx) != nil {
 			t.Fatal("unexpected SourceTextIndex build on early matching hit")
 		}
 	})
@@ -1038,7 +1036,7 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	rejectedThenEscapedSF := parseSource("xs.every(fn); const y = \\u0066ilter;\n"+sb.String(), "/rejected_escaped.ts", core.ScriptKindTS)
 	rejectedThenEscapedCtx := (rule.RuleContext{SourceFile: rejectedThenEscapedSF}).WithFileCache(rule.NewFileCache())
 	matchCalls := map[string]int{}
-	if !utils.SourceFileMayHaveMatchingIdentifierInContext(rejectedThenEscapedCtx, twelveNames, func(name string) bool {
+	if !SourceFileMayHaveMatchingIdentifierInContext(rejectedThenEscapedCtx, twelveNames, func(name string) bool {
 		matchCalls[name]++
 		return name == "filter"
 	}) {
@@ -1052,13 +1050,13 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	}
 
 	// Edge cases: empty names and nil FileCache.
-	if utils.SourceFileMayHaveAnyIdentifierInContext(earlyCtx) {
+	if SourceFileMayHaveAnyIdentifierInContext(earlyCtx) {
 		t.Fatal("empty MayHaveAnyIdentifierInContext must return false")
 	}
-	if !utils.SourceFileMayHaveAnyIdentifierInContext(rule.RuleContext{SourceFile: earlyHitSF}, twelveNames...) {
+	if !SourceFileMayHaveAnyIdentifierInContext(rule.RuleContext{SourceFile: earlyHitSF}, twelveNames...) {
 		t.Fatal("nil FileCache MayHaveAnyIdentifierInContext must still match")
 	}
-	if utils.SourceFileMayHaveAnyIdentifierInContext(rule.RuleContext{SourceFile: sf}, twelveNames...) {
+	if SourceFileMayHaveAnyIdentifierInContext(rule.RuleContext{SourceFile: sf}, twelveNames...) {
 		t.Fatal("nil FileCache MayHaveAnyIdentifierInContext unexpectedly matched")
 	}
 
@@ -1066,10 +1064,10 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	allocs := testing.AllocsPerRun(50, func() {
 		localCache := rule.FileCache{}
 		localCtx := (rule.RuleContext{SourceFile: sf}).WithFileCache(&localCache)
-		if utils.SourceFileMayHaveIdentifierInContext(localCtx, "Promise") {
+		if SourceFileMayHaveIdentifierInContext(localCtx, "Promise") {
 			t.Fatal("unexpected hit")
 		}
-		if !utils.SourceFileMayHaveIdentifierInContext(localCtx, "return") {
+		if !SourceFileMayHaveIdentifierInContext(localCtx, "return") {
 			t.Fatal("expected hit")
 		}
 	})
@@ -1083,11 +1081,11 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	tsxCache := rule.NewFileCache()
 	tsxCtx := (rule.RuleContext{SourceFile: tsxSF}).WithFileCache(tsxCache)
 	for range 20 {
-		if !utils.SourceFileMayHaveJSXInContext(tsxCtx) {
+		if !SourceFileMayHaveJSXInContext(tsxCtx) {
 			t.Fatal("expected JSX match on .tsx file")
 		}
 	}
-	if sourceindex.Peek(tsxCtx) != nil {
+	if PeekSourceTextIndex(tsxCtx) != nil {
 		t.Fatal("JSX-only queries unnecessarily built SourceTextIndex")
 	}
 }
@@ -1099,7 +1097,7 @@ func TestSourceTextIndex_HotTokensAndTwoByteSyntax(t *testing.T) {
 		t.Parallel()
 		// Substrings must NOT trigger hotTokenMask.
 		subSF := parseSource("const beforeEachCall = 1; const myPromise = 2; const format = 3; const returned = 4;\n", "/sub.ts", core.ScriptKindTS)
-		subIdx := sourceindex.Build(subSF)
+		subIdx := BuildSourceTextIndex(subSF)
 		for _, absent := range []string{"for", "Promise", "return", "this", "async", "await", "require", "class", "import", "length", "Object", "Array"} {
 			if subIdx.MayHaveIdentifier(absent) {
 				t.Fatalf("hot token %q had false positive on substring-only file", absent)
@@ -1108,7 +1106,7 @@ func TestSourceTextIndex_HotTokensAndTwoByteSyntax(t *testing.T) {
 
 		// Present verbatim hot tokens at start, middle, and EOF.
 		presentSF := parseSource("import x from 'y'; export async function f() { for (const a of x) { if (a.length) return this; } }\nPromise", "/present.ts", core.ScriptKindTS)
-		presentIdx := sourceindex.Build(presentSF)
+		presentIdx := BuildSourceTextIndex(presentSF)
 		for _, present := range []string{"import", "export", "async", "function", "for", "length", "return", "this", "Promise"} {
 			if !presentIdx.MayHaveIdentifier(present) {
 				t.Fatalf("hot token %q had FALSE NEGATIVE", present)
@@ -1117,7 +1115,7 @@ func TestSourceTextIndex_HotTokensAndTwoByteSyntax(t *testing.T) {
 
 		// Escaped hot token must still be caught via non-verbatim fallback.
 		escSF := parseSource(`const p = \u0050romise; const r = "ret\u0075rn"; const inf = 1e400;`, "/esc.ts", core.ScriptKindTS)
-		escIdx := sourceindex.Build(escSF)
+		escIdx := BuildSourceTextIndex(escSF)
 		for _, target := range []string{"Promise", "return", "Infinity"} {
 			if !escIdx.MayHaveIdentifier(target) {
 				t.Fatalf("escaped/normalized hot token %q had FALSE NEGATIVE", target)
