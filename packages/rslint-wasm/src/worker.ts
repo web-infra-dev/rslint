@@ -24,38 +24,6 @@ export interface WorkerRuntimeDeps {
 const encoder = new TextEncoder();
 const EMPTY_CHUNK = new Uint8Array(0);
 
-function normalizeVfsPath(filePath: string): string {
-  if (
-    filePath.startsWith('/') &&
-    !filePath.includes('//') &&
-    !filePath.includes('/.')
-  ) {
-    return filePath;
-  }
-  const trailingSlash = filePath.length > 1 && filePath.endsWith('/');
-  const parts = filePath.split('/');
-  const resolved: string[] = [];
-  for (const part of parts) {
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      resolved.pop();
-    } else {
-      resolved.push(part);
-    }
-  }
-  const normalized = '/' + resolved.join('/');
-  return trailingSlash && normalized.length > 1 ? normalized + '/' : normalized;
-}
-
-function dirnameVfsPath(normalizedPath: string): string {
-  const trimmed =
-    normalizedPath.length > 1 && normalizedPath.endsWith('/')
-      ? normalizedPath.slice(0, -1)
-      : normalizedPath;
-  const idx = trimmed.lastIndexOf('/');
-  return idx <= 0 ? '/' : trimmed.slice(0, idx);
-}
-
 /**
  * Decompress gzip data using DecompressionStream API
  */
@@ -209,7 +177,6 @@ export function createWorkerRuntime(deps: WorkerRuntimeDeps): {
   const decoder = new TextDecoder();
   let servicePromise: Promise<void> | undefined;
   let innerFs: any;
-  let writtenFiles = new Map<string, string>();
 
   async function ensureServiceIsRunning(): Promise<void> {
     if (!servicePromise) {
@@ -246,7 +213,6 @@ export function createWorkerRuntime(deps: WorkerRuntimeDeps): {
       '/index.ts': 'let a:any; a.b = 10',
     };
     innerFs = memfs.Volume.fromJSON(initialFiles);
-    writtenFiles = new Map(Object.entries(initialFiles));
     // Store inner_fs globally so callers inspecting the worker global can access it
     (globalThis as any).__rslint_inner_fs = innerFs;
 
@@ -259,6 +225,12 @@ export function createWorkerRuntime(deps: WorkerRuntimeDeps): {
     process.cwd = () => {
       return '/';
     };
+
+    // Replace wasm_exec's -1 placeholder open flags (especially O_DIRECTORY)
+    // with memfs's POSIX constants before Go's syscall package initializes.
+    if (memfs.fs?.constants) {
+      fs.constants = { ...fs.constants, ...memfs.fs.constants };
+    }
 
     fs.writeSync = (fd: number, buffer: Uint8Array) => {
       if (fd === 1) {
@@ -386,38 +358,9 @@ export function createWorkerRuntime(deps: WorkerRuntimeDeps): {
 
       await ensureServiceIsRunning();
 
-      // Write any fileContents to the virtual filesystem before processing
-      if (data && data.fileContents && typeof data.fileContents === 'object') {
-        if (innerFs) {
-          for (const [path, content] of Object.entries(data.fileContents)) {
-            if (typeof content === 'string') {
-              const key = normalizeVfsPath(path);
-              if (
-                writtenFiles.get(key) === content &&
-                (typeof innerFs.existsSync !== 'function' ||
-                  innerFs.existsSync(key))
-              ) {
-                continue;
-              }
-              try {
-                const parentDir = dirnameVfsPath(key);
-                if (
-                  parentDir !== '/' &&
-                  typeof innerFs.mkdirSync === 'function'
-                ) {
-                  innerFs.mkdirSync(parentDir, { recursive: true });
-                }
-                innerFs.writeFileSync(key, content);
-                writtenFiles.set(key, content);
-              } catch (e) {
-                writtenFiles.delete(key);
-                console.warn(`Failed to write ${path} to VFS:`, e);
-              }
-            }
-          }
-        }
-      }
-
+      // Request fileContents stay per-request inside Go's OverlayVFS rather
+      // than mutating the base memfs volume (which preserves workingDirectory
+      // resolution and keeps virtual overlays out of pattern discovery).
       enqueueStdin({ id, kind, data });
     } catch (error) {
       // Send error back to main thread

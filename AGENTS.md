@@ -10,7 +10,7 @@ Repository skills follow the rules below. Explicit user instructions take preced
 ## Local verification
 
 - Identify affected packages from the diff and callers, then run only targeted commands:
-  - Go: `go test <affected-package-dirs>` (use `-run` for aggregate packages like `./internal/rules`, e.g. `-run '^(TestAllContainsEveryGoRuleExactlyOnce|TestRuleSourceTreeMatchesCatalog|TestRuleStaticInvariants|TestRuleTestFileLayout|TestVFSAndTsgoPathsNormalized|TestBundledPluginDeclarationsCoverCatalogNamespaces|TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST|TestAllRules_ModuleResolutionQueriesDeclareRequiresModuleResolution)$'`).
+  - Go: `go test <affected-package-dirs>` (use `-run` for aggregate packages like `./internal/rules`, e.g. `-run '^(TestAllContainsEveryGoRuleExactlyOnce|TestRuleSourceTreeMatchesCatalog|TestRuleStaticInvariants|TestRuleTestFileLayout|TestVFSAndTsgoPathsNormalized|TestBundledPluginDeclarationsCoverCatalogNamespaces|TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST)$'`).
   - Go lint: `golangci-lint run --new-from-merge-base=origin/main <affected-package-dirs>`.
   - JS/TS: `CI=true pnpm --dir <workspace> exec rs test run <test-files>` (`CI=true` fails on missing snapshots). Rebuild Go binary first with `pnpm --filter @rslint/core build:bin` when Go code changed.
   - Rust: `cargo test -p <affected-crate>`.
