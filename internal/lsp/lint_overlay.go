@@ -3,12 +3,11 @@ package lsp
 import (
 	"slices"
 	"strings"
+	"sync"
 
-	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
@@ -112,77 +111,72 @@ func frozenLintTargetPhysicalPathID(target target.File, fs vfs.FS) string {
 	return lspLexicalPathID(filePath, caseSensitive)
 }
 
+type frozenLintTargetOverlayCache struct {
+	realpath       sync.Map // tspath.RootedPath -> tspath.RootedPath
+	entries        sync.Map // tspath.RootedDirectoryPath -> hostfs.AccessibleDirectoryEntries
+	dirMissOverlay sync.Map // tspath.RootedDirectoryPath -> bool
+}
+
 type frozenLintTargetOverlayFS struct {
 	vfs.FS
 	overlayFiles    map[string]string
 	lexicalPathID   string
 	canonicalPathID string
 	canonicalPath   string
+	cache           *frozenLintTargetOverlayCache
 }
 
 var (
-	_ hostfs.AccessibleDirectoryEntriesFS = (*frozenLintTargetOverlayFS)(nil)
-	_ hostfs.OverlayProbeFS               = (*frozenLintTargetOverlayFS)(nil)
+	_ hostfs.AccessibleDirectoryEntriesFS       = (*frozenLintTargetOverlayFS)(nil)
+	_ hostfs.CachedAccessibleDirectoryEntriesFS = (*frozenLintTargetOverlayFS)(nil)
+	_ hostfs.OverlayProbeFS                     = (*frozenLintTargetOverlayFS)(nil)
 )
 
 func (fs *frozenLintTargetOverlayFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	return fs != nil && probe.Has(fs.FS)
 }
 
-// Query caching must preserve the BOM supplied by the current source layer.
-type cachedLintQueryFS struct {
-	vfs.FS
-	sourceFS vfs.FS
-	entries  collections.SyncMap[tspath.RootedDirectoryPath, hostfs.AccessibleDirectoryEntries]
+func (fs *frozenLintTargetOverlayFS) HasCachedMetadata() bool {
+	return fs != nil && fs.cache != nil
 }
 
-var (
-	_ hostfs.AccessibleDirectoryEntriesFS       = (*cachedLintQueryFS)(nil)
-	_ hostfs.CachedAccessibleDirectoryEntriesFS = (*cachedLintQueryFS)(nil)
-	_ hostfs.OverlayProbeFS                     = (*cachedLintQueryFS)(nil)
-)
-
-func (fs *cachedLintQueryFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
-	return fs != nil && probe.Has(fs.sourceFS)
-}
-
-func newCachedLintQueryFS(sourceFS vfs.FS) *cachedLintQueryFS {
-	return &cachedLintQueryFS{FS: cachedvfs.From(sourceFS), sourceFS: sourceFS}
-}
-
-func (fs *cachedLintQueryFS) ReadSourceBOM(filePath string) (bool, error) {
-	return utils.ReadSourceBOM(fs.sourceFS, filePath)
-}
-
-func (fs *cachedLintQueryFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
-	return fs.GetAccessibleEntriesWithCompleteness(path).Entries
-}
-
-func (fs *cachedLintQueryFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
-	if cached, ok := fs.entries.Load(path); ok {
-		return cached
-	}
-	result := hostfs.GetAccessibleEntriesWithCompleteness(fs.sourceFS, path)
-	actual, _ := fs.entries.LoadOrStore(path, result)
-	return actual
-}
-
-func (fs *cachedLintQueryFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, probe hostfs.CachedDirectoryEntriesProbe) (hostfs.AccessibleDirectoryEntries, bool) {
-	if fs == nil {
+func (fs *frozenLintTargetOverlayFS) CachedAccessibleEntriesWithCompleteness(
+	path tspath.RootedDirectoryPath,
+	probe hostfs.CachedDirectoryEntriesProbe,
+) (hostfs.AccessibleDirectoryEntries, bool) {
+	if fs == nil || fs.cache == nil {
 		return hostfs.AccessibleDirectoryEntries{}, false
 	}
-	if cached, ok := fs.entries.Load(path); ok {
-		return cached, true
+	if cached, ok := fs.cache.entries.Load(path); ok {
+		return cached.(hostfs.AccessibleDirectoryEntries), true //nolint:forcetypeassert // Private map stores only hostfs.AccessibleDirectoryEntries.
 	}
-	return probe.Lookup(fs.sourceFS, path)
+	if len(fs.overlayFiles) == 0 {
+		return probe.Lookup(fs.FS, path)
+	}
+	return hostfs.AccessibleDirectoryEntries{}, false
 }
 
 func newCachedLintTargetOverlayFS(baseFS vfs.FS, files map[string]string, target target.File) vfs.FS {
-	diskFS := newCachedLintQueryFS(baseFS)
-	return newCachedLintQueryFS(newFrozenLintTargetOverlayFS(diskFS, files, target))
+	// Wrap BundledFS outside a single OS-backed hostfs.CachedFS so disk
+	// lookups share one unified Stat / hierarchical Realpath cache, and keep
+	// lightweight overlay-aware caching on frozenLintTargetOverlayFS instead of
+	// double-wrapping hostfs.CachedFS.
+	var diskFS vfs.FS
+	if baseFS != nil {
+		diskFS = hostfs.BundledFS(hostfs.CachedFS(baseFS))
+	}
+	fs := newFrozenLintTargetOverlayFSWithBase(diskFS, files, target, true)
+	return fs
 }
 
 func newFrozenLintTargetOverlayFS(baseFS vfs.FS, files map[string]string, target target.File) *frozenLintTargetOverlayFS {
+	if baseFS != nil {
+		baseFS = hostfs.BundledFS(baseFS)
+	}
+	return newFrozenLintTargetOverlayFSWithBase(baseFS, files, target, false)
+}
+
+func newFrozenLintTargetOverlayFSWithBase(baseFS vfs.FS, files map[string]string, target target.File, cached bool) *frozenLintTargetOverlayFS {
 	caseSensitive := true
 	if baseFS != nil {
 		caseSensitive = baseFS.CaseSensitivity().IsCaseSensitive()
@@ -192,13 +186,21 @@ func newFrozenLintTargetOverlayFS(baseFS vfs.FS, files map[string]string, target
 		canonicalPath = target.Path
 	}
 	canonicalPath = tspath.NormalizePath(canonicalPath)
-	return &frozenLintTargetOverlayFS{
-		FS:              hostfs.NewOverlayVFS(baseFS, files),
-		overlayFiles:    files,
+	overlay := hostfs.NewTypedOverlayVFS(baseFS, files)
+	if cached {
+		overlay = overlay.Snapshot()
+	}
+	fs := &frozenLintTargetOverlayFS{
+		FS:              overlay,
+		overlayFiles:    overlay.VirtualFiles,
 		lexicalPathID:   lspLexicalPathID(target.Path, caseSensitive),
 		canonicalPathID: lspLexicalPathID(canonicalPath, caseSensitive),
 		canonicalPath:   canonicalPath,
 	}
+	if cached {
+		fs.cache = &frozenLintTargetOverlayCache{}
+	}
+	return fs
 }
 
 func (fs *frozenLintTargetOverlayFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
@@ -207,7 +209,16 @@ func (fs *frozenLintTargetOverlayFS) Realpath(filePath tspath.RootedPath) tspath
 	if pathID == fs.lexicalPathID || pathID == fs.canonicalPathID {
 		return lspToRootedPath(fs.canonicalPath)
 	}
-	return lspToRootedPath(config.FreezeFileIdentity(filePath.AsString(), fs.FS).CanonicalPath)
+	if fs.cache != nil {
+		if cached, ok := fs.cache.realpath.Load(filePath); ok {
+			return cached.(tspath.RootedPath) //nolint:forcetypeassert // Private map stores only tspath.RootedPath.
+		}
+	}
+	resolved := lspToRootedPath(config.FreezeFileIdentity(filePath.AsString(), fs.FS).CanonicalPath)
+	if fs.cache != nil {
+		fs.cache.realpath.Store(hostfs.CloneRootedPath(filePath), resolved)
+	}
+	return resolved
 }
 
 // A project can name an unsaved file through a different directory alias than
@@ -216,6 +227,9 @@ func (fs *frozenLintTargetOverlayFS) Realpath(filePath tspath.RootedPath) tspath
 func (fs *frozenLintTargetOverlayFS) ReadFile(filePath tspath.RootedFilePath) (string, bool) {
 	if content, ok := fs.FS.ReadFile(filePath); ok {
 		return content, true
+	}
+	if len(fs.overlayFiles) == 0 {
+		return "", false
 	}
 	if canonical, overlay := fs.overlayPath(filePath.AsString()); overlay {
 		if rooted, ok := lspTryRootedFilePath(canonical); ok {
@@ -229,6 +243,9 @@ func (fs *frozenLintTargetOverlayFS) FileExists(filePath tspath.RootedFilePath) 
 	if fs.FS.FileExists(filePath) {
 		return true
 	}
+	if len(fs.overlayFiles) == 0 {
+		return false
+	}
 	_, overlay := fs.overlayPath(filePath.AsString())
 	return overlay
 }
@@ -236,6 +253,9 @@ func (fs *frozenLintTargetOverlayFS) FileExists(filePath tspath.RootedFilePath) 
 func (fs *frozenLintTargetOverlayFS) Stat(filePath tspath.RootedPath) vfs.FileInfo {
 	if info := fs.FS.Stat(filePath); info != nil {
 		return info
+	}
+	if len(fs.overlayFiles) == 0 {
+		return nil
 	}
 	if canonical, overlay := fs.overlayPath(filePath.AsString()); overlay {
 		return fs.FS.Stat(lspToRootedPath(canonical))
@@ -247,21 +267,45 @@ func (fs *frozenLintTargetOverlayFS) DirectoryExists(directory tspath.RootedDire
 	if fs.FS.DirectoryExists(directory) {
 		return true
 	}
-	canonical := fs.Realpath(directory.AsPath()).AsString()
-	caseSensitive := fs.CaseSensitivity().IsCaseSensitive()
-	for filePath := range fs.overlayFiles {
-		if relative, within := config.RelativePathWithinConfigRoot(filePath, canonical, caseSensitive); within && relative != "" {
-			return true
+	if len(fs.overlayFiles) == 0 {
+		return false
+	}
+	if fs.cache != nil {
+		if cached, ok := fs.cache.dirMissOverlay.Load(directory); ok {
+			return cached.(bool) //nolint:forcetypeassert // Private map stores only bool.
 		}
 	}
-	return false
+	canonical := fs.Realpath(directory.AsPath()).AsString()
+	caseSensitive := fs.CaseSensitivity().IsCaseSensitive()
+	exists := false
+	for filePath := range fs.overlayFiles {
+		if relative, within := config.RelativePathWithinConfigRoot(filePath, canonical, caseSensitive); within && relative != "" {
+			exists = true
+			break
+		}
+	}
+	if fs.cache != nil {
+		fs.cache.dirMissOverlay.Store(hostfs.CloneRootedDirectoryPath(directory), exists)
+	}
+	return exists
 }
 
 func (fs *frozenLintTargetOverlayFS) GetAccessibleEntries(directory tspath.RootedDirectoryPath) vfs.Entries {
+	if fs.cache != nil {
+		return fs.GetAccessibleEntriesWithCompleteness(directory).Entries
+	}
 	return fs.getAccessibleEntries(directory, false).Entries
 }
 
 func (fs *frozenLintTargetOverlayFS) GetAccessibleEntriesWithCompleteness(directory tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	if fs.cache != nil {
+		if cached, ok := fs.cache.entries.Load(directory); ok {
+			return cached.(hostfs.AccessibleDirectoryEntries) //nolint:forcetypeassert // Private map stores only hostfs.AccessibleDirectoryEntries.
+		}
+		entries := fs.getAccessibleEntries(directory, true)
+		actual, _ := fs.cache.entries.LoadOrStore(hostfs.CloneRootedDirectoryPath(directory), entries)
+		return actual.(hostfs.AccessibleDirectoryEntries) //nolint:forcetypeassert // Private map stores only hostfs.AccessibleDirectoryEntries.
+	}
 	return fs.getAccessibleEntries(directory, true)
 }
 
@@ -271,6 +315,9 @@ func (fs *frozenLintTargetOverlayFS) getAccessibleEntries(directory tspath.Roote
 		base = hostfs.GetAccessibleEntriesWithCompleteness(fs.FS, directory)
 	} else {
 		base.Entries = fs.FS.GetAccessibleEntries(directory)
+	}
+	if len(fs.overlayFiles) == 0 {
+		return base
 	}
 	canonical := fs.Realpath(directory.AsPath()).AsString()
 	if canonical == tspath.NormalizePath(directory.AsString()) {
@@ -315,6 +362,12 @@ func (fs *frozenLintTargetOverlayFS) getAccessibleEntries(directory tspath.Roote
 }
 
 func (fs *frozenLintTargetOverlayFS) ReadSourceBOM(filePath string) (bool, error) {
+	if len(fs.overlayFiles) == 0 {
+		return utils.ReadSourceBOM(fs.FS, filePath)
+	}
+	if overlay, ok := fs.FS.(*hostfs.OverlayVFS); ok && overlay.HasVirtualFile(filePath) {
+		return utils.ReadSourceBOM(fs.FS, filePath)
+	}
 	if canonical, overlay := fs.overlayPath(filePath); overlay {
 		return utils.ReadSourceBOM(fs.FS, canonical)
 	}

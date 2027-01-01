@@ -17,7 +17,7 @@ func runLSP(args []string) int {
 		Out:                lsp.ToWriter(os.Stdout),
 		Err:                os.Stderr,
 		Cwd:                utils.Must(os.Getwd()),
-		FS:                 bundled.WrapFS(osvfs.FS()),
+		FS:                 osvfs.FS(),
 		DefaultLibraryPath: bundled.LibPath().AsString(),
 	})
 	if err := s.Run(); err != nil {

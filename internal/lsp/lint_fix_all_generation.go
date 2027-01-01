@@ -102,7 +102,7 @@ func tryReuseSpeculativeProgram(
 	// Keep sharedParseCache strictly read-only and skip local caching for
 	// speculative target revisions so edited buffers never pollute any cache.
 	host := hostfs.WithReadThroughASTCache(baseHost, sharedParseCache, nil)
-	updated, newFile, reused := prevProgram.ReuseProgram(prevSourceFile.PathKey(), host, nil, nil)
+	updated, newFile, reused := prevProgram.ReuseProgram(prevSourceFile.PathKey(), host, nil, hostfs.NewProgramModuleResolver)
 	if !reused || updated == nil || newFile == nil {
 		return nil, nil, false
 	}

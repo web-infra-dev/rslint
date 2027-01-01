@@ -6,6 +6,7 @@ import (
 	"maps"
 	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -15,10 +16,11 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
@@ -53,6 +55,12 @@ const (
 	// invalidation before requesting an asynchronous runtime.GC(). Smaller
 	// evictions rely on Go's normal GC and GOMEMLIMIT pacing.
 	substantialEvictionGCWeight = 1000
+
+	// defaultMaxProjectMetadata bounds retained rejected-candidate and
+	// project-reference metadata entries while at least one tab stays open so
+	// repeated project discovery across monorepo packages cannot grow
+	// projectMetadata unboundedly.
+	defaultMaxProjectMetadata = 128
 )
 
 var (
@@ -85,13 +93,7 @@ func lspProgramMemoryWeight(p *compiler.Program) int {
 	if p == nil {
 		return lspProgramBaseWeight
 	}
-	nonDefaultLibCount := 0
-	for _, sf := range p.GetSourceFiles() {
-		if sf == nil || !p.IsSourceFileDefaultLibrary(sf.PathKey()) {
-			nonDefaultLibCount++
-		}
-	}
-	return lspProgramBaseWeight + nonDefaultLibCount
+	return lspProgramBaseWeight + lintprogram.WeightedSourceFileUnits(lintprogram.NewFromCompiler(p))
 }
 
 func triggerProgramEvictionGCIfNeeded(evictedWeight int) {
@@ -107,6 +109,11 @@ func triggerProgramEvictionGCIfNeeded(evictedWeight int) {
 	}()
 }
 
+type cachedProjectMetadata struct {
+	metadata *lintProjectMetadata
+	lastUsed uint64
+}
+
 // lintProgramStore owns the configured Programs selected by open documents.
 // Explicit and discovered projects share the same editor construction semantics.
 type lintProgramStore struct {
@@ -114,13 +121,14 @@ type lintProgramStore struct {
 	generation          uint64
 	accessSeq           uint64
 	maxPrograms         int
+	maxProjectMetadata  int
 	memoryBudget        int
 	documentPrograms    map[lsproto.DocumentUri]lintProgramKey
 	parseCache          *hostfs.ParseCache
 	coverage            *lintProgramCoverage
 	programs            map[lintProgramKey]*lintProgramState
 	evictedPrograms     map[lintProgramKey]*evictedProgramDeps
-	projectMetadata     map[string]*lintProjectMetadata
+	projectMetadata     map[string]cachedProjectMetadata
 	observedRootConfigs map[string]struct{}
 }
 
@@ -158,12 +166,18 @@ type projectCommandLine struct {
 	root        projectRootIdentity
 }
 
+type pendingBorrowedUpdate struct {
+	id                          *eventPathIdentity
+	invalidatePossibleNewSource bool
+}
+
 type lintProgramState struct {
-	program    *compiler.Program
-	tracker    *lintTrackingFS
-	sources    *hostfs.ProgramSourceLookup
-	overlayFS  *frozenLintTargetOverlayFS
-	dirtyFiles map[tspath.PathKey]struct{}
+	program       *compiler.Program
+	tracker       *lintTrackingFS
+	sources       *hostfs.ProgramSourceLookup
+	overlayFS     *frozenLintTargetOverlayFS
+	dirtyFiles    map[tspath.PathKey]struct{}
+	bomDirtyFiles map[tspath.PathKey]struct{}
 	// A detached typed request keeps the compiler host's filesystem immutable
 	// until its finalizer returns to the dispatch loop.
 	borrowers    int
@@ -185,7 +199,12 @@ type lintProgramState struct {
 	failedLookups            map[tspath.PathKey]struct{}
 	seenFiles                map[tspath.PathKey]struct{}
 	selectedSourceIdentities map[tspath.PathKey]tspath.PathKey
-	metadata                 *lintProjectMetadata
+	// Non-evicting content updates observed while borrowers > 0. Re-checked in
+	// finalize() once the last borrower drains state.tracker into seenFiles /
+	// failedLookups so late reads of updated external files never leave stale
+	// CachedByFS / Cached / CachedByUniverse entries on cacheForCompiler(program).
+	pendingBorrowedUpdates map[tspath.PathKey]pendingBorrowedUpdate
+	metadata               *lintProjectMetadata
 }
 
 // evictedProgramDeps retains lightweight config/path dependency metadata for
@@ -215,19 +234,21 @@ type lintProgramRequest struct {
 	previousOwner     lintProgramKey
 	projectMetadata   map[string]*lintProjectMetadata
 	transientMetadata map[string]struct{}
+	extendedConfigs   hostfs.ExtendedConfigCache
 }
 
 func newLintProgramStore(server *Server) *lintProgramStore {
 	return &lintProgramStore{
 		server:              server,
 		maxPrograms:         defaultMaxResidentPrograms,
+		maxProjectMetadata:  defaultMaxProjectMetadata,
 		memoryBudget:        defaultLSPResidentMemoryBudget(),
 		documentPrograms:    make(map[lsproto.DocumentUri]lintProgramKey),
 		parseCache:          hostfs.NewParseCache(),
 		coverage:            newLintProgramCoverage(server),
 		programs:            make(map[lintProgramKey]*lintProgramState),
 		evictedPrograms:     make(map[lintProgramKey]*evictedProgramDeps),
-		projectMetadata:     make(map[string]*lintProjectMetadata),
+		projectMetadata:     make(map[string]cachedProjectMetadata),
 		observedRootConfigs: make(map[string]struct{}),
 	}
 }
@@ -276,8 +297,13 @@ func (r *lintProgramRequest) key(configPath string) lintProgramKey {
 func (r *lintProgramRequest) createProgram(metadata *lintProjectMetadata, fsys vfs.FS) (*compiler.Program, error) {
 	commandLine := singleCheckerLintCommandLine(metadata.commandLine)
 	host := hostfs.WithASTCache(hostfs.CreateCompilerHost(tspath.GetDirectoryPath(metadata.configPath), fsys), r.store.parseCache)
-	return hostfs.CreateProgramFromParsedConfigLenientWithProjectReferences(false, commandLine,
-		newLintProjectReferenceHost(host, r.projectMetadata))
+	return hostfs.CreateProgramFromParsedConfigLenientWithFactories(
+		false,
+		commandLine,
+		newLintProjectReferenceHost(host, r.projectMetadata),
+		true,
+		compiler.ProgramFactories{CreateModuleResolver: hostfs.NewProgramModuleResolver},
+	)
 }
 
 func (r *lintProgramRequest) loadMetadata(
@@ -324,9 +350,12 @@ func (r *lintProgramRequest) metadata(
 			r.projectMetadata[configFileName] = state.metadata
 			return state.metadata, nil
 		}
-		if metadata := r.store.projectMetadata[configFileName]; metadata != nil {
-			r.projectMetadata[configFileName] = metadata
-			return metadata, nil
+		if entry := r.store.projectMetadata[configFileName]; entry.metadata != nil {
+			r.store.accessSeq++
+			entry.lastUsed = r.store.accessSeq
+			r.store.projectMetadata[configFileName] = entry
+			r.projectMetadata[configFileName] = entry.metadata
+			return entry.metadata, nil
 		}
 	}
 
@@ -337,7 +366,11 @@ func (r *lintProgramRequest) metadata(
 	}
 	r.projectMetadata[configFileName] = metadata
 	if retain {
-		r.store.projectMetadata[configFileName] = metadata
+		r.store.accessSeq++
+		r.store.projectMetadata[configFileName] = cachedProjectMetadata{
+			metadata: metadata,
+			lastUsed: r.store.accessSeq,
+		}
 	} else {
 		r.transientMetadata[configFileName] = struct{}{}
 	}
@@ -348,22 +381,25 @@ func (r *lintProgramRequest) parseProjectMetadata(
 	configFileName string,
 ) (*lintProjectMetadata, bool, error) {
 	if r.freshOnly || !r.store.Usable() {
-		metadata, err := parseStandaloneLintProject(
+		metadata, err := parseStandaloneLintProjectWithCache(
 			configFileName,
 			r.overlayFS,
 			r.store.server.fs,
+			&r.extendedConfigs,
 		)
 		return metadata, false, err
 	}
 
 	for attempt := range 2 {
 		tracker := newLintTrackingFS(r.freshFS())
-		metadata, err := parseStandaloneLintProject(
+		metadata, err := parseStandaloneLintProjectWithCache(
 			configFileName,
 			tracker,
 			r.store.server.fs,
+			&r.extendedConfigs,
 		)
 		if err != nil {
+			r.extendedConfigs.Clear()
 			return nil, false, err
 		}
 		lookups := tracker.drain()
@@ -373,16 +409,21 @@ func (r *lintProgramRequest) parseProjectMetadata(
 			tspath.GetDirectoryPath(configFileName),
 		)
 		if err := r.ctx.Err(); err != nil {
+			r.extendedConfigs.Clear()
 			return nil, false, err
 		}
 		if !safe {
+			r.extendedConfigs.Clear()
 			r.freshOnly = true
 			return metadata, false, nil
 		}
-		if added && attempt == 0 {
-			continue
-		}
 		if added {
+			// Drop any cached extended configs parsed during the uncovered
+			// interval so the retry and later parses re-read fresh from disk.
+			r.extendedConfigs.Clear()
+			if attempt == 0 {
+				continue
+			}
 			// The second parse expanded watcher coverage again. Serve this
 			// request, but do not retain metadata from the uncovered interval.
 			return metadata, false, nil
@@ -405,20 +446,29 @@ func (r *lintProgramRequest) load(
 	}
 
 	state := r.store.programs[r.key(configFileName)]
-	if state == nil || !r.matchesMetadata(state, metadata) {
+	if state == nil || !r.matchesMetadata(state, metadata) || len(state.pendingBorrowedUpdates) != 0 {
 		return r.rebuild(configFileName, metadata)
 	}
 	targetSource := state.sources.SourceFileForTarget(
 		r.target.Path,
 		r.target.CanonicalPath,
 	)
-	if content, open := r.store.server.documents[r.uri]; open {
-		r.store.markStateSourceContent(state, targetSource, content)
+	content, open := r.store.server.documents[r.uri]
+	var hasBOM bool
+	if open {
+		var decodedText string
+		decodedText, hasBOM = decodeEditorContent(content)
+		r.store.markStateSourceContent(state, targetSource, decodedText, nil)
 	}
 	if state.borrowers != 0 {
 		// Reuse an unchanged Program without replacing its frozen filesystem
-		// while another document can still query it.
-		if len(state.dirtyFiles) == 0 {
+		// while another document can still query it. A BOM-only flip on any
+		// tracked source (or on the current target) still rebuilds so
+		// BOM-sensitive rules and JS plugins observe the new BOM without
+		// mutating the borrowed view.
+		if len(state.dirtyFiles) == 0 &&
+			len(state.bomDirtyFiles) == 0 &&
+			(!open || !state.sourceBOMFlipped(targetSource, func() bool { return hasBOM })) {
 			return r.result(configFileName, state)
 		}
 		return r.rebuild(configFileName, metadata)
@@ -426,7 +476,10 @@ func (r *lintProgramRequest) load(
 	// Cache filesystem queries only within this editor observation. The stable
 	// host must see a fresh view on every request, including incremental updates.
 	state.tracker.Inner = r.freshFS()
+	clear(state.bomDirtyFiles)
 	if len(state.dirtyFiles) == 0 {
+		state.overlayFS = r.overlayFS
+		state.sources.UpdateProgramForReusedGraph(state.program, r.overlayFS)
 		return r.result(configFileName, state)
 	}
 
@@ -439,7 +492,7 @@ func (r *lintProgramRequest) load(
 			return r.rebuild(configFileName, state.metadata)
 		}
 		updated, newSourceFile, graphReused, err :=
-			program.UpdateProgram(r.ctx, dirtyPath, program.Host(), nil, nil)
+			program.UpdateProgram(r.ctx, dirtyPath, program.Host(), nil, hostfs.NewProgramModuleResolver)
 		if err != nil {
 			if r.ctx.Err() != nil {
 				return nil, nil, err
@@ -563,6 +616,7 @@ func (r *lintProgramRequest) rebuild(
 			sources:                  hostfs.NewProgramSourceLookup(program, r.overlayFS),
 			overlayFS:                r.overlayFS,
 			dirtyFiles:               make(map[tspath.PathKey]struct{}),
+			bomDirtyFiles:            make(map[tspath.PathKey]struct{}),
 			memoryWeight:             lspProgramMemoryWeight(program),
 			root:                     newProjectRootIdentity(program.GetCurrentDirectory().AsString(), tracker.Inner, r.store.server.fs),
 			failedLookups:            make(map[tspath.PathKey]struct{}),
@@ -667,6 +721,43 @@ func (r *lintProgramRequest) finalizeCtx() context.Context {
 	return r.ctx
 }
 
+func (r *lintProgramRequest) requeueMatchedPendingOwners(updateOwner bool, open bool) {
+	if r.store == nil || r.store.server == nil || !r.store.server.initialized {
+		return
+	}
+	server := r.store.server
+	affected := r.store.ownersForKeys(map[lintProgramKey]struct{}{r.usedKey: {}})
+	slices.Sort(affected)
+	queued := make(map[lsproto.DocumentUri]struct{}, len(affected)+1)
+	for _, owner := range affected {
+		if _, ownerOpen := server.documents[owner]; !ownerOpen {
+			continue
+		}
+		if _, done := queued[owner]; done {
+			continue
+		}
+		queued[owner] = struct{}{}
+		server.queueDiagnostics(owner)
+	}
+	if updateOwner && open {
+		if _, stillOpen := server.documents[r.uri]; stillOpen {
+			if _, done := queued[r.uri]; !done {
+				server.queueDiagnostics(r.uri)
+			}
+		}
+	}
+}
+
+func (r *lintProgramRequest) evictMatchedPendingState(updateOwner bool, open bool) {
+	if r.store.programs[r.usedKey] == r.usedState {
+		delete(r.store.programs, r.usedKey)
+		if r.usedState.metadata != nil {
+			r.store.deleteProjectMetadata(r.usedState.metadata.configPath)
+		}
+	}
+	r.requeueMatchedPendingOwners(updateOwner, open)
+}
+
 func (r *lintProgramRequest) finalize() {
 	if r.borrowedState != nil {
 		r.borrowedState.borrowers--
@@ -676,6 +767,21 @@ func (r *lintProgramRequest) finalize() {
 	// A detached semantic borrower may finish after a configuration invalidation
 	// or another owner selection. It can cover only its own resident state.
 	if r.usedState != nil && r.store.programs[r.usedKey] != r.usedState {
+		if len(r.usedState.pendingBorrowedUpdates) > 0 &&
+			r.storeGeneration == r.store.generation &&
+			r.store.server != nil && !r.store.server.shuttingDown.Load() {
+			var matched bool
+			if r.usedState.borrowers == 0 {
+				matched = r.usedState.consumePendingBorrowedUpdatesMatchIncludingTracker(r.store.server.fs)
+			} else {
+				matched = r.usedState.matchesPendingBorrowedUpdates(r.store.server.fs)
+			}
+			if matched {
+				_, open := r.store.server.documents[r.uri]
+				updateOwner := open && r.store.documentPrograms[r.uri] == r.previousOwner
+				r.requeueMatchedPendingOwners(updateOwner, open)
+			}
+		}
 		return
 	}
 	_, open := r.store.server.documents[r.uri]
@@ -688,6 +794,11 @@ func (r *lintProgramRequest) finalize() {
 	}
 	ctx := r.finalizeCtx()
 	if ctx.Err() != nil {
+		if r.usedState != nil && r.usedState.borrowers == 0 && len(r.usedState.pendingBorrowedUpdates) > 0 {
+			if r.usedState.consumePendingBorrowedUpdatesMatchIncludingTracker(r.store.server.fs) {
+				r.evictMatchedPendingState(updateOwner, open)
+			}
+		}
 		return
 	}
 	if updateOwner && r.discoveryFS != nil {
@@ -710,12 +821,30 @@ func (r *lintProgramRequest) finalize() {
 	// Covering drains and resets the shared filesystem tracker. The last
 	// borrower can cover all reads from this frozen Program.
 	if r.usedState.borrowers == 0 {
-		if !updateOwner && !r.store.hasProgramOwner(r.usedKey) {
+		owned := updateOwner || r.store.hasProgramOwner(r.usedKey)
+		var added, safe bool
+		if owned {
+			added, safe = r.coverWithContext(ctx, r.usedState)
+		} else {
+			if len(r.usedState.pendingBorrowedUpdates) == 0 {
+				return
+			}
+			if r.usedState.tracker != nil {
+				lookups := r.usedState.tracker.drain()
+				r.usedState.recordLookups(lookups, r.usedState.tracker.Inner, r.store.server.fs)
+			}
+			safe = true
+		}
+		matchedPending := r.usedState.consumePendingBorrowedUpdatesMatch()
+		if !safe || added || matchedPending {
+			if matchedPending {
+				r.evictMatchedPendingState(updateOwner, open)
+			} else if r.store.programs[r.usedKey] == r.usedState {
+				delete(r.store.programs, r.usedKey)
+			}
 			return
 		}
-		added, safe := r.coverWithContext(ctx, r.usedState)
-		if !safe || added {
-			delete(r.store.programs, r.usedKey)
+		if !owned {
 			return
 		}
 	}
@@ -818,6 +947,20 @@ func (s *lintProgramStore) prune() {
 		clear(s.projectMetadata)
 		clear(s.observedRootConfigs)
 		clear(s.evictedPrograms)
+	} else if s.maxProjectMetadata > 0 && len(s.projectMetadata) > s.maxProjectMetadata {
+		ordered := make([]string, 0, len(s.projectMetadata))
+		for configPath := range s.projectMetadata {
+			ordered = append(ordered, configPath)
+		}
+		slices.SortFunc(ordered, func(a, b string) int {
+			if c := cmp.Compare(s.projectMetadata[b].lastUsed, s.projectMetadata[a].lastUsed); c != 0 {
+				return c
+			}
+			return cmp.Compare(b, a)
+		})
+		for _, configPath := range ordered[s.maxProjectMetadata:] {
+			delete(s.projectMetadata, configPath)
+		}
 	}
 	triggerProgramEvictionGCIfNeeded(evictedWeight)
 }
@@ -848,7 +991,7 @@ func (s *lintProgramStore) didOpenWithIdentity(
 		s.Invalidate()
 		return nil, nil
 	}
-	return s.markContentWithIdentity(filePath, content, true)
+	return s.markEditorContentWithIdentity(filePath, content, true)
 }
 
 func (s *lintProgramStore) DidChange(uri lsproto.DocumentUri, content string) []lsproto.DocumentUri {
@@ -867,7 +1010,7 @@ func (s *lintProgramStore) didChangeWithIdentity(
 	if _, ok := lspTryRootedFilePath(filePath); !ok {
 		return nil, nil
 	}
-	return s.markContentWithIdentity(filePath, content, false)
+	return s.markEditorContentWithIdentity(filePath, content, false)
 }
 
 func (s *lintProgramStore) DidSave(uri lsproto.DocumentUri, open bool) programStoreUpdate {
@@ -903,7 +1046,15 @@ func (s *lintProgramStore) DidClose(uri lsproto.DocumentUri) []lsproto.DocumentU
 		s.Invalidate()
 		return nil
 	}
-	return s.markContent(filePath, content, false)
+	var bomResolved, diskHasBOM bool
+	hasBOM := func() bool {
+		if !bomResolved {
+			bomResolved = true
+			diskHasBOM = utils.SourceHasBOM(s.server.fs, filePath)
+		}
+		return diskHasBOM
+	}
+	return s.markDecodedContent(filePath, content, hasBOM, false)
 }
 
 // DidChangeWatchedFiles returns whether diagnostics need to be refreshed. A
@@ -923,7 +1074,7 @@ func (s *lintProgramStore) didChangeWatchedFiles(
 	var batchFS vfs.FS
 	getBatchFS := func() vfs.FS {
 		if batchFS == nil && s.server.fs != nil {
-			batchFS = cachedvfs.From(s.server.fs)
+			batchFS = hostfs.CachedFS(s.server.fs)
 		}
 		return batchFS
 	}
@@ -1106,6 +1257,15 @@ func (id *eventPathIdentity) physical() tspath.PathKey {
 	return id.physicalID
 }
 
+func (id *eventPathIdentity) detachFS(baseFS vfs.FS) *eventPathIdentity {
+	if id == nil || hostfs.SameComparableFS(id.fs, baseFS) {
+		return id
+	}
+	cloned := *id
+	cloned.fs = baseFS
+	return &cloned
+}
+
 func newProjectRootIdentity(cwd string, lookupFS vfs.FS, baseFS vfs.FS) projectRootIdentity {
 	if lookupFS == nil {
 		lookupFS = baseFS
@@ -1280,7 +1440,8 @@ type contentUpdateOptions struct {
 
 func (s *lintProgramStore) applyContentUpdate(
 	fileName string,
-	content string,
+	decodedText string,
+	hasBOM func() bool,
 	opts contentUpdateOptions,
 ) ([]lsproto.DocumentUri, *config.PathIdentity) {
 	fileName = tspath.NormalizePath(fileName)
@@ -1298,12 +1459,13 @@ func (s *lintProgramStore) applyContentUpdate(
 	}
 	getDisk := func() vfs.FS {
 		if disk == nil && s.server.fs != nil {
-			disk = cachedvfs.From(s.server.fs)
+			disk = hostfs.CachedFS(s.server.fs)
 		}
 		return disk
 	}
 	if opts.invalidatePossibleNewSource {
-		for configFileName, metadata := range s.projectMetadata {
+		for configFileName, entry := range s.projectMetadata {
+			metadata := entry.metadata
 			if metadata == nil {
 				continue
 			}
@@ -1355,16 +1517,22 @@ func (s *lintProgramStore) applyContentUpdate(
 				evictProgram(!opts.invalidatePossibleNewSource)
 				continue
 			}
-			if s.markStateSourceContent(state, sourceFile, content) || opts.includeUnchangedOwners {
+			if s.markStateSourceContent(state, sourceFile, decodedText, hasBOM) || opts.includeUnchangedOwners {
 				changed[configFileName] = struct{}{}
 			}
 			continue
 		}
 		if state.seenFileMatches(id) ||
+			state.trackerSeenFileMatches(id, s.server.fs) ||
 			(opts.invalidatePossibleNewSource &&
 				(matchesCommandLines(state.commandLines, id) ||
-					state.failedLookupMatches(id))) {
+					state.failedLookupMatches(id) ||
+					state.trackerFailedLookupMatches(id, s.server.fs))) {
 			evictProgram(false)
+			continue
+		}
+		if state.borrowers > 0 {
+			state.recordPendingBorrowedUpdate(id.detachFS(s.server.fs), opts.invalidatePossibleNewSource)
 		}
 	}
 	for configKey, deps := range s.evictedPrograms {
@@ -1380,18 +1548,33 @@ func (s *lintProgramStore) applyContentUpdate(
 	return s.ownersForKeys(changed), id.resolvedPathIdentity()
 }
 
-func (s *lintProgramStore) markContent(
+func decodeEditorContent(content string) (decodedText string, hasBOM bool) {
+	return strings.CutPrefix(content, utils.BOM)
+}
+
+func (s *lintProgramStore) markDecodedContent(
 	fileName string,
-	content string,
+	decodedText string,
+	hasBOM func() bool,
 	invalidatePossibleNewSource bool,
 ) []lsproto.DocumentUri {
-	affected, _ := s.markContentWithIdentity(fileName, content, invalidatePossibleNewSource)
+	affected, _ := s.markDecodedContentWithIdentity(fileName, decodedText, hasBOM, invalidatePossibleNewSource)
 	return affected
 }
 
-func (s *lintProgramStore) markContentWithIdentity(
+func (s *lintProgramStore) markEditorContentWithIdentity(
 	fileName string,
-	content string,
+	rawContent string,
+	invalidatePossibleNewSource bool,
+) ([]lsproto.DocumentUri, *config.PathIdentity) {
+	decodedText, hasBOM := decodeEditorContent(rawContent)
+	return s.markDecodedContentWithIdentity(fileName, decodedText, func() bool { return hasBOM }, invalidatePossibleNewSource)
+}
+
+func (s *lintProgramStore) markDecodedContentWithIdentity(
+	fileName string,
+	decodedText string,
+	hasBOM func() bool,
 	invalidatePossibleNewSource bool,
 ) ([]lsproto.DocumentUri, *config.PathIdentity) {
 	fileName = tspath.NormalizePath(fileName)
@@ -1399,7 +1582,7 @@ func (s *lintProgramStore) markContentWithIdentity(
 		s.Invalidate()
 		return nil, nil
 	}
-	return s.applyContentUpdate(fileName, content, contentUpdateOptions{
+	return s.applyContentUpdate(fileName, decodedText, hasBOM, contentUpdateOptions{
 		invalidatePossibleNewSource: invalidatePossibleNewSource,
 		preserveContainedMetadata:   invalidatePossibleNewSource,
 	})
@@ -1408,10 +1591,11 @@ func (s *lintProgramStore) markContentWithIdentity(
 func (s *lintProgramStore) markSavedContent(
 	fileName string,
 	uri lsproto.DocumentUri,
-	content string,
+	rawContent string,
 	fsys vfs.FS,
 ) []lsproto.DocumentUri {
-	affected, _ := s.applyContentUpdate(fileName, content, contentUpdateOptions{
+	decodedText, hasBOM := decodeEditorContent(rawContent)
+	affected, _ := s.applyContentUpdate(fileName, decodedText, func() bool { return hasBOM }, contentUpdateOptions{
 		includeUnchangedOwners: true,
 		ownerURI:               uri,
 		fs:                     fsys,
@@ -1460,22 +1644,71 @@ func (s *lintProgramStore) sourceFileForContentUpdate(
 	return nil
 }
 
+func (s *lintProgramState) sourceBOMFlipped(sourceFile *ast.SourceFile, hasBOM func() bool) bool {
+	if sourceFile == nil || hasBOM == nil || s.tracker == nil || s.tracker.Inner == nil {
+		return false
+	}
+	return utils.SourceHasBOM(s.tracker.Inner, sourceFile.FileName().AsString()) != hasBOM()
+}
+
 func (s *lintProgramStore) markStateSourceContent(
 	state *lintProgramState,
 	sourceFile *ast.SourceFile,
-	content string,
+	decodedText string,
+	hasBOM func() bool,
 ) bool {
 	if sourceFile == nil {
 		return false
 	}
-	if sourceFile.Text() == content {
-		_, wasDirty := state.dirtyFiles[sourceFile.PathKey()]
-		delete(state.dirtyFiles, sourceFile.PathKey())
-		return wasDirty
-	} else {
-		state.dirtyFiles[sourceFile.PathKey()] = struct{}{}
-		return true
+	pathKey := sourceFile.PathKey()
+	if sourceFile.Text() == decodedText {
+		_, wasDirty := state.dirtyFiles[pathKey]
+		delete(state.dirtyFiles, pathKey)
+		bomFlipped := false
+		if hasBOM != nil {
+			bomFlipped = state.sourceBOMFlipped(sourceFile, hasBOM)
+			if bomFlipped {
+				if state.bomDirtyFiles == nil {
+					state.bomDirtyFiles = make(map[tspath.PathKey]struct{})
+				}
+				state.bomDirtyFiles[pathKey] = struct{}{}
+			} else {
+				delete(state.bomDirtyFiles, pathKey)
+			}
+		}
+		return wasDirty || bomFlipped
 	}
+	delete(state.bomDirtyFiles, pathKey)
+	if state.dirtyFiles == nil {
+		state.dirtyFiles = make(map[tspath.PathKey]struct{})
+	}
+	state.dirtyFiles[pathKey] = struct{}{}
+	return true
+}
+
+func forEachFailedLookupKey(
+	fileName string,
+	currentDirectory string,
+	cs tspath.CaseSensitivity,
+	lookupFS vfs.FS,
+	visit func(tspath.PathKey) bool,
+) bool {
+	if !visit(hostfs.PathKey(fileName, currentDirectory, cs)) {
+		return false
+	}
+	resolved := tspath.NormalizePath(fileName)
+	if currentDirectory != "" && !tspath.IsRootedDiskPath(resolved) && !tspath.IsDynamicFileName(resolved) {
+		resolved = tspath.ResolvePath(currentDirectory, resolved)
+	}
+	if tspath.IsRootedDiskPath(resolved) {
+		canonical := tspath.NormalizePath(config.FreezeFileIdentity(resolved, lookupFS).CanonicalPath)
+		if canonical != "" && canonical != resolved {
+			if !visit(hostfs.PathKey(canonical, currentDirectory, cs)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (s *lintProgramState) recordLookups(
@@ -1492,17 +1725,10 @@ func (s *lintProgramState) recordLookups(
 		if fileName == "" {
 			continue
 		}
-		s.failedLookups[hostfs.PathKey(fileName, currentDirectory, cs)] = struct{}{}
-		resolved := tspath.NormalizePath(fileName)
-		if currentDirectory != "" && !tspath.IsRootedDiskPath(resolved) && !tspath.IsDynamicFileName(resolved) {
-			resolved = tspath.ResolvePath(currentDirectory, resolved)
-		}
-		if tspath.IsRootedDiskPath(resolved) {
-			canonical := tspath.NormalizePath(config.FreezeFileIdentity(resolved, lookupFS).CanonicalPath)
-			if canonical != "" && canonical != resolved {
-				s.failedLookups[hostfs.PathKey(canonical, currentDirectory, cs)] = struct{}{}
-			}
-		}
+		forEachFailedLookupKey(fileName, currentDirectory, cs, lookupFS, func(key tspath.PathKey) bool {
+			s.failedLookups[key] = struct{}{}
+			return true
+		})
 	}
 	for _, fileName := range lookups.seenFiles {
 		if fileName == "" || tspath.GetBaseFileName(fileName) == lintProgramDirectoryWatchName {
@@ -1512,12 +1738,12 @@ func (s *lintProgramState) recordLookups(
 	}
 }
 
-func failedLookupPathSetMatches(failedLookups map[tspath.PathKey]struct{}, path tspath.PathKey) bool {
-	if _, ok := failedLookups[path]; ok {
+func pathOrAncestorMatches(path tspath.PathKey, match func(tspath.PathKey) bool) bool {
+	if match(path) {
 		return true
 	}
 	for directory := path.Parent(); directory != ""; {
-		if _, ok := failedLookups[directory]; ok {
+		if match(directory) {
 			return true
 		}
 		parent := directory.Parent()
@@ -1527,6 +1753,13 @@ func failedLookupPathSetMatches(failedLookups map[tspath.PathKey]struct{}, path 
 		directory = parent
 	}
 	return false
+}
+
+func failedLookupPathSetMatches(failedLookups map[tspath.PathKey]struct{}, path tspath.PathKey) bool {
+	return pathOrAncestorMatches(path, func(candidate tspath.PathKey) bool {
+		_, ok := failedLookups[candidate]
+		return ok
+	})
 }
 
 func (s *lintProgramState) failedLookupMatches(id *eventPathIdentity) bool {
@@ -1546,6 +1779,140 @@ func (s *lintProgramState) seenFileMatches(id *eventPathIdentity) bool {
 		_, ok := s.seenFiles[key]
 		return ok
 	})
+}
+
+// trackerSeenFileMatches performs a non-destructive read-only check over the
+// live tracking VFS so updates arriving while borrowers > 0 observe files read
+// by active borrowers without racing on drain()/reset().
+func (s *lintProgramState) trackerSeenFileMatches(id *eventPathIdentity, baseFS vfs.FS) bool {
+	if s.tracker == nil || s.tracker.FS == nil || s.tracker.SeenFiles.IsEmpty() {
+		return false
+	}
+	if tspath.GetBaseFileName(id.fileName) != lintProgramDirectoryWatchName {
+		if rooted, ok := tspath.TryRootedPathFromNormalized(id.fileName); ok && s.tracker.SeenFiles.Has(rooted) {
+			return true
+		}
+	}
+	eventKeys := make(map[tspath.PathKey]struct{}, 4)
+	matchesProjectRoots(s.root, s.commandLines, id, func(key tspath.PathKey) bool {
+		eventKeys[key] = struct{}{}
+		return false
+	})
+	cs := hostfs.VFSCaseSensitivity(baseFS)
+	currentDirectory := ""
+	if s.program != nil {
+		currentDirectory = s.program.GetCurrentDirectory().AsString()
+	}
+	matched := false
+	s.tracker.SeenFiles.Range(func(raw tspath.RootedPath) bool {
+		fileName := raw.AsString()
+		if fileName == "" || tspath.GetBaseFileName(fileName) == lintProgramDirectoryWatchName {
+			return true
+		}
+		if _, ok := eventKeys[hostfs.PathKey(fileName, currentDirectory, cs)]; ok {
+			matched = true
+			return false
+		}
+		return true
+	})
+	return matched
+}
+
+// trackerFailedLookupMatches performs a non-destructive read-only check over
+// pending failed lookups recorded by active borrowers.
+func (s *lintProgramState) trackerFailedLookupMatches(id *eventPathIdentity, baseFS vfs.FS) bool {
+	if s.tracker == nil || s.tracker.failedLookups == nil || s.tracker.failedLookups.IsEmpty() {
+		return false
+	}
+	if s.tracker.failedLookups.Has(id.fileName) {
+		return true
+	}
+	ancestorKeys := make(map[tspath.PathKey]struct{}, 8)
+	matchesProjectRoots(s.root, s.commandLines, id, func(path tspath.PathKey) bool {
+		pathOrAncestorMatches(path, func(candidate tspath.PathKey) bool {
+			ancestorKeys[candidate] = struct{}{}
+			return false
+		})
+		return false
+	})
+	cs := hostfs.VFSCaseSensitivity(baseFS)
+	currentDirectory := ""
+	if s.program != nil {
+		currentDirectory = s.program.GetCurrentDirectory().AsString()
+	}
+	lookupFS := baseFS
+	if s.tracker.FS != nil && s.tracker.Inner != nil {
+		lookupFS = s.tracker.Inner
+	}
+	matched := false
+	s.tracker.failedLookups.Range(func(fileName string) bool {
+		if fileName == "" {
+			return true
+		}
+		return forEachFailedLookupKey(fileName, currentDirectory, cs, lookupFS, func(failedKey tspath.PathKey) bool {
+			if _, ok := ancestorKeys[failedKey]; ok {
+				matched = true
+				return false
+			}
+			return true
+		})
+	})
+	return matched
+}
+
+func (s *lintProgramState) recordPendingBorrowedUpdate(id *eventPathIdentity, invalidatePossibleNewSource bool) {
+	if id == nil {
+		return
+	}
+	if s.pendingBorrowedUpdates == nil {
+		s.pendingBorrowedUpdates = make(map[tspath.PathKey]pendingBorrowedUpdate)
+	}
+	prev := s.pendingBorrowedUpdates[id.lexicalID]
+	s.pendingBorrowedUpdates[id.lexicalID] = pendingBorrowedUpdate{
+		id:                          id,
+		invalidatePossibleNewSource: prev.invalidatePossibleNewSource || invalidatePossibleNewSource,
+	}
+}
+
+func (s *lintProgramState) matchesPendingBorrowedUpdates(baseFS vfs.FS) bool {
+	if len(s.pendingBorrowedUpdates) == 0 {
+		return false
+	}
+	for _, pending := range s.pendingBorrowedUpdates {
+		if s.seenFileMatches(pending.id) ||
+			s.trackerSeenFileMatches(pending.id, baseFS) ||
+			(pending.invalidatePossibleNewSource &&
+				(s.failedLookupMatches(pending.id) ||
+					s.trackerFailedLookupMatches(pending.id, baseFS))) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *lintProgramState) consumePendingBorrowedUpdatesMatchIncludingTracker(baseFS vfs.FS) bool {
+	if len(s.pendingBorrowedUpdates) == 0 {
+		return false
+	}
+	matched := s.matchesPendingBorrowedUpdates(baseFS)
+	clear(s.pendingBorrowedUpdates)
+	return matched
+}
+
+func (s *lintProgramState) consumePendingBorrowedUpdatesMatch() bool {
+	if len(s.pendingBorrowedUpdates) == 0 {
+		return false
+	}
+	matched := false
+	for _, pending := range s.pendingBorrowedUpdates {
+		if s.seenFileMatches(pending.id) ||
+			(pending.invalidatePossibleNewSource && s.failedLookupMatches(pending.id)) {
+			matched = true
+			break
+		}
+	}
+	clear(s.pendingBorrowedUpdates)
+	return matched
 }
 
 type canonicalDirEntries struct {

@@ -6,9 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/jsonrpc"
@@ -23,6 +27,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type configRefreshTestResult struct {
@@ -2444,4 +2449,160 @@ func TestCanceledGitWatcherRegistrationCleansAttemptOnNextRefresh(t *testing.T) 
 	if s.watchers.Has(activeID) || s.watchers.Has(uncertainID) || !s.watchers.Has(s.gitPolicyWatcherID) {
 		t.Fatal("retry leaked a superseded or uncertain registration")
 	}
+}
+
+type mutableRealpathFS struct {
+	vfs.FS
+	mu            sync.RWMutex
+	overrides     map[string]string
+	realpathCalls atomic.Int64
+}
+
+func (f *mutableRealpathFS) setRealpath(from string, to string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.overrides == nil {
+		f.overrides = make(map[string]string)
+	}
+	f.overrides[tspath.NormalizePath(from)] = tspath.NormalizePath(to)
+}
+
+func (f *mutableRealpathFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	f.realpathCalls.Add(1)
+	key := tspath.NormalizePath(filePath.AsString())
+	f.mu.RLock()
+	targetPath, ok := f.overrides[key]
+	f.mu.RUnlock()
+	if ok {
+		return tspath.RootedPath(targetPath)
+	}
+	return f.FS.Realpath(filePath)
+}
+
+func TestHandleConfigRefreshDoesNotPinDiscoverySnapshotFS(t *testing.T) {
+	t.Run("committed resolvers observe live FS instead of frozen discovery snapshotFS", func(t *testing.T) {
+		s, outgoing, root := newConfigRefreshTestServer(t)
+		writeConfigCandidate(t, root)
+		for _, sub := range []string{"allowed", "ignored"} {
+			dir := tspath.ResolvePath(root, sub)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(tspath.ResolvePath(dir, "file.ts"), []byte("console.log(1);\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Create a path strictly outside root whose symlink resolves into root's
+		// physical directory (important on hosts where TempDir lives under a
+		// symlinked root such as macOS /var -> /private/var).
+		physicalRoot := tspath.NormalizePath(osvfs.FS().Realpath(lspToRootedPath(root)).AsString())
+		externalRoot := tspath.NormalizePath(t.TempDir())
+		externalDir := tspath.ResolvePath(externalRoot, "link-dir")
+		externalFile := tspath.ResolvePath(externalDir, "file.ts")
+
+		liveFS := &mutableRealpathFS{FS: osvfs.FS()}
+		liveFS.setRealpath(externalDir, tspath.ResolvePath(physicalRoot, "allowed"))
+		liveFS.setRealpath(externalFile, tspath.ResolvePath(physicalRoot, "allowed/file.ts"))
+		s.fs = liveFS
+		// Include externalFile as an open document so discovery observes it via snapshotFS.
+		s.documents[documentURIFromPath(externalFile)] = "console.log(1);\n"
+
+		refresh := startConfigRefreshForTest(s, "initial")
+		completeSuccessfulConfigRefreshForTest(t, s, outgoing, config.RslintConfig{
+			{Ignores: []string{"ignored/**"}},
+			{Rules: config.Rules{"no-console": "error"}},
+		})
+		if completed := awaitConfigRefreshResult(t, refresh); completed.err != nil {
+			t.Fatal(completed.err)
+		}
+
+		jsResolver := s.jsFileConfigResolvers[root]
+		if jsResolver == nil {
+			t.Fatalf("missing committed FileConfigResolver for %q", root)
+		}
+		if s.fallbackFileConfigResolver == nil {
+			t.Fatal("missing committed fallbackFileConfigResolver")
+		}
+
+		// Mutate symlink target on liveFS AFTER discovery committed.
+		liveFS.setRealpath(externalDir, tspath.ResolvePath(physicalRoot, "ignored"))
+		liveFS.setRealpath(externalFile, tspath.ResolvePath(physicalRoot, "ignored/file.ts"))
+		liveFS.realpathCalls.Store(0)
+
+		// Mid-session ResolveTarget miss with empty CanonicalPath must consult
+		// liveFS (not discovery's frozen snapshotFS) and observe ignored/file.ts.
+		resolved := jsResolver.ResolveTarget(config.PathIdentity{Path: externalFile})
+		if !resolved.GloballyIgnored {
+			t.Fatalf("jsFileConfigResolver observed stale discovery-time symlink target: %+v", resolved)
+		}
+		if calls := liveFS.realpathCalls.Load(); calls == 0 {
+			t.Fatal("jsFileConfigResolver did not consult live s.fs on mid-session ResolveTarget miss")
+		}
+
+		// Closing the last open document clears filePlans on committed resolvers
+		// so a subsequent ResolveTarget re-consults liveFS instead of hitting a
+		// stale pre-close cache entry.
+		liveFS.setRealpath(externalDir, tspath.ResolvePath(physicalRoot, "allowed"))
+		liveFS.setRealpath(externalFile, tspath.ResolvePath(physicalRoot, "allowed/file.ts"))
+		if err := s.handleDidClose(context.Background(), &lsproto.DidCloseTextDocumentParams{
+			TextDocument: lsproto.TextDocumentIdentifier{Uri: documentURIFromPath(externalFile)},
+		}); err != nil {
+			t.Fatalf("handleDidClose: %v", err)
+		}
+		liveFS.realpathCalls.Store(0)
+		afterClose := jsResolver.ResolveTarget(config.PathIdentity{Path: externalFile})
+		if afterClose.GloballyIgnored || afterClose.MergedConfig == nil {
+			t.Fatalf("after closing last document, jsFileConfigResolver returned stale cached resolution: %+v", afterClose)
+		}
+		if calls := liveFS.realpathCalls.Load(); calls == 0 {
+			t.Fatal("after closing last document, jsFileConfigResolver did not re-resolve against liveFS")
+		}
+	})
+
+	t.Run("discovery configSnapshotFS is garbage-collected while committed snapshot and resolvers remain live", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		liveFS := osvfs.FS()
+		s := newTestServer()
+		s.cwd = root
+		s.fs = liveFS
+
+		build := func() (*lspDiscoveredConfigSnapshot, weak.Pointer[configSnapshotFS]) {
+			snapshotFS := newConfigSnapshotFS(hostfs.BundledFS(hostfs.CachedFS(liveFS)))
+			catalog := &discovery.ConfigCatalog{
+				TransactionID: "gc-check",
+				Configs: map[string]config.RslintConfig{
+					root: {{Rules: config.Rules{"no-console": "error"}}},
+				},
+				GitPolicy: config.CollectGitPolicy(nil, root, snapshotFS, nil, config.ResolveDirectoryIdentities([]string{root}, snapshotFS)),
+			}
+			prepared, err := s.prepareDiscoveredConfigSnapshot(snapshotFS, catalog)
+			if err != nil {
+				t.Fatalf("prepareDiscoveredConfigSnapshot: %v", err)
+			}
+			completed, err := completeDiscoveredConfigSnapshot(prepared, nil, liveFS)
+			if err != nil {
+				t.Fatalf("completeDiscoveredConfigSnapshot: %v", err)
+			}
+			// Force lazy targetResolver initialization on both committed
+			// jsFileConfigResolvers and fallbackFileConfigResolver so their
+			// internal configTargetResolver.fs fields are also populated.
+			probe := config.PathIdentity{Path: tspath.ResolvePath(root, "src/index.ts")}
+			_ = completed.fileConfigResolvers[root].ResolveTarget(probe)
+			_ = completed.fallbackFileConfigResolver.ResolveTarget(probe)
+			return completed, weak.Make(snapshotFS)
+		}
+
+		completed, weakSnap := build()
+		for range 10 {
+			runtime.GC()
+			if weakSnap.Value() == nil {
+				break
+			}
+		}
+		if weakSnap.Value() != nil {
+			t.Fatal("discovery configSnapshotFS remained pinned by committed snapshot / FileConfigResolvers")
+		}
+		runtime.KeepAlive(completed)
+	})
 }
