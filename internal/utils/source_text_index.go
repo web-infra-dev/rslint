@@ -156,12 +156,7 @@ type SourceTextIndex struct {
 // PeekSourceTextIndex returns the cached per-file SourceTextIndex from ctx's
 // FileCache if it has already been built, or nil without triggering a build.
 func PeekSourceTextIndex(ctx rule.RuleContext) *SourceTextIndex {
-	slot := ctx.FileCache().PreFilterSlot()
-	if slot == nil {
-		return nil
-	}
-	idx, _ := slot.Value.(*SourceTextIndex)
-	return idx
+	return slotIndex(ctx.FileCache().PreFilterSlot())
 }
 
 // SourceTextIndexFor returns the per-file SourceTextIndex for ctx.SourceFile,
@@ -173,7 +168,7 @@ func SourceTextIndexFor(ctx rule.RuleContext) *SourceTextIndex {
 	if slot == nil {
 		return BuildSourceTextIndex(ctx.SourceFile)
 	}
-	if idx, ok := slot.Value.(*SourceTextIndex); ok && idx != nil {
+	if idx := slotIndex(slot); idx != nil {
 		return idx
 	}
 	idx := BuildSourceTextIndex(ctx.SourceFile)
@@ -329,8 +324,8 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 		}
 		idx.wordBloomSaturated = ones >= wordBloomSaturatedBitCutoff
 	}
-	idx.hasDigit = floatOverflow.hasDigit()
-	idx.hasFloatOverflowCandidate = floatOverflow.overflow()
+	idx.hasDigit = floatOverflow.hasDigit
+	idx.hasFloatOverflowCandidate = floatOverflow.overflow
 	idx.hasJSDocSignature = isJS && hasJSDocOpen && (hasJSDocSigTagWord || hasBackslashU)
 }
 
@@ -343,8 +338,7 @@ func (idx *SourceTextIndex) recordEscape(text string, runEnd int) {
 		case escapeFastLineCont:
 			idx.hasLineContinuation = true
 		case escapeFastComplex:
-			kind, r, nextPos, _ := decodeComplexEscape(text, runEnd)
-			if kind == escapeUnicodeRune || kind == escapeOtherRune {
+			if kind, r, nextPos := decodeASCIIComplexEscape(text, runEnd); kind != escapeNone {
 				if r < utf8.RuneSelf {
 					idx.recordDecodedASCII(byte(r), text, nextPos, kind == escapeUnicodeRune)
 				} else {
@@ -356,11 +350,9 @@ func (idx *SourceTextIndex) recordEscape(text string, runEnd int) {
 		}
 		return
 	}
-	kind, _, _, _ := decodeComplexEscape(text, runEnd)
-	switch kind {
-	case escapeLineContinuation:
+	if _, _, isLineCont := decodeNonASCIIEscape(text, runEnd); isLineCont {
 		idx.hasLineContinuation = true
-	case escapeOtherRune:
+	} else {
 		idx.hasEscapedNonASCII = true
 	}
 }

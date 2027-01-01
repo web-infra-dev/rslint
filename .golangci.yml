@@ -200,17 +200,13 @@ linters:
           files:
             - '**/internal/rule/*.go'
             - '!**/internal/rule/*_test.go'
+          allow:
+            - 'github.com/web-infra-dev/rslint/internal/utils/singleflight$'
           deny:
             - pkg: 'github.com/web-infra-dev/rslint/internal/program'
               desc: 'Root internal/rule must not import internal/program; use ProgramBinding and program.FromContext.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/utils'
-              desc: 'Root internal/rule must not import internal/utils.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/scope'
-              desc: 'Root internal/rule must not import internal/utils/scope.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/ecmascript'
-              desc: 'Root internal/rule must not import internal/utils/ecmascript.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp'
-              desc: 'Root internal/rule must not import internal/utils/ecmascript/regexp.'
+              desc: 'Root internal/rule must not import internal/utils (except internal/utils/singleflight).'
             - pkg: 'github.com/web-infra-dev/rslint/internal/rule/schema'
               desc: 'Root internal/rule must not import internal/rule/schema.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/rule/ruleruntime'

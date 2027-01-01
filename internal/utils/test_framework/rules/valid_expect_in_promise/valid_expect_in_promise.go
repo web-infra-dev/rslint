@@ -123,16 +123,17 @@ func sourceMayContainPromiseChain(ctx rule.RuleContext) bool {
 		return nodeContainsPromiseChain(sourceFile.AsNode())
 	}
 	if idx := internalUtils.PeekSourceTextIndex(ctx); idx != nil {
-		if !idx.MayHaveAnyIdentifier(promiseChainMemberNames[:]...) {
-			return false
-		}
 		if idx.MayHaveIdentifier("then") {
 			return nodeContainsPromiseChain(sourceFile.AsNode())
 		}
+		mayHaveCatch := idx.MayHaveIdentifier("catch")
+		mayHaveFinally := idx.MayHaveIdentifier("finally")
+		if !mayHaveCatch && !mayHaveFinally {
+			return false
+		}
 		text := sourceFile.Text()
-		if (idx.MayHaveIdentifier("catch") && hasPromiseMemberVerbatim(text, "catch", true)) ||
-			(idx.MayHaveIdentifier("finally") && hasPromiseMemberVerbatim(text, "finally", true)) ||
-			idx.MayHaveEscapedIdentifier("catch", "finally") {
+		if (mayHaveCatch && (hasPromiseMemberVerbatim(text, "catch", true) || idx.MayHaveEscapedIdentifier("catch"))) ||
+			(mayHaveFinally && (hasPromiseMemberVerbatim(text, "finally", true) || idx.MayHaveEscapedIdentifier("finally"))) {
 			return nodeContainsPromiseChain(sourceFile.AsNode())
 		}
 		return false

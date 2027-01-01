@@ -169,13 +169,14 @@ func TestFileCachePreFilterSlot(t *testing.T) {
 	if slot == nil {
 		t.Fatal("non-nil FileCache.PreFilterSlot() returned nil")
 	}
-	if slot.Value != nil || slot.State != 0 {
+	if slot.Value != nil || slot.Probes != 0 || slot.JSXState != 0 {
 		t.Fatalf("fresh PreFilterSlot = %+v, want zero value", *slot)
 	}
 	sentinel := new(int)
 	slot.Value = sentinel
-	slot.State = 0x0002_0009
-	if got := cache.PreFilterSlot(); got != slot || got.Value != sentinel || got.State != 0x0002_0009 {
+	slot.Probes = 9
+	slot.JSXState = 2
+	if got := cache.PreFilterSlot(); got != slot || got.Value != sentinel || got.Probes != 9 || got.JSXState != 2 {
 		t.Fatalf("FileCache.PreFilterSlot() did not retain stored slot state: %+v", got)
 	}
 	if cache.values != nil {
@@ -184,10 +185,6 @@ func TestFileCachePreFilterSlot(t *testing.T) {
 }
 
 func BenchmarkFileCachePreFilterSlotVsMap(b *testing.B) {
-	type mapSlotState struct {
-		value any
-		state uint32
-	}
 	sentinel := new(int)
 
 	b.Run("PreFilterSlot_Cold", func(b *testing.B) {
@@ -195,7 +192,7 @@ func BenchmarkFileCachePreFilterSlotVsMap(b *testing.B) {
 		for b.Loop() {
 			var cache FileCache
 			slot := cache.PreFilterSlot()
-			slot.State++
+			slot.Probes++
 			if slot.Value != nil {
 				b.Fatal("unexpected value")
 			}
@@ -207,11 +204,11 @@ func BenchmarkFileCachePreFilterSlotVsMap(b *testing.B) {
 		for b.Loop() {
 			var cache FileCache
 			ctx := (RuleContext{}).WithFileCache(&cache)
-			s := CachedByFile(ctx, fileCacheTestKey{}, func() *mapSlotState {
-				return &mapSlotState{}
+			s := CachedByFile(ctx, fileCacheTestKey{}, func() *FilePreFilterSlot {
+				return &FilePreFilterSlot{}
 			})
-			s.state++
-			if s.value != nil {
+			s.Probes++
+			if s.Value != nil {
 				b.Fatal("unexpected value")
 			}
 		}

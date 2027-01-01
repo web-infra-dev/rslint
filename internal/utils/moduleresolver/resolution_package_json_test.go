@@ -239,11 +239,23 @@ func TestPackageJSONPositiveCacheSkipsRepeatedReadFileAndPreservesOverlaySafety(
 	if reads := fsys.readCount(laterPkg); reads != 1 {
 		t.Fatalf("later/package.json ReadFile count after failed read = %d, want 1", reads)
 	}
+	defaultOpts := defaultOptions(Options{})
+	probeFS := &nodeResolutionFS{
+		packageCache:  packageJSONCacheFor(p),
+		options:       defaultOpts,
+		conditionsKey: encodeConditionsKey(defaultOpts.Conditions),
+	}
+	if probeFS.hasCachedPackageJSON(laterPkg) {
+		t.Fatal("hasCachedPackageJSON unexpectedly reported true after failed ReadFile")
+	}
 
 	fsys.setFailRead(laterPkg, false)
 	resolvedAfter := Resolve(p, "later", root+"/pkg1/index.js", Options{})
 	if resolvedAfter.Error != "" || resolvedAfter.Path != root+"/node_modules/later/main.js" {
 		t.Fatalf("expected 'later' to resolve main.js once ReadFile succeeds, got %+v", resolvedAfter)
+	}
+	if !probeFS.hasCachedPackageJSON(laterPkg) {
+		t.Fatal("hasCachedPackageJSON reported false after successful cached ReadFile")
 	}
 	// Subsequent distinct-package resolution now hits the positive cache without re-reading.
 	resolvedCached := Resolve(p, "later", root+"/pkg2/index.js", Options{})

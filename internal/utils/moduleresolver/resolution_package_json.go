@@ -4,13 +4,12 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/module"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/tailscale/hujson"
 	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
 )
 
 // Only these options affect the JSON handed to tsgo. MainFields has three
@@ -35,14 +34,8 @@ type packageJSON struct {
 
 type packageJSONCacheKey struct{}
 
-type packageJSONCacheEntry struct {
-	once sync.Once
-	done atomic.Bool
-	pkg  atomic.Pointer[packageJSON]
-}
-
 type packageJSONCache struct {
-	entries sync.Map // packageJSONKey -> *packageJSONCacheEntry
+	entries singleflight.Map[packageJSONKey, *packageJSON]
 }
 
 func packageJSONCacheFor(p *program.Program) *packageJSONCache {
@@ -99,55 +92,19 @@ func (f *nodeResolutionFS) hasCachedPackageJSON(physical string) bool {
 	if f.packageCache == nil {
 		return false
 	}
-	cached, ok := f.packageCache.entries.Load(f.packageJSONCacheKey(physical))
-	if !ok {
-		return false
-	}
-	entry, ok := cached.(*packageJSONCacheEntry)
-	return ok && entry.pkg.Load() != nil
+	pkg, ok := f.packageCache.entries.Load(f.packageJSONCacheKey(physical))
+	return ok && pkg != nil
 }
 
 func (f *nodeResolutionFS) loadCachedPackageJSON(physical string) (*packageJSON, bool) {
 	key := f.packageJSONCacheKey(physical)
-	for {
-		if cached, ok := f.packageCache.entries.Load(key); ok {
-			if entry, ok := cached.(*packageJSONCacheEntry); ok {
-				if pkg := entry.pkg.Load(); pkg != nil {
-					return pkg, true
-				}
-			}
-		}
-		actual, _ := f.packageCache.entries.LoadOrStore(key, &packageJSONCacheEntry{})
-		entry, _ := actual.(*packageJSONCacheEntry)
-		entry.once.Do(func() {
-			completed := false
-			defer func() {
-				if !completed {
-					f.packageCache.entries.CompareAndDelete(key, entry)
-				}
-			}()
-			text, ok := f.baseReadFile(physical)
-			if !ok {
-				f.packageCache.entries.CompareAndDelete(key, entry)
-				completed = true
-				entry.done.Store(true)
-				return
-			}
-			entry.pkg.Store(transformPackageJSON(text, f.options))
-			completed = true
-			entry.done.Store(true)
-		})
-		if !entry.done.Load() {
-			// Winning initializer panicked and removed entry; retry cleanly.
-			continue
-		}
-		pkg := entry.pkg.Load()
-		if pkg == nil {
-			f.packageCache.entries.CompareAndDelete(key, entry)
+	return f.packageCache.entries.GetIf(key, func() (*packageJSON, bool) {
+		text, ok := f.baseReadFile(physical)
+		if !ok {
 			return nil, false
 		}
-		return pkg, true
-	}
+		return transformPackageJSON(text, f.options), true
+	})
 }
 
 func (f *nodeResolutionFS) ReadFile(path tspath.RootedFilePath) (string, bool) {

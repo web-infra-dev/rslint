@@ -1,7 +1,5 @@
 package utils
 
-// cspell:ignore noinline
-
 import (
 	"strings"
 	"unicode/utf8"
@@ -20,41 +18,44 @@ import (
 // serve all remaining probes in O(1).
 const sourceIndexPromoteThreshold = 8
 
-// Bit layout inside rule.FilePreFilterSlot.State (owned exclusively by this
-// package so package rule stays decoupled from lexical pre-filter internals):
-//   - bits 0..15: direct lexical probe counter (saturating uint16)
-//   - bits 16..17: memoized JSX pre-filter state (0=unset, 1=false, 2=true)
+// JSXState values stored in rule.FilePreFilterSlot.JSXState (owned exclusively
+// by this package so package rule stays decoupled from lexical pre-filter
+// internals).
 const (
-	preFilterProbeMask uint32 = 0xFFFF
-	preFilterJSXShift         = 16
-	preFilterJSXMask   uint32 = 0x3 << preFilterJSXShift
-	preFilterJSXFalse  uint32 = 1 << preFilterJSXShift
-	preFilterJSXTrue   uint32 = 2 << preFilterJSXShift
+	preFilterJSXUnset uint8 = iota
+	preFilterJSXFalse
+	preFilterJSXTrue
 )
+
+func slotIndex(slot *rule.FilePreFilterSlot) *SourceTextIndex {
+	if slot == nil {
+		return nil
+	}
+	idx, _ := slot.Value.(*SourceTextIndex)
+	return idx
+}
 
 func bumpPreFilterProbes(slot *rule.FilePreFilterSlot, delta int) uint16 {
 	if slot == nil {
 		return 0
 	}
-	probes := uint16(slot.State & preFilterProbeMask)
 	if delta <= 0 {
-		return probes
+		return slot.Probes
 	}
 	const maxProbes = ^uint16(0)
-	if delta >= int(maxProbes-probes) {
-		probes = maxProbes
+	if delta >= int(maxProbes-slot.Probes) {
+		slot.Probes = maxProbes
 	} else {
-		probes += uint16(delta)
+		slot.Probes += uint16(delta)
 	}
-	slot.State = (slot.State &^ preFilterProbeMask) | uint32(probes)
-	return probes
+	return slot.Probes
 }
 
 func peekPreFilterJSX(slot *rule.FilePreFilterSlot) (mayHave bool, ok bool) {
 	if slot == nil {
 		return false, false
 	}
-	switch slot.State & preFilterJSXMask {
+	switch slot.JSXState {
 	case preFilterJSXFalse:
 		return false, true
 	case preFilterJSXTrue:
@@ -68,11 +69,11 @@ func setPreFilterJSX(slot *rule.FilePreFilterSlot, mayHave bool) {
 	if slot == nil {
 		return
 	}
-	flag := preFilterJSXFalse
 	if mayHave {
-		flag = preFilterJSXTrue
+		slot.JSXState = preFilterJSXTrue
+	} else {
+		slot.JSXState = preFilterJSXFalse
 	}
-	slot.State = (slot.State &^ preFilterJSXMask) | flag
 }
 
 // SourceFileMayHaveIdentifierInContext is the adaptive file-cached equivalent
@@ -81,7 +82,7 @@ func setPreFilterJSX(slot *rule.FilePreFilterSlot, mayHave bool) {
 // exceeds the probe threshold (or immediately when an index is already cached).
 func SourceFileMayHaveIdentifierInContext(ctx rule.RuleContext, name string) bool {
 	if slot := ctx.FileCache().PreFilterSlot(); slot != nil {
-		if idx, ok := slot.Value.(*SourceTextIndex); ok && idx != nil {
+		if idx := slotIndex(slot); idx != nil {
 			return idx.MayHaveIdentifier(name)
 		}
 		if bumpPreFilterProbes(slot, 1) > sourceIndexPromoteThreshold {
@@ -112,7 +113,7 @@ func SourceFileMayHaveAnyIdentifierInContext(ctx rule.RuleContext, names ...stri
 	if slot == nil {
 		return SourceFileMayHaveAnyIdentifier(sf, names...)
 	}
-	if idx, ok := slot.Value.(*SourceTextIndex); ok && idx != nil {
+	if idx := slotIndex(slot); idx != nil {
 		return idx.MayHaveAnyIdentifier(names...)
 	}
 	text := sf.Text()
@@ -153,7 +154,7 @@ func SourceFileMayHaveMatchingIdentifierInContext(ctx rule.RuleContext, names []
 	if slot == nil {
 		return SourceFileMayHaveMatchingIdentifier(sf, names, match)
 	}
-	if idx, ok := slot.Value.(*SourceTextIndex); ok && idx != nil {
+	if idx := slotIndex(slot); idx != nil {
 		return idx.MayHaveMatchingIdentifier(names, match)
 	}
 	text := sf.Text()
@@ -200,7 +201,7 @@ func SourceFileMayHaveJSXInContext(ctx rule.RuleContext) bool {
 		if mayHave, ok := peekPreFilterJSX(slot); ok {
 			return mayHave
 		}
-		if idx, ok := slot.Value.(*SourceTextIndex); ok && idx != nil {
+		if idx := slotIndex(slot); idx != nil {
 			mayHave := idx.MayHaveJSX(sf)
 			setPreFilterJSX(slot, mayHave)
 			return mayHave
@@ -527,112 +528,77 @@ func isExponentSignOrDigit(b byte) bool {
 	return b == '+' || b == '-' || (b >= '0' && b <= '9')
 }
 
-// floatOverflowState packs the lexical float64-overflow scanner state into one
-// register-sized uint64 so SourceTextIndex.scan and mayOverflowFloat64 share
-// one exact implementation without spilling scanner state to the stack:
-//   - bit  0:      any ASCII digit seen in text (sticky)
-//   - bit  1:      float64 overflow candidate observed (sticky)
-//   - bits 2..10:  decimal/binary/octal digit count, saturated at 256 (run state)
-//   - bit  11:     currently scanning hex digits after 0x/0X (run state)
-//   - bits 12..20: hex digit count, saturated at 256 (run state)
+// floatOverflowState tracks lexical numeric literal shapes that can overflow
+// IEEE-754 float64 to "Infinity" (scientific exponents like 1e400 / 1.e+400,
+// or >=256 digits in decimal/binary/octal/hex runs with optional '_'
+// separators). SourceTextIndex.scan and mayOverflowFloat64 share this state
+// machine so overflow detection stays in exact parity.
 //
-// Because sticky flags occupy bits 0..1 and hex state begins at bit 11:
-//   - `s < floatStateDecOne` tests that no numeric run is active.
-//   - `s < floatStateDecFastLimit` tests `!inHex && decDigits < 255` in one compare.
-type floatOverflowState uint64
+// Keeping the struct at 4 fields lets Go's SSA compiler keep every field in
+// registers inside tight byte-scanning loops.
+type floatOverflowState struct {
+	digits   int // active digit count (hex digits when inHex, decimal/binary/octal otherwise)
+	inHex    bool
+	hasDigit bool
+	overflow bool
+}
 
-const (
-	floatStateHasDigit     floatOverflowState = 1 << 0
-	floatStateOverflow     floatOverflowState = 1 << 1
-	floatStateDecShift                        = 2
-	floatStateDecOne       floatOverflowState = 1 << floatStateDecShift
-	floatStateDecMask      floatOverflowState = 0x1FF << floatStateDecShift
-	floatStateDecFastLimit floatOverflowState = (floatOverflowMinDigits - 1) << floatStateDecShift
-	floatStateInHex        floatOverflowState = 1 << 11
-	floatStateHexShift                        = 12
-	floatStateHexMask      floatOverflowState = 0x1FF << floatStateHexShift
-	floatStateRunMask                         = floatStateDecMask | floatStateInHex | floatStateHexMask
-)
-
-func (s floatOverflowState) hasDigit() bool { return s&floatStateHasDigit != 0 }
-func (s floatOverflowState) overflow() bool { return s&floatStateOverflow != 0 }
 func (s floatOverflowState) reset() floatOverflowState {
-	return s &^ floatStateRunMask
+	s.digits = 0
+	s.inHex = false
+	return s
 }
 
 func (s floatOverflowState) stepDigit() floatOverflowState {
-	if s < floatStateDecFastLimit {
-		return (s + floatStateDecOne) | floatStateHasDigit
-	}
-	return s.stepDigitSlow()
-}
-
-//go:noinline
-func (s floatOverflowState) stepDigitSlow() floatOverflowState {
-	if s&floatStateInHex != 0 {
-		hexDigits := int((s & floatStateHexMask) >> floatStateHexShift)
-		if hexDigits < floatOverflowMinDigits {
-			hexDigits++
-			s = (s &^ floatStateHexMask) | (floatOverflowState(hexDigits) << floatStateHexShift)
+	s.hasDigit = true
+	if s.digits < floatOverflowMinDigits {
+		s.digits++
+		if s.digits == floatOverflowMinDigits {
+			s.overflow = true
 		}
-		if hexDigits >= floatOverflowMinDigits {
-			s |= floatStateOverflow
-		}
-	}
-	decDigits := int((s & floatStateDecMask) >> floatStateDecShift)
-	if decDigits < floatOverflowMinDigits {
-		decDigits++
-		s = (s &^ floatStateDecMask) | (floatOverflowState(decDigits) << floatStateDecShift)
-	}
-	if decDigits >= floatOverflowMinDigits {
-		s |= floatStateOverflow
-	}
-	return s | floatStateHasDigit
-}
-
-func (s floatOverflowState) stepNonDigitIdent(text string, i int, prev byte) floatOverflowState {
-	if s >= floatStateDecOne || prev == '.' {
-		return s.stepNonDigitIdentSlow(text, i)
 	}
 	return s
 }
 
-func (s floatOverflowState) stepNonDigitIdentSlow(text string, i int) floatOverflowState {
+func (s floatOverflowState) stepNonDigitIdent(text string, i int, prev byte) floatOverflowState {
+	if s.digits == 0 && !s.inHex && prev != '.' {
+		return s
+	}
+	return s.stepNonDigitIdentSlow(text, i, prev)
+}
+
+func (s floatOverflowState) stepNonDigitIdentSlow(text string, i int, prev byte) floatOverflowState {
 	c := text[i]
-	var prev, prev2 byte
-	if i > 0 {
-		prev = text[i-1]
-	}
-	if i > 1 {
-		prev2 = text[i-2]
-	}
-	if s&floatStateInHex != 0 {
+	if s.inHex {
 		if isHexDigit(c) {
-			hexDigits := int((s & floatStateHexMask) >> floatStateHexShift)
-			if hexDigits < floatOverflowMinDigits {
-				hexDigits++
-				s = (s &^ floatStateHexMask) | (floatOverflowState(hexDigits) << floatStateHexShift)
+			if s.digits < floatOverflowMinDigits {
+				s.digits++
+				if s.digits == floatOverflowMinDigits {
+					s.overflow = true
+				}
 			}
-			if hexDigits >= floatOverflowMinDigits {
-				s |= floatStateOverflow
-			}
-		} else if c != '_' {
-			s &^= floatStateInHex | floatStateHexMask
+			return s
 		}
+		if c == '_' {
+			return s
+		}
+		s.inHex = false
+		s.digits = 0
 	}
-	if c == '_' && s&floatStateDecMask != 0 {
+	if c == '_' && s.digits != 0 {
 		// Numeric separator inside a decimal/binary/octal digit run.
 		return s
 	}
 	if (c == 'e' || c == 'E') &&
-		((prev >= '0' && prev <= '9') || (prev == '.' && prev2 >= '0' && prev2 <= '9')) &&
+		((prev >= '0' && prev <= '9') || (prev == '.' && i >= 2 && text[i-2] >= '0' && text[i-2] <= '9')) &&
 		i+1 < len(text) && isExponentSignOrDigit(text[i+1]) {
-		s |= floatStateOverflow
+		s.overflow = true
 	}
 	if (c == 'x' || c == 'X') && prev == '0' {
-		s = (s &^ floatStateHexMask) | floatStateInHex
+		s.inHex = true
 	}
-	return s &^ floatStateDecMask
+	s.digits = 0
+	return s
 }
 
 // mayOverflowFloat64 reports whether text contains a numeric literal shape that
@@ -648,7 +614,7 @@ func mayOverflowFloat64(text string) bool {
 			} else {
 				state = state.stepNonDigitIdent(text, i, prev)
 			}
-			if state.overflow() {
+			if state.overflow {
 				return true
 			}
 		} else {
@@ -714,7 +680,6 @@ type escapeKind uint8
 
 const (
 	escapeNone escapeKind = iota
-	escapeLineContinuation
 	escapeUnicodeRune
 	escapeOtherRune
 )
@@ -736,34 +701,37 @@ func scanBackslashRun(text string, start int) (runEnd int, hasEscapedBackslash b
 	return runEnd, runLen >= 3, runEnd < len(text)
 }
 
-// decodeComplexEscape decodes multi-byte and non-ASCII JS/TS escapes
-// (`\u`, `\x`, octal `\0`..`\7`, and non-ASCII starter bytes `>= 0x80`).
+// decodeASCIIComplexEscape decodes multi-byte ASCII JS/TS escapes (`\u`, `\x`,
+// and octal `\0`..`\7`) starting at text[pos]. On success it returns the escape
+// kind, decoded rune, and byte index immediately after the escape sequence.
 // Common ASCII simple, identity, and CR/LF line-continuation escapes are
 // classified directly via escapeFastTable.
-func decodeComplexEscape(text string, runEnd int) (kind escapeKind, r rune, nextPos int, advance int) {
-	ch := text[runEnd]
-	switch ch {
+func decodeASCIIComplexEscape(text string, pos int) (escapeKind, rune, int) {
+	switch text[pos] {
 	case 'u':
-		if decoded, end, ok := decodeUnicodeEscape(text, runEnd+1); ok {
-			return escapeUnicodeRune, decoded, end, runEnd + 1
+		if decoded, end, ok := decodeUnicodeEscape(text, pos+1); ok {
+			return escapeUnicodeRune, decoded, end
 		}
-		return escapeNone, 0, 0, runEnd + 1
+		return escapeNone, 0, 0
 	case 'x':
-		if decoded, end, ok := decodeHexEscape(text, runEnd+1); ok {
-			return escapeOtherRune, decoded, end, runEnd + 1
+		if decoded, end, ok := decodeHexEscape(text, pos+1); ok {
+			return escapeOtherRune, decoded, end
 		}
-		return escapeNone, 0, 0, runEnd + 1
+		return escapeNone, 0, 0
 	case '0', '1', '2', '3', '4', '5', '6', '7':
-		decoded, end := decodeOctalEscape(text, runEnd)
-		return escapeOtherRune, decoded, end, runEnd + 1
+		decoded, end := decodeOctalEscape(text, pos)
+		return escapeOtherRune, decoded, end
 	default:
-		decoded, size := utf8.DecodeRuneInString(text[runEnd:])
-		if decoded == '\u2028' || decoded == '\u2029' {
-			// LineContinuation (`\<LS>` / `\<PS>`) decodes to "".
-			return escapeLineContinuation, 0, 0, runEnd + size
-		}
-		return escapeOtherRune, decoded, runEnd + size, runEnd + size
+		return escapeNone, 0, 0
 	}
+}
+
+// decodeNonASCIIEscape decodes a non-ASCII escape starter at text[pos],
+// returning the decoded rune, byte index immediately after it, and whether it
+// is a JS LineContinuation (`\<LS>` / `\<PS>`).
+func decodeNonASCIIEscape(text string, pos int) (r rune, nextPos int, isLineCont bool) {
+	decoded, size := utf8.DecodeRuneInString(text[pos:])
+	return decoded, pos + size, decoded == '\u2028' || decoded == '\u2029'
 }
 
 // escapedASCIIByteCanEnd reports whether an escape decoding to ASCII byte ch
@@ -1015,8 +983,7 @@ func mayContainEscaped(
 			case escapeFastLineCont:
 				return matchAllCandidates(names, match, state)
 			case escapeFastComplex:
-				kind, r, nextPos, _ := decodeComplexEscape(text, runEnd)
-				if kind == escapeUnicodeRune || kind == escapeOtherRune {
+				if kind, r, nextPos := decodeASCIIComplexEscape(text, runEnd); kind != escapeNone {
 					res = matchEscapedRune(text, nextPos, r, kind == escapeUnicodeRune, singleName, names, match, state)
 				}
 			default:
@@ -1030,19 +997,17 @@ func mayContainEscaped(
 			i = runEnd + 1
 			continue
 		}
-		kind, r, _, advance := decodeComplexEscape(text, runEnd)
-		switch kind {
-		case escapeLineContinuation:
+		r, nextPos, isLineCont := decodeNonASCIIEscape(text, runEnd)
+		if isLineCont {
 			return matchAllCandidates(names, match, state)
-		case escapeOtherRune:
-			if state.hasNonASCII {
-				res = matchCandidatesWithNonASCIIRune(r, singleName, names, match, state)
+		}
+		if state.hasNonASCII {
+			res = matchCandidatesWithNonASCIIRune(r, singleName, names, match, state)
+			if res != escapeMatchNone {
+				return res == escapeMatchFound
 			}
 		}
-		if res != escapeMatchNone {
-			return res == escapeMatchFound
-		}
-		i = advance
+		i = nextPos
 	}
 }
 

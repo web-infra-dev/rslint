@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
 )
 
 // ModuleIndex answers what each file of one Program universe says about its own
@@ -22,9 +23,9 @@ import (
 type ModuleIndex struct {
 	settings *ModuleSettings
 
-	exports        LazyMap[tspath.PathKey, *localExports]
-	defaultImports LazyMap[tspath.PathKey, defaultImportInfo]
-	possibilities  LazyMap[tspath.PathKey, exportPossibilities]
+	exports        singleflight.Map[tspath.PathKey, *localExports]
+	defaultImports singleflight.Map[tspath.PathKey, defaultImportInfo]
+	possibilities  singleflight.Map[tspath.PathKey, exportPossibilities]
 
 	// exportMaps holds the fully merged export maps that turned out not to
 	// depend on where the query that built them started. The builder decides

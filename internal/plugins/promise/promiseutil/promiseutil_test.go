@@ -164,12 +164,12 @@ func TestMayHavePromiseSignalsMemoizedLargePrefix(t *testing.T) {
 		// FileCache and signal bitmask intact: cached hits must not re-probe
 		// or re-build SourceTextIndex.
 		slot.Value = nil
-		stateBefore := slot.State
+		slotBefore := *slot
 
 		allocs := testing.AllocsPerRun(100, func() {
 			checkAll()
 		})
-		if slot.Value != nil || slot.State != stateBefore {
+		if *slot != slotBefore {
 			t.Fatal("cached positive promise signal queries re-probed SourceTextIndex instead of using cached bits")
 		}
 		if allocs != 0 {
@@ -197,10 +197,10 @@ func TestMayHavePromiseSignalsMemoizedLargePrefix(t *testing.T) {
 			t.Fatal("expected initial miss evaluation to promote SourceTextIndex")
 		}
 		slot.Value = nil
-		stateBefore := slot.State
+		slotBefore := *slot
 
 		checkNone()
-		if slot.Value != nil || slot.State != stateBefore {
+		if *slot != slotBefore {
 			t.Fatal("cached negative promise signal queries re-probed SourceTextIndex instead of using cached bits")
 		}
 	})
