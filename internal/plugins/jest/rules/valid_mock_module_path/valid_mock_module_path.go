@@ -22,12 +22,12 @@ var defaultModuleFileExtensions = []string{".js", ".ts", ".tsx", ".jsx", ".json"
 // requireResolveOptions selects what Node's `require.resolve` accepts: its
 // default extensions and the CommonJS export conditions, with package
 // `exports` enforced by Node's rules. A `?` or `#` is part of the path.
-var requireResolveOptions = moduleresolver.Options{
+var requireResolveOptions = moduleresolver.PrepareOptions(moduleresolver.Options{
 	Extensions:   []string{".js", ".json", ".node"},
 	Conditions:   []string{"node", "require"},
 	NodeExports:  true,
 	LiteralPaths: true,
-}
+})
 
 func buildInvalidMockModulePathMessage(moduleName string) rule.RuleMessage {
 	return rule.RuleMessage{
@@ -174,10 +174,16 @@ func localModuleExists(sourceProgram *program.Program, fileName, specifier strin
 	if tspath.GetRootLength(base) < len(base) {
 		base = tspath.RemoveTrailingDirectorySeparator(base)
 	}
-	for _, extension := range append([]string{""}, extensions...) {
-		candidate := tspath.NormalizePath(base + extension)
-		if rooted, ok := tspath.TryRootedPathFromAbsolute(candidate); ok &&
-			(fs.FileExists(tspath.RootedFilePath(rooted)) || fs.DirectoryExists(tspath.RootedDirectoryPath(rooted))) {
+	candidateExists := func(candidatePath string) bool {
+		candidate := tspath.NormalizePath(candidatePath)
+		rooted, ok := tspath.TryRootedPathFromAbsolute(candidate)
+		return ok && (fs.FileExists(tspath.RootedFilePath(rooted)) || fs.DirectoryExists(tspath.RootedDirectoryPath(rooted)))
+	}
+	if candidateExists(base) {
+		return true
+	}
+	for _, extension := range extensions {
+		if candidateExists(base + extension) {
 			return true
 		}
 	}
@@ -190,7 +196,7 @@ func packageModuleExists(sourceProgram *program.Program, fileName, specifier str
 	if modules.IsNodeBuiltin(specifier) {
 		return true
 	}
-	return moduleresolver.Resolve(sourceProgram, specifier, fileName, requireResolveOptions).Error == ""
+	return requireResolveOptions.Resolve(sourceProgram, specifier, fileName).Error == ""
 }
 
 var ValidMockModulePathRule = rule.Rule{
@@ -199,6 +205,10 @@ var ValidMockModulePathRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		sourceProgram := program.FromContext(&ctx)
 		if !sourceProgram.IsValid() || ctx.SourceFile == nil {
+			return nil
+		}
+		if !jestUtils.MayContainJestUtilities(ctx) ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "mock", "doMock") {
 			return nil
 		}
 		ruleCtx := ctx

@@ -339,11 +339,17 @@ func isPropsClassField(node *ast.Node, name *ast.Node) bool {
 	if sourceFile == nil {
 		return false
 	}
-	tokens := utils.TokensOfNode(sourceFile, node)
-	for i := 0; i < len(tokens) && i < 2; i++ {
-		if tokens[i].Kind == ast.KindIdentifier && tokens[i].Text == "props" {
+	nodeRange := utils.TrimNodeTextRange(sourceFile, node)
+	pos := nodeRange.Pos()
+	for range 2 {
+		tok, ok := utils.TokenAtOrAfter(sourceFile, pos)
+		if !ok || tok.End > nodeRange.End() {
+			return false
+		}
+		if tok.Kind == ast.KindIdentifier && tok.Text == "props" {
 			return true
 		}
+		pos = tok.End
 	}
 	return false
 }
@@ -370,18 +376,28 @@ func hasReactComponentJSDoc(node *ast.Node, ctx rule.RuleContext) bool {
 	if ctx.SourceFile == nil || ctx.Comments == nil {
 		return false
 	}
-	comments := ctx.Comments.All()
-	tokens := utils.TokensOfNode(ctx.SourceFile, node)
-	if len(comments) == 0 || len(tokens) == 0 {
+	trimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+	tokenStart := trimmed.Pos()
+	if tokenStart >= trimmed.End() {
 		return false
 	}
-	tokenStart := tokens[0].Start
-	index := sort.Search(len(comments), func(i int) bool { return comments[i].Pos() >= tokenStart })
-	if index == 0 {
-		return false
-	}
-	comment := comments[index-1]
 	text := ctx.SourceFile.Text()
+	triviaStart := node.Pos()
+	if triviaStart < 0 {
+		triviaStart = 0
+	}
+	if triviaStart >= tokenStart || tokenStart > len(text) {
+		return false
+	}
+	leading := text[triviaStart:tokenStart]
+	if !strings.Contains(leading, "@extends") && !strings.Contains(leading, "@augments") {
+		return false
+	}
+	comments := ctx.Comments.InRange(triviaStart, tokenStart)
+	if len(comments) == 0 {
+		return false
+	}
+	comment := comments[len(comments)-1]
 	if comment.Kind != ast.KindMultiLineCommentTrivia || comment.End() > tokenStart ||
 		!strings.HasPrefix(text[comment.Pos():comment.End()], "/**") ||
 		!ecmascript.IsBlank(text[comment.End():tokenStart]) {

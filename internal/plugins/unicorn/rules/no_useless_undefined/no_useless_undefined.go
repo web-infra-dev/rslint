@@ -24,10 +24,8 @@ var NoUselessUndefinedRule = rule.Rule{
 	Name:   "unicorn/no-useless-undefined",
 	Schema: rule.NewSchema(schema),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		// Every diagnostic targets an `undefined` identifier, which in JS/TS
-		// source must appear literally or with a `\u` Unicode escape.
-		text := ctx.SourceFile.Text()
-		if !strings.Contains(text, "undefined") && !strings.Contains(text, `\u`) {
+		// Every diagnostic targets an `undefined` identifier.
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "undefined") {
 			return nil
 		}
 		checkArguments, checkArrowBody := true, true

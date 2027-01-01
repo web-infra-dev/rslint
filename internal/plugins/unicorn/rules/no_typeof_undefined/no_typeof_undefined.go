@@ -82,8 +82,11 @@ var NoTypeofUndefinedRule = rule.Rule{
 				}
 
 				// TypeOfExpression always owns the `typeof` token followed by its operand.
-				tokens := utils.TokensOfNode(ruleCtx.SourceFile, typeofNode)
-				typeofToken := tokens[0]
+				typeofStart := utils.TrimNodeTextRange(ruleCtx.SourceFile, typeofNode).Pos()
+				typeofToken, ok := utils.TokenAtOrAfter(ruleCtx.SourceFile, typeofStart)
+				if !ok {
+					return
+				}
 				safetyChecked := false
 				safeReplacement := false
 				fixes := func() []rule.RuleFix {
@@ -99,7 +102,11 @@ var NoTypeofUndefinedRule = rule.Rule{
 					if !safeReplacement {
 						return nil
 					}
-					return buildFixes(ruleCtx.SourceFile, node, typeofNode, undefinedString, binary.OperatorToken, typeofToken, tokens[1])
+					secondToken, ok := utils.TokenAtOrAfter(ruleCtx.SourceFile, typeofToken.End)
+					if !ok {
+						return nil
+					}
+					return buildFixes(ruleCtx.SourceFile, node, typeofNode, undefinedString, binary.OperatorToken, typeofToken, secondToken)
 				}
 
 				if isGlobal {
@@ -274,13 +281,16 @@ func needsReturnOrThrowParentheses(
 }
 
 func returnOrThrowParenthesesFixes(sourceFile *ast.SourceFile, statement *ast.Node) []rule.RuleFix {
-	tokens := utils.TokensOfNode(sourceFile, statement)
-	fixes := []rule.RuleFix{
-		rule.RuleFixReplaceRange(core.NewTextRange(tokens[0].End, tokens[0].End), " ("),
+	stmtRange := utils.TrimNodeTextRange(sourceFile, statement)
+	first, ok := utils.TokenAtOrAfter(sourceFile, stmtRange.Pos())
+	if !ok {
+		return nil
 	}
-	last := tokens[len(tokens)-1]
-	end := utils.TrimNodeTextRange(sourceFile, statement).End()
-	if last.Kind == ast.KindSemicolonToken {
+	fixes := []rule.RuleFix{
+		rule.RuleFixReplaceRange(core.NewTextRange(first.End, first.End), " ("),
+	}
+	end := stmtRange.End()
+	if last, ok := utils.PreviousTokenBefore(sourceFile, statement, end); ok && last.Kind == ast.KindSemicolonToken {
 		end = last.Start
 	}
 	return append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(end, end), ")"))

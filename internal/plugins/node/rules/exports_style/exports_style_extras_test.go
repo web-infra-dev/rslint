@@ -11,6 +11,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 // Diagnostics checked with eslint-plugin-n v18.3.0; unsafe fixes are omitted.
@@ -314,5 +316,48 @@ func TestExportsStyleSchema(t *testing.T) {
 		if err := ruleschema.Validate(ExportsStyleRule.Schema, options); err == nil {
 			t.Errorf("expected invalid options: %#v", options)
 		}
+	}
+}
+
+func TestExportsStyleSharedCompleteScopeCache(t *testing.T) {
+	code := `/* global other: readonly */ other.exports = 1; module.exports.a = 1;`
+	program, file, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "input.cjs", "tsconfig.allowJs.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diagnostics []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program: lintprogram.NewFromCompiler(program),
+		File:    file.FileName().AsString(),
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			env := &rule.RuleEnvironment{LanguageOptions: rule.LanguageOptions{SourceType: "commonjs"}}
+			return []rule.ConfiguredRule{
+				{
+					Name:        "seed-complete-scope",
+					Severity:    rule.SeverityError,
+					Environment: env,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						_ = scopeAnalysis.Get(ctx, scope.Options{CollectReferences: true})
+						return nil
+					},
+				},
+				{
+					Name:        ExportsStyleRule.Name,
+					Severity:    rule.SeverityError,
+					Environment: env,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return ExportsStyleRule.Run(ctx, []any{"exports"})
+					},
+				},
+			}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Report: func(d rule.RuleDiagnostic) {
+				diagnostics = append(diagnostics, d)
+			},
+		},
+	})
+	if len(diagnostics) != 1 || diagnostics[0].Message.Id != "unexpectedModuleExports" {
+		t.Fatalf("diagnostics = %+v, want single unexpectedModuleExports", diagnostics)
 	}
 }

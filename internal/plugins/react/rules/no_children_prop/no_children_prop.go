@@ -34,9 +34,13 @@ var NoChildrenPropRule = rule.Rule{
 		if !allowFunctions && !hasChildren {
 			return nil
 		}
+		hasJSX := utils.SourceFileMayHaveJSXInContext(ctx)
+		hasCreateElement := utils.SourceFileMayHaveIdentifierInContext(ctx, "createElement")
+		if !hasJSX && !hasCreateElement {
+			return nil
+		}
 		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
-		hasCreateElement := utils.SourceFileMayHaveIdentifierInContext(ruleCtx, "createElement")
 
 		// Mirrors upstream `isFunction`: the value must be an arrow / non-arrow
 		// function literal AND the allowFunctions option must be on. We unwrap
@@ -50,7 +54,7 @@ var NoChildrenPropRule = rule.Rule{
 		}
 
 		listeners := make(rule.RuleListeners, 3)
-		if hasChildren {
+		if hasJSX && hasChildren {
 			listeners[ast.KindJsxAttribute] = func(node *ast.Node) {
 				attr := node.AsJsxAttribute()
 				nameNode := attr.Name()
@@ -109,7 +113,7 @@ var NoChildrenPropRule = rule.Rule{
 				}
 			}
 		}
-		if allowFunctions {
+		if hasJSX && allowFunctions {
 			listeners[ast.KindJsxElement] = func(node *ast.Node) {
 				jsx := node.AsJsxElement()
 				if jsx.Children == nil || len(jsx.Children.Nodes) != 1 {

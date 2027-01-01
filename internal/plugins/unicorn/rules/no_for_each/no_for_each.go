@@ -202,12 +202,23 @@ func buildFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall) []rule.Rul
 	}
 
 	body := functionBody(callback)
+	if body == nil {
+		return nil
+	}
 	returns, returnsSafe := callbackReturnStatements(callback, body)
-	scopes := scopeanalysis.Get(ctx, scope.Options{CollectReferences: true})
+	if !returnsSafe || hasUnsafeCallbackSemantics(callback, body) {
+		return nil
+	}
+	for _, parameter := range parameters {
+		if hasUnsafeCallbackSemantics(callback, parameter) {
+			return nil
+		}
+	}
+	neededNames := collectCallbackScopeNames(callback, parameters)
+	scopes := scopeanalysis.References(ctx, neededNames)
 	callbackScope := scopes.Acquire(callback)
 	callScope := scopes.Acquire(call.Call)
-	if body == nil || !returnsSafe || hasUnsafeCallbackSemantics(callback, body) ||
-		!parameterExpressionsSafe(callback, parameters, scopes) ||
+	if !parameterExpressionsSafe(parameters, scopes) ||
 		isNamedFunctionSelfUsed(callback, scopes) ||
 		!parametersSafeForFix(call.Call, callbackScope, callScope, parameters, scopes) {
 		return nil
@@ -304,19 +315,29 @@ func hasUnsafeCallbackSemantics(callback, body *ast.Node) bool {
 	return unsafe
 }
 
-func parameterExpressionsSafe(callback *ast.Node, parameters []*ast.Node, manager *scope.Manager) bool {
+func collectCallbackScopeNames(callback *ast.Node, parameters []*ast.Node) map[string]struct{} {
+	names := make(map[string]struct{}, len(parameters)+1)
 	for _, parameter := range parameters {
-		if hasUnsafeCallbackSemantics(callback, parameter) {
-			return false
-		}
+		utils.CollectBindingNames(parameter.Name(), func(_ *ast.Node, name string) {
+			names[name] = struct{}{}
+		})
 	}
+	if ast.IsFunctionExpression(callback) && callback.Name() != nil && ast.IsIdentifier(callback.Name()) {
+		names[callback.Name().Text()] = struct{}{}
+	}
+	return names
+}
+
+func parameterExpressionsSafe(parameters []*ast.Node, manager *scope.Manager) bool {
 	if len(parameters) != 2 {
 		return true
 	}
+	indexName := parameters[1].Name().Text()
 	// entries() initializes the index before the element binding. A reference
 	// to the index from the first parameter would change its original TDZ.
 	for _, reference := range manager.References {
-		if reference.Identifier.Pos() < parameters[0].Pos() || reference.Identifier.End() > parameters[0].End() {
+		if reference.Identifier.Text() != indexName ||
+			reference.Identifier.Pos() < parameters[0].Pos() || reference.Identifier.End() > parameters[0].End() {
 			continue
 		}
 		for _, declaration := range reference.Declarations {
@@ -428,9 +449,11 @@ func parametersSafeForFix(
 		}
 	}
 
-	references := make(map[*ast.Node]*scope.Reference, len(manager.References))
+	references := make(map[*ast.Node]*scope.Reference)
 	for _, reference := range manager.References {
-		references[reference.Identifier] = reference
+		if _, conflicts := parameterNames[reference.Identifier.Text()]; conflicts {
+			references[reference.Identifier] = reference
+		}
 	}
 
 	unsafe := false

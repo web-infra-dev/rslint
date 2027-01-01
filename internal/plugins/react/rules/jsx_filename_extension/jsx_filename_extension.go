@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed jsx_filename_extension.schema.json
@@ -78,17 +79,15 @@ var JsxFilenameExtensionRule = rule.Rule{
 			if opts.ignoreFilesWithoutCode && (ctx.SourceFile.Statements == nil || len(ctx.SourceFile.Statements.Nodes) == 0) {
 				return nil
 			}
-			if ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX {
+			if utils.SourceFileMayHaveJSXInContext(ctx) {
 				if ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx != 0 {
 					return nil
 				}
 				// Ambient declarations (such as `declare class`) omit decorator
 				// subtrees from SubtreeFacts, leaving SubtreeContainsJsx clear
-				// even when a decorator holds JSX. Only an absence of '<' in
-				// source text rules out JSX; otherwise defer to traversal.
-				if strings.IndexByte(ctx.SourceFile.Text(), '<') >= 0 {
-					return makeAsNeededListeners(ctx, ext)
-				}
+				// even when a decorator holds JSX. SourceFileMayHaveJSXInContext
+				// already verified JSX syntax is possible, so defer to traversal.
+				return makeAsNeededListeners(ctx, ext)
 			}
 			ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{
 				Id:          "extensionOnlyForJSX",
@@ -98,11 +97,7 @@ var JsxFilenameExtensionRule = rule.Rule{
 		}
 
 		if !opts.isExtensionAllowed(ext) {
-			if ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX {
-				return nil
-			}
-			if ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 &&
-				strings.IndexByte(ctx.SourceFile.Text(), '<') < 0 {
+			if !utils.SourceFileMayHaveJSXInContext(ctx) {
 				return nil
 			}
 			return makeNoJSXListeners(ctx, ext)

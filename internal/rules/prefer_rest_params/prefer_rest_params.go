@@ -1,8 +1,6 @@
 package prefer_rest_params
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -19,11 +17,7 @@ var PreferRestParamsRule = rule.Rule{
 	Name:   "prefer-rest-params",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if ctx.SourceFile == nil {
-			return nil
-		}
-		text := ctx.SourceFile.Text()
-		if !strings.Contains(text, "arguments") && !strings.Contains(text, `\u`) {
+		if ctx.SourceFile == nil || !utils.SourceFileMayHaveIdentifierInContext(ctx, "arguments") {
 			return nil
 		}
 

@@ -236,14 +236,14 @@ func buildFixes(ctx rule.RuleContext, elseNode *ast.Node) []rule.RuleFix {
 		return nil
 	}
 
-	elseTokens := utils.TokensOfNode(sf, elseNode)
-	if len(elseTokens) == 0 {
+	elseRange := utils.TrimNodeTextRange(sf, elseNode)
+	endToken, ok := utils.PreviousTokenBefore(sf, elseNode, elseRange.End())
+	if !ok {
 		return nil
 	}
-	endToken := elseTokens[len(elseTokens)-1]
 	lastTokenOfElseBlock := endToken
-	if len(elseTokens) > 1 {
-		lastTokenOfElseBlock = elseTokens[len(elseTokens)-2]
+	if prevToken, ok := utils.PreviousTokenBefore(sf, elseNode, endToken.Start); ok {
+		lastTokenOfElseBlock = prevToken
 	}
 	if lastTokenOfElseBlock.Text != ";" {
 		if nextToken, found := utils.TokenAtOrAfter(sf, endToken.End); found {
@@ -290,13 +290,10 @@ func startsUnsafeForASI(text string) bool {
 
 func findElseKeywordStart(sf *ast.SourceFile, ifNode, elseNode *ast.Node) int {
 	elseNodeStart := utils.TrimNodeTextRange(sf, elseNode).Pos()
-	elseStart := -1
-	for _, token := range utils.TokensOfNode(sf, ifNode) {
-		if token.Kind == ast.KindElseKeyword && token.End <= elseNodeStart {
-			elseStart = token.Start
-		}
+	if token, ok := utils.PreviousTokenBefore(sf, ifNode, elseNodeStart); ok && token.Kind == ast.KindElseKeyword {
+		return token.Start
 	}
-	return elseStart
+	return -1
 }
 
 func isSafeFromNameCollisions(elseNode *ast.Node) bool {

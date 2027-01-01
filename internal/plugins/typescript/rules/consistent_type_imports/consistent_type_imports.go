@@ -730,8 +730,11 @@ func namedTypeSpecifiers(named []*importSpecifier, types []importSpecifier) []*i
 }
 
 func insertTypeAfterImportFix(ctx rule.RuleContext, node *ast.Node) rule.RuleFix {
-	first := utils.TokensOfNode(ctx.SourceFile, node)[0]
-	return rule.RuleFixReplaceRange(core.NewTextRange(first.End, first.End), " type")
+	start := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
+	if first, ok := utils.TokenAtOrAfter(ctx.SourceFile, start); ok {
+		return rule.RuleFixReplaceRange(core.NewTextRange(first.End, first.End), " type")
+	}
+	return rule.RuleFixReplaceRange(core.NewTextRange(start, start), " type")
 }
 
 func isWordTokenKind(kind ast.Kind) bool {

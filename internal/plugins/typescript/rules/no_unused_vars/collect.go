@@ -1,6 +1,8 @@
 package no_unused_vars
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
@@ -42,7 +44,7 @@ func (c *collectedVariables) mayBeCompilerJSXBinding(ctx rule.RuleContext, name 
 		c.compilerJSXChecked = true
 		c.compilerJSX = scopeanalysis.CompilerJSXRuntimeFor(ctx)
 		if !c.compilerJSX.Automatic {
-			c.hasJSX = file.SubtreeFacts()&ast.SubtreeContainsJsx != 0
+			c.hasJSX = strings.IndexByte(file.Text(), '<') >= 0 && file.SubtreeFacts()&ast.SubtreeContainsJsx != 0
 		}
 	}
 	if !c.hasJSX || c.compilerJSX.Automatic {
@@ -347,7 +349,8 @@ func markJSXTypeNamespaceUses(ctx rule.RuleContext, collected *collectedVariable
 			}
 		}
 	}
-	if remaining == 0 || ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
+	if remaining == 0 || strings.IndexByte(ctx.SourceFile.Text(), '<') < 0 ||
+		ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
 		return
 	}
 

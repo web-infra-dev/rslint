@@ -180,12 +180,15 @@ func removeTransparentCalleeFixes(sourceFile *ast.SourceFile, rawCallee, callee 
 	for current := rawCallee; current != nil && current != callee; {
 		switch current.Kind {
 		case ast.KindParenthesizedExpression:
-			tokens := utils.TokensOfNode(sourceFile, current)
-			if len(tokens) >= 2 && tokens[0].Kind == ast.KindOpenParenToken &&
-				tokens[len(tokens)-1].Kind == ast.KindCloseParenToken {
+			span := utils.TrimNodeTextRange(sourceFile, current)
+			openParen, hasOpen := utils.TokenAtOrAfter(sourceFile, span.Pos())
+			closeParen, hasClose := utils.PreviousTokenBefore(sourceFile, current, span.End())
+			if hasOpen && hasClose && openParen.Start < closeParen.Start &&
+				openParen.Kind == ast.KindOpenParenToken &&
+				closeParen.Kind == ast.KindCloseParenToken {
 				fixes = append(fixes,
-					rule.RuleFixRemoveRange(tokens[0].Range()),
-					rule.RuleFixRemoveRange(tokens[len(tokens)-1].Range()),
+					rule.RuleFixRemoveRange(openParen.Range()),
+					rule.RuleFixRemoveRange(closeParen.Range()),
 				)
 			}
 			current = current.AsParenthesizedExpression().Expression
@@ -214,36 +217,30 @@ func callTypeArgumentsRange(sourceFile *ast.SourceFile, node *ast.Node) (core.Te
 }
 
 // callSyntax relies only on invariants established by MatchDotMethodCall: node is
-// a parsed CallExpression with a complete argument list. Walking backward from
-// the call's final ')' finds its matching '(' without caring about parentheses
-// inside the callee or argument.
+// a parsed CallExpression with a complete argument list. Looking up edge tokens
+// around the argument list avoids scanning tokens inside the callee or argument.
 func callSyntax(sourceFile *ast.SourceFile, node *ast.Node) (
 	opening core.TextRange,
 	closing core.TextRange,
 	trailingComma core.TextRange,
 	hasTrailingComma bool,
 ) {
-	tokens := utils.TokensOfNode(sourceFile, node)
-	closingIndex := len(tokens) - 1
-	closing = tokens[closingIndex].Range()
+	span := utils.TrimNodeTextRange(sourceFile, node)
+	closeToken, hasClose := utils.PreviousTokenBefore(sourceFile, node, span.End())
+	if !hasClose {
+		return opening, closing, trailingComma, hasTrailingComma
+	}
+	closing = closeToken.Range()
 
-	depth := 0
-	for index := closingIndex; index >= 0; index-- {
-		switch tokens[index].Kind {
-		case ast.KindCloseParenToken:
-			depth++
-		case ast.KindOpenParenToken:
-			depth--
-			if depth == 0 {
-				opening = tokens[index].Range()
-				index = -1
-			}
-		}
+	if prevToken, ok := utils.PreviousTokenBefore(sourceFile, node, closeToken.Start); ok && prevToken.Kind == ast.KindCommaToken {
+		trailingComma = prevToken.Range()
+		hasTrailingComma = true
 	}
 
-	if closingIndex > 0 && tokens[closingIndex-1].Kind == ast.KindCommaToken {
-		trailingComma = tokens[closingIndex-1].Range()
-		hasTrailingComma = true
+	if call := node.AsCallExpression(); call != nil && call.Arguments != nil {
+		if openToken, ok := utils.PreviousTokenBefore(sourceFile, node, call.Arguments.Pos()); ok && openToken.Kind == ast.KindOpenParenToken {
+			opening = openToken.Range()
+		}
 	}
 	return opening, closing, trailingComma, hasTrailingComma
 }

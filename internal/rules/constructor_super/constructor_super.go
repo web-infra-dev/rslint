@@ -2,6 +2,7 @@ package constructor_super
 
 import (
 	"sort"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -78,12 +79,17 @@ var ConstructorSuperRule = rule.Rule{
 			return truth
 		}
 		return rule.RuleListeners{ast.KindConstructor: func(n *ast.Node) {
-			if n.Body() == nil || n.Parent == nil {
+			body := n.Body()
+			if body == nil || n.Parent == nil {
 				return
 			}
 			base := superClass(n.Parent)
-			if base == nil && n.Body().SubtreeFacts()&ast.SubtreeContainsLexicalSuper == 0 {
-				return
+			if base == nil {
+				text := ctx.SourceFile.Text()
+				if !strings.Contains(text[body.Pos():body.End()], "super") ||
+					body.SubtreeFacts()&ast.SubtreeContainsLexicalSuper == 0 {
+					return
+				}
 			}
 			a := analyzer{
 				possible:         isPossibleConstructor(base),
