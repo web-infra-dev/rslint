@@ -23,9 +23,13 @@ import (
 // removes diagnostics that cannot survive rslint's output boundary before the
 // short-circuit, filters semantic diagnostics under an explicit NoEmit clone,
 // and retains declaration diagnostics under the same policy.
-func collectNoEmitDiagnostics(ctx context.Context, b *compilerBackend) []*ast.Diagnostic {
+func collectNoEmitDiagnostics(ctx context.Context, b *compilerBackend, maxWorkers ...int) []*ast.Diagnostic {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	limit := 0
+	if len(maxWorkers) > 0 {
+		limit = maxWorkers[0]
 	}
 	raw := b.raw
 	noEmitOptions := raw.Options().Clone()
@@ -52,18 +56,18 @@ func collectNoEmitDiagnostics(ctx context.Context, b *compilerBackend) []*ast.Di
 
 	if !raw.SingleThreaded() {
 		if pool, ok := raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
-			pool.PrewarmNoEmitCheckers(ctx)
+			pool.PrewarmNoEmitCheckers(ctx, limit)
 		}
 	}
 
 	all = append(all, b.Diagnostics(ctx, GlobalDiagnostics, nil)...)
 	if len(all) == baseline {
-		semantic := compiler.FilterNoEmitSemanticDiagnostics(b.Diagnostics(ctx, SemanticDiagnostics, nil), noEmitOptions)
+		semantic := compiler.FilterNoEmitSemanticDiagnostics(b.diagnosticsWithWorkers(ctx, SemanticDiagnostics, nil, limit), noEmitOptions)
 		all = append(all, semantic...)
 		all = append(all, b.Diagnostics(ctx, GlobalDiagnostics, nil)...)
 	}
 	if noEmitOptions.GetEmitDeclarations() && len(all) == baseline {
-		all = append(all, b.Diagnostics(ctx, DeclarationDiagnostics, nil)...)
+		all = append(all, b.diagnosticsWithWorkers(ctx, DeclarationDiagnostics, nil, limit)...)
 	}
 	return all
 }

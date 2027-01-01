@@ -51,6 +51,10 @@ func (b *compilerBackend) ConfigSourceFile() *ast.SourceFile {
 	return nil
 }
 func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, file *ast.SourceFile) []*ast.Diagnostic {
+	return b.diagnosticsWithWorkers(ctx, kind, file, 0)
+}
+
+func (b *compilerBackend) diagnosticsWithWorkers(ctx context.Context, kind DiagnosticKind, file *ast.SourceFile, maxWorkers int) []*ast.Diagnostic {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -112,6 +116,7 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 					b.raw.SourceFiles(),
 					func(sf *ast.SourceFile) bool { return b.raw.SkipTypeChecking(sf, false) },
 					b.raw.GetSemanticDiagnostics,
+					maxWorkers,
 				)
 			}
 		}
@@ -152,6 +157,7 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 					b.raw.SourceFiles(),
 					func(sf *ast.SourceFile) bool { return sf == nil || sf.IsDeclarationFile },
 					b.raw.GetDeclarationDiagnostics,
+					maxWorkers,
 				)
 			}
 		}

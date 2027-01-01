@@ -6164,20 +6164,51 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 
 	t.Run("mixed native and typed-plugin generation releases plugin program price not native program price", func(t *testing.T) {
 		t.Parallel()
-		// Native-only Program is larger (higher perChecker); plugin Program is smaller.
-		progNative, namesNative := buildReclaimableProgram(t, "/mixed-native-prog", 32, 80)
+		buildNonShrinkableProgram := func(t *testing.T, root string, fileCount int, extraDecls int) (*program.Program, []string) {
+			t.Helper()
+			files := make(map[string]string, fileCount+extraDecls)
+			var names []string
+			for i := range fileCount {
+				p := tspath.ResolvePath(root, fmt.Sprintf("f%d.ts", i))
+				files[p] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+				names = append(names, p)
+			}
+			for i := range extraDecls {
+				p := tspath.ResolvePath(root, fmt.Sprintf("d%d.d.ts", i))
+				files[p] = fmt.Sprintf("declare const d%d: number;\n", i)
+				names = append(names, p)
+			}
+			four := 4
+			host := hostfs.CreateCompilerHost(root, hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files))
+			cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+				Module:   core.ModuleKindESNext,
+				NoLib:    core.TSTrue,
+				Checkers: &four,
+			}, names, host)
+			raw, err := hostfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
+			if err != nil {
+				t.Fatalf("CreateProgram(%s): %v", root, err)
+			}
+			return program.NewFromCompiler(raw), names[:fileCount]
+		}
+
+		// Non-shrinkable Program A is larger (higher perChecker, all 4 slots stay
+		// live during plugin dispatch because A also has a typed plugin rule);
+		// reclaimable Program B is smaller.
+		progNonShrink, namesNonShrink := buildNonShrinkableProgram(t, "/mixed-native-prog", 32, 80)
 		progPlugin, namesPlugin := buildReclaimableProgram(t, "/mixed-plugin-prog", 12, 1)
 
-		perNative, _ := program.EstimatedCheckerMemoryBytes(progNative)
+		perNative, _ := program.EstimatedCheckerMemoryBytes(progNonShrink)
 		perPlugin, _ := program.EstimatedCheckerMemoryBytes(progPlugin)
 		if perPlugin == 0 || perNative <= perPlugin {
 			t.Fatalf("unexpected checker estimates: native=%d plugin=%d", perNative, perPlugin)
 		}
 
-		// Subcase A: only progNative runs native typed rules (4*perNative reserved
-		// for progNative), while progPlugin runs only a typed plugin rule (0
+		// Subcase A: progNonShrink runs native typed rules across all 4 slots and
+		// stays retained for its typed plugin rule (4*perNative reserved and
+		// non-shrinkable), while progPlugin runs only a typed plugin rule (0
 		// native bytes reserved; 3 cold slots dropped on shrink). Dropping
-		// progPlugin's unreserved slots MUST NOT reduce progNative's live balance,
+		// progPlugin's unreserved slots MUST NOT reduce progNonShrink's balance,
 		// and progPlugin's 1 anchor must be reserved before plugin dispatch.
 		budget := (4*perNative + 4*perPlugin) * 2
 		admissionA := newProgramAdmissionWithCheckerBudget(8, 4, defaultProgramMemoryBudget, budget)
@@ -6202,8 +6233,8 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 			Plugin:           PluginConcurrentJoined,
 			ProgramExecution: ProgramComplete,
 		}
-		nativeSet := make(map[string]struct{}, len(namesNative))
-		for _, p := range namesNative {
+		nativeSet := make(map[string]struct{}, len(namesNonShrink))
+		for _, p := range namesNonShrink {
 			nativeSet[p] = struct{}{}
 		}
 		preparedA, err := prepareObservation(
@@ -6211,11 +6242,11 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 			func(context.Context) (Generation, ReleaseFunc, error) {
 				return Generation{
 					Native: NativeGeneration{
-						Programs:         []*program.Program{progNative, progPlugin},
-						TargetsByProgram: [][]string{namesNative, {namesPlugin[0]}},
+						Programs:         []*program.Program{progNonShrink, progPlugin},
+						TargetsByProgram: [][]string{namesNonShrink, {namesPlugin[0]}},
 						RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
 							if _, isNative := nativeSet[sf.FileName().AsString()]; isNative {
-								return []rule.ConfiguredRule{{
+								rules := []rule.ConfiguredRule{{
 									Name:             "test/native-only-typed",
 									RequiresTypeInfo: true,
 									Run: func(ctx rule.RuleContext) rule.RuleListeners {
@@ -6228,6 +6259,14 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 										}
 									},
 								}}
+								if sf.FileName().AsString() == namesNonShrink[0] {
+									rules = append(rules, rule.ConfiguredRule{
+										Name:               "plugin/non-shrink-anchor",
+										IsEslintPluginRule: true,
+										RequiresTypeInfo:   true,
+									})
+								}
+								return rules
 							}
 							return []rule.ConfiguredRule{{
 								Name:               "plugin/typed-only",
@@ -6274,13 +6313,14 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 			t.Fatalf("subcase A: releasedCheckerBytesSinceGC = %d, want 0 (plugin slots were cold)", observedCreditA)
 		}
 
-		// Subcase B: both progNative2 and progPlugin2 run native typed rules across
-		// all 4 slots (outer.perCheckerBytes == 0), and only progPlugin2 has a
-		// typed plugin rule. Shrinking progPlugin2 releases 3*perPlugin (leaving
-		// 4*perNative + 1*perPlugin) and credits 3*perPlugin materialized bytes.
-		progNative2, namesNative2 := buildReclaimableProgram(t, "/mixed-native-prog-b", 32, 80)
+		// Subcase B: both progNonShrink2 (non-shrinkable) and progPlugin2
+		// (reclaimable) run native typed rules across all 4 slots AND have typed
+		// plugin anchors (outer.perCheckerBytes == 0). Shrinking progPlugin2
+		// releases 3*perPlugin (leaving 4*perNative + 1*perPlugin) and credits
+		// 3*perPlugin materialized bytes without touching progNonShrink2.
+		progNonShrink2, namesNonShrink2 := buildNonShrinkableProgram(t, "/mixed-native-prog-b", 32, 80)
 		progPlugin2, namesPlugin2 := buildReclaimableProgram(t, "/mixed-plugin-prog-b", 12, 1)
-		perNative2, _ := program.EstimatedCheckerMemoryBytes(progNative2)
+		perNative2, _ := program.EstimatedCheckerMemoryBytes(progNonShrink2)
 		perPlugin2, _ := program.EstimatedCheckerMemoryBytes(progPlugin2)
 
 		admissionB := newProgramAdmissionWithCheckerBudget(8, 4, defaultProgramMemoryBudget, (4*perNative2+4*perPlugin2)*2)
@@ -6306,8 +6346,8 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 			func(context.Context) (Generation, ReleaseFunc, error) {
 				return Generation{
 					Native: NativeGeneration{
-						Programs:         []*program.Program{progNative2, progPlugin2},
-						TargetsByProgram: [][]string{namesNative2, namesPlugin2},
+						Programs:         []*program.Program{progNonShrink2, progPlugin2},
+						TargetsByProgram: [][]string{namesNonShrink2, namesPlugin2},
 						RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
 							rules := []rule.ConfiguredRule{{
 								Name:             "test/native-typed",
@@ -6322,7 +6362,7 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 									}
 								},
 							}}
-							if sf.FileName().AsString() == namesPlugin2[0] {
+							if sf.FileName().AsString() == namesNonShrink2[0] || sf.FileName().AsString() == namesPlugin2[0] {
 								rules = append(rules, rule.ConfiguredRule{
 									Name:               "plugin/typed",
 									IsEslintPluginRule: true,
@@ -6367,6 +6407,97 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 		}
 		if observedCreditB != 3*perPlugin2 {
 			t.Fatalf("subcase B: releasedCheckerBytesSinceGC = %d, want 3*perPlugin = %d", observedCreditB, 3*perPlugin2)
+		}
+
+		// Subcase C: a native-only sibling Program with NO plugin anchor and NO
+		// owner lease releases its checker reservation as soon as its native pass
+		// finishes, leaving only the anchored plugin Program charged at dispatch.
+		progNativeOnly, namesNativeOnly := buildReclaimableProgram(t, "/mixed-native-only-c", 32, 80)
+		progPlugin3, namesPlugin3 := buildReclaimableProgram(t, "/mixed-plugin-prog-c", 12, 1)
+		perNative3, _ := program.EstimatedCheckerMemoryBytes(progNativeOnly)
+		perPlugin3, _ := program.EstimatedCheckerMemoryBytes(progPlugin3)
+
+		admissionC := newProgramAdmissionWithCheckerBudget(8, 4, defaultProgramMemoryBudget, (4*perNative3+4*perPlugin3)*2)
+		admissionC.mu.Lock()
+		resC := admissionC.reserveLocked(4, 1000, false, false)
+		admissionC.mu.Unlock()
+		defer resC.close()
+
+		var (
+			observedMemC uint64
+			dispatchesC  int
+		)
+		dispatcherC := stubDispatcher(func(EslintPluginLintRequest) {
+			admissionC.mu.Lock()
+			dispatchesC++
+			observedMemC = resC.checkerMemBytes
+			admissionC.mu.Unlock()
+		})
+		nativeOnlySet := make(map[string]struct{}, len(namesNativeOnly))
+		for _, p := range namesNativeOnly {
+			nativeOnlySet[p] = struct{}{}
+		}
+		preparedC, err := prepareObservation(
+			t.Context(),
+			func(context.Context) (Generation, ReleaseFunc, error) {
+				return Generation{
+					Native: NativeGeneration{
+						Programs:         []*program.Program{progNativeOnly, progPlugin3},
+						TargetsByProgram: [][]string{namesNativeOnly, {namesPlugin3[0]}},
+						RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+							if _, isNative := nativeOnlySet[sf.FileName().AsString()]; isNative {
+								return []rule.ConfiguredRule{{
+									Name:             "test/native-only",
+									RequiresTypeInfo: true,
+									Run: func(ctx rule.RuleContext) rule.RuleListeners {
+										return rule.RuleListeners{
+											ast.KindIdentifier: func(node *ast.Node) {
+												if ctx.TypeChecker != nil {
+													_ = ctx.TypeChecker.GetTypeAtLocation(node)
+												}
+											},
+										}
+									},
+								}}
+							}
+							return []rule.ConfiguredRule{{
+								Name:               "plugin/typed-only",
+								IsEslintPluginRule: true,
+								RequiresTypeInfo:   true,
+							}}
+						},
+					},
+					Target: TargetProjection{
+						ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+					},
+					Plugin: &PluginGeneration{
+						ConfigForFile: func(string) EslintPluginFileConfig {
+							return EslintPluginFileConfig{TypeServices: true}
+						},
+					},
+				}, nil, nil
+			},
+			SourceSnapshot{},
+			policy,
+			dispatcherC,
+			false,
+			false,
+			false,
+			resC,
+			make(pluginSourceReadSlots, 2),
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("prepareObservation subcase C: %v", err)
+		}
+		if _, err := executePreparedObservation(t.Context(), preparedC, SourceSnapshot{}, policy, dispatcherC, false, false); err != nil {
+			t.Fatalf("executePreparedObservation subcase C: %v", err)
+		}
+		if dispatchesC == 0 {
+			t.Fatal("subcase C: expected plugin dispatch")
+		}
+		if observedMemC != perPlugin3 {
+			t.Fatalf("subcase C: checkerMemBytes = %d, want only anchored perPlugin (%d)", observedMemC, perPlugin3)
 		}
 	})
 
@@ -8457,4 +8588,209 @@ func TestMultiProgramChildSchedulerInvariants(t *testing.T) {
 				gotProgABytes, gotOuterBytes, gotUsed, perB)
 		}
 	})
+
+	for _, firstHasTargets := range []bool{true, false} {
+		t.Run(fmt.Sprintf("phased prewarm and native workers stay within limit (firstHasTargets=%v)", firstHasTargets), func(t *testing.T) {
+			prev := runtime.GOMAXPROCS(2)
+			defer runtime.GOMAXPROCS(prev)
+			oldMem := hostMemoryLimit
+			hostMemoryLimit = func() sysmem.MemoryLimit { return sysmem.MemoryLimit{Bytes: 4 << 30, Known: true} }
+			defer func() { hostMemoryLimit = oldMem }()
+
+			first, names, _ := makeColdReclaimableTypedProgram(t, "/phased-limit-first", 1, 1)
+			second, targets, _ := makeColdReclaimableTypedProgram(t, "/phased-limit-second", 2, 2)
+			// Keep the first type check in flight until the peer load occupies a worker.
+			_, unlock := first.TypeCheckerForFileExclusive(t.Context(), first.GetSourceFile(names[0]))
+			start := sync.OnceFunc(unlock)
+			defer start()
+			watchdog := time.AfterFunc(3*time.Second, start)
+			defer watchdog.Stop()
+
+			var busy, prewarming, linting, prewarmPeak, lintPeak, completed atomic.Int32
+			bothWarm, bothLint := make(chan struct{}), make(chan struct{})
+			finishWarm := sync.OnceFunc(func() { close(bothWarm) })
+			finishLint := sync.OnceFunc(func() { close(bothLint) })
+			meet := func(n int32, release func(), ch chan struct{}) {
+				if n >= 2 {
+					release()
+				}
+				select {
+				case <-ch:
+				case <-time.After(300 * time.Millisecond):
+					release()
+				}
+			}
+			ctx := &prewarmProbeContext{
+				Context: t.Context(),
+				onPrewarm: func() {
+					n := prewarming.Add(1)
+					defer prewarming.Add(-1)
+					updateProgramAdmissionPeak(&prewarmPeak, n+busy.Load())
+					meet(n, finishWarm, bothWarm)
+				},
+			}
+			peer := pipelineTestGeneration(
+				t,
+				"/phased-limit-other",
+				"/phased-limit-other/other.ts",
+				"export const x = 1;",
+				[]rule.ConfiguredRule{{Name: "test/peer", Run: func(rule.RuleContext) rule.RuleListeners {
+					busy.Add(1)
+					defer busy.Add(-1)
+					start()
+					select {
+					case <-bothLint:
+					case <-time.After(2500 * time.Millisecond):
+						t.Error("peer timed out")
+					}
+					return nil
+				}}},
+				nil,
+			)
+			var firstTargets []string
+			if firstHasTargets {
+				firstTargets = names
+			}
+			native := NativeGeneration{
+				Programs:         []*program.Program{first, second},
+				TargetsByProgram: [][]string{firstTargets, targets},
+				TypeCheck:        true,
+				RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:             "test/typed",
+						RequiresTypeInfo: true,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners {
+							if ctx.TypeChecker == nil {
+								t.Error("missing checker")
+							}
+							if ctx.SourceFile.FileName().AsString() == names[0] {
+								return nil
+							}
+							n := linting.Add(1)
+							defer linting.Add(-1)
+							updateProgramAdmissionPeak(&lintPeak, n+busy.Load())
+							meet(n, finishLint, bothLint)
+							completed.Add(1)
+							return nil
+						},
+					}}
+				},
+			}
+			loads := []GenerationLoad{
+				{
+					TargetCount:   2 + len(firstTargets),
+					RootFileCount: 3,
+					CheckerCount:  3,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						return Generation{Native: native}, nil, nil
+					},
+				},
+				{
+					TargetCount:   1,
+					RootFileCount: 1,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						return peer, nil, nil
+					},
+				},
+			}
+			if _, err := RunPipeline(
+				ctx,
+				NewLintRequest(pipelinePlanProvider{plan: GenerationPlan{Loads: loads}}, ObservationPolicy{ProgramExecution: ProgramPhases}, nil),
+			); err != nil {
+				t.Fatalf("RunPipeline: %v", err)
+			}
+			if completed.Load() != 2 {
+				t.Fatalf("completed files in second program = %d, want 2", completed.Load())
+			}
+			if got := prewarmPeak.Load(); got > 2 {
+				t.Fatalf("type-check prewarm peak (+peer) = %d, want <= 2", got)
+			}
+			if got := lintPeak.Load(); got > 2 {
+				t.Fatalf("native lint peak (+peer) = %d, want <= 2", got)
+			}
+		})
+	}
+
+	t.Run("typed plugin retains only anchored Program and releases zero-target sibling before dispatch", func(t *testing.T) {
+		const budget = 80 << 20
+		a := newProgramAdmissionWithCheckerBudget(2, 2, defaultProgramMemoryBudget, budget)
+		a.mu.Lock()
+		res := a.reserveLocked(2, 10, false, false)
+		a.mu.Unlock()
+		defer res.close()
+
+		var zero weak.Pointer[program.Program]
+		var price uint64
+		var dispatched atomic.Int32
+		dispatcher := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			if len(req.Files) == 0 {
+				return &EslintPluginLintResult{}, nil
+			}
+			dispatched.Add(1)
+			for range 6 {
+				runtime.GC()
+			}
+			a.mu.Lock()
+			used := a.checkerMemUsed
+			p := zero.Value()
+			zeroCost := uint64(0)
+			if p != nil {
+				zeroCost = res.programCheckerBytes[p]
+			}
+			fits := (&programReservation{admission: a}).canAcquireAdditionalCheckerBytesLocked(price)
+			a.mu.Unlock()
+			if p != nil || zeroCost != 0 || used != price || !fits {
+				t.Errorf("zero-target sibling retained during typed plugin dispatch: alive=%v, zeroCost=%d, used=%d (want %d), peerFits=%t",
+					p != nil, zeroCost, used, price, fits)
+			}
+			return &EslintPluginLintResult{}, nil
+		})
+		policy := ObservationPolicy{Plugin: PluginConcurrentJoined, ProgramExecution: ProgramPhases}
+		acquire := func(context.Context) (Generation, ReleaseFunc, error) {
+			p, _, _ := makeColdReclaimableTypedProgram(t, "/plugin-zero-unreferenced", 1, 1)
+			q, names, _ := makeColdReclaimableTypedProgram(t, "/plugin-zero-anchored", 1, 1)
+			zero = weak.Make(p)
+			price, _ = program.EstimatedCheckerMemoryBytes(q)
+			return Generation{
+				Native: NativeGeneration{
+					Programs:         []*program.Program{p, q},
+					TargetsByProgram: [][]string{nil, names},
+					TypeCheck:        true,
+					RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{Name: "test/typed-plugin", IsEslintPluginRule: true, RequiresTypeInfo: true}}
+					},
+				},
+				Target: TargetProjection{ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil }},
+				Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig { return EslintPluginFileConfig{TypeServices: true} }},
+			}, nil, nil
+		}
+		prepared, err := prepareObservation(t.Context(), acquire, SourceSnapshot{}, policy, dispatcher, false, false, true, res, make(pluginSourceReadSlots, 2), nil)
+		if err != nil {
+			t.Fatalf("prepareObservation: %v", err)
+		}
+		res.retainUntilClose(1)
+		if len(prepared.typedPluginAnchors) != 1 || prepared.typedPluginAnchors[0].program == zero.Value() || prepared.lease.hasOwnerRelease() {
+			t.Fatal("expected single plugin anchor on target Program without owner lease")
+		}
+		if _, err := executePreparedObservation(t.Context(), prepared, SourceSnapshot{}, policy, dispatcher, false, false); err != nil {
+			t.Fatalf("executePreparedObservation: %v", err)
+		}
+		if dispatched.Load() != 1 {
+			t.Fatalf("plugin dispatches = %d, want 1", dispatched.Load())
+		}
+	})
+}
+
+type prewarmProbeContext struct {
+	context.Context
+	onPrewarm func()
+}
+
+func (c *prewarmProbeContext) Err() error {
+	if pc, _, _, ok := runtime.Caller(1); ok {
+		if f := runtime.FuncForPC(pc); f != nil && strings.Contains(f.Name(), ".PrewarmNoEmitCheckers.func") {
+			c.onPrewarm()
+		}
+	}
+	return c.Context.Err()
 }

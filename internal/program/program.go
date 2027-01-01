@@ -154,7 +154,7 @@ type typeBackend interface {
 	CompilerQueries
 	typeCheckerForFile(ctx context.Context, file *ast.SourceFile) (*checker.Checker, func())
 	typeCheckerForFileExclusive(ctx context.Context, file *ast.SourceFile) (*checker.Checker, func())
-	noEmitDiagnostics(ctx context.Context) []*ast.Diagnostic
+	noEmitDiagnostics(ctx context.Context, maxWorkers int) []*ast.Diagnostic
 	hasReclaimableCheckerPool() bool
 	configuredCheckerCount() int
 	checkerSlotForFile(file *ast.SourceFile) (int, bool)
@@ -613,6 +613,13 @@ func (p *Program) ReclaimNativeShardChecker(file *ast.SourceFile) bool {
 // generation so repeated runs reusing the same Program or LintPlan return
 // stable diagnostics even after lint rules query the shared checker.
 func (p *Program) NoEmitDiagnostics(ctx context.Context) []*ast.Diagnostic {
+	return p.NoEmitDiagnosticsWithWorkers(ctx, 0)
+}
+
+// NoEmitDiagnosticsWithWorkers behaves like NoEmitDiagnostics while capping
+// parallel checker prewarming and grouped file diagnostic workers to maxWorkers
+// when maxWorkers > 0 (0 leaves worker concurrency unbounded).
+func (p *Program) NoEmitDiagnosticsWithWorkers(ctx context.Context, maxWorkers int) []*ast.Diagnostic {
 	p.noteExternalFSRead()
 	if !p.IsValid() || p.types == nil {
 		return nil
@@ -656,7 +663,7 @@ func (p *Program) NoEmitDiagnostics(ctx context.Context) []*ast.Diagnostic {
 				p.cache.noEmitMu.Unlock()
 			}()
 
-			diags = p.types.noEmitDiagnostics(ctx)
+			diags = p.types.noEmitDiagnostics(ctx, maxWorkers)
 			if ctx != nil && ctx.Err() != nil {
 				return nil
 			}
@@ -1234,8 +1241,8 @@ func (b *compilerBackend) typeCheckerForFileExclusive(ctx context.Context, file 
 		return b.raw.GetTypeCheckerForFileExclusive(ctx, file)
 	})
 }
-func (b *compilerBackend) noEmitDiagnostics(ctx context.Context) []*ast.Diagnostic {
-	return collectNoEmitDiagnostics(ctx, b)
+func (b *compilerBackend) noEmitDiagnostics(ctx context.Context, maxWorkers int) []*ast.Diagnostic {
+	return collectNoEmitDiagnostics(ctx, b, maxWorkers)
 }
 func (b *compilerBackend) hasReclaimableCheckerPool() bool {
 	_, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool)

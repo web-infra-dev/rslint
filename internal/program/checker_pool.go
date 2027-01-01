@@ -952,8 +952,12 @@ func (p *reclaimableCheckerPool) GetGlobalDiagnostics() []*ast.Diagnostic {
 // declaration-only slots cold (collectGroupedFileDiagnostics initializes any
 // remaining declaration-only slots in parallel if the declaration pass runs)
 // and keeping standalone GetGlobalDiagnostics single-slot lazy.
-func (p *reclaimableCheckerPool) PrewarmNoEmitCheckers(ctx context.Context) {
-	if p == nil || p.program.SingleThreaded() || (ctx != nil && ctx.Err() != nil) {
+func (p *reclaimableCheckerPool) PrewarmNoEmitCheckers(ctx context.Context, maxWorkers ...int) {
+	limit := 0
+	if len(maxWorkers) > 0 {
+		limit = maxWorkers[0]
+	}
+	if p == nil || p.program.SingleThreaded() || limit == 1 || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 	v := p.view.Load()
@@ -1005,17 +1009,40 @@ func (p *reclaimableCheckerPool) PrewarmNoEmitCheckers(ctx context.Context) {
 		return
 	}
 	wg := core.NewWorkGroup(0)
-	for _, slot := range coldSlots {
-		wg.Queue(func() {
-			if ctx != nil && ctx.Err() != nil {
-				return
-			}
-			slot.mu.Lock()
-			if p.view.Load() == v && slot.checker == nil {
-				slot.checker, _ = checker.NewChecker(p.program, nil)
-			}
-			slot.mu.Unlock()
-		})
+	if limit > 1 && limit < len(coldSlots) {
+		var nextSlot atomic.Int32
+		for range limit {
+			wg.Queue(func() {
+				for {
+					idx := int(nextSlot.Add(1) - 1)
+					if idx >= len(coldSlots) {
+						return
+					}
+					if ctx != nil && ctx.Err() != nil {
+						return
+					}
+					slot := coldSlots[idx]
+					slot.mu.Lock()
+					if p.view.Load() == v && slot.checker == nil {
+						slot.checker, _ = checker.NewChecker(p.program, nil)
+					}
+					slot.mu.Unlock()
+				}
+			})
+		}
+	} else {
+		for _, slot := range coldSlots {
+			wg.Queue(func() {
+				if ctx != nil && ctx.Err() != nil {
+					return
+				}
+				slot.mu.Lock()
+				if p.view.Load() == v && slot.checker == nil {
+					slot.checker, _ = checker.NewChecker(p.program, nil)
+				}
+				slot.mu.Unlock()
+			})
+		}
 	}
 	wg.RunAndWait()
 }
@@ -1025,9 +1052,14 @@ func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 	files []*ast.SourceFile,
 	skip func(*ast.SourceFile) bool,
 	collect func(context.Context, *ast.SourceFile) []*ast.Diagnostic,
+	maxWorkers ...int,
 ) []*ast.Diagnostic {
 	if len(files) == 0 || (ctx != nil && ctx.Err() != nil) {
 		return nil
+	}
+	limit := 0
+	if len(maxWorkers) > 0 {
+		limit = maxWorkers[0]
 	}
 	hasEligible := false
 	for _, sf := range files {
@@ -1044,7 +1076,7 @@ func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 		v = p.initOrLoadView()
 	}
 	slotCount := max(1, len(v.slots))
-	if slotCount <= 1 || p.program.SingleThreaded() {
+	if slotCount <= 1 || p.program.SingleThreaded() || limit == 1 {
 		var perFile [][]*ast.Diagnostic
 		for _, sf := range files {
 			if ctx != nil && ctx.Err() != nil {
@@ -1077,20 +1109,43 @@ func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 		}
 		groups[idx] = append(groups[idx], indexedFile{index: i, file: sf})
 	}
-	wg := core.NewWorkGroup(0)
+	nonEmpty := make([][]indexedFile, 0, slotCount)
 	for _, group := range groups {
-		if len(group) == 0 {
-			continue
+		if len(group) > 0 {
+			nonEmpty = append(nonEmpty, group)
 		}
-		bucket := group
-		wg.Queue(func() {
-			for _, item := range bucket {
-				if ctx != nil && ctx.Err() != nil {
-					return
+	}
+	wg := core.NewWorkGroup(0)
+	if limit > 1 && limit < len(nonEmpty) {
+		var nextGroup atomic.Int32
+		for range limit {
+			wg.Queue(func() {
+				for {
+					idx := int(nextGroup.Add(1) - 1)
+					if idx >= len(nonEmpty) {
+						return
+					}
+					for _, item := range nonEmpty[idx] {
+						if ctx != nil && ctx.Err() != nil {
+							return
+						}
+						perFile[item.index] = collect(ctx, item.file)
+					}
 				}
-				perFile[item.index] = collect(ctx, item.file)
-			}
-		})
+			})
+		}
+	} else {
+		for _, group := range nonEmpty {
+			bucket := group
+			wg.Queue(func() {
+				for _, item := range bucket {
+					if ctx != nil && ctx.Err() != nil {
+						return
+					}
+					perFile[item.index] = collect(ctx, item.file)
+				}
+			})
+		}
 	}
 	wg.RunAndWait()
 	if ctx != nil && ctx.Err() != nil {

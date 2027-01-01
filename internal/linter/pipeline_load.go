@@ -202,7 +202,8 @@ func executeObservation(
 				prepared[i].plugin = pluginTask{}
 				prepared[i].typedPluginAnchors = nil
 				if prepared[i].native != nil && prepared[i].native.execution != nil {
-					prepared[i].native.execution.retainProgramsForPlugins = false
+					clear(prepared[i].native.execution.retainedPluginPrograms)
+					prepared[i].native.execution.retainedPluginPrograms = nil
 					prepared[i].native.execution.retainProgramsUntilClose = prepared[i].lease.hasOwnerRelease()
 				}
 			}

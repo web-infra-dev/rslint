@@ -31,7 +31,7 @@ type lintExecution struct {
 	completePrograms         bool
 	typeCheck                bool
 	projectTypeCheckSources  bool
-	retainProgramsForPlugins bool
+	retainedPluginPrograms   []*program.Program
 	retainProgramsUntilClose bool
 }
 
@@ -134,6 +134,8 @@ func (e *lintExecution) close() {
 	e.programs = nil
 	clear(e.typeCheckPrograms)
 	e.typeCheckPrograms = nil
+	clear(e.retainedPluginPrograms)
+	e.retainedPluginPrograms = nil
 	e.options.diagnosticCollector = nil
 	if e.autofixRecorder != nil {
 		clear(e.autofixRecorder.programSlots)
@@ -179,10 +181,10 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			}
 		}
 		if hasActiveTypeCheck {
-			retainsAllPrograms := e.retainProgramsUntilClose || e.retainProgramsForPlugins
+			retainsAllPrograms := e.retainProgramsUntilClose
 			var retainedPrograms []bool
-			if !retainsAllPrograms && len(e.programs) > 0 {
-				retained := make(map[*program.Program]struct{}, len(e.programs))
+			if !retainsAllPrograms && (len(e.programs) > 0 || len(e.retainedPluginPrograms) > 0) {
+				retained := make(map[*program.Program]struct{}, len(e.programs)+len(e.retainedPluginPrograms))
 				for index, task := range e.programs {
 					if task == nil || task.program == nil {
 						continue
@@ -191,6 +193,11 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 						continue
 					}
 					retained[task.program] = struct{}{}
+				}
+				for _, prog := range e.retainedPluginPrograms {
+					if prog != nil {
+						retained[prog] = struct{}{}
+					}
 				}
 				if len(retained) > 0 {
 					retainedPrograms = make([]bool, len(programs))
@@ -289,8 +296,13 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			// checkers so rule-driven out-of-order type queries cannot shift or
 			// suppress TypeScript diagnostics on the shared checker.
 			if preceding > 0 {
-				reservation.ensureAtLeast(preceding)
-				typeResults[index] = runTypeCheckForProgram(task.program, e.projectTypeCheckSources)
+				tcWorkers := 0
+				if e.options.SingleThreaded {
+					tcWorkers = 1
+				} else if reservation != nil {
+					tcWorkers = reservation.claimShards(preceding)
+				}
+				typeResults[index] = runTypeCheckForProgramWithWorkers(e.ctx, task.program, e.projectTypeCheckSources, tcWorkers)
 			}
 			options := e.options
 			options.reservation = reservation
@@ -299,10 +311,27 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				slot.finishProgram(task.program, programResults[index].executedRules)
 			}
 		}
-		if len(e.programs) == 1 && e.options.reservation != nil {
-			// Loading already acquired this reservation. Transfer its progress
-			// notifications to the native shards instead of admitting twice.
+		if len(e.programs) == 1 && len(programs) <= 1 && e.options.reservation != nil {
+			// Loading already acquired this reservation for a single-Program
+			// generation. Transfer its progress notifications directly to the
+			// native shards instead of admitting twice. Multi-Program phased
+			// loads whose remaining native work shrank to 1 still route through
+			// the child path below so Phase 2 reacquires bounded shard capacity
+			// after Phase 1 released its child shards.
+			var singleProg *program.Program
+			if e.programs[0] != nil {
+				singleProg = e.programs[0].program
+			}
+			releaseSingleAfterNative := !e.retainProgramsUntilClose &&
+				len(e.retainedPluginPrograms) > 0 &&
+				singleProg != nil &&
+				!slices.Contains(e.retainedPluginPrograms, singleProg)
+			clear(e.retainedPluginPrograms)
+			e.retainedPluginPrograms = nil
 			runProgram(0, e.options.reservation)
+			if releaseSingleAfterNative {
+				e.options.reservation.releaseProgramCheckerMemory(singleProg)
+			}
 		} else if e.options.reservation != nil {
 			// Multi-Program GenerationLoad shares an outer admission
 			// reservation: gate each sibling Program on available shard and
@@ -311,7 +340,6 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			// or checkerMemBudget, while releasing completed Programs' checker
 			// reservations when they are not retained for plugins or an owner.
 			outer := e.options.reservation
-			retainPrograms := e.retainProgramsUntilClose || e.retainProgramsForPlugins
 			type childProgramState struct {
 				remaining atomic.Int32
 				taskCount int
@@ -319,15 +347,28 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				slots     activeCheckerSlotSet
 			}
 			type childProgramPlan struct {
-				shardEstimate   int
-				upperBoundSlots int
-				perChecker      uint64
-				preceding       int
-				state           *childProgramState
-				reused          bool
+				shardEstimate     int
+				upperBoundSlots   int
+				perChecker        uint64
+				preceding         int
+				state             *childProgramState
+				retainAfterNative bool
+				reused            bool
 			}
 			childPlans := make([]childProgramPlan, len(e.programs))
+			anyRetainedAfterNative := e.retainProgramsUntilClose
 			{
+				var pluginRetained map[*program.Program]struct{}
+				if !e.retainProgramsUntilClose && len(e.retainedPluginPrograms) > 0 {
+					pluginRetained = make(map[*program.Program]struct{}, len(e.retainedPluginPrograms))
+					for _, prog := range e.retainedPluginPrograms {
+						if prog != nil {
+							pluginRetained[prog] = struct{}{}
+						}
+					}
+				}
+				clear(e.retainedPluginPrograms)
+				e.retainedPluginPrograms = nil
 				stateByProg := make(map[*program.Program]*childProgramState, len(e.programs))
 				for index, task := range e.programs {
 					if task == nil || task.program == nil {
@@ -375,15 +416,23 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 							upperBoundSlots = planActiveTypedFileUpperBound(task, slot, configuredCount)
 						}
 					}
+					retainChild := e.retainProgramsUntilClose
+					if !retainChild && pluginRetained != nil {
+						_, retainChild = pluginRetained[prog]
+					}
+					if retainChild {
+						anyRetainedAfterNative = true
+					}
 					childPlans[index] = childProgramPlan{
-						shardEstimate:   shardEstimate,
-						upperBoundSlots: upperBoundSlots,
-						perChecker:      perChecker,
-						preceding:       preceding,
-						state:           state,
+						shardEstimate:     shardEstimate,
+						upperBoundSlots:   upperBoundSlots,
+						perChecker:        perChecker,
+						preceding:         preceding,
+						state:             state,
+						retainAfterNative: retainChild,
 					}
 				}
-				// Drop temporary program-keyed map before executing children so
+				// Drop temporary program-keyed maps before executing children so
 				// completed Programs and their checkers become GC-eligible as soon
 				// as their budget is released.
 			}
@@ -434,54 +483,81 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				return child, nil
 			}
 			outer.beginChildPrograms(len(e.programs))
-			defer outer.endChildProgramsReleasing(!retainPrograms)
+			defer outer.endChildProgramsReleasing(!anyRetainedAfterNative)
+			drainRemaining := func(start int) {
+				for idx := start; idx < len(e.programs); idx++ {
+					plan := childPlans[idx]
+					childPlans[idx] = childProgramPlan{}
+					task := e.programs[idx]
+					e.programs[idx] = nil
+					if !plan.reused && !plan.retainAfterNative && task != nil && task.program != nil &&
+						plan.state != nil && plan.state.remaining.Add(-1) == 0 {
+						outer.releaseProgramCheckerMemory(task.program)
+					}
+				}
+			}
 			if e.options.SingleThreaded {
+				dispatched := 0
 				for index := range e.programs {
 					if e.ctx != nil && e.ctx.Err() != nil {
 						break
 					}
 					plan := childPlans[index]
 					childPlans[index] = childProgramPlan{}
+					dispatched = index + 1
 					child, err := admitChild(index, plan)
 					if err != nil {
+						if !plan.reused && !plan.retainAfterNative && e.programs[index] != nil && e.programs[index].program != nil &&
+							plan.state != nil && plan.state.remaining.Add(-1) == 0 {
+							outer.releaseProgramCheckerMemory(e.programs[index].program)
+						}
 						break
 					}
 					runProgram(index, child)
-					release := !plan.reused && !retainPrograms && plan.state != nil && plan.state.remaining.Add(-1) == 0
+					release := !plan.reused && !plan.retainAfterNative && plan.state != nil && plan.state.remaining.Add(-1) == 0
 					child.finishChildReleasing(release)
 				}
+				drainRemaining(dispatched)
 			} else {
 				var wg sync.WaitGroup
 				var panics workerPanic
+				dispatched := 0
 				for index := range e.programs {
 					if (e.ctx != nil && e.ctx.Err() != nil) || panics.aborted.Load() {
 						break
 					}
 					plan := childPlans[index]
 					childPlans[index] = childProgramPlan{}
+					dispatched = index + 1
 					child, err := admitChild(index, plan)
 					if err != nil {
+						if !plan.reused && !plan.retainAfterNative && e.programs[index] != nil && e.programs[index].program != nil &&
+							plan.state != nil && plan.state.remaining.Add(-1) == 0 {
+							outer.releaseProgramCheckerMemory(e.programs[index].program)
+						}
 						break
 					}
 					if panics.aborted.Load() {
-						release := !plan.reused && !retainPrograms && plan.state != nil && plan.state.remaining.Add(-1) == 0
+						release := !plan.reused && !plan.retainAfterNative && plan.state != nil && plan.state.remaining.Add(-1) == 0
 						child.finishChildReleasing(release)
 						break
 					}
 					taskIndex := index
 					taskReused := plan.reused
+					taskRetain := plan.retainAfterNative
 					taskState := plan.state
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
 						defer func() {
-							release := !taskReused && !retainPrograms && taskState != nil && taskState.remaining.Add(-1) == 0
+							release := !taskReused && !taskRetain && taskState != nil && taskState.remaining.Add(-1) == 0
 							child.finishChildReleasing(release)
 						}()
 						panics.run(func() { runProgram(taskIndex, child) })
 					}()
 				}
 				wg.Wait()
+				drainRemaining(dispatched)
 				panics.rethrow()
 			}
 		} else {
@@ -549,9 +625,11 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					memBudget,
 					checkerBudget,
 				)
-				if e.retainProgramsForPlugins {
+				if len(e.retainedPluginPrograms) > 0 {
 					admission.disablePipelinedGC()
 				}
+				clear(e.retainedPluginPrograms)
+				e.retainedPluginPrograms = nil
 				admission.runWithMetadata(estimates, weights, nil, untypedPrograms, runProgram)
 			} else {
 				work := newLintWorkGroup(e.options.SingleThreaded)
@@ -2004,6 +2082,9 @@ func (r *programReservation) acquireChildProgram(
 				} else {
 					r.perCheckerBytes = 0
 				}
+			} else if prog != nil && len(r.programCheckerBytes) == 1 &&
+				r.programCheckerBytes[prog] > 0 && r.checkerMemBytes == r.programCheckerBytes[prog] {
+				r.perCheckerBytes = perCheckerBytes
 			}
 			r.reconcileChildrenLocked()
 			a.notify()
@@ -2155,12 +2236,27 @@ func (r *programReservation) claimShards(desired int) int {
 		return granted
 	}
 	desired = max(1, max(desired, r.retained))
-	available := max(0, a.limit-a.shards)
-	granted := max(1, max(r.retained, min(desired, r.remaining+available)))
+	otherLoadShards := a.shards - r.remaining
+	avail := max(1, max(r.retained, a.limit-otherLoadShards))
+	granted := max(1, max(r.retained, min(desired, avail)))
 	a.shards += granted - r.remaining
 	r.remaining = granted
 	a.notify()
 	return granted
+}
+
+// grantedShards returns the number of CPU shards currently held by r (or 0
+// when unscheduled). Used by type-checking workers so checker prewarming and
+// grouped file diagnostics stay within the reservation's granted parallelism.
+func (r *programReservation) grantedShards() int {
+	if r == nil {
+		return 0
+	}
+	a := r.admission
+	a.mu.Lock()
+	shards := max(1, r.remaining)
+	a.mu.Unlock()
+	return shards
 }
 
 // ready replaces the estimate once the executor knows the actual shard groups.

@@ -694,10 +694,11 @@ func runLintRulesInProgramWithAutofix(
 			}
 			workerCount := checkerFreeLintWorkerCountByWeight(len(plainTasks), totalWeight, runtime.GOMAXPROCS(0))
 			if opts.checkerFreeWorkers > 0 {
-				desired := min(workerCount, opts.checkerFreeWorkers)
-				workerCount = opts.reservation.claimShards(min(len(plainTasks), desired))
+				desired := min(len(plainTasks), min(workerCount, opts.checkerFreeWorkers))
+				workerCount = min(desired, opts.reservation.claimShards(desired))
 			} else if opts.reservation != nil && opts.reservation.parent != nil {
-				workerCount = opts.reservation.claimShards(min(len(plainTasks), workerCount))
+				desired := min(len(plainTasks), workerCount)
+				workerCount = min(desired, opts.reservation.claimShards(desired))
 			}
 			if workerCount < 2 {
 				shards = append(shards, lintShard{files: plainTasks})
@@ -739,7 +740,7 @@ func runLintRulesInProgramWithAutofix(
 	}
 	workerCount := len(shards)
 	if !opts.SingleThreaded && opts.reservation != nil && opts.reservation.parent != nil {
-		workerCount = opts.reservation.claimShards(len(shards))
+		workerCount = min(len(shards), opts.reservation.claimShards(len(shards)))
 	} else {
 		opts.reservation.ready(len(shards))
 	}

@@ -145,8 +145,7 @@ func prepareObservation(
 		return preparedObservation{}, err
 	}
 	nativeWork.execution.options.reservation = reservation
-	nativeWork.execution.retainProgramsForPlugins = pluginWork.usesTypeCheckers()
-	nativeWork.execution.retainProgramsUntilClose = pluginWork.usesTypeCheckers() || lease.hasOwnerRelease()
+	nativeWork.execution.retainProgramsUntilClose = lease.hasOwnerRelease()
 	for index := range pluginWork.inputs {
 		input := &pluginWork.inputs[index]
 		if input.SourceFile != nil {
@@ -224,6 +223,15 @@ func prepareObservation(
 		typedPluginAnchors = pluginWork.types[0].typedPluginAnchors()
 	} else if len(pluginWork.types) > 1 {
 		return preparedObservation{}, errors.New("linter pipeline: unexpected multiple plugin type leases in single observation")
+	}
+	if len(typedPluginAnchors) > 0 {
+		retainedPluginPrograms := make([]*program.Program, 0, len(typedPluginAnchors))
+		for _, anchor := range typedPluginAnchors {
+			if anchor.program != nil {
+				retainedPluginPrograms = append(retainedPluginPrograms, anchor.program)
+			}
+		}
+		nativeWork.execution.retainedPluginPrograms = retainedPluginPrograms
 	}
 	prepared := preparedObservation{
 		native:                nativeWork,

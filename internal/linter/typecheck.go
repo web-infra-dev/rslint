@@ -121,7 +121,11 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 						break
 					}
 				}
-				collected[progIndex] = runTypeCheckForProgramWithContext(ctx, prog, req.ProjectSources)
+				tcWorkers := 1
+				if !req.SingleThreaded {
+					tcWorkers = req.Reservation.claimShards(max(1, programCheckerHint(prog)))
+				}
+				collected[progIndex] = runTypeCheckForProgramWithWorkers(ctx, prog, req.ProjectSources, tcWorkers)
 				if !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
 					req.Reservation.releaseProgramCheckerMemory(prog)
 				}
@@ -181,6 +185,7 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			}
 			programIndex := progIndex
 			programRef := prog
+			tcWorkers := child.grantedShards()
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -193,7 +198,7 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 					if ctx.Err() != nil {
 						return
 					}
-					collected[programIndex] = runTypeCheckForProgramWithContext(ctx, programRef, req.ProjectSources)
+					collected[programIndex] = runTypeCheckForProgramWithWorkers(ctx, programRef, req.ProjectSources, tcWorkers)
 				})
 			}()
 		}
@@ -278,13 +283,17 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 					progIndex := indices[slot]
 					prog := req.Programs[progIndex]
 					req.Programs[progIndex] = nil
-					collected[progIndex] = runTypeCheckForProgramWithContext(ctx, prog, req.ProjectSources)
+					collected[progIndex] = runTypeCheckForProgramWithWorkers(ctx, prog, req.ProjectSources, reservation.grantedShards())
 				},
 			)
 			return collected
 		}
 	}
 	wg := newLintWorkGroup(req.SingleThreaded)
+	directWorkers := 0
+	if req.SingleThreaded {
+		directWorkers = 1
+	}
 	for _, progIndex := range indices {
 		if ctx.Err() != nil {
 			break
@@ -296,7 +305,7 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			if ctx.Err() != nil {
 				return
 			}
-			collected[programIndex] = runTypeCheckForProgramWithContext(ctx, program, req.ProjectSources)
+			collected[programIndex] = runTypeCheckForProgramWithWorkers(ctx, program, req.ProjectSources, directWorkers)
 		})
 	}
 	wg.RunAndWait()
@@ -325,17 +334,21 @@ type collectedTypeCheckDiagnostic struct {
 }
 
 func runTypeCheckForProgram(prog *program.Program, projectSources bool) []collectedTypeCheckDiagnostic {
-	return runTypeCheckForProgramWithContext(context.Background(), prog, projectSources)
+	return runTypeCheckForProgramWithWorkers(context.Background(), prog, projectSources, 0)
 }
 
 func runTypeCheckForProgramWithContext(ctx context.Context, prog *program.Program, projectSources bool) []collectedTypeCheckDiagnostic {
+	return runTypeCheckForProgramWithWorkers(ctx, prog, projectSources, 0)
+}
+
+func runTypeCheckForProgramWithWorkers(ctx context.Context, prog *program.Program, projectSources bool, maxWorkers int) []collectedTypeCheckDiagnostic {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
 		return nil
 	}
-	diags := prog.NoEmitDiagnostics(ctx)
+	diags := prog.NoEmitDiagnosticsWithWorkers(ctx, maxWorkers)
 	collected := make([]collectedTypeCheckDiagnostic, 0, len(diags))
 	pathCache := newTypeCheckPathCache(prog)
 	relatedIdentityPath := func(file *ast.SourceFile) string {
