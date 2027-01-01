@@ -42,6 +42,18 @@ const dvBuf = intrinsic<(this: DataView) => ArrayBufferLike>(
   'buffer',
   'get',
 );
+const dvLen = intrinsic<(this: DataView) => number>(
+  DataView.prototype,
+  'byteLength',
+  'get',
+);
+const abDetachedDesc = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  'detached',
+);
+const abDetached = (
+  abDetachedDesc ? Reflect.get(abDetachedDesc, 'get') : undefined
+) as ((this: ArrayBuffer) => boolean) | undefined;
 const taProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
 const taBuf = intrinsic<(this: ArrayBufferView) => ArrayBufferLike>(
   taProto,
@@ -53,6 +65,14 @@ const taLen = intrinsic<(this: ArrayBufferView) => number>(
   'length',
   'get',
 );
+const taCopyWithin = intrinsic<
+  (
+    this: ArrayBufferView,
+    target: number,
+    start: number,
+    end: number,
+  ) => ArrayBufferView
+>(taProto, 'copyWithin', 'value');
 
 export type RuleSchema =
   readonly RuleSchemaEntry[] | RuleSchemaEntry | undefined | null;
@@ -241,150 +261,332 @@ function cloneUserOptions(
 
 // ── Primitive 3: Schema property default materialization (Ajv JSON) ──
 
-function cloneSchemaDefault(value: unknown): unknown {
-  if (
+type CachedSchemaDefault =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'value'; readonly value: unknown }
+  | { readonly kind: 'plain'; readonly snapshot: object }
+  | { readonly kind: 'json'; readonly json: string | undefined }
+  | { readonly kind: 'structured'; readonly snapshot: object };
+
+const schemaDefaultCache = new WeakMap<RuleSchemaEntry, CachedSchemaDefault>();
+const NO_SCHEMA_DEFAULT: CachedSchemaDefault = { kind: 'none' };
+
+function getCachedSchemaDefault(
+  propSchema: RuleSchemaEntry,
+): CachedSchemaDefault {
+  const hit = schemaDefaultCache.get(propSchema);
+  if (hit !== undefined) return hit;
+
+  const value = propSchema.default;
+  let entry: CachedSchemaDefault;
+  if (value === undefined) {
+    entry = NO_SCHEMA_DEFAULT;
+  } else if (
     value === null ||
     typeof value === 'string' ||
     typeof value === 'boolean'
   ) {
-    return value;
+    entry = { kind: 'value', value };
+  } else if (typeof value === 'number') {
+    entry = {
+      kind: 'value',
+      value: !Number.isFinite(value) ? null : value === 0 ? 0 : value,
+    };
+  } else if (typeof value === 'function' || typeof value === 'symbol') {
+    entry = { kind: 'value', value: undefined };
+  } else if (typeof value !== 'object') {
+    entry = { kind: 'value', value };
+  } else {
+    const fast = walkPlainJson(value, 'try-clone', 0, new Set(), true);
+    if (fast !== NOT_PLAIN_JSON) {
+      entry = { kind: 'plain', snapshot: fast as object };
+    } else {
+      try {
+        entry = { kind: 'json', json: JSON.stringify(value) };
+      } catch {
+        try {
+          entry = {
+            kind: 'structured',
+            snapshot: structuredClone<object>(value),
+          };
+        } catch {
+          entry = { kind: 'value', value };
+        }
+      }
+    }
   }
-  if (typeof value === 'number') {
-    return !Number.isFinite(value) ? null : value === 0 ? 0 : value;
-  }
-  if (typeof value === 'function' || typeof value === 'symbol') {
-    return undefined;
-  }
-  if (typeof value !== 'object') return value;
-  const fast = walkPlainJson(value, 'try-clone', 0, new Set(), true);
-  if (fast !== NOT_PLAIN_JSON) return fast;
-  try {
-    const json = JSON.stringify(value);
-    return json === undefined ? undefined : (JSON.parse(json) as unknown);
-  } catch {
-    // Cyclic, BigInt, or throwing toJSON — fall through to structuredClone.
-  }
-  try {
-    return structuredClone(value);
-  } catch {
-    return value;
+  schemaDefaultCache.set(propSchema, entry);
+  return entry;
+}
+
+function materializeSchemaDefault(entry: CachedSchemaDefault): unknown {
+  switch (entry.kind) {
+    case 'plain':
+      return clonePlainJson(entry.snapshot);
+    case 'json':
+      return entry.json === undefined
+        ? undefined
+        : (JSON.parse(entry.json) as unknown);
+    case 'structured':
+      return structuredClone(entry.snapshot);
+    case 'value':
+      return entry.value;
+    default:
+      return undefined;
   }
 }
 
 // ── Primitive 4: Plugin `meta.defaultOptions` native-first isolation ──
 
+interface SlotInspection {
+  cloneable: boolean;
+  hasSideEffect: boolean;
+  readonly nodes: Set<object>;
+}
+
 /**
- * Iterative check: true iff `structuredClone` clones `slots` losslessly with
- * exact ESLint semantics (extensible ordinary mutable data, no frozen presets,
- * custom classes, getters, symbols, Buffers, Proxies, or non-zero RegExp).
+ * Inspect one default slot without invoking getters or Proxy traps: reports
+ * whether `structuredClone` clones it losslessly, whether any reachable object
+ * has an accessor/Proxy that could mutate sibling defaults during merge, and
+ * the full set of reachable objects (used for connected-component tainting).
  */
-function canStructuredCloneDefault(slots: readonly unknown[]): boolean {
-  const visited = new Set<object>();
-  const stack: object[] = [];
-  const push = (v: unknown): boolean => {
+function inspectDefaultSlot(root: unknown): SlotInspection {
+  const nodes = new Set<object>();
+  if (root === null || typeof root !== 'object') {
+    return {
+      cloneable: typeof root !== 'function' && typeof root !== 'symbol',
+      hasSideEffect: false,
+      nodes,
+    };
+  }
+
+  let cloneable = true;
+  let hasSideEffect = false;
+  const stack: object[] = [root];
+  const enqueue = (v: unknown, checkPrimitive: boolean): void => {
     if (v !== null && typeof v === 'object') {
-      stack.push(v);
-      return true;
+      if (!nodes.has(v)) stack.push(v);
+    } else if (
+      checkPrimitive &&
+      (typeof v === 'function' || typeof v === 'symbol')
+    ) {
+      cloneable = false;
     }
-    return typeof v !== 'function' && typeof v !== 'symbol';
   };
-  for (let i = 0; i < slots.length; i++) if (!push(slots[i])) return false;
 
   while (stack.length > 0) {
     const n = stack.pop()!;
-    if (visited.has(n)) continue;
-    visited.add(n);
-    if (
-      types.isProxy(n) ||
-      !Object.isExtensible(n) ||
-      Object.getOwnPropertySymbols(n).length !== 0
-    ) {
-      return false;
+    if (nodes.has(n)) continue;
+    nodes.add(n);
+    if (types.isProxy(n)) {
+      cloneable = false;
+      hasSideEffect = true;
+      continue;
     }
-    const proto: unknown = Object.getPrototypeOf(n);
-    const names = Object.getOwnPropertyNames(n);
 
-    if (Array.isArray(n)) {
+    const proto: unknown = Object.getPrototypeOf(n);
+    const symKeys = Object.getOwnPropertySymbols(n);
+    const names = Object.getOwnPropertyNames(n);
+    if (!Object.isExtensible(n) || symKeys.length !== 0) cloneable = false;
+
+    for (let i = 0; i < symKeys.length; i++) {
+      const d = Object.getOwnPropertyDescriptor(n, symKeys[i]);
+      if (d === undefined) continue;
+      if (!('value' in d)) hasSideEffect = true;
+      else enqueue(d.value, false);
+    }
+
+    const isArr = Array.isArray(n);
+    const isRe = !isArr && types.isRegExp(n);
+    let nameStart = 0;
+
+    if (isArr) {
       if (
         proto !== Array.prototype ||
         Object.getOwnPropertyDescriptor(n, 'length')?.writable === false
       ) {
-        return false;
+        cloneable = false;
       }
-      for (const k of names) {
-        if (k === 'length') continue;
-        const idx = Number(k);
-        if (
-          !Number.isInteger(idx) ||
-          idx < 0 ||
-          idx >= n.length ||
-          String(idx) !== k
-        ) {
-          return false;
-        }
-        const v = readOrdinaryData(n, k);
-        if (v === NOT_PLAIN_JSON || !push(v)) return false;
-      }
-    } else if (proto === Object.prototype) {
-      for (const k of names) {
-        const v = readOrdinaryData(n, k);
-        if (v === NOT_PLAIN_JSON || !push(v)) return false;
-      }
-    } else if (
-      types.isMap(n) &&
-      proto === Map.prototype &&
-      names.length === 0
-    ) {
+    } else if (types.isMap(n)) {
+      if (proto !== Map.prototype || names.length !== 0) cloneable = false;
       for (const e of mapEntries.call(n)) {
-        if (!push(e[0]) || !push(e[1])) return false;
+        enqueue(e[0], true);
+        enqueue(e[1], true);
       }
-    } else if (
-      types.isSet(n) &&
-      proto === Set.prototype &&
-      names.length === 0
-    ) {
-      for (const v of setValues.call(n)) if (!push(v)) return false;
-    } else if (
-      (types.isDate(n) && proto === Date.prototype) ||
-      (types.isArrayBuffer(n) && proto === ArrayBuffer.prototype)
-    ) {
-      if (names.length !== 0) return false;
-    } else if (types.isRegExp(n) && proto === RegExp.prototype) {
-      const li = Object.getOwnPropertyDescriptor(n, 'lastIndex');
+    } else if (types.isSet(n)) {
+      if (proto !== Set.prototype || names.length !== 0) cloneable = false;
+      for (const v of setValues.call(n)) enqueue(v, true);
+    } else if (types.isDate(n)) {
+      if (proto !== Date.prototype || names.length !== 0) cloneable = false;
+    } else if (types.isArrayBuffer(n)) {
       if (
+        proto !== ArrayBuffer.prototype ||
+        names.length !== 0 ||
+        abDetached?.call(n)
+      ) {
+        cloneable = false;
+      }
+    } else if (isRe) {
+      const li = Object.getOwnPropertyDescriptor(n, 'lastIndex');
+      if (li && 'value' in li) enqueue(li.value, false);
+      if (
+        proto !== RegExp.prototype ||
         names.length !== 1 ||
         !li ||
         !('value' in li) ||
         !li.writable ||
         li.value !== 0
       ) {
-        return false;
+        cloneable = false;
       }
-    } else if (
-      (types.isDataView(n) &&
-        proto === DataView.prototype &&
-        names.length === 0) ||
-      (types.isTypedArray(n) &&
-        proto !== null &&
-        Object.getPrototypeOf(proto) === taProto)
-    ) {
+    } else if (types.isDataView(n)) {
+      if (proto !== DataView.prototype || names.length !== 0) cloneable = false;
       try {
-        const isDv = proto === DataView.prototype;
-        if (!isDv && names.length !== taLen.call(n)) return false;
-        const b = isDv ? dvBuf.call(n as DataView) : taBuf.call(n);
-        if (!types.isArrayBuffer(b)) return false;
-        stack.push(b);
+        const b = dvBuf.call(n);
+        enqueue(b, false);
+        if (!types.isArrayBuffer(b)) cloneable = false;
+        dvLen.call(n);
       } catch {
-        return false;
+        cloneable = false;
       }
-    } else {
-      return false;
+    } else if (types.isTypedArray(n)) {
+      try {
+        const b = taBuf.call(n);
+        enqueue(b, false);
+        if (!types.isArrayBuffer(b)) cloneable = false;
+        taCopyWithin.call(n, 0, 0, 0);
+        const len = taLen.call(n);
+        nameStart = len;
+        if (
+          proto === null ||
+          Object.getPrototypeOf(proto) !== taProto ||
+          names.length !== len
+        ) {
+          cloneable = false;
+        }
+      } catch {
+        cloneable = false;
+      }
+    } else if (proto !== Object.prototype) {
+      cloneable = false;
+    }
+
+    for (let i = nameStart; i < names.length; i++) {
+      const k = names[i];
+      if ((isArr && k === 'length') || (isRe && k === 'lastIndex')) continue;
+      const d = Object.getOwnPropertyDescriptor(n, k);
+      if (d === undefined) continue;
+      if (!('value' in d)) {
+        cloneable = false;
+        hasSideEffect = true;
+        continue;
+      }
+      if (cloneable) {
+        if (isArr) {
+          const idx = Number(k);
+          if (
+            !Number.isInteger(idx) ||
+            idx < 0 ||
+            idx >= n.length ||
+            String(idx) !== k
+          ) {
+            cloneable = false;
+          }
+        }
+        if (!d.enumerable || !d.writable || !d.configurable) cloneable = false;
+      }
+      enqueue(d.value, true);
     }
   }
-  return true;
+  return { cloneable, hasSideEffect, nodes };
 }
 
-function cloneDefaultOptions(defaultOptions: readonly unknown[]): unknown[] {
+type PreparedDefaults =
+  | { readonly mode: 'eager'; readonly values: unknown[] }
+  | {
+      readonly mode: 'lazy';
+      readonly defLen: number;
+      readonly tainted: Set<object>;
+    };
+
+function intersectsTainted(
+  nodes: ReadonlySet<object>,
+  tainted: ReadonlySet<object>,
+): boolean {
+  if (tainted.size === 0) return false;
+  for (const node of nodes) if (tainted.has(node)) return true;
+  return false;
+}
+
+function cloneCleanDefaultSlots(
+  arr: unknown[],
+  infos: readonly SlotInspection[],
+  tainted: Set<object>,
+): void {
+  const propagateTaint = (): void => {
+    let changed = tainted.size > 0;
+    while (changed) {
+      changed = false;
+      for (let i = 0; i < infos.length; i++) {
+        const info = infos[i];
+        if (!info.cloneable || !intersectsTainted(info.nodes, tainted)) {
+          continue;
+        }
+        info.cloneable = false;
+        for (const node of info.nodes) tainted.add(node);
+        changed = true;
+      }
+    }
+  };
+
+  const collectClean = (): { indices: number[]; values: unknown[] } => {
+    const indices: number[] = [];
+    const values: unknown[] = [];
+    for (let i = 0; i < infos.length; i++) {
+      if (infos[i].cloneable && infos[i].nodes.size > 0) {
+        indices.push(i);
+        values.push(arr[i]);
+      }
+    }
+    return { indices, values };
+  };
+
+  propagateTaint();
+  let { indices, values } = collectClean();
+  if (indices.length === 0) return;
+
+  try {
+    const cloned = structuredClone(values);
+    for (let j = 0; j < indices.length; j++) arr[indices[j]] = cloned[j];
+    return;
+  } catch {
+    // Probe each clean slot (e.g. 5,000-level stack overflow), taint any slot
+    // that cannot be cloned, and re-propagate so slots sharing references stay aligned.
+    for (let j = 0; j < indices.length; j++) {
+      const idx = indices[j];
+      try {
+        structuredClone(arr[idx]);
+      } catch {
+        infos[idx].cloneable = false;
+        for (const node of infos[idx].nodes) tainted.add(node);
+      }
+    }
+  }
+
+  propagateTaint();
+  ({ indices, values } = collectClean());
+  if (indices.length === 0) return;
+  try {
+    const cloned = structuredClone(values);
+    for (let j = 0; j < indices.length; j++) arr[indices[j]] = cloned[j];
+  } catch {
+    // Combined clone still exceeded stack; keep surviving slots aligned by reference.
+  }
+}
+
+function prepareDefaultOptions(
+  defaultOptions: readonly unknown[],
+): PreparedDefaults {
   const fast = walkPlainJson(
     defaultOptions,
     'try-clone',
@@ -393,16 +595,42 @@ function cloneDefaultOptions(defaultOptions: readonly unknown[]): unknown[] {
     false,
     true,
   );
-  if (fast !== NOT_PLAIN_JSON) return fast as unknown[];
-  const len = defaultOptions.length;
-  const arr = new Array<unknown>(len);
-  for (let i = 0; i < len; i++) arr[i] = defaultOptions[i];
-  if (!canStructuredCloneDefault(arr)) return arr;
-  try {
-    return structuredClone(arr);
-  } catch {
-    return arr;
+  if (fast !== NOT_PLAIN_JSON) {
+    return { mode: 'eager', values: fast as unknown[] };
   }
+  const len = defaultOptions.length;
+  if (types.isProxy(defaultOptions)) {
+    return { mode: 'lazy', defLen: len, tainted: new Set() };
+  }
+  const arr = new Array<unknown>(len);
+  for (let i = 0; i < len; i++) {
+    const d = Object.getOwnPropertyDescriptor(defaultOptions, i);
+    if (d === undefined) {
+      if (i in defaultOptions) {
+        return { mode: 'lazy', defLen: len, tainted: new Set() };
+      }
+      arr[i] = undefined;
+      continue;
+    }
+    if (!('value' in d)) {
+      return { mode: 'lazy', defLen: len, tainted: new Set() };
+    }
+    arr[i] = d.value;
+  }
+
+  const infos = new Array<SlotInspection>(len);
+  const tainted = new Set<object>();
+  let hasSideEffect = false;
+  for (let i = 0; i < len; i++) {
+    const info = inspectDefaultSlot(arr[i]);
+    if (info.hasSideEffect) hasSideEffect = true;
+    infos[i] = info;
+    if (!info.cloneable) for (const node of info.nodes) tainted.add(node);
+  }
+
+  if (hasSideEffect) return { mode: 'lazy', defLen: len, tainted };
+  cloneCleanDefaultSlots(arr, infos, tainted);
+  return { mode: 'eager', values: arr };
 }
 
 // ── Primitive 5: ESLint v10 `deepMergeArrays` + Ajv schema defaults ──
@@ -433,15 +661,52 @@ export function applyOptionDefaults(
       : [];
 
   if (hasDefaults) {
-    const defaults = cloneDefaultOptions(defaultOptions);
-    if (defaults.length > ua.length) ua.length = defaults.length;
+    const prep = prepareDefaultOptions(defaultOptions);
+    const defLen = prep.mode === 'eager' ? prep.values.length : prep.defLen;
+    if (defLen > ua.length) ua.length = defLen;
     let pairSeen: ObjPairMap | undefined;
-    for (let i = 0; i < defaults.length; i++) {
-      const d = defaults[i];
+    const applySlot = (i: number, d: unknown): void => {
       const u = i < userLen ? ua[i] : undefined;
       if (u === undefined) ua[i] = d;
       else if (isObj(u) && isObj(d)) {
         ua[i] = mergeDefault(u, d, (pairSeen ??= new Map()));
+      }
+    };
+
+    if (prep.mode === 'eager') {
+      for (let i = 0; i < defLen; i++) applySlot(i, prep.values[i]);
+    } else {
+      const deferredIdx: number[] = [];
+      const deferredVals: unknown[] = [];
+      const deferredInfos: SlotInspection[] = [];
+      for (let i = 0; i < defLen; i++) {
+        const d = defaultOptions[i];
+        const info = inspectDefaultSlot(d);
+        if (
+          info.hasSideEffect ||
+          (i < userLen && isObj(ua[i]) && types.isProxy(ua[i]))
+        ) {
+          applySlot(i, d);
+          for (const node of info.nodes) prep.tainted.add(node);
+          if (ua[i] !== d && ua[i] !== null && typeof ua[i] === 'object') {
+            for (const node of inspectDefaultSlot(ua[i]).nodes) {
+              prep.tainted.add(node);
+            }
+          }
+        } else {
+          deferredIdx.push(i);
+          deferredVals.push(d);
+          deferredInfos.push(info);
+          if (!info.cloneable) {
+            for (const node of info.nodes) prep.tainted.add(node);
+          }
+        }
+      }
+      if (deferredVals.length > 0) {
+        cloneCleanDefaultSlots(deferredVals, deferredInfos, prep.tainted);
+        for (let j = 0; j < deferredIdx.length; j++) {
+          applySlot(deferredIdx[j], deferredVals[j]);
+        }
       }
     }
   }
@@ -574,7 +839,8 @@ function fillSchemaPropertyDefaults(
     if (key === '__proto__') continue;
     const propSchema = props[key];
     if (propSchema == null || typeof propSchema !== 'object') continue;
-    const hasDef = propSchema.default !== undefined;
+    const cachedDef = getCachedSchemaDefault(propSchema);
+    const hasDef = cachedDef.kind !== 'none';
     const hasNested =
       propSchema.properties != null &&
       typeof propSchema.properties === 'object';
@@ -587,7 +853,7 @@ function fillSchemaPropertyDefaults(
       const cur =
         hasOwn || inhDesc !== undefined || hasProxyKey ? out[key] : undefined;
       if (cur === undefined) {
-        writeKey(key, cloneSchemaDefault(propSchema.default));
+        writeKey(key, materializeSchemaDefault(cachedDef));
       }
     }
     if (hasNested) (nested ??= []).push([key, propSchema]);

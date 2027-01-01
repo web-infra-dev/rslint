@@ -1054,6 +1054,56 @@ describe('Global bindings and prepared rule isolation', () => {
     );
     expect(r1.diagnostics[0]?.message).toBe('true|true|123|true');
     expect(r2.diagnostics[0]?.message).toBe('true|true|123|true');
+
+    // Disjoint mutable slot stays isolated across files even when an unrelated
+    // second slot is frozen (and the frozen slot preserves WeakMap identity).
+    const parent: Record<string, unknown> = {};
+    const frozenSecond = Object.freeze({ name: 'strict' });
+    const frozenWm = new WeakMap<object, string>([[frozenSecond, 'hit']]);
+    const mixedRule = {
+      meta: {
+        defaultOptions: [parent, frozenSecond],
+        schema: [
+          {
+            type: 'object',
+            properties: { tags: { type: 'array', default: [] } },
+          },
+          { type: 'object', properties: {} },
+        ],
+      },
+      create(ctx: {
+        options: [{ tags: string[] }, object];
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+        }) => void;
+      }) {
+        const [opts, second] = ctx.options;
+        const initLen = opts.tags.length;
+        const leakedToParent = opts.tags === parent.tags;
+        opts.tags.push('file');
+        ctx.report({
+          loc: { line: 1, column: 0 },
+          message: `${initLen}|${leakedToParent}|${frozenWm.get(second)}`,
+        });
+        return {};
+      },
+    };
+    const mixedPrepared = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/mixed-default': { options: [] } } },
+      { plugins: [], rules: new Map([['test/mixed-default', mixedRule]]) },
+    );
+    const m1 = lintFileWithContext(
+      { filePath: 'a.js', frame, collectFixes: false, suggestionsMode: 'off' },
+      mixedPrepared,
+    );
+    const m2 = lintFileWithContext(
+      { filePath: 'b.js', frame, collectFixes: false, suggestionsMode: 'off' },
+      mixedPrepared,
+    );
+    expect(m1.diagnostics[0]?.message).toBe('0|false|hit');
+    expect(m2.diagnostics[0]?.message).toBe('0|false|hit');
+    expect(parent).toEqual({});
   });
 
   test('short-file cancellation inside Program listener discards diagnostics and fixes and sets cancelled: true', () => {

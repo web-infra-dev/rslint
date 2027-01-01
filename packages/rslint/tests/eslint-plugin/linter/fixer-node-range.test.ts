@@ -2286,7 +2286,8 @@ describe('applyOptionDefaults', () => {
     expect(aliasedOut[0]).not.toBe(aliased);
 
     // 7. `mergeDefault` matches ESLint v10 `deepMergeObjects` getter read order
-    //    (spread first, then revisit overlapping string keys reading default then user).
+    //    (spread first, then revisit overlapping string keys reading default then user),
+    //    and lazily reads later default positions after earlier getters finish merging.
     let nestedReads = 0;
     const getterDefault = {
       get nested() {
@@ -2298,6 +2299,232 @@ describe('applyOptionDefaults', () => {
         getterDefault,
       ]),
     ).toEqual([{ nested: { mode: 'second', enabled: false } }]);
+
+    const mutatingDefaults: unknown[] = [
+      {
+        get mode() {
+          mutatingDefaults[1] = 'strict';
+          return 'manual';
+        },
+      },
+      'loose',
+    ];
+    expect(
+      applyOptionDefaults(
+        [{}],
+        [{ type: 'object' }, { type: 'string' }],
+        mutatingDefaults,
+      ),
+    ).toEqual([{ mode: 'manual' }, 'strict']);
+
+    // 8. Connected-component tainting isolates disjoint mutable slots while preserving
+    //    aliases among clean slots and shared references into retained class instances.
+    const a = { count: 0 };
+    const frozenSibling = Object.freeze({ name: 'strict' });
+    const [a0, a1, f2] = applyOptionDefaults([], undefined, [
+      a,
+      a,
+      frozenSibling,
+    ]) as [{ count: number }, { count: number }, object];
+    expect(a0).toBe(a1);
+    expect(a0).not.toBe(a);
+    expect(f2).toBe(frozenSibling);
+
+    const holderShared: Record<string, unknown> = {};
+    class CrossSlotHolder {
+      item = holderShared;
+    }
+    const [hSlot, refSlot] = applyOptionDefaults(
+      [],
+      [
+        { type: 'object' },
+        {
+          type: 'object',
+          properties: {
+            ref: {
+              type: 'object',
+              properties: { mode: { type: 'string', default: 'ok' } },
+            },
+          },
+        },
+      ],
+      [new CrossSlotHolder(), { ref: holderShared }],
+    ) as [CrossSlotHolder, { ref: Record<string, unknown> }];
+    expect(refSlot.ref).toBe(hSlot.item);
+    expect(hSlot.item.mode).toBe('ok');
+
+    // 9. Schema defaults are captured once per RuleSchemaEntry (matching ESLint's cached
+    //    compiled Ajv validator) while still delivering independent copies per file.
+    let dynamicMode = 'strict';
+    const dynamicPreset = {
+      mode: dynamicMode,
+      toJSON() {
+        return { mode: dynamicMode };
+      },
+    };
+    const cachedSchema = [
+      {
+        type: 'object',
+        properties: {
+          preset: { type: 'object', default: dynamicPreset },
+        },
+      },
+    ];
+    const [sFile1] = applyOptionDefaults([{}], cachedSchema) as [
+      { preset: { mode: string } },
+    ];
+    dynamicMode = 'relaxed';
+    const [sFile2] = applyOptionDefaults([{}], cachedSchema) as [
+      { preset: { mode: string } },
+    ];
+    expect(sFile1.preset).toEqual({ mode: 'strict' });
+    expect(sFile2.preset).toEqual({ mode: 'strict' });
+    expect(sFile1.preset).not.toBe(sFile2.preset);
+    sFile1.preset.mode = 'mutated';
+    expect(sFile2.preset.mode).toBe('strict');
+
+    // 10. Unified lazy-mode deferred batch cloning & sparse holes preserve cross-slot
+    //     aliasing and Holder tainting across array getters and side-effecting slots.
+    const sh1 = { v: 1 };
+    class LazyHolder {
+      item = sh1;
+    }
+    const sparseDefault = new Array<unknown>(3);
+    sparseDefault[1] = { ref: sh1 };
+    sparseDefault[2] = new LazyHolder();
+    const [sp0, sp1, sp2] = applyOptionDefaults(
+      [],
+      undefined,
+      sparseDefault,
+    ) as [undefined, { ref: typeof sh1 }, LazyHolder];
+    expect(sp0).toBeUndefined();
+    expect(sp1.ref).toBe(sp2.item);
+
+    const sh2 = { v: 2 };
+    class GetterSlotHolder {
+      item = sh2;
+    }
+    const arrGetterDefaults: unknown[] = new Array<unknown>(3);
+    Object.defineProperty(arrGetterDefaults, 0, {
+      get: () => 'from-getter',
+      enumerable: true,
+      configurable: true,
+    });
+    arrGetterDefaults[1] = { ref: sh2 };
+    arrGetterDefaults[2] = new GetterSlotHolder();
+    const [ag0, ag1, ag2] = applyOptionDefaults(
+      [],
+      undefined,
+      arrGetterDefaults,
+    ) as [string, { ref: typeof sh2 }, GetterSlotHolder];
+    expect(ag0).toBe('from-getter');
+    expect(ag1.ref).toBe(ag2.item);
+
+    const sh3 = { v: 3 };
+    const [g0, g1, g2] = applyOptionDefaults([], undefined, [
+      {
+        get mode() {
+          return 'm';
+        },
+      },
+      sh3,
+      sh3,
+    ]) as [{ mode: string }, typeof sh3, typeof sh3];
+    expect(g0.mode).toBe('m');
+    expect(g1).toBe(g2);
+    expect(g1).not.toBe(sh3);
+
+    const sh4 = { v: 4 };
+    const dynDef: unknown[] = [
+      {
+        get mode() {
+          dynDef[1] = { ref: sh4 };
+          return 'm';
+        },
+      },
+      {},
+      { ref: sh4 },
+    ];
+    const [d0, d1, d2] = applyOptionDefaults(
+      [{}, { extra: 2 }],
+      undefined,
+      dynDef,
+    ) as [
+      { mode: string },
+      { ref: typeof sh4; extra: number },
+      { ref: typeof sh4 },
+    ];
+    expect(d0).toEqual({ mode: 'm' });
+    expect(d1.extra).toBe(2);
+    expect(d1.ref).toBe(d2.ref);
+    expect(d1.ref).not.toBe(sh4);
+
+    const sh5 = { v: 5 };
+    const [gm0, gm1] = applyOptionDefaults([{}], undefined, [
+      {
+        get a() {
+          return sh5;
+        },
+      },
+      sh5,
+    ]) as [{ a: typeof sh5 }, typeof sh5];
+    expect(gm0.a).toBe(gm1);
+
+    // 11. RegExp.lastIndex object refs and shrunk-OOB TypedArray/DataView taint shared refs.
+    const reShared = { tag: 1 };
+    const objLiRe = /a/g;
+    (objLiRe as unknown as { lastIndex: unknown }).lastIndex = reShared;
+    const [reRefSlot, reOut] = applyOptionDefaults([], undefined, [
+      { ref: reShared },
+      objLiRe,
+    ]) as [{ ref: unknown }, RegExp];
+    expect(reRefSlot.ref).toBe(reOut.lastIndex);
+
+    type ResizableAb = ArrayBuffer & { resize(n: number): void };
+    const ResizableCtor = ArrayBuffer as unknown as new (
+      len: number,
+      opts: { maxByteLength: number },
+    ) => ResizableAb;
+    const oobRabTa = new ResizableCtor(8, { maxByteLength: 16 });
+    const oobTa = new Uint8Array(oobRabTa, 4, 4);
+    oobRabTa.resize(2);
+    const [bufSlotTa, taSlot] = applyOptionDefaults([], undefined, [
+      { buf: oobRabTa },
+      oobTa,
+    ]) as [{ buf: ArrayBuffer }, Uint8Array];
+    expect(bufSlotTa.buf).toBe(taSlot.buffer);
+
+    const oobRabDv = new ResizableCtor(8, { maxByteLength: 16 });
+    const oobDv = new DataView(oobRabDv, 4, 4);
+    oobRabDv.resize(2);
+    const [bufSlotDv, dvSlot] = applyOptionDefaults([], undefined, [
+      { buf: oobRabDv },
+      oobDv,
+    ]) as [{ buf: ArrayBuffer }, DataView];
+    expect(bufSlotDv.buf).toBe(dvSlot.buffer);
+
+    // 12. 5,000-level deep slot failing structuredClone taints sibling slot sharing its leaf.
+    const deepShared = { leaf: true };
+    let deep5k: Record<string, unknown> = { ref: deepShared };
+    for (let i = 0; i < 5000; i++) deep5k = { next: deep5k };
+    const disjointClean = { ok: 1 };
+    const [rDeep, rShallow, rClean0, rClean1] = applyOptionDefaults(
+      [],
+      undefined,
+      [deep5k, { ref: deepShared }, disjointClean, disjointClean],
+    ) as [
+      Record<string, unknown>,
+      { ref: typeof deepShared },
+      typeof disjointClean,
+      typeof disjointClean,
+    ];
+    let curDeep = rDeep;
+    for (let i = 0; i < 5000; i++) {
+      curDeep = curDeep.next as Record<string, unknown>;
+    }
+    expect(curDeep.ref).toBe(rShallow.ref);
+    expect(rClean0).toBe(rClean1);
+    expect(rClean0).not.toBe(disjointClean);
   });
 });
 
