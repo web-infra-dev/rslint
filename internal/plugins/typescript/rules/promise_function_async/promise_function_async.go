@@ -2,7 +2,6 @@ package promise_function_async
 
 import (
 	_ "embed"
-	"sort"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -430,10 +429,11 @@ func buildListeners(ctx rule.RuleContext, compiled compiledOptions) rule.RuleLis
 					// Retain upstream's method formatting. Comments alone do not
 					// count as whitespace, but gaps around them do.
 					end := previous.End
-					comments := ctx.Comments.All()
-					i := sort.Search(len(comments), func(i int) bool { return comments[i].End() > end })
-					for ; i < len(comments) && comments[i].Pos() == end && comments[i].End() <= insertAt; i++ {
-						end = comments[i].End()
+					for _, comment := range ctx.Comments.InRange(end, insertAt) {
+						if comment.Pos() != end || comment.End() > insertAt {
+							break
+						}
+						end = comment.End()
 					}
 					needsSpace = end == insertAt
 				}

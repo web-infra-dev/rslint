@@ -24,8 +24,11 @@ var NoWarningCommentsRule = rule.Rule{
 	Name:   "no-warning-comments",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		comments := ctx.Comments.All()
-		if len(comments) == 0 {
+		if ctx.SourceFile == nil {
+			return nil
+		}
+		text := ctx.SourceFile.Text()
+		if !strings.Contains(text, "//") && !strings.Contains(text, "/*") {
 			return nil
 		}
 
@@ -34,7 +37,11 @@ var NoWarningCommentsRule = rule.Rule{
 			return nil
 		}
 
-		text := ctx.SourceFile.Text()
+		comments := ctx.Comments.All()
+		if len(comments) == 0 {
+			return nil
+		}
+
 		for _, comment := range comments {
 			checkComment(ctx, text, comment, compiled.terms, compiled.warningRegExps)
 		}

@@ -422,6 +422,10 @@ func resolveBinding(ctx rule.RuleContext, idNode *ast.Node) (*ast.Node, bool) {
 	return nil, true
 }
 
+// commentNodeFactory is shared across comment-range scans. tsgo's scanner only
+// calls NewCommentRange, which is stateless.
+var commentNodeFactory = &ast.NodeFactory{}
+
 // hasFlowSuppression reports whether the line immediately preceding
 // `hookNode` contains a `$FlowFixMe[react-rule-hook]` comment. Mirrors
 // upstream's same-named helper observably: the comment must match the
@@ -443,14 +447,13 @@ func hasFlowSuppression(sf *ast.SourceFile, hookNode *ast.Node) bool {
 	trimmed := utils.TrimNodeTextRange(sf, hookNode)
 	hookLine, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(sf, trimmed.Pos())
 	text := sf.Text()
-	nodeFactory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
 	check := func(pos int) bool {
-		for c := range scanner.GetLeadingCommentRanges(nodeFactory, text, pos) {
+		for c := range scanner.GetLeadingCommentRanges(commentNodeFactory, text, pos) {
 			if matchesFlowSuppression(text, c, hookLine, sf) {
 				return true
 			}
 		}
-		for c := range scanner.GetTrailingCommentRanges(nodeFactory, text, pos) {
+		for c := range scanner.GetTrailingCommentRanges(commentNodeFactory, text, pos) {
 			if matchesFlowSuppression(text, c, hookLine, sf) {
 				return true
 			}

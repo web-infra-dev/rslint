@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/transformers/jsxtransforms"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
@@ -34,11 +35,14 @@ var JsxNewlineRule = rule.Rule{
 			}
 		}
 		text := ruleCtx.SourceFile.Text()
-		lineMap := ruleCtx.SourceFile.ECMALineMap()
+		var lineMap []core.TextPos
 		isBlockComment := func(node *ast.Node) bool {
 			return node.Kind == ast.KindJsxExpression && strings.HasPrefix(utils.TrimmedNodeText(ruleCtx.SourceFile, node), "{/*")
 		}
 		isMultiline := func(node *ast.Node) bool {
+			if lineMap == nil {
+				lineMap = ruleCtx.SourceFile.ECMALineMap()
+			}
 			range_ := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 			return scanner.ComputeLineOfPosition(lineMap, range_.Pos()) != scanner.ComputeLineOfPosition(lineMap, range_.End())
 		}

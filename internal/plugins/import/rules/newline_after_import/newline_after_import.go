@@ -50,6 +50,10 @@ func makeMessage(typ string, count int) rule.RuleMessage {
 	}
 }
 
+// commentNodeFactory is shared across comment-range scans. tsgo's scanner only
+// calls NewCommentRange, which is stateless.
+var commentNodeFactory = &ast.NodeFactory{}
+
 // NewlineAfterImportRule enforces a newline after import/require statements.
 // See: https://github.com/import-js/eslint-plugin-import/blob/main/docs/rules/newline-after-import.md
 var NewlineAfterImportRule = rule.Rule{
@@ -64,6 +68,9 @@ var NewlineAfterImportRule = rule.Rule{
 		if sourceFile != nil && sourceFile.Statements != nil && len(sourceFile.Statements.Nodes) > 0 {
 			statements := sourceFile.Statements.Nodes
 			text := sourceFile.Text()
+			if opts.considerComments && strings.IndexByte(text, '/') < 0 {
+				opts.considerComments = false
+			}
 			var cursor *utils.LineColumnCursor
 			getCursor := func() *utils.LineColumnCursor {
 				if cursor == nil {
@@ -73,7 +80,9 @@ var NewlineAfterImportRule = rule.Rule{
 			}
 
 			checkImportDeclarations(ctx, getCursor, statements, text, opts)
-			checkRequireCalls(ctx, getCursor, statements, text, opts)
+			if utils.SourceFileMayHaveIdentifierInContext(ctx, "require") {
+				checkRequireCalls(ctx, getCursor, statements, text, opts)
+			}
 		}
 
 		return nil
@@ -229,14 +238,15 @@ func checkForNewLine(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node,
 // (on subsequent lines), because GetLeadingCommentRanges skips same-line comments
 // (collecting starts false until a newline is encountered).
 func checkCommentGap(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node *ast.Node, windowAnchorEnd int, text string, opts ruleOptions, typ string) bool {
+	if node.End() >= len(text) {
+		return false
+	}
 	sf := ctx.SourceFile
 	windowEndLine := cursor.Line(sf, windowAnchorEnd)
 	stmtEndLine := cursor.Line(sf, node.End())
 
-	nodeFactory := &ast.NodeFactory{}
-
 	// Check trailing comments (same line as node end).
-	for commentRange := range scanner.GetTrailingCommentRanges(nodeFactory, text, node.End()) {
+	for commentRange := range scanner.GetTrailingCommentRanges(commentNodeFactory, text, node.End()) {
 		commentLine := cursor.Line(sf, commentRange.Pos())
 		if commentLine >= windowEndLine && commentLine <= windowEndLine+opts.count+1 {
 			return handleCommentInGap(ctx, cursor, node, text, opts, typ, commentLine, stmtEndLine)
@@ -244,7 +254,7 @@ func checkCommentGap(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node 
 	}
 
 	// Check leading comments (after the next newline).
-	for commentRange := range scanner.GetLeadingCommentRanges(nodeFactory, text, node.End()) {
+	for commentRange := range scanner.GetLeadingCommentRanges(commentNodeFactory, text, node.End()) {
 		commentLine := cursor.Line(sf, commentRange.Pos())
 		if commentLine > windowEndLine+opts.count+1 {
 			break // past the search window

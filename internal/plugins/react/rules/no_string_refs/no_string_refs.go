@@ -27,7 +27,7 @@ var NoStringRefsRule = rule.Rule{
 		// When `react.version` is absent, `react.defaultVersion` is used before
 		// falling back to "latest" (999.999.999), which disables the check.
 		checkRefsUsage := settings.VersionLessThan(18, 3, 0)
-		hasRef := utils.SourceFileMayHaveIdentifierInContext(ctx, "ref")
+		hasRef := utils.SourceFileMayHaveJSXInContext(ctx) && utils.SourceFileMayHaveIdentifierInContext(ctx, "ref")
 		hasRefs := checkRefsUsage && utils.SourceFileMayHaveIdentifierInContext(ctx, "refs")
 		if !hasRef && !hasRefs {
 			return nil

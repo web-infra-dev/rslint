@@ -156,12 +156,8 @@ func isLifecycleMethod(member *ast.Node, name string) bool {
 // `@extends React.Component` / `@augments React.Component` tag. This matches
 // eslint-plugin-react's doctrine-based check, whose tag.name is nil for the
 // braced `@extends {React.Component}` form.
-func hasExplicitReactComponentJSDoc(sf *ast.SourceFile, comments []*ast.CommentRange, classNode *ast.Node) bool {
+func hasExplicitReactComponentJSDoc(ctx rule.RuleContext, classNode *ast.Node) bool {
 	if classNode == nil {
-		return false
-	}
-	comment := nearestAttachedJSDocComment(sf, comments, classNode)
-	if comment == nil {
 		return false
 	}
 	docs := classNode.JSDoc(nil)
@@ -172,8 +168,9 @@ func hasExplicitReactComponentJSDoc(sf *ast.SourceFile, comments []*ast.CommentR
 	if jd == nil || jd.Tags == nil {
 		return false
 	}
+	matched := false
 	for _, tag := range jd.Tags.Nodes {
-		if !ast.IsJSDocAugmentsTag(tag) || !isUnbracedJSDocAugmentsTag(sf, tag) {
+		if !ast.IsJSDocAugmentsTag(tag) || !isUnbracedJSDocAugmentsTag(ctx.SourceFile, tag) {
 			continue
 		}
 		className := tag.AsJSDocAugmentsTag().ClassName
@@ -181,10 +178,14 @@ func hasExplicitReactComponentJSDoc(sf *ast.SourceFile, comments []*ast.CommentR
 			continue
 		}
 		if isExplicitReactComponentType(className) {
-			return true
+			matched = true
+			break
 		}
 	}
-	return false
+	if !matched {
+		return false
+	}
+	return nearestAttachedJSDocComment(ctx.SourceFile, ctx.Comments.All(), classNode) != nil
 }
 
 func nearestAttachedJSDocComment(sf *ast.SourceFile, comments []*ast.CommentRange, node *ast.Node) *ast.CommentRange {
@@ -525,27 +526,32 @@ var NoArrowFunctionLifecycleRule = rule.Rule{
 	Name:   "react/no-arrow-function-lifecycle",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-		var visit ast.Visitor
-		visit = func(node *ast.Node) bool {
-			if node == nil {
-				return false
-			}
-			switch node.Kind {
-			case ast.KindClassDeclaration, ast.KindClassExpression:
-				if reactutil.ExtendsReactComponent(node, pragma) || hasExplicitReactComponentJSDoc(ctx.SourceFile, ctx.Comments.All(), node) {
-					reportComponent(ctx, node)
-				}
-			case ast.KindObjectLiteralExpression:
-				if isCreateReactClassObjectComponent(node, pragma, createClass) {
-					reportComponent(ctx, node)
-				}
-			}
-			node.ForEachChild(visit)
-			return false
+		hasClass := utils.SourceFileMayHaveIdentifierInContext(ctx, "class")
+		hasCreateClass := utils.SourceFileMayHaveIdentifierInContext(ctx, createClass)
+		if !hasClass && !hasCreateClass {
+			return nil
 		}
-		visit(ctx.SourceFile.AsNode())
-		return nil
+		ruleCtx := ctx
+		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
+
+		listeners := make(rule.RuleListeners, 3)
+		if hasClass {
+			onClass := func(node *ast.Node) {
+				if reactutil.ExtendsReactComponent(node, pragma) || hasExplicitReactComponentJSDoc(ruleCtx, node) {
+					reportComponent(ruleCtx, node)
+				}
+			}
+			listeners[ast.KindClassDeclaration] = onClass
+			listeners[ast.KindClassExpression] = onClass
+		}
+		if hasCreateClass {
+			listeners[ast.KindObjectLiteralExpression] = func(node *ast.Node) {
+				if isCreateReactClassObjectComponent(node, pragma, createClass) {
+					reportComponent(ruleCtx, node)
+				}
+			}
+		}
+		return listeners
 	},
 }

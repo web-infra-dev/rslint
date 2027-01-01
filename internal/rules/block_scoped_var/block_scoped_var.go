@@ -83,7 +83,7 @@ type blockScopedVarState struct {
 }
 
 func run(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-	if ctx.SourceFile == nil || !containsVarKeywordCandidate(ctx.SourceFile.Text()) {
+	if ctx.SourceFile == nil || !utils.SourceFileMayHaveIdentifierInContext(ctx, "var") {
 		return nil
 	}
 
@@ -104,7 +104,7 @@ func run(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		ast.KindVariableDeclarationList:        state.collectVariableDeclarationList,
 		rule.ListenerOnExit(ast.KindEndOfFile): state.finish,
 	}
-	if strings.Contains(ctx.SourceFile.Text(), "class") {
+	if utils.SourceFileMayHaveIdentifierInContext(ctx, "class") {
 		listeners[ast.KindClassDeclaration] = state.collectClassDeclaration
 	}
 
@@ -146,31 +146,6 @@ func (state *blockScopedVarState) collectClassDeclaration(node *ast.Node) {
 		state.classNames = make(map[string]struct{})
 	}
 	state.classNames[node.Name().Text()] = struct{}{}
-}
-
-func containsVarKeywordCandidate(text string) bool {
-	for offset := 0; offset < len(text); {
-		index := strings.Index(text[offset:], "var")
-		if index == -1 {
-			return false
-		}
-		index += offset
-		beforeBoundary := index == 0 || !isASCIIIdentifierPart(text[index-1])
-		after := index + len("var")
-		afterBoundary := after == len(text) || !isASCIIIdentifierPart(text[after])
-		if beforeBoundary && afterBoundary {
-			return true
-		}
-		offset = index + len("var")
-	}
-	return false
-}
-
-func isASCIIIdentifierPart(character byte) bool {
-	return character >= 'a' && character <= 'z' ||
-		character >= 'A' && character <= 'Z' ||
-		character >= '0' && character <= '9' ||
-		character == '_' || character == '$'
 }
 
 func (state *blockScopedVarState) collectVariableDeclarationList(node *ast.Node) {

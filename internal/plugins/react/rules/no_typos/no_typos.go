@@ -1,12 +1,10 @@
 package no_typos
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
@@ -217,12 +215,11 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		}
 		componentsCollected = true
 		componentsByName = map[string]bool{}
-		isJSX := ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX
-		hasSubtreeJSX := isJSX && ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx != 0
 		// Ambient declarations (such as `declare class`) can leave the file-level
 		// SubtreeContainsJsx bit clear even when a decorator contains JSX. Only
-		// skip function checks when the file is non-JSX or contains no '<'.
-		fileMayHaveJSX := hasSubtreeJSX || (isJSX && strings.IndexByte(ctx.SourceFile.Text(), '<') >= 0)
+		// skip SubtreeFacts and function checks when JSX syntax is ruled out.
+		fileMayHaveJSX := utils.SourceFileMayHaveJSXInContext(ctx)
+		hasSubtreeJSX := fileMayHaveJSX && ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx != 0
 		var walk ast.Visitor
 		walk = func(n *ast.Node) bool {
 			if n == nil {

@@ -854,12 +854,28 @@ func objectRestSelectionKey(excluded map[string]bool) string {
 	return "\x00object-rest:" + strings.Join(names, "\x00")
 }
 
+func nodeMayContainSpreadSyntax(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	sf := ast.GetSourceFileOfNode(node)
+	if sf == nil {
+		return true
+	}
+	text := sf.Text()
+	pos, end := node.Pos(), node.End()
+	if pos < 0 || end < pos || end > len(text) {
+		return true
+	}
+	return strings.Contains(text[pos:end], "...")
+}
+
 func collectInferredObjectSpreadUsagesWorker(tc *checker.Checker, node *ast.Node, rootExpression *ast.Node) map[*ast.Node]int {
 	if rootExpression == nil {
 		if node == nil || node.Type() != nil || !ast.IsFunctionLike(node) || node.Body() == nil {
 			return nil
 		}
-		if node.SubtreeFacts()&ast.SubtreeContainsESObjectRestOrSpread == 0 {
+		if !nodeMayContainSpreadSyntax(node) || node.SubtreeFacts()&ast.SubtreeContainsESObjectRestOrSpread == 0 {
 			return nil
 		}
 	}
@@ -1058,7 +1074,7 @@ func collectInferredObjectSpreadUsagesWorker(tc *checker.Checker, node *ast.Node
 		// generic spread, or a local initialized from one. For parameters whose
 		// resolved surface already exposes a generic, retain only the outer
 		// occurrence so a nested construction isn't counted twice.
-		if len(spreadUsages) == 0 || expression.SubtreeFacts()&ast.SubtreeContainsESObjectRestOrSpread != 0 {
+		if len(spreadUsages) == 0 || (nodeMayContainSpreadSyntax(expression) && expression.SubtreeFacts()&ast.SubtreeContainsESObjectRestOrSpread != 0) {
 			collectExpression(expression)
 			for name, count := range spreadUsages {
 				usages[name] = before[name] + count

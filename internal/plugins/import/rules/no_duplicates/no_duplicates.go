@@ -222,6 +222,10 @@ type moduleIdentity struct {
 	resourceSuffix string
 }
 
+// commentNodeFactory is shared across comment-range scans. tsgo's scanner only
+// calls NewCommentRange, which is stateless.
+var commentNodeFactory = &ast.NodeFactory{}
+
 type importResolver struct {
 	ctx                 rule.RuleContext
 	opts                ruleOptions
@@ -230,7 +234,6 @@ type importResolver struct {
 	hasNormalMode       bool
 	commentsKnown       bool
 	hasComments         bool
-	commentFactory      *ast.NodeFactory
 	importerFile        string
 	importerDir         string
 	importerDirMismatch bool
@@ -473,10 +476,7 @@ func (r *importResolver) hasProblematicComments(node *ast.Node) bool {
 	if !r.hasComments {
 		return false
 	}
-	if r.commentFactory == nil {
-		r.commentFactory = &ast.NodeFactory{}
-	}
-	return hasProblematicComments(node, r.sourceText, r.ctx.SourceFile, r.commentFactory)
+	return hasProblematicComments(node, r.sourceText, r.ctx.SourceFile, commentNodeFactory)
 }
 
 // getImportCategory mirrors the ESLint rule's `getImportMap` routing.

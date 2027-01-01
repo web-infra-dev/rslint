@@ -24,6 +24,11 @@ var unexpectedAssignment = rule.RuleMessage{
 	Id: "unexpectedAssignment", Description: "Unexpected assignment to 'exports'. Don't modify 'exports' itself.",
 }
 
+var exportsStyleReferenceNames = map[string]struct{}{
+	"exports": {},
+	"module":  {},
+}
+
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/exports-style.js
 var ExportsStyleRule = rule.Rule{
 	Name:   "node/exports-style",
@@ -42,10 +47,7 @@ var ExportsStyleRule = rule.Rule{
 			allowBatchAssign, _ = config["allowBatchAssign"].(bool)
 		}
 
-		scopes := scopeAnalysis.Get(ctx, scope.Options{
-			CollectReferences: true,
-			ReferenceNames:    map[string]struct{}{"exports": {}, "module": {}},
-		})
+		scopes := scopeAnalysis.References(ctx, exportsStyleReferenceNames)
 		exports, moduleExports := exportReferences(ctx, scopes)
 		assignments := map[*ast.Node]int{}
 		if allowBatchAssign {
@@ -110,6 +112,10 @@ var ExportsStyleRule = rule.Rule{
 func exportReferences(ctx rule.RuleContext, scopes *scope.Manager) (exports, moduleExports []*ast.Node) {
 	var identifiers []*ast.Node
 	for _, ref := range scopes.References {
+		name := ref.Identifier.Text()
+		if name != "exports" && name != "module" {
+			continue
+		}
 		if utils.IsInJsxTagName(ref.Identifier) {
 			continue
 		}
@@ -118,7 +124,7 @@ func exportReferences(ctx rule.RuleContext, scopes *scope.Manager) (exports, mod
 				identifiers = append(identifiers, ref.Identifier)
 			}
 		} else {
-			access := ctx.Globals.Access(ref.Identifier.Text())
+			access := ctx.Globals.Access(name)
 			if access == utils.GlobalAccessReadonly || access == utils.GlobalAccessWritable {
 				identifiers = append(identifiers, ref.Identifier)
 			}

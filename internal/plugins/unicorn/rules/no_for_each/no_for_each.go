@@ -44,7 +44,16 @@ var NoForEachRule = rule.Rule{
 		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "forEach") {
 			return nil
 		}
-		var calls []unicornutil.DotMethodCall
+		var (
+			calls  []unicornutil.DotMethodCall
+			scopes *scope.Manager
+		)
+		getScopes := func() *scope.Manager {
+			if scopes == nil {
+				scopes = scopeanalysis.References(ctx, collectAllCallbackScopeNames(calls))
+			}
+			return scopes
+		}
 
 		reportCall := func(call unicornutil.DotMethodCall) {
 			if !ctx.WantsEdits() {
@@ -53,7 +62,7 @@ var NoForEachRule = rule.Rule{
 			}
 			if !ast.IsOptionalChainRoot(call.Callee) {
 				ctx.ReportNodeWithDeferredFixes(call.Property, messageError, func() []rule.RuleFix {
-					return buildFixes(ctx, call)
+					return buildFixes(ctx, call, getScopes)
 				})
 				return
 			}
@@ -75,13 +84,13 @@ var NoForEachRule = rule.Rule{
 					if checkSideEffect() {
 						return nil
 					}
-					return buildFixes(ctx, call)
+					return buildFixes(ctx, call, getScopes)
 				},
 				func() []rule.RuleSuggestion {
 					if !checkSideEffect() {
 						return nil
 					}
-					fixes := buildFixes(ctx, call)
+					fixes := buildFixes(ctx, call, getScopes)
 					if len(fixes) == 0 {
 						return nil
 					}
@@ -147,7 +156,7 @@ func isStrictCallbagBasicsNamespace(ctx rule.RuleContext, node *ast.Node) bool {
 	return false
 }
 
-func buildFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall) []rule.RuleFix {
+func buildFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall, getScopes func() *scope.Manager) []rule.RuleFix {
 	if !unicornutil.IsArray(ctx, call.Object) {
 		return nil
 	}
@@ -202,12 +211,22 @@ func buildFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall) []rule.Rul
 	}
 
 	body := functionBody(callback)
+	if body == nil {
+		return nil
+	}
 	returns, returnsSafe := callbackReturnStatements(callback, body)
-	scopes := scopeanalysis.Get(ctx, scope.Options{CollectReferences: true})
+	if !returnsSafe || hasUnsafeCallbackSemantics(callback, body) {
+		return nil
+	}
+	for _, parameter := range parameters {
+		if hasUnsafeCallbackSemantics(callback, parameter) {
+			return nil
+		}
+	}
+	scopes := getScopes()
 	callbackScope := scopes.Acquire(callback)
 	callScope := scopes.Acquire(call.Call)
-	if body == nil || !returnsSafe || hasUnsafeCallbackSemantics(callback, body) ||
-		!parameterExpressionsSafe(callback, parameters, scopes) ||
+	if !parameterExpressionsSafe(parameters, scopes) ||
 		isNamedFunctionSelfUsed(callback, scopes) ||
 		!parametersSafeForFix(call.Call, callbackScope, callScope, parameters, scopes) {
 		return nil
@@ -304,19 +323,45 @@ func hasUnsafeCallbackSemantics(callback, body *ast.Node) bool {
 	return unsafe
 }
 
-func parameterExpressionsSafe(callback *ast.Node, parameters []*ast.Node, manager *scope.Manager) bool {
-	for _, parameter := range parameters {
-		if hasUnsafeCallbackSemantics(callback, parameter) {
-			return false
+func collectAllCallbackScopeNames(calls []unicornutil.DotMethodCall) map[string]struct{} {
+	names := make(map[string]struct{})
+	for _, call := range calls {
+		if len(call.Call.Arguments()) != 1 {
+			continue
+		}
+		callback := utils.ESTreeRuntimeExpression(call.Call.Arguments()[0])
+		if callback == nil || (!ast.IsArrowFunction(callback) && !ast.IsFunctionExpression(callback)) {
+			continue
+		}
+		parameters := callback.Parameters()
+		if len(parameters) < 1 || len(parameters) > 2 {
+			continue
+		}
+		for _, parameter := range parameters {
+			if parameter == nil || parameter.Kind != ast.KindParameter {
+				continue
+			}
+			utils.CollectBindingNames(parameter.Name(), func(_ *ast.Node, name string) {
+				names[name] = struct{}{}
+			})
+		}
+		if ast.IsFunctionExpression(callback) && callback.Name() != nil && ast.IsIdentifier(callback.Name()) {
+			names[callback.Name().Text()] = struct{}{}
 		}
 	}
+	return names
+}
+
+func parameterExpressionsSafe(parameters []*ast.Node, manager *scope.Manager) bool {
 	if len(parameters) != 2 {
 		return true
 	}
+	indexName := parameters[1].Name().Text()
 	// entries() initializes the index before the element binding. A reference
 	// to the index from the first parameter would change its original TDZ.
 	for _, reference := range manager.References {
-		if reference.Identifier.Pos() < parameters[0].Pos() || reference.Identifier.End() > parameters[0].End() {
+		if reference.Identifier.Text() != indexName ||
+			reference.Identifier.Pos() < parameters[0].Pos() || reference.Identifier.End() > parameters[0].End() {
 			continue
 		}
 		for _, declaration := range reference.Declarations {
@@ -428,9 +473,11 @@ func parametersSafeForFix(
 		}
 	}
 
-	references := make(map[*ast.Node]*scope.Reference, len(manager.References))
+	references := make(map[*ast.Node]*scope.Reference)
 	for _, reference := range manager.References {
-		references[reference.Identifier] = reference
+		if _, conflicts := parameterNames[reference.Identifier.Text()]; conflicts {
+			references[reference.Identifier] = reference
+		}
 	}
 
 	unsafe := false

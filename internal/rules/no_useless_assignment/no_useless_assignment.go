@@ -420,7 +420,7 @@ func (c *assignments) collectClassicJSXFactoryReads(ctx *rule.RuleContext, jsx s
 	if fragment == factory {
 		fragment = ""
 	}
-	if sourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 || (factory == "" && fragment == "") {
+	if (factory == "" && fragment == "") || !utils.SourceFileMayHaveJSXInContext(*ctx) {
 		return
 	}
 
@@ -439,7 +439,7 @@ func (c *assignments) collectClassicJSXFactoryReads(ctx *rule.RuleContext, jsx s
 			}
 		}
 	}
-	if len(byDeclaration) == 0 {
+	if len(byDeclaration) == 0 || sourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
 		return
 	}
 

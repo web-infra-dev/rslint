@@ -2,7 +2,6 @@ package jsx_curly_newline
 
 import (
 	_ "embed"
-	"sort"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -45,12 +44,7 @@ func parseOptions(raw []any) options {
 	return result
 }
 
-func requiresNewlines(option options, start, end int, lineMap []core.TextPos, hasLeftNewline bool) bool {
-	multiline := start != end && scanner.ComputeLineOfPosition(lineMap, start) != scanner.ComputeLineOfPosition(lineMap, end)
-	mode := option.singleline
-	if multiline {
-		mode = option.multiline
-	}
+func requiresNewlinesForMode(mode string, hasLeftNewline bool) bool {
 	switch mode {
 	case forbid:
 		return false
@@ -59,6 +53,15 @@ func requiresNewlines(option options, start, end int, lineMap []core.TextPos, ha
 	default:
 		return hasLeftNewline
 	}
+}
+
+func requiresNewlines(option options, start, end int, lineMap []core.TextPos, hasLeftNewline bool) bool {
+	multiline := start != end && scanner.ComputeLineOfPosition(lineMap, start) != scanner.ComputeLineOfPosition(lineMap, end)
+	mode := option.singleline
+	if multiline {
+		mode = option.multiline
+	}
+	return requiresNewlinesForMode(mode, hasLeftNewline)
 }
 
 // JsxCurlyNewlineRule enforces matching line breaks immediately within JSX
@@ -74,8 +77,7 @@ var JsxCurlyNewlineRule = rule.Rule{
 		ruleCtx := ctx
 		option := parseOptions(rawOptions)
 		text := ruleCtx.SourceFile.Text()
-		lineMap := ruleCtx.SourceFile.ECMALineMap()
-		comments := ruleCtx.Comments.All()
+		var lineMap []core.TextPos
 
 		return rule.RuleListeners{
 			ast.KindJsxExpression: func(node *ast.Node) {
@@ -93,6 +95,7 @@ var JsxCurlyNewlineRule = rule.Rule{
 				// ESLint's token APIs exclude comments. Use the parser-backed comment
 				// ranges rather than scanning text, which would mistake comment-like
 				// content in strings, regexps, and templates for trivia.
+				comments := ruleCtx.Comments.InRange(innerLow, innerHigh)
 				firstCode := skipLeadingComments(text, innerLow, innerHigh, comments)
 				lastCodeEnd := skipTrailingComments(text, innerLow, innerHigh, comments)
 				hasLeftNewline := ecmascript.ContainsLineTerminator(text, innerLow, firstCode)
@@ -106,7 +109,15 @@ var JsxCurlyNewlineRule = rule.Rule{
 					estreeRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, estreeExpression)
 					spanStart, spanEnd = estreeRange.Pos(), estreeRange.End()
 				}
-				needsNewlines := requiresNewlines(option, spanStart, spanEnd, lineMap, hasLeftNewline)
+				var needsNewlines bool
+				if option.singleline == option.multiline {
+					needsNewlines = requiresNewlinesForMode(option.singleline, hasLeftNewline)
+				} else {
+					if spanStart != spanEnd && lineMap == nil {
+						lineMap = ruleCtx.SourceFile.ECMALineMap()
+					}
+					needsNewlines = requiresNewlines(option, spanStart, spanEnd, lineMap, hasLeftNewline)
+				}
 
 				if hasLeftNewline && !needsNewlines {
 					ruleCtx.ReportRangeWithDeferredFixes(
@@ -156,11 +167,10 @@ var JsxCurlyNewlineRule = rule.Rule{
 
 func skipLeadingComments(text string, start, end int, comments []*ast.CommentRange) int {
 	position := start
-	index := sort.Search(len(comments), func(index int) bool {
-		return comments[index].Pos() >= position
-	})
-	for ; index < len(comments); index++ {
-		comment := comments[index]
+	for _, comment := range comments {
+		if comment.Pos() < position {
+			continue
+		}
 		if comment.End() > end || !ecmascript.IsBlank(text[position:comment.Pos()]) {
 			break
 		}
@@ -171,11 +181,11 @@ func skipLeadingComments(text string, start, end int, comments []*ast.CommentRan
 
 func skipTrailingComments(text string, start, end int, comments []*ast.CommentRange) int {
 	position := end
-	index := sort.Search(len(comments), func(index int) bool {
-		return comments[index].End() > position
-	}) - 1
-	for ; index >= 0; index-- {
+	for index := len(comments) - 1; index >= 0; index-- {
 		comment := comments[index]
+		if comment.End() > position {
+			continue
+		}
 		if comment.Pos() < start || !ecmascript.IsBlank(text[comment.End():position]) {
 			break
 		}

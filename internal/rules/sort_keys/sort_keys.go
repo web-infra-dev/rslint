@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 	"sort"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -172,30 +173,30 @@ func containsBlankLine(s string) bool {
 // [start, end), mirroring upstream's token-pair scan (comments included,
 // via sourceCode.getTokensBetween(..., {includeComments: true})) without
 // walking every token: only comment spans can themselves contain a blank
-// line without one being present in the gap, so it's enough to check the
-// text outside of comment ranges plus each inter-comment gap. comments is
-// ctx.Comments.All() — the whole file's comments, source-ordered — searched
-// with a position binary search rather than a fresh scanner pass per call
-// (scanning forward from an arbitrary mid-token position, such as a
-// property's End() sitting right before its trailing comma, does not
-// reliably discover comments further ahead in the gap).
-func hasBlankLineBetween(sf *ast.SourceFile, comments []*ast.CommentRange, start, end int) bool {
+// line without one being present in the gap, so check the full span first
+// and only consult ctx.Comments.InRange when a blank line and '/' both appear.
+func hasBlankLineBetween(ctx rule.RuleContext, start, end int) bool {
 	if start >= end {
 		return false
 	}
-	text := sf.Text()
-	idx := sort.Search(len(comments), func(i int) bool { return comments[i].End() > start })
+	text := ctx.SourceFile.Text()
+	gap := text[start:end]
+	if !containsBlankLine(gap) {
+		return false
+	}
+	if strings.IndexByte(gap, '/') < 0 {
+		return true
+	}
 	pos := start
-	for ; idx < len(comments) && comments[idx].Pos() < end; idx++ {
-		c := comments[idx]
-		if containsBlankLine(text[pos:c.Pos()]) {
+	for _, c := range ctx.Comments.InRange(start, end) {
+		if c.Pos() > pos && containsBlankLine(text[pos:c.Pos()]) {
 			return true
 		}
 		if c.End() > pos {
 			pos = c.End()
 		}
 	}
-	return containsBlankLine(text[pos:end])
+	return pos < end && containsBlankLine(text[pos:end])
 }
 
 type pendingSortKeyDiagnostic struct {
@@ -270,7 +271,7 @@ var SortKeysRule = rule.Rule{
 					isBlankLineBetweenNodes := false
 					if opts.AllowLineSeparatedGroups {
 						isBlankLineBetweenNodes = prevBlankLine
-						if prevNode != nil && hasBlankLineBetween(ctx.SourceFile, ctx.Comments.All(), prevNode.End(), utils.TrimNodeTextRange(ctx.SourceFile, prop).Pos()) {
+						if prevNode != nil && hasBlankLineBetween(ctx, prevNode.End(), utils.TrimNodeTextRange(ctx.SourceFile, prop).Pos()) {
 							isBlankLineBetweenNodes = true
 						}
 						prevNode = prop

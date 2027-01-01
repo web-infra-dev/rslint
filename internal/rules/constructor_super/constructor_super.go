@@ -70,6 +70,7 @@ func isPossibleConstructor(node *ast.Node) bool {
 var ConstructorSuperRule = rule.Rule{
 	Name: "constructor-super", Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		hasSuper := utils.SourceFileMayHaveIdentifierInContext(ctx, "super")
 		var truth *staticeval.StaticStringEvaluator
 		getTruth := func() *staticeval.StaticStringEvaluator {
 			if truth == nil {
@@ -78,11 +79,12 @@ var ConstructorSuperRule = rule.Rule{
 			return truth
 		}
 		return rule.RuleListeners{ast.KindConstructor: func(n *ast.Node) {
-			if n.Body() == nil || n.Parent == nil {
+			body := n.Body()
+			if body == nil || n.Parent == nil {
 				return
 			}
 			base := superClass(n.Parent)
-			if base == nil && n.Body().SubtreeFacts()&ast.SubtreeContainsLexicalSuper == 0 {
+			if base == nil && (!hasSuper || body.SubtreeFacts()&ast.SubtreeContainsLexicalSuper == 0) {
 				return
 			}
 			a := analyzer{
