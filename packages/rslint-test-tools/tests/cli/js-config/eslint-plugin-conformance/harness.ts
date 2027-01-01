@@ -204,38 +204,48 @@ const ruleValue = (c: DiffCase): Linter.RuleEntry =>
 export async function runEslintV10(
   cases: DiffCase[],
 ): Promise<Map<number, NormDiag[]>> {
-  const linter = new Linter({ configType: 'flat' });
-  const out = new Map<number, NormDiag[]>();
-  for (let i = 0; i < cases.length; i++) {
-    const c = cases[i];
-    const alias = aliasFor(c.pkg);
-    const plugin = await loadPlugin(c.pkg);
-    const ruleId = `${alias}/${c.rule}`;
-    const { jsx, filename } = fixtureMeta(c, i);
-    const config = [
-      {
-        files: ['**/*.ts', '**/*.tsx'],
-        languageOptions: {
-          parser: tsParser,
-          ecmaVersion: 'latest',
-          sourceType: 'module',
-          parserOptions: { ecmaFeatures: { jsx } },
+  const previousIgnoreOldData = process.env.BROWSERSLIST_IGNORE_OLD_DATA;
+  process.env.BROWSERSLIST_IGNORE_OLD_DATA = '1';
+  try {
+    const linter = new Linter({ configType: 'flat' });
+    const out = new Map<number, NormDiag[]>();
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i];
+      const alias = aliasFor(c.pkg);
+      const plugin = await loadPlugin(c.pkg);
+      const ruleId = `${alias}/${c.rule}`;
+      const { jsx, filename } = fixtureMeta(c, i);
+      const config = [
+        {
+          files: ['**/*.ts', '**/*.tsx'],
+          languageOptions: {
+            parser: tsParser,
+            ecmaVersion: 'latest',
+            sourceType: 'module',
+            parserOptions: { ecmaFeatures: { jsx } },
+          },
+          plugins: { [alias]: plugin },
+          rules: { [ruleId]: ruleValue(c) },
         },
-        plugins: { [alias]: plugin },
-        rules: { [ruleId]: ruleValue(c) },
-      },
-    ] as unknown as Linter.Config[];
-    const messages = linter.verify(c.code, config, { filename });
-    out.set(
-      i,
-      sortDiags(
-        (messages as unknown as EslintMessage[])
-          .filter((m) => m.ruleId === ruleId)
-          .map(normEslint),
-      ),
-    );
+      ] as unknown as Linter.Config[];
+      const messages = linter.verify(c.code, config, { filename });
+      out.set(
+        i,
+        sortDiags(
+          (messages as unknown as EslintMessage[])
+            .filter((m) => m.ruleId === ruleId)
+            .map(normEslint),
+        ),
+      );
+    }
+    return out;
+  } finally {
+    if (previousIgnoreOldData === undefined) {
+      delete process.env.BROWSERSLIST_IGNORE_OLD_DATA;
+    } else {
+      process.env.BROWSERSLIST_IGNORE_OLD_DATA = previousIgnoreOldData;
+    }
   }
-  return out;
 }
 
 /**
@@ -337,7 +347,14 @@ async function runRslintChunk(
       {
         cwd: dir,
         encoding: 'utf8',
-        env: { ...env, NO_COLOR: '1' },
+        env: {
+          ...env,
+          NO_COLOR: '1',
+          // Suppress time-dependent browserslist/caniuse-lite staleness
+          // warnings from plugins (e.g. eslint-plugin-unicorn) so the strict
+          // stderr contract stays deterministic as the lockfile ages.
+          BROWSERSLIST_IGNORE_OLD_DATA: '1',
+        },
         timeout: Math.max(1, Math.floor(timeoutMs)),
         killSignal: 'SIGKILL',
         maxBuffer: 16 * 1024 * 1024,
