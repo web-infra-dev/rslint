@@ -2232,6 +2232,8 @@ func TestEditorPluginDiagnosticsAndFixAllPreserveJSXScope(t *testing.T) {
 func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate(t *testing.T) {
 	for _, order := range []string{
 		"before dispatch",
+		"other project watch succeeds",
+		"other project watch fails",
 		"during release drain",
 		"after replacement",
 		"queued edit without replacement",
@@ -2242,11 +2244,16 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 	} {
 		t.Run(order, func(t *testing.T) {
 			const text = "export const value = 1;\n"
+			otherProject := strings.HasPrefix(order, "other project watch ")
+			projects := config.ProjectPaths{"./tsconfig.json"}
+			if otherProject {
+				projects = append(projects, "./tsconfig.b.json")
+			}
 			s, uri, queue := newPushDiagnosticsPluginFixture(t, text, config.RslintConfig{{
 				Plugins: []string{"progressive"},
 				Rules:   config.Rules{"progressive/check": "error"},
 				LanguageOptions: &config.LanguageOptions{
-					ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./tsconfig.json"}},
+					ParserOptions: &config.ParserOptions{Project: projects},
 				},
 			}})
 			s.fs = osvfs.FS()
@@ -2300,6 +2307,39 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 					}
 				}
 			}
+
+			// B owns a separate program on the same server. Its typed worker
+			// reads a file outside the workspace and remains active.
+			var bURI, bPeerURI lsproto.DocumentUri
+			var readOutside func() bool
+			bStarted := make(chan bool, 1)
+			var bOnce sync.Once
+			if otherProject {
+				cfg := tspath.ResolvePath(s.cwd, "tsconfig.b.json")
+				b := tspath.ResolvePath(s.cwd, "b.ts")
+				peer := tspath.ResolvePath(s.cwd, "b-peer.ts")
+				outside := tspath.ResolvePath(tspath.NormalizePath(t.TempDir()), "outside.ts")
+				for name, content := range map[string]string{
+					cfg: `{"compilerOptions":{"noLib":true},"files":["b.ts","b-peer.ts"]}`,
+					b:   text, peer: text, outside: text,
+				} {
+					if err := os.WriteFile(name, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				bURI, bPeerURI = documentURIFromPath(b), documentURIFromPath(peer)
+				s.documents[bURI], s.documents[bPeerURI] = text, text
+				load, _, release := fixture.request(bURI)
+				initial, sf, err := load(cfg)
+				if err != nil || sf == nil {
+					t.Fatalf("load project B: %v", err)
+				}
+				release()
+				readOutside = func() bool {
+					_, ok := initial.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(outside))
+					return ok
+				}
+			}
 			firstProg := fixture.load(t)
 			key := s.lintPrograms.documentPrograms[uri]
 
@@ -2324,6 +2364,13 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 					case heldStarted <- request.Files[0].TypeServices != nil:
 					default:
 					}
+					<-dispatchCtx.Done()
+					return nil, dispatchCtx.Err()
+				}
+				if otherProject && tspath.GetBaseFileName(request.Files[0].Path) == "b.ts" {
+					bOnce.Do(func() {
+						bStarted <- request.Files[0].TypeServices != nil && readOutside()
+					})
 					<-dispatchCtx.Done()
 					return nil, dispatchCtx.Err()
 				}
@@ -2440,6 +2487,22 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 				}
 			}
 
+			if otherProject {
+				if err := s.pushDiagnostics(ctx, bURI); err != nil {
+					t.Fatal(err)
+				}
+				defer s.cancelInflightPluginDispatch(bURI)
+				select {
+				case ok := <-bStarted:
+					b := s.lintPrograms.programs[s.lintPrograms.documentPrograms[bURI]]
+					if !ok || b == nil || b == state || b.borrowers != 1 {
+						t.Fatal("expected two independent typed workers")
+					}
+				case <-ctx.Done():
+					t.Fatal("project B did not start")
+				}
+				<-queue // B's baseline
+			}
 			if !queuedEdit && !afterPublication {
 				if err := s.handleDidChange(ctx, makeDidChangeParams(depURI, 2, newContent)); err != nil {
 					t.Fatal(err)
@@ -2449,6 +2512,23 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 				}
 			}
 
+			if otherProject {
+				// Rebuilding B registers the outside watcher while A's edit is pending.
+				fail := order == "other project watch fails"
+				var watched bool
+				s.lintPrograms.coverage.watchFiles = func(_ context.Context, _ project.WatcherID, watchers []*lsproto.FileSystemWatcher) error {
+					watched = true
+					if fail {
+						return errors.New("watch rejected")
+					}
+					return nil
+				}
+				delete(s.lintSchedule.pending, bPeerURI)
+				s.pendingDiagnosticResult = s.prepareDiagnostics(ctx, bPeerURI)
+				if !watched || s.pendingDiagnosticResult == nil {
+					t.Fatal("project B did not request the external watcher during rebuild")
+				}
+			}
 			if order == "during release drain" {
 				// Complete the worker mid-batch inside drainGenerationReleases so its
 				// finalizer lands in generationReleases while its result lands in pluginResultCh.
@@ -2500,6 +2580,9 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 				return
 			}
 
+			if otherProject {
+				s.drainGenerationReleases()
+			}
 			loopDone := make(chan error, 1)
 			go func() { loopDone <- s.dispatchLoop(ctx) }()
 

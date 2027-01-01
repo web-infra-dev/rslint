@@ -335,7 +335,7 @@ func (r *lintProgramRequest) prepareOverlay() {
 	r.overlayFS = newFrozenLintTargetOverlayFS(server.fs, files, r.target)
 	r.discoveryFS = newLintTrackingFS(r.overlayFS)
 	if aliasesConflict {
-		r.store.Invalidate()
+		r.store.invalidateExcluding(r.uri)
 		r.freshOnly = true
 	}
 }
@@ -413,10 +413,11 @@ func (r *lintProgramRequest) parseProjectMetadata(
 			return nil, false, err
 		}
 		lookups := tracker.drain()
-		added, safe := r.store.ensureCoverage(
+		added, safe := r.store.ensureCoverageExcluding(
 			r.ctx,
 			lookups.seenFiles,
 			tspath.GetDirectoryPath(configFileName),
+			r.uri,
 		)
 		if err := r.ctx.Err(); err != nil {
 			r.extendedConfigs.Clear()
@@ -675,7 +676,7 @@ func (r *lintProgramRequest) coverDetachedReplacedState(prev *lintProgramState, 
 	if prev.program != nil {
 		prevDir = prev.program.GetCurrentDirectory().AsString()
 	}
-	added, safe := r.store.ensureCoverage(r.ctx, seenFiles, prevDir)
+	added, safe := r.store.ensureCoverageExcluding(r.ctx, seenFiles, prevDir, r.uri)
 	if !safe || added {
 		r.store.invalidateStateOwnerDocGenerations(prev, r.uri)
 	}
@@ -830,24 +831,41 @@ func (r *lintProgramRequest) result(
 // new inputs, but says nothing about the client's watcher capability. Keep
 // acknowledged watches and let the next request rebuild and retry coverage.
 func (s *lintProgramStore) ensureCoverage(ctx context.Context, files []string, directory string) (added bool, safe bool) {
+	return s.ensureCoverageExcluding(ctx, files, directory, "")
+}
+
+func (s *lintProgramStore) ensureCoverageExcluding(
+	ctx context.Context,
+	files []string,
+	directory string,
+	excludeURI lsproto.DocumentUri,
+) (added bool, safe bool) {
 	added, safe, _ = s.coverage.ensure(ctx, files, directory)
 	if !safe {
 		if ctx.Err() == nil {
 			s.coverage.disabled = true
 		}
-		s.Invalidate()
+		s.invalidateExcluding(excludeURI)
 	}
 	return added, safe
 }
 
 func (r *lintProgramRequest) cover(state *lintProgramState) (added bool, safe bool) {
-	return r.coverWithContext(r.ctx, state)
+	return r.coverWithContextExcluding(r.ctx, state, r.uri)
 }
 
 func (r *lintProgramRequest) coverWithContext(ctx context.Context, state *lintProgramState) (added bool, safe bool) {
+	return r.coverWithContextExcluding(ctx, state, "")
+}
+
+func (r *lintProgramRequest) coverWithContextExcluding(
+	ctx context.Context,
+	state *lintProgramState,
+	excludeURI lsproto.DocumentUri,
+) (added bool, safe bool) {
 	lookups := state.tracker.drain()
 	state.recordLookups(lookups, state.tracker.Inner, r.store.server.fs)
-	return r.store.ensureCoverage(ctx, lookups.seenFiles, state.program.GetCurrentDirectory().AsString())
+	return r.store.ensureCoverageExcluding(ctx, lookups.seenFiles, state.program.GetCurrentDirectory().AsString(), excludeURI)
 }
 
 // finalizeCtx detaches delayed finalization from a completed per-request
@@ -1465,10 +1483,58 @@ func (s *lintProgramStore) isOpenSourceOverlayWatchChange(
 }
 
 func (s *lintProgramStore) Invalidate() bool {
+	return s.invalidateExcluding("")
+}
+
+func (s *lintProgramStore) invalidateExcluding(excludeURI lsproto.DocumentUri) bool {
 	s.generation++
 	evictedWeight := 0
+	var pendingInvalidations map[lsproto.DocumentUri]struct{}
+	var borrowedInputsToClear []lsproto.DocumentUri
+	collectState := func(state *lintProgramState) {
+		if state == nil || s.server == nil {
+			return
+		}
+		if len(state.pendingBorrowedUpdates) > 0 {
+			if !s.server.initialized {
+				return
+			}
+			for uri, expectedGen := range state.ownerDocGenerations {
+				if uri == excludeURI {
+					continue
+				}
+				if _, open := s.server.documents[uri]; !open {
+					continue
+				}
+				if s.server.docGeneration[uri] != expectedGen {
+					continue
+				}
+				if pendingInvalidations == nil {
+					pendingInvalidations = make(map[lsproto.DocumentUri]struct{})
+				}
+				pendingInvalidations[uri] = struct{}{}
+			}
+			return
+		}
+		if state.borrowers > 0 && len(s.server.diagnosticInputs) > 0 {
+			for uri, expectedGen := range state.ownerDocGenerations {
+				if uri == excludeURI {
+					continue
+				}
+				if s.server.docGeneration[uri] == expectedGen {
+					borrowedInputsToClear = append(borrowedInputsToClear, uri)
+				}
+			}
+		}
+	}
 	for _, state := range s.programs {
-		evictedWeight += state.programMemoryWeight()
+		if state != nil {
+			evictedWeight += state.programMemoryWeight()
+		}
+		collectState(state)
+	}
+	for state := range s.detachedBorrowed {
+		collectState(state)
 	}
 	hadState := len(s.programs) != 0 ||
 		len(s.evictedPrograms) != 0 ||
@@ -1481,6 +1547,16 @@ func (s *lintProgramStore) Invalidate() bool {
 	s.parseCache.RetainOnlyKeepingBundled(nil)
 	clear(s.projectMetadata)
 	clear(s.observedRootConfigs)
+	if len(pendingInvalidations) > 0 {
+		for _, uri := range slices.Sorted(maps.Keys(pendingInvalidations)) {
+			s.server.invalidateMatchedPendingDocument(uri)
+		}
+	}
+	for _, uri := range borrowedInputsToClear {
+		if _, alreadyInvalidated := pendingInvalidations[uri]; !alreadyInvalidated {
+			delete(s.server.diagnosticInputs, uri)
+		}
+	}
 	triggerProgramEvictionGCIfNeeded(evictedWeight)
 	return hadState
 }

@@ -6017,4 +6017,109 @@ func TestLintProgramStoreReplacedStateContinuity(t *testing.T) {
 		}
 		releaseB()
 	})
+
+	t.Run("store Invalidate preserves newer generations and clears diagnosticInputs for in-flight borrowers", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		s := f.server
+		s.fs = osvfs.FS()
+		s.initialized = true
+
+		cfgA := f.writeFile(t, "pkg-a/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		pathA1 := f.writeFile(t, "pkg-a/src/a1.ts", "export const a1 = 1;\n")
+		pathA2 := f.writeFile(t, "pkg-a/src/a2.ts", "export const a2 = 1;\n")
+		dep := f.writeFile(t, "late-ext.ts", "export const ext = 1;\n")
+
+		cfgB := f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		pathB := f.writeFile(t, "pkg-b/src/b.ts", "export const b = 1;\n")
+
+		uriA1 := documentURIFromPath(pathA1)
+		uriA2 := documentURIFromPath(pathA2)
+		uriB := documentURIFromPath(pathB)
+		depURI := documentURIFromPath(dep)
+		s.documents[uriA1] = "export const a1 = 1;\n"
+		s.documents[uriA2] = "export const a2 = 1;\n"
+		s.documents[uriB] = "export const b = 1;\n"
+		s.documents[depURI] = "export const ext = 1;\n"
+
+		requestDoc := func(uri lsproto.DocumentUri, cfg string) (*compiler.Program, func()) {
+			t.Helper()
+			loader, loadMeta, finalize := f.store.Request(
+				context.Background(),
+				uri,
+				lspConfigTarget(uriToPath(uri), f.root, s.fs),
+			)
+			meta, ok, err := loadMeta(cfg)
+			if err != nil || !ok {
+				t.Fatalf("loadMeta(%s): ok=%v err=%v", cfg, ok, err)
+			}
+			prog, sf, err := loader(meta)
+			if err != nil || sf == nil {
+				t.Fatalf("load(%s, %s): sf=%v err=%v", cfg, uri, sf, err)
+			}
+			return prog, finalize
+		}
+
+		// Project A: a1 (gen 1) and a2 (gen 1) share stateA; then a2 advances to gen 2.
+		// Project B: b (gen 1) borrows stateB with NO pending edit yet, and has a stale diagnosticInputs entry.
+		s.docGeneration[uriA1] = 1
+		s.docGeneration[uriA2] = 1
+		s.docGeneration[uriB] = 1
+		_, finA1 := requestDoc(uriA1, cfgA)
+		finA1()
+		_, finA2 := requestDoc(uriA2, cfgA)
+		finA2()
+		_, finB := requestDoc(uriB, cfgB)
+		finB()
+
+		_, releaseA1 := requestDoc(uriA1, cfgA)
+		_, releaseB := requestDoc(uriB, cfgB)
+		// Advance a2 to a newer generation that does not match stateA.ownerDocGenerations[uriA2] (1).
+		s.docGeneration[uriA2] = 2
+
+		// Record a pending edit on stateA only (not stateB).
+		stateA := f.store.programs[f.store.documentPrograms[uriA1]]
+		stateA.recordPendingBorrowedUpdate(newEventPathIdentity(dep, s.fs), false)
+
+		// Seed a narrow diagnosticInputs entry on uriB that does NOT include dep.
+		s.diagnosticInputs = map[lsproto.DocumentUri]lintProgramLookups{
+			uriB: {seenFiles: []string{pathB}},
+		}
+		clear(s.lintSchedule.pending)
+
+		// Trigger Invalidate (e.g. from another project's watcher rejection).
+		f.store.Invalidate()
+
+		// a1 (gen 1 on stateA with pendingBorrowedUpdates) must be invalidated and queued.
+		if got := s.docGeneration[uriA1]; got != 2 {
+			t.Fatalf("uriA1 docGeneration after Invalidate = %d, want 2", got)
+		}
+		if _, queued := s.lintSchedule.pending[uriA1]; !queued {
+			t.Fatal("uriA1 with pendingBorrowedUpdates was not queued on Invalidate")
+		}
+		// a2 moved to newer gen 2: must NOT be spuriously invalidated.
+		if got := s.docGeneration[uriA2]; got != 2 {
+			t.Fatalf("newer generation uriA2 was spuriously invalidated: docGeneration = %d, want 2", got)
+		}
+		// b (in-flight borrower without pending edit) keeps gen 1, but its stale
+		// diagnosticInputs entry is cleared so a subsequent edit to dep conservatively invalidates b.
+		if got := s.docGeneration[uriB]; got != 1 {
+			t.Fatalf("in-flight uriB without pending edit was spuriously bumped to %d, want 1", got)
+		}
+		if _, stillCached := s.diagnosticInputs[uriB]; stillCached {
+			t.Fatal("stale diagnosticInputs entry for in-flight borrower uriB survived Invalidate")
+		}
+
+		// Subsequent edit to dep after Invalidate must conservatively invalidate uriB.
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(depURI, 2, "export const ext = 2;\n")); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.docGeneration[uriB]; got != 2 {
+			t.Fatalf("post-Invalidate edit did not conservatively invalidate uriB: docGeneration = %d, want 2", got)
+		}
+		if _, queued := s.lintSchedule.pending[uriB]; !queued {
+			t.Fatal("post-Invalidate edit did not schedule refresh for uriB")
+		}
+		releaseA1()
+		releaseB()
+	})
 }
