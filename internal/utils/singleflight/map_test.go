@@ -312,14 +312,14 @@ func TestMapGetIfCachedAndUncachedCoalescing(t *testing.T) {
 	for i := 1; i < workers; i++ {
 		wg.Go(func() {
 			stored, ok := m.entries.Load("transient")
+			if entered.Add(1) == workers-1 {
+				close(ready)
+			}
 			if !ok {
 				t.Errorf("worker %d did not observe pending entry", i)
 				return
 			}
 			existing := stored.(*entry[int])
-			if entered.Add(1) == workers-1 {
-				close(ready)
-			}
 			vals[i], kept[i] = m.getIfSlow("transient", existing, func() (int, bool) {
 				calls.Add(1)
 				return -2, false
