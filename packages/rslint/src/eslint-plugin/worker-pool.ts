@@ -2557,10 +2557,15 @@ export class WorkerPool {
       worker.stdout?.on('error', ignorePipeError);
       worker.stderr?.on('error', ignorePipeError);
 
-      const initTimer = setTimeout(() => {
+      const finishInit = (): void => {
+        clearTimeout(initTimer);
         this.initializingWorkers.delete(worker);
         worker.off('message', onMessage);
         worker.off('exit', onExit);
+      };
+
+      const initTimer = setTimeout(() => {
+        finishInit();
         void terminateWorker(worker);
         reject(
           new Error(
@@ -2579,7 +2584,7 @@ export class WorkerPool {
       // on `'ready'` so the permanent exit/respawn handler in
       // `attachOngoingHandlers` is the only one live afterward.
       const onExit = (code: number) => {
-        clearTimeout(initTimer);
+        finishInit();
         reject(
           new Error(
             `worker exited during init (code=${code}) before sending ready`,
@@ -2588,22 +2593,16 @@ export class WorkerPool {
       };
       const onMessage = (msg: { kind: string; [k: string]: unknown }) => {
         if (msg.kind === 'ready') {
-          clearTimeout(initTimer);
-          this.initializingWorkers.delete(worker);
+          finishInit();
           slot.ready = true;
-          worker.off('message', onMessage);
-          worker.off('exit', onExit);
           worker.off('error', onError);
           this.attachOngoingHandlers(slot);
           this.attachSlotRpc(slot);
           resolveOk(slot);
         } else if (msg.kind === 'init-error') {
-          clearTimeout(initTimer);
           // This worker is already exiting. Preserve its cooperative grace
           // path instead of racing native teardown with another termination.
-          this.initializingWorkers.delete(worker);
-          worker.off('message', onMessage);
-          worker.off('exit', onExit);
+          finishInit();
           // Keep `onError` attached. An UNHANDLED 'error' on a Worker is
           // re-thrown by Node as an uncaught exception in the host, so a
           // teardown fault after init-error (e.g. a plugin import's
@@ -2638,9 +2637,7 @@ export class WorkerPool {
         }
       };
       const onError = (err: Error) => {
-        clearTimeout(initTimer);
-        this.initializingWorkers.delete(worker);
-        worker.off('exit', onExit);
+        finishInit();
         reject(new Error(`worker error during init: ${err.message}`));
       };
       worker.on('message', onMessage);

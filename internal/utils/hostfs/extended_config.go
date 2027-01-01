@@ -51,3 +51,25 @@ func GetExtendedConfig(
 	entry, _ := actual.(*tsoptions.ExtendedConfigCacheEntry)
 	return entry
 }
+
+// ExtendedConfigCache is a zero-value-ready tsoptions.ExtendedConfigCache
+// scoped to a single immutable FS generation or LSP request.
+type ExtendedConfigCache struct {
+	entries sync.Map
+}
+
+var _ tsoptions.ExtendedConfigCache = (*ExtendedConfigCache)(nil)
+
+func (c *ExtendedConfigCache) GetExtendedConfig(
+	fileName tspath.RootedFilePath,
+	path tspath.PathKey,
+	resolutionStack []tspath.PathKey,
+	fs vfs.FS,
+) *tsoptions.ExtendedConfigCacheEntry {
+	return GetExtendedConfig(&c.entries, fileName, path, resolutionStack, fs, c)
+}
+
+// Clear drops all cached entries so a retry can re-read configs fresh.
+func (c *ExtendedConfigCache) Clear() {
+	c.entries.Clear()
+}

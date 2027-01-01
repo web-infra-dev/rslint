@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
@@ -76,29 +75,12 @@ func (metadata *lintProjectMetadata) Contains(
 		metadata.rootFiles.Contains(fileName, canonicalFileName)
 }
 
-// lintExtendedConfigCache shares parsed base tsconfig files across
-// parseStandaloneLintProject calls within one immutable LSP request.
-type lintExtendedConfigCache struct {
-	entries sync.Map
-}
-
-var _ tsoptions.ExtendedConfigCache = (*lintExtendedConfigCache)(nil)
-
-func (c *lintExtendedConfigCache) GetExtendedConfig(
-	fileName tspath.RootedFilePath,
-	path tspath.PathKey,
-	resolutionStack []tspath.PathKey,
-	fs vfs.FS,
-) *tsoptions.ExtendedConfigCacheEntry {
-	return hostfs.GetExtendedConfig(&c.entries, fileName, path, resolutionStack, fs, c)
-}
-
 func parseStandaloneLintProject(
 	tsConfigPath string,
 	parseFS vfs.FS,
 	identityFS vfs.FS,
 ) (*lintProjectMetadata, error) {
-	return parseStandaloneLintProjectWithCache(tsConfigPath, parseFS, identityFS, &lintExtendedConfigCache{})
+	return parseStandaloneLintProjectWithCache(tsConfigPath, parseFS, identityFS, &hostfs.ExtendedConfigCache{})
 }
 
 func parseStandaloneLintProjectWithCache(
@@ -248,7 +230,7 @@ type standaloneLintProjectRequest struct {
 	fs               vfs.FS
 	loadFS           func() vfs.FS
 	projects         map[string]*lintProjectMetadata
-	extendedConfigs  lintExtendedConfigCache
+	extendedConfigs  hostfs.ExtendedConfigCache
 	sharedParseCache *hostfs.ParseCache
 	localParseCache  *hostfs.ParseCache
 }

@@ -2,7 +2,6 @@ package tsconfig
 
 import (
 	"strings"
-	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
@@ -15,30 +14,10 @@ import (
 
 type tsconfigCacheKey struct{}
 
-// extendedConfigCache shares parsed base configs across tsconfig.Read calls
-// scoped to the same immutable FS generation (tsconfigCache). Parsing runs
-// outside sync.Map so cyclic or cross-cyclic extends graphs never deadlock
-// across concurrent goroutines, and cycle-truncated parses touching the active
-// resolutionStack are never cached.
-type extendedConfigCache struct {
-	entries sync.Map // string (exact normalized fileName) -> *tsoptions.ExtendedConfigCacheEntry
-}
-
-var _ tsoptions.ExtendedConfigCache = (*extendedConfigCache)(nil)
-
-func (c *extendedConfigCache) GetExtendedConfig(
-	fileName tspath.RootedFilePath,
-	path tspath.PathKey,
-	resolutionStack []tspath.PathKey,
-	fs vfs.FS,
-) *tsoptions.ExtendedConfigCacheEntry {
-	return hostfs.GetExtendedConfig(&c.entries, fileName, path, resolutionStack, fs, c)
-}
-
 type tsconfigCache struct {
 	byFile   singleflight.Map[string, *core.CompilerOptions]
 	byDir    singleflight.Map[string, *core.CompilerOptions]
-	extended extendedConfigCache
+	extended hostfs.ExtendedConfigCache
 }
 
 func newTsconfigCache() *tsconfigCache {

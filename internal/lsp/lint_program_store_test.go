@@ -4475,7 +4475,9 @@ func TestLintProgramStoreUnownedFinalizePendingBorrowedUpdatesAndMetadataBound(t
 
 		// Close the owning document before finalize so !updateOwner && !hasProgramOwner(usedKey).
 		// Also seed projectMetadata to verify matchedPending cleans it up.
-		fixture.store.projectMetadata[fixture.configPath] = state.metadata
+		fixture.store.projectMetadata[fixture.configPath] = cachedProjectMetadata{
+			metadata: state.metadata,
+		}
 		delete(fixture.server.documents, fixture.sourceURI)
 		delete(fixture.store.documentPrograms, fixture.sourceURI)
 
@@ -4537,12 +4539,16 @@ func TestLintProgramStoreUnownedFinalizePendingBorrowedUpdatesAndMetadataBound(t
 		for i := range 5 {
 			cfg := fmt.Sprintf("/repo/pkg-%d/tsconfig.json", i)
 			fixture.store.accessSeq++
-			fixture.store.projectMetadata[cfg] = &lintProjectMetadata{configPath: cfg}
-			fixture.store.projectMetadataLastUsed[cfg] = fixture.store.accessSeq
+			fixture.store.projectMetadata[cfg] = cachedProjectMetadata{
+				metadata: &lintProjectMetadata{configPath: cfg},
+				lastUsed: fixture.store.accessSeq,
+			}
 		}
 		// Touch pkg-0 so it becomes the most recently used.
 		fixture.store.accessSeq++
-		fixture.store.projectMetadataLastUsed["/repo/pkg-0/tsconfig.json"] = fixture.store.accessSeq
+		pkg0 := fixture.store.projectMetadata["/repo/pkg-0/tsconfig.json"]
+		pkg0.lastUsed = fixture.store.accessSeq
+		fixture.store.projectMetadata["/repo/pkg-0/tsconfig.json"] = pkg0
 
 		fixture.store.prune()
 

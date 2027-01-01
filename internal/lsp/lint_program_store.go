@@ -109,23 +109,27 @@ func triggerProgramEvictionGCIfNeeded(evictedWeight int) {
 	}()
 }
 
+type cachedProjectMetadata struct {
+	metadata *lintProjectMetadata
+	lastUsed uint64
+}
+
 // lintProgramStore owns the configured Programs selected by open documents.
 // Explicit and discovered projects share the same editor construction semantics.
 type lintProgramStore struct {
-	server                  *Server
-	generation              uint64
-	accessSeq               uint64
-	maxPrograms             int
-	maxProjectMetadata      int
-	memoryBudget            int
-	documentPrograms        map[lsproto.DocumentUri]lintProgramKey
-	parseCache              *hostfs.ParseCache
-	coverage                *lintProgramCoverage
-	programs                map[lintProgramKey]*lintProgramState
-	evictedPrograms         map[lintProgramKey]*evictedProgramDeps
-	projectMetadata         map[string]*lintProjectMetadata
-	projectMetadataLastUsed map[string]uint64
-	observedRootConfigs     map[string]struct{}
+	server              *Server
+	generation          uint64
+	accessSeq           uint64
+	maxPrograms         int
+	maxProjectMetadata  int
+	memoryBudget        int
+	documentPrograms    map[lsproto.DocumentUri]lintProgramKey
+	parseCache          *hostfs.ParseCache
+	coverage            *lintProgramCoverage
+	programs            map[lintProgramKey]*lintProgramState
+	evictedPrograms     map[lintProgramKey]*evictedProgramDeps
+	projectMetadata     map[string]cachedProjectMetadata
+	observedRootConfigs map[string]struct{}
 }
 
 type lintProgramKey = tspath.PathKey
@@ -229,23 +233,22 @@ type lintProgramRequest struct {
 	previousOwner     lintProgramKey
 	projectMetadata   map[string]*lintProjectMetadata
 	transientMetadata map[string]struct{}
-	extendedConfigs   lintExtendedConfigCache
+	extendedConfigs   hostfs.ExtendedConfigCache
 }
 
 func newLintProgramStore(server *Server) *lintProgramStore {
 	return &lintProgramStore{
-		server:                  server,
-		maxPrograms:             defaultMaxResidentPrograms,
-		maxProjectMetadata:      defaultMaxProjectMetadata,
-		memoryBudget:            defaultLSPResidentMemoryBudget(),
-		documentPrograms:        make(map[lsproto.DocumentUri]lintProgramKey),
-		parseCache:              hostfs.NewParseCache(),
-		coverage:                newLintProgramCoverage(server),
-		programs:                make(map[lintProgramKey]*lintProgramState),
-		evictedPrograms:         make(map[lintProgramKey]*evictedProgramDeps),
-		projectMetadata:         make(map[string]*lintProjectMetadata),
-		projectMetadataLastUsed: make(map[string]uint64),
-		observedRootConfigs:     make(map[string]struct{}),
+		server:              server,
+		maxPrograms:         defaultMaxResidentPrograms,
+		maxProjectMetadata:  defaultMaxProjectMetadata,
+		memoryBudget:        defaultLSPResidentMemoryBudget(),
+		documentPrograms:    make(map[lsproto.DocumentUri]lintProgramKey),
+		parseCache:          hostfs.NewParseCache(),
+		coverage:            newLintProgramCoverage(server),
+		programs:            make(map[lintProgramKey]*lintProgramState),
+		evictedPrograms:     make(map[lintProgramKey]*evictedProgramDeps),
+		projectMetadata:     make(map[string]cachedProjectMetadata),
+		observedRootConfigs: make(map[string]struct{}),
 	}
 }
 
@@ -346,11 +349,12 @@ func (r *lintProgramRequest) metadata(
 			r.projectMetadata[configFileName] = state.metadata
 			return state.metadata, nil
 		}
-		if metadata := r.store.projectMetadata[configFileName]; metadata != nil {
+		if entry := r.store.projectMetadata[configFileName]; entry.metadata != nil {
 			r.store.accessSeq++
-			r.store.projectMetadataLastUsed[configFileName] = r.store.accessSeq
-			r.projectMetadata[configFileName] = metadata
-			return metadata, nil
+			entry.lastUsed = r.store.accessSeq
+			r.store.projectMetadata[configFileName] = entry
+			r.projectMetadata[configFileName] = entry.metadata
+			return entry.metadata, nil
 		}
 	}
 
@@ -362,8 +366,10 @@ func (r *lintProgramRequest) metadata(
 	r.projectMetadata[configFileName] = metadata
 	if retain {
 		r.store.accessSeq++
-		r.store.projectMetadata[configFileName] = metadata
-		r.store.projectMetadataLastUsed[configFileName] = r.store.accessSeq
+		r.store.projectMetadata[configFileName] = cachedProjectMetadata{
+			metadata: metadata,
+			lastUsed: r.store.accessSeq,
+		}
 	} else {
 		r.transientMetadata[configFileName] = struct{}{}
 	}
@@ -392,7 +398,7 @@ func (r *lintProgramRequest) parseProjectMetadata(
 			&r.extendedConfigs,
 		)
 		if err != nil {
-			r.extendedConfigs.entries.Clear()
+			r.extendedConfigs.Clear()
 			return nil, false, err
 		}
 		lookups := tracker.drain()
@@ -402,18 +408,18 @@ func (r *lintProgramRequest) parseProjectMetadata(
 			tspath.GetDirectoryPath(configFileName),
 		)
 		if err := r.ctx.Err(); err != nil {
-			r.extendedConfigs.entries.Clear()
+			r.extendedConfigs.Clear()
 			return nil, false, err
 		}
 		if !safe {
-			r.extendedConfigs.entries.Clear()
+			r.extendedConfigs.Clear()
 			r.freshOnly = true
 			return metadata, false, nil
 		}
 		if added {
 			// Drop any cached extended configs parsed during the uncovered
 			// interval so the retry and later parses re-read fresh from disk.
-			r.extendedConfigs.entries.Clear()
+			r.extendedConfigs.Clear()
 			if attempt == 0 {
 				continue
 			}
@@ -878,7 +884,6 @@ func (s *lintProgramStore) prune() {
 	s.parseCache.RetainOnlyKeepingBundled(programs)
 	if len(s.documentPrograms) == 0 && len(programs) == 0 {
 		clear(s.projectMetadata)
-		clear(s.projectMetadataLastUsed)
 		clear(s.observedRootConfigs)
 		clear(s.evictedPrograms)
 	} else if s.maxProjectMetadata > 0 && len(s.projectMetadata) > s.maxProjectMetadata {
@@ -887,14 +892,13 @@ func (s *lintProgramStore) prune() {
 			ordered = append(ordered, configPath)
 		}
 		slices.SortFunc(ordered, func(a, b string) int {
-			if c := cmp.Compare(s.projectMetadataLastUsed[b], s.projectMetadataLastUsed[a]); c != 0 {
+			if c := cmp.Compare(s.projectMetadata[b].lastUsed, s.projectMetadata[a].lastUsed); c != 0 {
 				return c
 			}
 			return cmp.Compare(b, a)
 		})
 		for _, configPath := range ordered[s.maxProjectMetadata:] {
 			delete(s.projectMetadata, configPath)
-			delete(s.projectMetadataLastUsed, configPath)
 		}
 	}
 	triggerProgramEvictionGCIfNeeded(evictedWeight)
@@ -1070,7 +1074,6 @@ func (s *lintProgramStore) Invalidate() bool {
 	clear(s.documentPrograms)
 	s.parseCache.RetainOnlyKeepingBundled(nil)
 	clear(s.projectMetadata)
-	clear(s.projectMetadataLastUsed)
 	clear(s.observedRootConfigs)
 	triggerProgramEvictionGCIfNeeded(evictedWeight)
 	return hadState
@@ -1081,12 +1084,10 @@ func (s *lintProgramStore) deleteProjectMetadata(configPath string) {
 		return
 	}
 	delete(s.projectMetadata, configPath)
-	delete(s.projectMetadataLastUsed, configPath)
 	targetKey := lintProgramLexicalPathID(configPath, s.server.fs)
 	for key := range s.projectMetadata {
 		if lintProgramLexicalPathID(key, s.server.fs) == targetKey {
 			delete(s.projectMetadata, key)
-			delete(s.projectMetadataLastUsed, key)
 		}
 	}
 }
@@ -1402,7 +1403,8 @@ func (s *lintProgramStore) applyContentUpdate(
 		return disk
 	}
 	if opts.invalidatePossibleNewSource {
-		for configFileName, metadata := range s.projectMetadata {
+		for configFileName, entry := range s.projectMetadata {
+			metadata := entry.metadata
 			if metadata == nil {
 				continue
 			}
@@ -1411,13 +1413,11 @@ func (s *lintProgramStore) applyContentUpdate(
 			}
 			if commandLinePossiblyMatchesFileName(metadata.commandLine, id.fileName) {
 				delete(s.projectMetadata, configFileName)
-				delete(s.projectMetadataLastUsed, configFileName)
 				continue
 			}
 			root := newProjectRootIdentity(tspath.GetDirectoryPath(metadata.configPath), getDisk(), s.server.fs)
 			if commandLineMatchesEventPath(metadata.commandLine, root, id) {
 				delete(s.projectMetadata, configFileName)
-				delete(s.projectMetadataLastUsed, configFileName)
 			}
 		}
 	}

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"sync"
 	"time"
@@ -93,7 +92,7 @@ func (t *pluginTask) typedPluginCheckerMemoryBytes() (totalBytes uint64, singleP
 	}
 	var first *program.Program
 	var seen map[*program.Program]struct{}
-	uniqueTypedCount := 0
+	var est checkerMemoryEstimate
 	for _, lease := range t.types {
 		if lease == nil {
 			continue
@@ -125,21 +124,11 @@ func (t *pluginTask) typedPluginCheckerMemoryBytes() (totalBytes uint64, singleP
 				seen[prog] = struct{}{}
 			}
 			if perChecker, _ := program.EstimatedCheckerMemoryBytes(prog); perChecker > 0 {
-				if totalBytes <= math.MaxUint64-perChecker {
-					totalBytes += perChecker
-				} else {
-					totalBytes = math.MaxUint64
-				}
-				uniqueTypedCount++
-				if uniqueTypedCount == 1 {
-					singlePerChecker = perChecker
-				} else {
-					singlePerChecker = 0
-				}
+				est.add(perChecker, 1)
 			}
 		}
 	}
-	return totalBytes, singlePerChecker
+	return est.result()
 }
 
 func (t pluginTask) closeTypes() {

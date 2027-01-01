@@ -78,7 +78,9 @@ func TestHandleDidChangeWatchedFilesInvalidatesTypeInfoForTSConfigVariants(t *te
 			s.fs = &mockFS{files: map[string]bool{}}
 			s.cwd = "/project"
 			s.lintPrograms = newLintProgramStore(s)
-			s.lintPrograms.projectMetadata["/project/old-tsconfig.json"] = &lintProjectMetadata{}
+			s.lintPrograms.projectMetadata["/project/old-tsconfig.json"] = cachedProjectMetadata{
+				metadata: &lintProjectMetadata{},
+			}
 
 			if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
 				Changes: []*lsproto.FileEvent{{Uri: uri, Type: lsproto.FileChangeTypeChanged}},

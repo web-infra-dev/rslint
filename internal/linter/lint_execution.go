@@ -504,6 +504,40 @@ func planActiveCheckerSlotCount(plan *programLintPlan, slot *autofixProgramSlot,
 	return slots.active
 }
 
+type checkerMemoryEstimate struct {
+	total            uint64
+	singlePerChecker uint64
+	uniqueTyped      int
+}
+
+func (e *checkerMemoryEstimate) add(perChecker uint64, count int) {
+	if perChecker == 0 || count <= 0 {
+		return
+	}
+	n := uint64(count)
+	var cost uint64
+	if perChecker > math.MaxUint64/n {
+		cost = math.MaxUint64
+	} else {
+		cost = perChecker * n
+	}
+	if e.total <= math.MaxUint64-cost {
+		e.total += cost
+	} else {
+		e.total = math.MaxUint64
+	}
+	e.uniqueTyped++
+	if e.uniqueTyped == 1 {
+		e.singlePerChecker = perChecker
+	} else {
+		e.singlePerChecker = 0
+	}
+}
+
+func (e checkerMemoryEstimate) result() (totalBytes uint64, singlePerChecker uint64) {
+	return e.total, e.singlePerChecker
+}
+
 func (e *lintExecution) estimatedNativeCheckerMemoryBytes(programSlots []*autofixProgramSlot) (totalBytes uint64, singlePerChecker uint64) {
 	type programCheckerReserve struct {
 		perChecker uint64
@@ -539,31 +573,11 @@ func (e *lintExecution) estimatedNativeCheckerMemoryBytes(programSlots []*autofi
 		}
 		entry.slots.addPlan(task, slot)
 	}
-	uniqueTyped := 0
+	var est checkerMemoryEstimate
 	for _, entry := range byProgram {
-		if entry.slots.active <= 0 {
-			continue
-		}
-		count := uint64(entry.slots.active)
-		var cost uint64
-		if entry.perChecker > math.MaxUint64/count {
-			cost = math.MaxUint64
-		} else {
-			cost = entry.perChecker * count
-		}
-		if totalBytes <= math.MaxUint64-cost {
-			totalBytes += cost
-		} else {
-			totalBytes = math.MaxUint64
-		}
-		uniqueTyped++
-		if uniqueTyped == 1 {
-			singlePerChecker = entry.perChecker
-		} else {
-			singlePerChecker = 0
-		}
+		est.add(entry.perChecker, entry.slots.active)
 	}
-	return totalBytes, singlePerChecker
+	return est.result()
 }
 
 func estimatedProgramsCheckerMemoryBytes(programs []*program.Program) (totalBytes uint64, perCheckerBytes uint64) {
@@ -571,7 +585,7 @@ func estimatedProgramsCheckerMemoryBytes(programs []*program.Program) (totalByte
 	if len(programs) > 1 {
 		seen = make(map[*program.Program]struct{}, len(programs))
 	}
-	uniqueCount := 0
+	var est checkerMemoryEstimate
 	for _, prog := range programs {
 		if prog == nil {
 			continue
@@ -583,18 +597,9 @@ func estimatedProgramsCheckerMemoryBytes(programs []*program.Program) (totalByte
 			seen[prog] = struct{}{}
 		}
 		perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
-		if perChecker == 0 || count == 0 {
-			continue
-		}
-		totalBytes += perChecker * uint64(count)
-		uniqueCount++
-		if uniqueCount == 1 {
-			perCheckerBytes = perChecker
-		} else {
-			perCheckerBytes = 0
-		}
+		est.add(perChecker, count)
 	}
-	return totalBytes, perCheckerBytes
+	return est.result()
 }
 
 // estimateProgramLintShards reads only the frozen native file projection. It
@@ -1677,19 +1682,7 @@ func (r *programReservation) finishChild() {
 	if r == nil || r.parent == nil {
 		return
 	}
-	a := r.admission
-	a.mu.Lock()
-	if r.remaining > 0 {
-		r.parent.childShards -= r.remaining
-		r.remaining = 0
-	}
-	if !r.childReported {
-		r.childReported = true
-		r.parent.unreportedChildren--
-	}
-	r.parent.reconcileChildrenLocked()
-	a.notify()
-	a.mu.Unlock()
+	r.ready(0)
 }
 
 func (r *programReservation) endChildPrograms() {

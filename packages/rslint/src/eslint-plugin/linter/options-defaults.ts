@@ -15,6 +15,7 @@ import { types } from 'node:util';
 
 const MAX_PLAIN_JSON_DEPTH = 32;
 const NOT_PLAIN_JSON = Symbol('NOT_PLAIN_JSON');
+const TYPED_ARRAY_PROTO: unknown = Object.getPrototypeOf(Uint8Array.prototype);
 
 /**
  * The shape of `rule.meta.schema` we tolerate. ESLint's API has many
@@ -125,14 +126,16 @@ export function applyOptionDefaults(
           continue;
         }
       }
-      if (d !== null && typeof d === 'object' && defaultSeen === undefined) {
-        defaultSeen = new Map<object, unknown>();
+      if (d !== null && typeof d === 'object') {
+        defaultSeen ??= new Map<object, unknown>();
+        const merged = mergeDefault(ua[i], d, defaultSeen);
+        if (merged !== null && typeof merged === 'object') {
+          hasObjectSlot = true;
+        }
+        ua[i] = merged;
+      } else if (ua[i] === undefined) {
+        ua[i] = d;
       }
-      const merged = mergeDefault(ua[i], d, defaultSeen);
-      if (merged !== null && typeof merged === 'object') {
-        hasObjectSlot = true;
-      }
-      ua[i] = merged;
     }
   }
 
@@ -145,7 +148,7 @@ export function applyOptionDefaults(
   if (hasObjectSlot && schema != null) {
     for (let i = 0; i < ua.length; i++) {
       const slot = ua[i];
-      if (isPlainObject(slot)) {
+      if (isRecordLikeObject(slot)) {
         const slotSchema = schemaForSlot(schema, i);
         if (slotSchema) {
           ua[i] = fillSchemaPropertyDefaults(slot, slotSchema);
@@ -207,15 +210,36 @@ function setOwnDataProperty(
   }
 }
 
-function shallowClonePlainObject(
+function shallowCloneRecordLikeObject(
   obj: Record<string, unknown>,
 ): Record<string, unknown> {
-  const copy: Record<string, unknown> =
-    Object.getPrototypeOf(obj) === null
-      ? (Object.create(null) as Record<string, unknown>)
-      : {};
-  for (const key of Object.keys(obj)) {
-    setOwnDataProperty(copy, key, obj[key]);
+  const proto: unknown = Object.getPrototypeOf(obj);
+  const copy = (
+    proto === null
+      ? Object.create(null)
+      : proto === Object.prototype
+        ? {}
+        : Object.create(proto as object)
+  ) as Record<string, unknown>;
+  if (proto === null || proto === Object.prototype) {
+    for (const key of Object.keys(obj)) {
+      setOwnDataProperty(copy, key, obj[key]);
+    }
+    return copy;
+  }
+  for (const key of Reflect.ownKeys(obj)) {
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    if (desc === undefined) continue;
+    if ('value' in desc) {
+      Object.defineProperty(copy, key, {
+        value: desc.value,
+        writable: true,
+        enumerable: desc.enumerable,
+        configurable: true,
+      });
+    } else {
+      Object.defineProperty(copy, key, { ...desc, configurable: true });
+    }
   }
   return copy;
 }
@@ -223,20 +247,24 @@ function shallowClonePlainObject(
 function fillSchemaPropertyDefaults(
   target: unknown,
   schemaEntry: RuleSchemaEntry,
+  mustCloneOnWrite = false,
 ): unknown {
-  if (!isPlainObject(target)) return target;
+  if (!isRecordLikeObject(target)) return target;
   const props = schemaEntry.properties;
   if (props == null || typeof props !== 'object') return target;
+  const isPlain = isPlainObject(target);
+  const childMustCloneOnWrite = mustCloneOnWrite || !isPlain;
   let out: Record<string, unknown> = target;
   let cloned = false;
   const ensureWritable = (key: string): Record<string, unknown> => {
     if (cloned) return out;
     const desc = Object.getOwnPropertyDescriptor(out, key);
     if (
+      childMustCloneOnWrite ||
       (desc === undefined && !Object.isExtensible(out)) ||
       (desc !== undefined && desc.writable === false)
     ) {
-      out = shallowClonePlainObject(out);
+      out = shallowCloneRecordLikeObject(out);
       cloned = true;
     }
     return out;
@@ -251,13 +279,18 @@ function fillSchemaPropertyDefaults(
         cloneDefault(propSchema.default),
       );
     }
-    // Recurse into a nested plain object schema regardless of whether the key
-    // was just defaulted or supplied by the user — v10's ajv fills
-    // nested property defaults at every depth. Copy-on-write preserves deeply
-    // frozen preset identity when no nested default needs to be inserted.
+    // Recurse into a nested object schema regardless of whether the key was
+    // just defaulted or supplied by the user — v10's ajv fills nested property
+    // defaults at every depth. Copy-on-write preserves frozen presets and
+    // untouched class instances (along with prototype methods) when no write
+    // occurs, while isolating shared defaults whenever a default is inserted.
     const current = out[key];
-    if (isPlainObject(current)) {
-      const next = fillSchemaPropertyDefaults(current, propSchema);
+    if (isRecordLikeObject(current)) {
+      const next = fillSchemaPropertyDefaults(
+        current,
+        propSchema,
+        childMustCloneOnWrite,
+      );
       if (next !== current) {
         setOwnDataProperty(ensureWritable(key), key, next);
       }
@@ -272,6 +305,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   }
   const proto: unknown = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+function isBuiltInExoticObject(value: object): boolean {
+  return (
+    types.isDate(value) ||
+    types.isRegExp(value) ||
+    types.isMap(value) ||
+    types.isSet(value) ||
+    types.isAnyArrayBuffer(value) ||
+    ArrayBuffer.isView(value) ||
+    types.isProxy(value)
+  );
+}
+
+function isRecordLikeObject(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !isBuiltInExoticObject(value)
+  );
 }
 
 function isDeeplyFrozenPlainData(
@@ -312,29 +366,26 @@ function isDeeplyFrozenPlainData(
 
 /**
  * Deep merge `defaultValue` under `userValue`. User wins on conflicts.
- * Plain objects merge per-key without sharing mutable nested defaults or
- * mutating frozen/non-cloneable defaults; deeply frozen plain default objects
- * retain object identity (for WeakMap-keyed frozen presets) since they cannot
- * be mutated across files; arrays, primitives, and non-plain objects
- * (`RegExp`, `Date`, class instances) use user's value verbatim when present,
- * else a cloned default.
+ * Plain user overrides merge per-key over plain objects and class-instance
+ * field bags without sharing mutable nested defaults or mutating frozen
+ * presets; deeply frozen plain default objects retain identity (for
+ * WeakMap-keyed frozen presets) since they cannot be mutated across files;
+ * arrays, primitives, and built-in exotic/user-supplied special instances
+ * (`RegExp`, `Date`, `Map`, custom matchers) use user's value verbatim when
+ * present, else a cloned default.
  */
 function mergeDefault(
   userValue: unknown,
   defaultValue: unknown,
-  seen?: Map<object, unknown>,
+  seen: Map<object, unknown>,
 ): unknown {
   if (userValue === undefined) {
     if (defaultValue === null || typeof defaultValue !== 'object') {
       return defaultValue;
     }
-    return cloneDefaultPreservingInstances(
-      defaultValue,
-      seen ?? new Map<object, unknown>(),
-      true,
-    );
+    return cloneDefaultPreservingInstances(defaultValue, seen, true);
   }
-  if (isPlainObject(userValue) && isPlainObject(defaultValue)) {
+  if (isPlainObject(userValue) && isRecordLikeObject(defaultValue)) {
     const userRecord = userValue;
     const defaultRecord = defaultValue;
     const result: Record<string, unknown> =
@@ -345,17 +396,7 @@ function mergeDefault(
     for (const k of Object.keys(defaultRecord)) {
       const defaultProp = defaultRecord[k];
       const userProp = Object.hasOwn(userRecord, k) ? userRecord[k] : undefined;
-      setOwnDataProperty(
-        result,
-        k,
-        mergeDefault(
-          userProp,
-          defaultProp,
-          defaultProp !== null && typeof defaultProp === 'object'
-            ? (seen ??= new Map<object, unknown>())
-            : seen,
-        ),
-      );
+      setOwnDataProperty(result, k, mergeDefault(userProp, defaultProp, seen));
     }
     for (const k of Object.keys(userRecord)) {
       if (!Object.hasOwn(defaultRecord, k)) {
@@ -455,18 +496,53 @@ function cloneDefaultPreservingInstances(
     value instanceof ArrayBuffer &&
     Object.getPrototypeOf(value) === ArrayBuffer.prototype
   ) {
-    const copy = value.slice(0);
-    seen.set(value, copy);
-    return copy;
-  }
-  if (ArrayBuffer.isView(value) && value.buffer instanceof ArrayBuffer) {
     try {
-      const copy: unknown = structuredClone(value);
+      const copy = value.slice(0);
       seen.set(value, copy);
       return copy;
     } catch {
       return value;
     }
+  }
+  if (ArrayBuffer.isView(value) && value.buffer instanceof ArrayBuffer) {
+    const proto: unknown = Object.getPrototypeOf(value);
+    const isNodeBuffer = Buffer.isBuffer(value) && proto === Buffer.prototype;
+    const isDataView =
+      value instanceof DataView && proto === DataView.prototype;
+    const isBuiltInTypedArray =
+      !isNodeBuffer &&
+      !isDataView &&
+      Object.getPrototypeOf(proto) === TYPED_ARRAY_PROTO;
+    if (isNodeBuffer || isDataView || isBuiltInTypedArray) {
+      const clonedBuffer = cloneDefaultPreservingInstances(
+        value.buffer,
+        seen,
+        false,
+      );
+      if (clonedBuffer instanceof ArrayBuffer) {
+        let copy: ArrayBufferView;
+        if (isNodeBuffer) {
+          copy = Buffer.from(clonedBuffer, value.byteOffset, value.byteLength);
+        } else if (isDataView) {
+          copy = new DataView(clonedBuffer, value.byteOffset, value.byteLength);
+        } else {
+          const Ctor = value.constructor as new (
+            buffer: ArrayBuffer,
+            byteOffset: number,
+            length: number,
+          ) => ArrayBufferView;
+          const bpe = (value as Uint8Array).BYTES_PER_ELEMENT;
+          copy = new Ctor(
+            clonedBuffer,
+            value.byteOffset,
+            value.byteLength / bpe,
+          );
+        }
+        seen.set(value, copy);
+        return copy;
+      }
+    }
+    return value;
   }
   // Preserve custom class instances, functions, and host objects by identity so
   // prototype methods such as `matcher.test(...)` survive intact.
