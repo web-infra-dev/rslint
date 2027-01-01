@@ -143,6 +143,19 @@ func CreateProgramFromOptions(singleThreaded bool, compilerOptions *core.Compile
 // CreateProgramFromOptions but leaves syntax-diagnostic admission to its
 // caller.
 func CreateProgramFromOptionsLenient(singleThreaded bool, compilerOptions *core.CompilerOptions, rootFileNames []string, host compiler.CompilerHost) (*compiler.Program, error) {
+	return CreateProgramFromOptionsLenientWithFactories(singleThreaded, compilerOptions, rootFileNames, host, compiler.ProgramFactories{})
+}
+
+// CreateProgramFromOptionsLenientWithFactories creates a lenient Program from
+// in-memory compiler options and root file names with optional compiler
+// factories (such as a custom CheckerPool or ModuleResolver).
+func CreateProgramFromOptionsLenientWithFactories(
+	singleThreaded bool,
+	compilerOptions *core.CompilerOptions,
+	rootFileNames []string,
+	host compiler.CompilerHost,
+	factories compiler.ProgramFactories,
+) (*compiler.Program, error) {
 	cwd := HostCurrentDirectory(host)
 	configParseResult := tsoptions.NewParsedCommandLine(
 		compilerOptions,
@@ -152,7 +165,7 @@ func CreateProgramFromOptionsLenient(singleThreaded bool, compilerOptions *core.
 		host.FS().CaseSensitivity(),
 	)
 
-	return CreateProgramFromParsedConfigLenient(singleThreaded, configParseResult, host)
+	return CreateProgramFromParsedConfigLenientWithFactories(singleThreaded, configParseResult, host, false, factories)
 }
 
 // CreateProgramFromParsedConfigLenient creates and binds a Program from an
@@ -197,6 +210,26 @@ func CreateProgramFromParsedConfigLenientWithCheckerPool(
 	useSourceOfProjectReference bool,
 	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
 ) (*compiler.Program, error) {
+	return CreateProgramFromParsedConfigLenientWithFactories(
+		singleThreaded,
+		config,
+		host,
+		useSourceOfProjectReference,
+		compiler.ProgramFactories{CreateCheckerPool: createCheckerPool},
+	)
+}
+
+// CreateProgramFromParsedConfigLenientWithFactories creates and binds a Program
+// from an already parsed command line with optional compiler factories. When
+// useSourceOfProjectReference is true, project reference source redirects
+// mirror TypeScript project-service discovery.
+func CreateProgramFromParsedConfigLenientWithFactories(
+	singleThreaded bool,
+	config *tsoptions.ParsedCommandLine,
+	host compiler.CompilerHost,
+	useSourceOfProjectReference bool,
+	factories compiler.ProgramFactories,
+) (*compiler.Program, error) {
 	if useSourceOfProjectReference {
 		config = ProjectServiceConfig(config)
 		var rootPath tspath.PathKey
@@ -209,7 +242,7 @@ func CreateProgramFromParsedConfigLenientWithCheckerPool(
 			rootPath:     rootPath,
 		}
 	}
-	return createProgramFromParsedConfigLenient(singleThreaded, config, host, useSourceOfProjectReference, createCheckerPool)
+	return createProgramFromParsedConfigLenient(singleThreaded, config, host, useSourceOfProjectReference, factories)
 }
 
 // ts-go identifies a reference cycle back to the current project by its parsed
@@ -234,7 +267,7 @@ func createProgramFromParsedConfigLenient(
 	config *tsoptions.ParsedCommandLine,
 	host compiler.CompilerHost,
 	useSourceOfProjectReference bool,
-	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
+	factories compiler.ProgramFactories,
 ) (*compiler.Program, error) {
 	opts := compiler.ProgramOptions{
 		ProgramConfig: compiler.ProgramConfig{
@@ -245,9 +278,7 @@ func createProgramFromParsedConfigLenient(
 		ProgramHosts: compiler.ProgramHosts{
 			Host: host,
 		},
-		ProgramFactories: compiler.ProgramFactories{
-			CreateCheckerPool: createCheckerPool,
-		},
+		ProgramFactories: factories,
 	}
 	if !singleThreaded {
 		opts.SingleThreaded = core.TSFalse

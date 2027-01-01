@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -128,13 +129,183 @@ func pathsHaveRelativeEntry(paths []string) bool {
 	return false
 }
 
+var defaultBareBoundaryFolders = []string{"node_modules"}
+
+type bareBoundaryCacheKey struct{}
+
+type bareBoundaryEntryKey struct {
+	dir        string
+	foldersKey string
+}
+
+func isSingleSegmentRelativeFolder(folder string) bool {
+	return folder != "" && folder != "." && folder != ".." && !strings.ContainsAny(folder, `/\`)
+}
+
+// bareBoundaryFolders validates options.Modules for bare-specifier boundary
+// canonicalization and returns the single-segment relative module directory
+// names to probe along with a canonical cache key. Multi-segment or traversal
+// entries (such as "src/modules" or "../modules") return ok=false so callers
+// fall back cleanly to exact-directory caching.
+func bareBoundaryFolders(modules []string) (foldersKey string, relFolders []string, ok bool) {
+	if modules == nil {
+		return "node_modules", defaultBareBoundaryFolders, true
+	}
+	if len(modules) == 0 {
+		return "", nil, true
+	}
+	if len(modules) == 1 {
+		folder := modules[0]
+		if folder == "node_modules" {
+			return "node_modules", defaultBareBoundaryFolders, true
+		}
+		if tspath.IsRootedDiskPath(folder) {
+			return "", nil, true
+		}
+		if isSingleSegmentRelativeFolder(folder) {
+			return folder, modules, true
+		}
+		return "", nil, false
+	}
+	var collected []string
+	for _, folder := range modules {
+		if tspath.IsRootedDiskPath(folder) {
+			continue
+		}
+		if !isSingleSegmentRelativeFolder(folder) {
+			return "", nil, false
+		}
+		collected = append(collected, folder)
+	}
+	if len(collected) == 0 {
+		return "", nil, true
+	}
+	if len(collected) == 1 {
+		if collected[0] == "node_modules" {
+			return "node_modules", defaultBareBoundaryFolders, true
+		}
+		return collected[0], collected, true
+	}
+	return strings.Join(collected, "\x00"), collected, true
+}
+
+func isPlainBareSpecifier(name string) bool {
+	return name != "" &&
+		!tspath.IsExternalModuleNameRelative(name) &&
+		!tspath.PathIsRelative(name) &&
+		!tspath.IsRootedDiskPath(name) &&
+		!tspath.PathIsAbsolute(name) &&
+		!strings.HasPrefix(name, "#") &&
+		!strings.ContainsRune(name, '\\') &&
+		utf8.ValidString(name)
+}
+
+func aliasesMayMatchRequest(request string, aliases []Alias, compiled *compiledAliasMatcher) bool {
+	if len(aliases) == 0 {
+		return false
+	}
+	if compiled != nil {
+		var stackBuf [8]int
+		matches, _, _ := compiled.collectMatches(request, stackBuf[:0])
+		return len(matches) > 0
+	}
+	for _, alias := range aliases {
+		name := alias.Name
+		if request == name || (!alias.OnlyModule && strings.HasPrefix(request, name+"/")) {
+			return true
+		}
+		if !alias.OnlyModule {
+			pattern := core.TryParsePattern(name)
+			if pattern.IsValid() && pattern.StarIndex >= 0 && pattern.Matches(request) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isBareBoundaryDir(fsys vfs.FS, dir string, relFolders []string) bool {
+	parent := tspath.GetDirectoryPath(dir)
+	if parent == dir || parent == "" {
+		return true
+	}
+	baseName := tspath.GetBaseFileName(dir)
+	parentBaseName := tspath.GetBaseFileName(parent)
+	if ecmascript.EqualsWhenLowercased(baseName, "node_modules") || ecmascript.EqualsWhenLowercased(parentBaseName, "node_modules") {
+		return true
+	}
+	if rootedPkg, ok := tspath.TryRootedFilePathFromAbsolute(tspath.CombinePaths(dir, "package.json")); ok && fsys.FileExists(rootedPkg) {
+		return true
+	}
+	for _, folder := range relFolders {
+		if folder != "node_modules" && !ecmascript.EqualsWhenLowercased(folder, "node_modules") &&
+			(ecmascript.EqualsWhenLowercased(baseName, folder) || ecmascript.EqualsWhenLowercased(parentBaseName, folder)) {
+			return true
+		}
+		if rootedFolder, ok := tspath.TryRootedPathFromAbsolute(tspath.CombinePaths(dir, folder)); ok &&
+			fsys.DirectoryExists(tspath.RootedDirectoryPathFromPath(rootedFolder)) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveBareBoundaryDir(fsys vfs.FS, cache *sync.Map, dir, foldersKey string, relFolders []string) string {
+	key := bareBoundaryEntryKey{dir: dir, foldersKey: foldersKey}
+	if cached, ok := cache.Load(key); ok {
+		return cached.(string) //nolint:forcetypeassert // Private map stores only boundary directory strings.
+	}
+	if isBareBoundaryDir(fsys, dir, relFolders) {
+		cloned := strings.Clone(dir)
+		cache.Store(bareBoundaryEntryKey{dir: cloned, foldersKey: foldersKey}, cloned)
+		return cloned
+	}
+	parent := tspath.GetDirectoryPath(dir)
+	if parent == dir || parent == "" {
+		cloned := strings.Clone(dir)
+		cache.Store(bareBoundaryEntryKey{dir: cloned, foldersKey: foldersKey}, cloned)
+		return cloned
+	}
+	result := resolveBareBoundaryDir(fsys, cache, parent, foldersKey, relFolders)
+	cache.Store(bareBoundaryEntryKey{dir: strings.Clone(dir), foldersKey: foldersKey}, result)
+	return result
+}
+
+func bareBoundaryDir(p *program.Program, base, foldersKey string, relFolders []string) string {
+	fsys := p.FS()
+	if fsys == nil {
+		return base
+	}
+	cache := program.CachedByFS(p, bareBoundaryCacheKey{}, func() *sync.Map {
+		return &sync.Map{}
+	})
+	return resolveBareBoundaryDir(fsys, cache, base, foldersKey, relFolders)
+}
+
+func rewriteBoundaryResolveError(errMsg, name, boundaryDir, base string) string {
+	const prefix = "Can't resolve '"
+	const middle = "' in '"
+	if len(errMsg) == len(prefix)+len(name)+len(middle)+len(boundaryDir)+1 &&
+		strings.HasPrefix(errMsg, prefix) &&
+		errMsg[len(prefix):len(prefix)+len(name)] == name &&
+		errMsg[len(prefix)+len(name):len(prefix)+len(name)+len(middle)] == middle &&
+		errMsg[len(prefix)+len(name)+len(middle):len(errMsg)-1] == boundaryDir &&
+		errMsg[len(errMsg)-1] == '\'' {
+		return prefix + name + middle + base + "'"
+	}
+	return errMsg
+}
+
 func resolveWithOptions(p *program.Program, name, containingFile string, options Options, optionsKey optionsDigest, prepared *PreparedOptions) Result {
-	var dirInvariant, hasRelativePaths bool
+	var dirInvariant, hasRelativePaths, aliasesCanMatchAbs bool
+	var compiledAliases *compiledAliasMatcher
 	if prepared != nil {
 		dirInvariant = prepared.dirInvariant
 		hasRelativePaths = prepared.hasRelativePaths
+		compiledAliases = prepared.aliases
+		aliasesCanMatchAbs = compiledAliases != nil && compiledAliases.canMatchAbsolute
 	} else {
-		_, aliasesCanMatchAbs := aliasesCanMatch(options.Aliases)
+		_, aliasesCanMatchAbs = aliasesCanMatch(options.Aliases)
 		dirInvariant = isDirectoryInvariant(options, aliasesCanMatchAbs)
 		hasRelativePaths = pathsHaveRelativeEntry(options.Paths)
 	}
@@ -158,13 +329,34 @@ func resolveWithOptions(p *program.Program, name, containingFile string, options
 	// neither keys nor cached Result strings can pin a completed batch's buffer.
 	name = strings.Clone(name)
 	cacheFile = strings.Clone(cacheFile)
-	result := program.CachedByFS(p, resolutionKey{name, cacheFile, cacheCwd, optionsKey}, func() Result {
+
+	lookupDir := cacheFile
+	if dirInvariant &&
+		len(options.Paths) == 0 &&
+		!options.NoSelfReference &&
+		!options.NoDirectory &&
+		len(options.Fallbacks) == 0 &&
+		!aliasesCanMatchAbs &&
+		!tspath.IsEncodedDynamicFileName(cacheFile) &&
+		utf8.ValidString(cacheFile) {
+		request := name
+		if idx := strings.IndexAny(request, "?#"); idx > 0 && !options.LiteralPaths {
+			request = request[:idx]
+		}
+		if isPlainBareSpecifier(request) && !aliasesMayMatchRequest(request, options.Aliases, compiledAliases) {
+			if foldersKey, relFolders, ok := bareBoundaryFolders(options.Modules); ok {
+				lookupDir = bareBoundaryDir(p, cacheFile, foldersKey, relFolders)
+			}
+		}
+	}
+
+	result := program.CachedByFS(p, resolutionKey{name, lookupDir, cacheCwd, optionsKey}, func() Result {
 		if prepared == nil {
 			options = defaultOptions(options)
 		}
-		resolverFile := cacheFile
+		resolverFile := lookupDir
 		if dirInvariant {
-			resolverFile = tspath.ResolvePath(cacheFile, "__import__.js")
+			resolverFile = tspath.ResolvePath(lookupDir, "__import__.js")
 		}
 		resolver := nodeResolver{program: p, fileName: resolverFile, options: options}
 		if prepared != nil {
@@ -173,6 +365,9 @@ func resolveWithOptions(p *program.Program, name, containingFile string, options
 		}
 		return resolver.resolve(name)
 	})
+	if lookupDir != cacheFile && result.Error != "" {
+		result.Error = rewriteBoundaryResolveError(result.Error, name, lookupDir, cacheFile)
+	}
 	return result
 }
 

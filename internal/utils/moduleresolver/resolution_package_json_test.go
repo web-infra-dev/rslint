@@ -201,6 +201,13 @@ func TestPackageJSONPositiveCacheSkipsRepeatedReadFileAndPreservesOverlaySafety(
 		importers[i] = fmt.Sprintf("%s/src/dir%d/index.js", root, i)
 		initial[importers[i]] = "export {};"
 	}
+	// Separate subpackage boundaries for testing packageJSONCache failed-read
+	// and overlay-creation retries without hitting the bare-specifier ancestor
+	// boundary cache across sibling subdirectories.
+	for i := range 3 {
+		initial[fmt.Sprintf("%s/pkg%d/package.json", root, i)] = "{}"
+		initial[fmt.Sprintf("%s/pkg%d/index.js", root, i)] = "export {};"
+	}
 
 	fsys := newCountingOverlayFS(initial)
 	fsys.setFailRead(laterPkg, true)
@@ -225,7 +232,7 @@ func TestPackageJSONPositiveCacheSkipsRepeatedReadFileAndPreservesOverlaySafety(
 	}
 
 	// Failed package.json reads (!ok) must remain uncached so a later overlay read succeeds.
-	fallbackBefore := Resolve(p, "later", root+"/src/dir0/index.js", Options{})
+	fallbackBefore := Resolve(p, "later", root+"/pkg0/index.js", Options{})
 	if fallbackBefore.Error != "" || fallbackBefore.Path != root+"/node_modules/later/index.js" {
 		t.Fatalf("expected index.js fallback when later/package.json ReadFile fails, got %+v", fallbackBefore)
 	}
@@ -234,12 +241,12 @@ func TestPackageJSONPositiveCacheSkipsRepeatedReadFileAndPreservesOverlaySafety(
 	}
 
 	fsys.setFailRead(laterPkg, false)
-	resolvedAfter := Resolve(p, "later", root+"/src/dir1/index.js", Options{})
+	resolvedAfter := Resolve(p, "later", root+"/pkg1/index.js", Options{})
 	if resolvedAfter.Error != "" || resolvedAfter.Path != root+"/node_modules/later/main.js" {
 		t.Fatalf("expected 'later' to resolve main.js once ReadFile succeeds, got %+v", resolvedAfter)
 	}
-	// Subsequent distinct-directory resolution now hits the positive cache without re-reading.
-	resolvedCached := Resolve(p, "later", root+"/src/dir2/index.js", Options{})
+	// Subsequent distinct-package resolution now hits the positive cache without re-reading.
+	resolvedCached := Resolve(p, "later", root+"/pkg2/index.js", Options{})
 	if resolvedCached.Error != "" || resolvedCached.Path != root+"/node_modules/later/main.js" {
 		t.Fatalf("expected cached 'later' resolution to succeed, got %+v", resolvedCached)
 	}
@@ -249,12 +256,12 @@ func TestPackageJSONPositiveCacheSkipsRepeatedReadFileAndPreservesOverlaySafety(
 
 	// Missing package.json files added later to an overlay also resolve cleanly.
 	addedPkg := root + "/node_modules/added/package.json"
-	if before := Resolve(p, "added", root+"/src/dir0/index.js", Options{}); before.Error == "" || before.Path != "" {
+	if before := Resolve(p, "added", root+"/pkg0/index.js", Options{}); before.Error == "" || before.Path != "" {
 		t.Fatalf("expected unresolved 'added' before overlay file creation, got %+v", before)
 	}
 	fsys.setFile(addedPkg, `{"name":"added","main":"./entry.js"}`)
 	fsys.setFile(root+"/node_modules/added/entry.js", "export {};")
-	if after := Resolve(p, "added", root+"/src/dir1/index.js", Options{}); after.Error != "" || after.Path != root+"/node_modules/added/entry.js" {
+	if after := Resolve(p, "added", root+"/pkg1/index.js", Options{}); after.Error != "" || after.Path != root+"/node_modules/added/entry.js" {
 		t.Fatalf("expected 'added' to resolve after overlay file creation, got %+v", after)
 	}
 
@@ -286,9 +293,15 @@ func TestPackageJSONConcurrentColdMissDeduplicationAndFailedRetry(t *testing.T) 
 	}
 	importers := make([]string, workers)
 	for i := range importers {
-		importers[i] = fmt.Sprintf("%s/src/worker%d/index.js", root, i)
+		dir := fmt.Sprintf("%s/src/worker%d", root, i)
+		importers[i] = dir + "/index.js"
+		// Give each worker its own package.json boundary so all 8 workers miss
+		// the bare-specifier boundary cache and hit loadCachedPackageJSON together.
+		initial[dir+"/package.json"] = "{}"
 		initial[importers[i]] = "export {};"
 	}
+	initial[root+"/src/after-retry/package.json"] = "{}"
+	initial[root+"/src/after-retry-2/package.json"] = "{}"
 
 	fsys := newCountingOverlayFS(initial)
 	p := programForCountingFS(t, fsys, root, root+"/entry.js")
@@ -1558,4 +1571,448 @@ func TestResolveSharedFSCacheAcrossProgramsAndRelativePathsIsolation(t *testing.
 	if relB.Error != "" || relB.Path != repo+"/packages/b/lib/helper.js" {
 		t.Fatalf("progB relative Paths Resolve = %+v, want packages/b/lib/helper.js", relB)
 	}
+}
+
+func TestTransformPackageJSONStrictAllowlistAndPeerDepsBypass(t *testing.T) {
+	t.Parallel()
+
+	// 1. Strict 5-key allowlist strips non-runtime fields and omits name when exports is absent.
+	largeWithoutExports := `{
+		"name": "big-pkg",
+		"version": "1.2.3",
+		"type": "module",
+		"main": "./dist/index.js",
+		"types": "./dist/index.d.ts",
+		"typings": "./dist/index.d.ts",
+		"typesVersions": {"*": {"*": ["./ts/*"]}},
+		"dependencies": {"a": "^1.0.0", "b": "^2.0.0"},
+		"devDependencies": {"c": "^3.0.0"},
+		"peerDependencies": {"peer-a": "^1.0.0", "peer-b": "^2.0.0"},
+		"scripts": {"build": "tsc", "test": "vitest"},
+		"imports": {"#internal": "./src/internal.js"}
+	}`
+	pkgNoExp := transformPackageJSON(largeWithoutExports, Options{Conditions: []string{"node", "import"}})
+	if pkgNoExp.invalid || !pkgNoExp.hasName || pkgNoExp.name != "big-pkg" || pkgNoExp.hasExports || pkgNoExp.imports == nil {
+		t.Fatalf("unexpected metadata without exports: %+v", pkgNoExp)
+	}
+	var decodedNoExp map[string]any
+	if err := json.Unmarshal([]byte(pkgNoExp.text), &decodedNoExp); err != nil {
+		t.Fatalf("transformed text invalid JSON: %v (%s)", err, pkgNoExp.text)
+	}
+	for _, stripped := range []string{"name", "version", "types", "typings", "typesVersions", "dependencies", "devDependencies", "peerDependencies", "scripts"} {
+		if _, present := decodedNoExp[stripped]; present {
+			t.Errorf("expected key %q to be stripped when exports is absent, got %s", stripped, pkgNoExp.text)
+		}
+	}
+	for _, kept := range []string{"type", "main", "imports"} {
+		if _, present := decodedNoExp[kept]; !present {
+			t.Errorf("expected key %q to be kept, got %s", kept, pkgNoExp.text)
+		}
+	}
+
+	// 2. When exports is active, name IS kept so self-reference resolution works.
+	largeWithExports := `{
+		"name": "self-pkg",
+		"version": "2.0.0",
+		"type": "module",
+		"exports": {".": {"import": "./esm.js", "default": "./cjs.js"}},
+		"peerDependencies": {"peer-a": "^1.0.0"},
+		"dependencies": {"a": "^1.0.0"}
+	}`
+	pkgWithExp := transformPackageJSON(largeWithExports, Options{Conditions: []string{"node", "import"}})
+	if !pkgWithExp.hasExports || !pkgWithExp.hasName || pkgWithExp.name != "self-pkg" {
+		t.Fatalf("unexpected metadata with exports: %+v", pkgWithExp)
+	}
+	var decodedWithExp map[string]any
+	if err := json.Unmarshal([]byte(pkgWithExp.text), &decodedWithExp); err != nil {
+		t.Fatalf("transformed text invalid JSON: %v", err)
+	}
+	if decodedWithExp["name"] != "self-pkg" {
+		t.Fatalf("expected name to be kept when exports is present, got %s", pkgWithExp.text)
+	}
+	if _, present := decodedWithExp["peerDependencies"]; present {
+		t.Fatalf("expected peerDependencies to be stripped, got %s", pkgWithExp.text)
+	}
+	if _, present := decodedWithExp["version"]; present {
+		t.Fatalf("expected version to be stripped, got %s", pkgWithExp.text)
+	}
+
+	// 3. IgnoreExports strips exports, imports, and name (since hasExports=false).
+	pkgIgnored := transformPackageJSON(largeWithExports, Options{IgnoreExports: true, MainFields: []MainField{{Name: []string{"main"}, ForceRelative: true}}})
+	if pkgIgnored.hasExports || !pkgIgnored.hasName || pkgIgnored.name != "self-pkg" {
+		t.Fatalf("unexpected IgnoreExports metadata: %+v", pkgIgnored)
+	}
+	var decodedIgnored map[string]any
+	if err := json.Unmarshal([]byte(pkgIgnored.text), &decodedIgnored); err != nil {
+		t.Fatalf("IgnoreExports transformed JSON invalid: %v", err)
+	}
+	for _, stripped := range []string{"exports", "imports", "name", "version", "peerDependencies", "dependencies"} {
+		if _, present := decodedIgnored[stripped]; present {
+			t.Errorf("IgnoreExports: expected %q stripped, got %s", stripped, pkgIgnored.text)
+		}
+	}
+	if _, present := decodedIgnored["main"]; !present {
+		t.Errorf("IgnoreExports with MainFields: expected synthetic main, got %s", pkgIgnored.text)
+	}
+
+	// 4. Invalid JSON detection remains intact.
+	if inv := transformPackageJSON(`{"name": "broken"`, Options{}); !inv.invalid {
+		t.Fatalf("expected invalid=true for malformed JSON, got %+v", inv)
+	}
+
+	// 5. End-to-end Resolve does NOT read peerDependencies' package.json files.
+	const root = "/allowlist-peer-deps"
+	peerPkg := root + "/node_modules/peer-dep/package.json"
+	fsys := newCountingOverlayFS(map[string]string{
+		root + "/entry.js":                       "export {};",
+		root + "/package.json":                   largeWithExports,
+		root + "/esm.js":                         "export {};",
+		root + "/node_modules/dep/package.json":  `{"name":"dep","version":"1.0.0","main":"./index.js","peerDependencies":{"peer-dep":"^1.0.0"}}`,
+		root + "/node_modules/dep/index.js":      "export {};",
+		peerPkg:                                  `{"name":"peer-dep","version":"1.0.0","main":"./index.js"}`,
+		root + "/node_modules/peer-dep/index.js": "export {};",
+	})
+	p := programForCountingFS(t, fsys, root, root+"/entry.js")
+	fsys.mu.Lock()
+	clear(fsys.reads)
+	fsys.mu.Unlock()
+
+	if got := Resolve(p, "dep", root+"/entry.js", Options{}); got.Error != "" || got.Path != root+"/node_modules/dep/index.js" {
+		t.Fatalf("Resolve(dep) = %+v", got)
+	}
+	if reads := fsys.readCount(peerPkg); reads != 0 {
+		t.Fatalf("peer-dep/package.json was read %d times, want 0 (version/peerDependencies must be stripped)", reads)
+	}
+	// Self-reference with active exports still resolves cleanly!
+	if got := Resolve(p, "self-pkg", root+"/entry.js", Options{Conditions: []string{"node", "import"}}); got.Error != "" || got.Path != root+"/esm.js" {
+		t.Fatalf("Resolve(self-pkg) = %+v, want %s/esm.js", got, root)
+	}
+}
+
+func TestBareSpecifierBoundaryCanonicalizationParityAndErrors(t *testing.T) {
+	t.Parallel()
+
+	const root = "/bare-boundary"
+	files := map[string]string{
+		root + "/package.json":                                   `{"name":"root-app","exports":{".":"./root-entry.js"}}`,
+		root + "/root-entry.js":                                  "export {};",
+		root + "/entry.js":                                       "export {};",
+		root + "/node_modules/dep/package.json":                  `{"name":"dep","main":"./root-dep.js"}`,
+		root + "/node_modules/dep/root-dep.js":                   "export {};",
+		root + "/node_modules/only-cjs/index.js":                 "module.exports = {};",
+		root + "/node_modules/blocked/package.json":              `{"name":"blocked","exports":{".":"./index.js"}}`,
+		root + "/node_modules/blocked/index.js":                  "export {};",
+		root + "/vendor/vendor-pkg/index.js":                     "export {};",
+		root + "/custom-abs/abs-pkg/index.js":                    "export {};",
+		root + "/packages/sub/package.json":                      `{"name":"sub-app","exports":{".":"./sub-entry.js"}}`,
+		root + "/packages/sub/sub-entry.js":                      "export {};",
+		root + "/packages/sub/src/deep/file.js":                  "export {};",
+		root + "/packages/shadow/node_modules/dep/package.json":  `{"name":"dep","main":"./shadow-dep.js"}`,
+		root + "/packages/shadow/node_modules/dep/shadow-dep.js": "export {};",
+		root + "/packages/shadow/src/deep/file.js":               "export {};",
+		root + "/packages/bad-pkg/package.json":                  `{not-valid-json`,
+		root + "/packages/bad-pkg/src/deep/file.js":              "export {};",
+		root + "/packages/nested-dir/dep/index.js":               "export {};",
+		root + "/packages/nested-dir/file.js":                    "export {};",
+		root + "/node_modules/dep/sub/deep/importer.js":          "export {};",
+		root + "/src/a/b/c/file.js":                              "export {};",
+		root + "/src/x/y/z/file.js":                              "export {};",
+		root + "/src/aliased/target.js":                          "export {};",
+		root + "/alt/modules/multi-pkg/index.js":                 "export {};",
+	}
+
+	fsys := newCountingOverlayFS(files)
+	p := programForCountingFS(t, fsys, root, root+"/entry.js")
+
+	optionSets := []struct {
+		name string
+		opts Options
+	}{
+		{"default", Options{}},
+		{"fully-specified", Options{FullySpecified: true, Conditions: []string{"node", "import"}}},
+		{"no-self-reference", Options{NoSelfReference: true, Conditions: []string{"node", "import"}}},
+		{"no-directory", Options{NoDirectory: true}},
+		{"custom-vendor-module", Options{Modules: []string{"vendor", "node_modules"}}},
+		{"custom-abs-module", Options{Modules: []string{root + "/custom-abs", "node_modules"}}},
+		{"empty-modules", Options{Modules: []string{}}},
+		{"multi-segment-modules-bypass", Options{Modules: []string{"alt/modules", "node_modules"}}},
+		{"bare-tsconfig-aliases", Options{
+			Extensions: []string{".js"},
+			Aliases:    []Alias{{Name: "@app", Targets: []string{root + "/src/aliased"}}},
+		}},
+		{"literal-paths", Options{LiteralPaths: true}},
+	}
+
+	importers := []string{
+		root + "/src/a/b/c/file.js",
+		root + "/src/x/y/z/file.js",
+		root + "/packages/sub/src/deep/file.js",
+		root + "/packages/shadow/src/deep/file.js",
+		root + "/packages/bad-pkg/src/deep/file.js",
+		root + "/packages/nested-dir/file.js",
+		root + "/node_modules/dep/sub/deep/importer.js",
+		root + "/entry.js",
+	}
+
+	specs := []string{
+		"dep",
+		"dep?query=1",
+		"root-app",
+		"sub-app",
+		"only-cjs",
+		"blocked/private",
+		"missing-pkg",
+		"missing-pkg?raw",
+		"vendor-pkg",
+		"abs-pkg",
+		"multi-pkg",
+		"@app/target",
+		"@app/missing",
+	}
+
+	for _, optSet := range optionSets {
+		prepared := PrepareOptions(optSet.opts)
+		for _, importer := range importers {
+			for _, spec := range specs {
+				gotCached := prepared.Resolve(p, spec, importer)
+				gotRaw := Resolve(p, spec, importer, optSet.opts)
+				// Reference: uncached ResolveWithFS runs without boundary canonicalization.
+				want := prepared.ResolveWithFS(p, fsys, spec, importer)
+				if gotCached != want {
+					t.Errorf("[%s] Prepared.Resolve(%q from %s):\n  got =%+v\n  want=%+v", optSet.name, spec, importer, gotCached, want)
+				}
+				if gotRaw != want {
+					t.Errorf("[%s] Resolve(%q from %s):\n  got =%+v\n  want=%+v", optSet.name, spec, importer, gotRaw, want)
+				}
+			}
+		}
+	}
+
+	// Verify exact "Can't resolve '<name>' in '<base>'" error text across distinct subdirectories!
+	missingA := Resolve(p, "totally-absent", root+"/src/a/b/c/file.js", Options{})
+	missingB := Resolve(p, "totally-absent", root+"/src/x/y/z/file.js", Options{})
+	wantErrA := "Can't resolve 'totally-absent' in '" + root + "/src/a/b/c'"
+	wantErrB := "Can't resolve 'totally-absent' in '" + root + "/src/x/y/z'"
+	if missingA.Error != wantErrA {
+		t.Fatalf("missingA.Error = %q, want %q", missingA.Error, wantErrA)
+	}
+	if missingB.Error != wantErrB {
+		t.Fatalf("missingB.Error = %q, want %q", missingB.Error, wantErrB)
+	}
+
+	// Verify 32 deeply nested subdirectories share ONE resolution (zero extra dep/package.json probes).
+	const dirCount = 32
+	deepFiles := map[string]string{
+		root + "/package.json":                  `{"name":"bench-app"}`,
+		root + "/entry.js":                      "export {};",
+		root + "/node_modules/dep/package.json": `{"name":"dep","main":"./index.js"}`,
+		root + "/node_modules/dep/index.js":     "export {};",
+	}
+	deepImporters := make([]string, dirCount)
+	for i := range dirCount {
+		deepImporters[i] = fmt.Sprintf("%s/src/mod%d/sub/index.js", root, i)
+		deepFiles[deepImporters[i]] = "export {};"
+	}
+	deepFS := newCountingOverlayFS(deepFiles)
+	deepProg := programForCountingFS(t, deepFS, root, root+"/entry.js")
+	deepOpts := PrepareOptions(Options{
+		Extensions: []string{".js"},
+		Aliases:    []Alias{{Name: "@alias", Targets: []string{root + "/src"}}},
+	})
+	var depExistsCount atomic.Int64
+	deepFS.mu.Lock()
+	clear(deepFS.reads)
+	deepFS.onFileExists = func(p string) {
+		if p == root+"/node_modules/dep/index.js" {
+			depExistsCount.Add(1)
+		}
+	}
+	deepFS.mu.Unlock()
+
+	for _, importer := range deepImporters {
+		got := deepOpts.Resolve(deepProg, "dep", importer)
+		if got.Error != "" || got.Path != root+"/node_modules/dep/index.js" {
+			t.Fatalf("deepOpts.Resolve(dep from %s) = %+v", importer, got)
+		}
+	}
+	if hits := depExistsCount.Load(); hits != 1 {
+		t.Fatalf("dep/index.js FileExists count across %d subdirectories = %d, want 1", dirCount, hits)
+	}
+	if reads := deepFS.readCount(root + "/node_modules/dep/package.json"); reads != 1 {
+		t.Fatalf("dep/package.json ReadFile count across %d subdirectories = %d, want 1", dirCount, reads)
+	}
+}
+
+func TestBareSpecifierRelativeDirectoryWithResourceSuffixParity(t *testing.T) {
+	t.Parallel()
+
+	const root = "/rel-dir-suffix"
+	importer := root + "/src/sub/main.js"
+
+	t.Run("resolves local index files from importing directory", func(t *testing.T) {
+		t.Parallel()
+
+		fsys := newCountingOverlayFS(map[string]string{
+			root + "/package.json":     `{}`,
+			root + "/src/sub/main.js":  "require('.?raw'); require('..#part');",
+			root + "/src/sub/index.js": "module.exports = 'sub';",
+			root + "/src/index.js":     "module.exports = 'src';",
+			root + "/index.js":         "module.exports = 'root';",
+		})
+		p := programForCountingFS(t, fsys, root, importer)
+		opts := Options{}
+		prepared := PrepareOptions(opts)
+
+		cases := []struct {
+			spec       string
+			wantPath   string
+			wantSuffix string
+		}{
+			{".?raw", root + "/src/sub/index.js", "?raw"},
+			{"..#part", root + "/src/index.js", "#part"},
+		}
+		for _, tc := range cases {
+			want := prepared.ResolveWithFS(p, fsys, tc.spec, importer)
+			got := Resolve(p, tc.spec, importer, opts)
+			gotPrepared := prepared.Resolve(p, tc.spec, importer)
+			if want.Error != "" || want.Path != tc.wantPath || want.ResourceSuffix != tc.wantSuffix {
+				t.Fatalf("ResolveWithFS(%q) = %+v, want Path=%q ResourceSuffix=%q", tc.spec, want, tc.wantPath, tc.wantSuffix)
+			}
+			if got != want {
+				t.Errorf("Resolve(%q) = %+v, want %+v", tc.spec, got, want)
+			}
+			if gotPrepared != want {
+				t.Errorf("Prepared.Resolve(%q) = %+v, want %+v", tc.spec, gotPrepared, want)
+			}
+		}
+	})
+
+	t.Run("does not match root index when local index is absent", func(t *testing.T) {
+		t.Parallel()
+
+		fsys := newCountingOverlayFS(map[string]string{
+			root + "/package.json":    `{}`,
+			root + "/src/sub/main.js": "require('.?raw'); require('..#part');",
+			root + "/index.js":        "module.exports = 'root';",
+		})
+		p := programForCountingFS(t, fsys, root, importer)
+		opts := Options{}
+		prepared := PrepareOptions(opts)
+
+		for _, spec := range []string{".?raw", "..#part"} {
+			want := prepared.ResolveWithFS(p, fsys, spec, importer)
+			got := Resolve(p, spec, importer, opts)
+			gotPrepared := prepared.Resolve(p, spec, importer)
+			wantErr := "Can't resolve '" + spec + "' in '" + root + "/src/sub'"
+			if want.Path != "" || want.Error != wantErr {
+				t.Fatalf("ResolveWithFS(%q) = %+v, want error %q", spec, want, wantErr)
+			}
+			if got != want {
+				t.Errorf("Resolve(%q) = %+v, want %+v", spec, got, want)
+			}
+			if gotPrepared != want {
+				t.Errorf("Prepared.Resolve(%q) = %+v, want %+v", spec, gotPrepared, want)
+			}
+		}
+	})
+
+	t.Run("literal paths parity", func(t *testing.T) {
+		t.Parallel()
+
+		fsys := newCountingOverlayFS(map[string]string{
+			root + "/package.json":                `{}`,
+			root + "/src/sub/main.js":             "require('.?raw');",
+			root + "/src/sub/index.js":            "module.exports = 'sub';",
+			root + "/node_modules/.?raw/index.js": "module.exports = 'pkg';",
+		})
+		p := programForCountingFS(t, fsys, root, importer)
+		opts := Options{LiteralPaths: true}
+		prepared := PrepareOptions(opts)
+
+		want := prepared.ResolveWithFS(p, fsys, ".?raw", importer)
+		got := Resolve(p, ".?raw", importer, opts)
+		gotPrepared := prepared.Resolve(p, ".?raw", importer)
+		if want.Error != "" || want.Path != root+"/node_modules/.?raw/index.js" {
+			t.Fatalf("LiteralPaths ResolveWithFS(.?raw) = %+v", want)
+		}
+		if got != want || gotPrepared != want {
+			t.Fatalf("LiteralPaths mismatch: got=%+v prepared=%+v want=%+v", got, gotPrepared, want)
+		}
+	})
+}
+
+func BenchmarkTransformPackageJSONLargeManifest(b *testing.B) {
+	var deps strings.Builder
+	deps.WriteString(`{"name":"large-pkg","version":"1.2.3","type":"module","main":"./dist/index.js","exports":{".":{"import":"./dist/esm.js","require":"./dist/cjs.js"}},"peerDependencies":{"react":"^18.0.0","react-dom":"^18.0.0"},"dependencies":{`)
+	for i := range 80 {
+		if i > 0 {
+			deps.WriteByte(',')
+		}
+		fmt.Fprintf(&deps, `"dep-%02d":"^1.%d.0"`, i, i)
+	}
+	deps.WriteString(`},"devDependencies":{`)
+	for i := range 80 {
+		if i > 0 {
+			deps.WriteByte(',')
+		}
+		fmt.Fprintf(&deps, `"dev-dep-%02d":"^2.%d.0"`, i, i)
+	}
+	deps.WriteString(`},"scripts":{"build":"tsc","test":"vitest","lint":"rslint"}}`)
+	manifest := deps.String()
+	opts := Options{Conditions: []string{"node", "import"}}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		pkg := transformPackageJSON(manifest, opts)
+		if pkg.invalid || !pkg.hasExports {
+			b.Fatal("unexpected transformPackageJSON failure")
+		}
+	}
+}
+
+func BenchmarkResolveBareSpecifierCrossSubdir(b *testing.B) {
+	const root = "/bare-bench"
+	const dirs = 64
+	initial := map[string]string{
+		root + "/entry.js":                      "export {};",
+		root + "/package.json":                  `{"name":"app","version":"1.0.0","dependencies":{"dep":"^1.0.0"}}`,
+		root + "/node_modules/dep/package.json": `{"name":"dep","version":"1.0.0","peerDependencies":{"peer":"^1.0.0"},"exports":{".":{"import":"./esm.js","require":"./cjs.js"}}}`,
+		root + "/node_modules/dep/esm.js":       "export {};",
+		root + "/node_modules/dep/cjs.js":       "module.exports = {};",
+	}
+	importers := make([]string, dirs)
+	for i := range dirs {
+		importers[i] = fmt.Sprintf("%s/src/feature%d/sub/index.js", root, i)
+		initial[importers[i]] = "export {};"
+	}
+	fsys := newCountingOverlayFS(initial)
+	opts := PrepareOptions(Options{Conditions: []string{"node", "import"}, NodeExports: true})
+
+	b.Run("boundary-canonicalized-Resolve", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			b.StopTimer()
+			p := programForCountingFS(b, fsys, root, root+"/entry.js")
+			b.StartTimer()
+			for _, importer := range importers {
+				if got := opts.Resolve(p, "dep", importer); got.Error != "" {
+					b.Fatal(got.Error)
+				}
+			}
+		}
+	})
+
+	b.Run("baseline-ResolveWithFS", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			b.StopTimer()
+			p := programForCountingFS(b, fsys, root, root+"/entry.js")
+			b.StartTimer()
+			for _, importer := range importers {
+				if got := opts.ResolveWithFS(p, fsys, "dep", importer); got.Error != "" {
+					b.Fatal(got.Error)
+				}
+			}
+		}
+	})
 }

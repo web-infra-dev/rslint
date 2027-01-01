@@ -197,26 +197,37 @@ func transformPackageJSON(text string, options Options) *packageJSON {
 	}
 	result := &packageJSON{}
 	if object, ok := value.Value.(*hujson.Object); ok {
-		if options.IgnoreExports {
-			object.Members = slices.DeleteFunc(object.Members, func(member hujson.ObjectMember) bool {
-				key := nodePackageMemberName(member)
-				return key == "exports" || key == "imports"
-			})
-		}
-		if imports := value.Find("/imports"); imports != nil {
-			filterNodeConditions(imports, options.Conditions)
-			markNodeImportTargets(imports, options)
-			result.imports, _ = imports.Value.(*hujson.Object)
-		}
+		// Record package name before allowlist filtering so ReadFile can still
+		// identify self-references even when name is omitted from the JSON
+		// handed to tsgo.
 		if name := value.Find("/name"); name != nil {
 			if literal, ok := name.Value.(hujson.Literal); ok && literal.Kind() == '"' {
 				result.name, result.hasName = literal.String(), true
 			}
 		}
-		// Runtime lookup must not select TypeScript's versioned declarations.
+		// Under NoDtsResolution: TSTrue, tsgo only reads exports, imports,
+		// main, type, and (only when exports is active) name. Keeping a strict
+		// allowlist strips dependencies, devDependencies, peerDependencies,
+		// version, scripts, typesVersions, and other unrelated fields, avoiding
+		// serialization/re-parsing overhead and tsgo's unused peerDependencies
+		// lookup pass.
 		object.Members = slices.DeleteFunc(object.Members, func(member hujson.ObjectMember) bool {
-			return nodePackageMemberName(member) == "typesVersions"
+			switch nodePackageMemberName(member) {
+			case "exports", "imports":
+				return options.IgnoreExports
+			case "main":
+				return options.MainFields != nil
+			case "type", "name":
+				return false
+			default:
+				return true
+			}
 		})
+		if imports := value.Find("/imports"); imports != nil {
+			filterNodeConditions(imports, options.Conditions)
+			markNodeImportTargets(imports, options)
+			result.imports, _ = imports.Value.(*hujson.Object)
+		}
 		for i := range object.Members {
 			member := &object.Members[i]
 			key := nodePackageMemberName(*member)
@@ -243,16 +254,16 @@ func transformPackageJSON(text string, options Options) *packageJSON {
 				markNodeTargets(&member.Value, suffix)
 			}
 		}
-		if options.MainFields != nil {
+		if !result.hasExports {
 			object.Members = slices.DeleteFunc(object.Members, func(member hujson.ObjectMember) bool {
-				return nodePackageMemberName(member) == "main"
+				return nodePackageMemberName(member) == "name"
 			})
-			if len(options.MainFields) != 0 {
-				object.Members = append(object.Members, hujson.ObjectMember{
-					Name:  hujson.Value{Value: hujson.String("main")},
-					Value: hujson.Value{Value: hujson.String("./" + nodeMainTarget + nodeTargetSuffix)},
-				})
-			}
+		}
+		if len(options.MainFields) != 0 {
+			object.Members = append(object.Members, hujson.ObjectMember{
+				Name:  hujson.Value{Value: hujson.String("main")},
+				Value: hujson.Value{Value: hujson.String("./" + nodeMainTarget + nodeTargetSuffix)},
+			})
 		}
 	}
 	result.text = string(value.Pack())

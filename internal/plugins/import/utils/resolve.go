@@ -28,10 +28,11 @@ type importResolver struct {
 }
 
 type importResolverConfig struct {
-	resolvers []importResolver
-	core      []string
-	err       string
-	cacheKey  string
+	resolvers     []importResolver
+	core          []string
+	err           string
+	cacheKey      string
+	hasTSResolver bool
 }
 
 // ImportResolver adapts import/resolver settings to existing resolution
@@ -327,6 +328,12 @@ func compileImportResolverConfig(settings map[string]any, cwd string) *importRes
 		}
 	}
 	add(raw)
+	for _, entry := range r.resolvers {
+		if entry.name == "typescript" || entry.name == "eslint-import-resolver-typescript" {
+			r.hasTSResolver = true
+			break
+		}
+	}
 	return r
 }
 
@@ -357,6 +364,18 @@ type resolvedNameCacheKey struct {
 	hasLiteralSpec bool
 }
 
+type resolvedNameDirCacheKey struct {
+	cfgKey             string
+	sourceDir          string
+	resolvedDir        string
+	redirectConfigPath string
+	name               string
+	mode               core.ResolutionMode
+	hasLiteralSpec     bool
+	isDeclFile         bool
+	ownsFile           bool
+}
+
 type resolvedNameResult struct {
 	path string
 	ok   bool
@@ -370,6 +389,16 @@ type resolvedTypeScriptCacheKey struct {
 	hasLiteralSpec bool
 }
 
+type resolvedTypeScriptDirCacheKey struct {
+	sourceDir          string
+	resolvedDir        string
+	redirectConfigPath string
+	name               string
+	mode               core.ResolutionMode
+	hasLiteralSpec     bool
+	isDeclFile         bool
+}
+
 type resolvedTypeScriptResult struct {
 	path string
 	ok   bool
@@ -379,6 +408,8 @@ type realContainingFileCacheKey struct {
 	prog     *program.Program
 	fileName string
 }
+
+type realDirCacheKey string
 
 func (r *ImportResolver) resolveName(fsys vfs.FS, name string, source modules.Source) (string, bool, string) {
 	if slices.Contains(r.core, name) {
@@ -404,6 +435,49 @@ func (r *ImportResolver) resolveName(fsys vfs.FS, name string, source modules.So
 	p := program.FromContext(&r.ctx)
 	specifier := source.Specifier()
 	hasLiteralSpec := specifier != nil && ast.IsStringLiteralLike(specifier)
+	if p.IsValid() && r.cacheKey != "" && len(r.ctx.SourceFile.AmbientModuleNames) == 0 {
+		sourceDir := r.ctx.SourceFile.FileName().Directory().AsString()
+		resolvedDir := sourceDir
+		var redirectConfigPath string
+		var ownsFile bool
+		var mode core.ResolutionMode
+		var keyHasLiteralSpec bool
+		var isDeclFile bool
+		if r.hasTSResolver {
+			ownsFile = p.OwnsSourceFile(r.ctx.SourceFile)
+			isDeclFile = r.ctx.SourceFile.IsDeclarationFile
+			keyHasLiteralSpec = hasLiteralSpec
+			if hasLiteralSpec {
+				mode = p.ResolutionMode(r.ctx.SourceFile, specifier)
+			}
+			if ownsFile {
+				redirect, options, fileName := p.ResolutionProjectFor(r.ctx.SourceFile)
+				if fileName != "" {
+					resolvedDir = tspath.GetDirectoryPath(fileName)
+				}
+				redirectConfigPath = effectiveConfigPath(redirect, options)
+			}
+		}
+		res := program.Cached(p, resolvedNameDirCacheKey{
+			cfgKey:             r.cacheKey,
+			sourceDir:          strings.Clone(sourceDir),
+			resolvedDir:        strings.Clone(resolvedDir),
+			redirectConfigPath: strings.Clone(redirectConfigPath),
+			name:               strings.Clone(name),
+			mode:               mode,
+			hasLiteralSpec:     keyHasLiteralSpec,
+			isDeclFile:         isDeclFile,
+			ownsFile:           ownsFile,
+		}, func() resolvedNameResult {
+			resolvedPath, ok, errMsg := r.resolveNameUncached(nil, name, source)
+			return resolvedNameResult{
+				path: strings.Clone(resolvedPath),
+				ok:   ok,
+				err:  strings.Clone(errMsg),
+			}
+		})
+		return res.path, res.ok, res.err
+	}
 	mode := core.ResolutionModeNone
 	if hasLiteralSpec {
 		mode = p.ResolutionMode(r.ctx.SourceFile, specifier)
@@ -415,8 +489,8 @@ func (r *ImportResolver) resolveName(fsys vfs.FS, name string, source modules.So
 		mode:           mode,
 		hasLiteralSpec: hasLiteralSpec,
 	}, func() resolvedNameResult {
-		path, ok, errMsg := r.resolveNameUncached(nil, name, source)
-		return resolvedNameResult{path: path, ok: ok, err: errMsg}
+		resolvedPath, ok, errMsg := r.resolveNameUncached(nil, name, source)
+		return resolvedNameResult{path: resolvedPath, ok: ok, err: errMsg}
 	})
 	return res.path, res.ok, res.err
 }
@@ -729,6 +803,18 @@ func realContainingFile(p *program.Program, fileName string) string {
 }
 
 func realContainingFileCached(ctx rule.RuleContext, p *program.Program, fileName string) string {
+	if p.IsValid() && p.FS() != nil {
+		dir := tspath.GetDirectoryPath(fileName)
+		realDir := program.CachedByFS(p, realDirCacheKey(strings.Clone(dir)), func() string {
+			if rootedDir, ok := tspath.TryRootedPathFromAbsolute(dir); ok {
+				if rp := p.FS().Realpath(rootedDir).AsString(); rp != "" {
+					return strings.Clone(rp)
+				}
+			}
+			return strings.Clone(dir)
+		})
+		return tspath.ResolvePath(realDir, tspath.GetBaseFileName(fileName))
+	}
 	return rule.CachedByFile(ctx, realContainingFileCacheKey{prog: p, fileName: fileName}, func() string {
 		return realContainingFile(p, fileName)
 	})
@@ -918,14 +1004,36 @@ func resolveTypeScript(ctx rule.RuleContext, fsys vfs.FS, name string, source mo
 	if hasLiteralSpec {
 		mode = p.ResolutionMode(ctx.SourceFile, specifier)
 	}
+	if len(ctx.SourceFile.AmbientModuleNames) == 0 {
+		sourceDir := ctx.SourceFile.FileName().Directory().AsString()
+		redirect, options, fileName := p.ResolutionProjectFor(ctx.SourceFile)
+		resolvedDir := sourceDir
+		if fileName != "" {
+			resolvedDir = tspath.GetDirectoryPath(fileName)
+		}
+		redirectConfigPath := effectiveConfigPath(redirect, options)
+		res := program.Cached(p, resolvedTypeScriptDirCacheKey{
+			sourceDir:          strings.Clone(sourceDir),
+			resolvedDir:        strings.Clone(resolvedDir),
+			redirectConfigPath: strings.Clone(redirectConfigPath),
+			name:               strings.Clone(name),
+			mode:               mode,
+			hasLiteralSpec:     hasLiteralSpec,
+			isDeclFile:         ctx.SourceFile.IsDeclarationFile,
+		}, func() resolvedTypeScriptResult {
+			resolvedPath, ok := resolveTypeScriptUncached(ctx, p, nil, name, source)
+			return resolvedTypeScriptResult{path: strings.Clone(resolvedPath), ok: ok}
+		})
+		return res.path, res.ok
+	}
 	res := rule.CachedByFile(ctx, resolvedTypeScriptCacheKey{
 		prog:           p,
 		name:           name,
 		mode:           mode,
 		hasLiteralSpec: hasLiteralSpec,
 	}, func() resolvedTypeScriptResult {
-		path, ok := resolveTypeScriptUncached(ctx, p, nil, name, source)
-		return resolvedTypeScriptResult{path: path, ok: ok}
+		resolvedPath, ok := resolveTypeScriptUncached(ctx, p, nil, name, source)
+		return resolvedTypeScriptResult{path: resolvedPath, ok: ok}
 	})
 	return res.path, res.ok
 }

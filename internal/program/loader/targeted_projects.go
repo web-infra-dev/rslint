@@ -143,12 +143,15 @@ func (c *buildContext) createProjectProgramFromParsedConfigWithPool(
 	sourceReferences bool,
 	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
 ) (*compiler.Program, error) {
-	return hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	return hostfs.CreateProgramFromParsedConfigLenientWithFactories(
 		singleThreaded,
 		config,
 		c.newCompilerHostWithCache(cwd),
 		sourceReferences,
-		createCheckerPool,
+		compiler.ProgramFactories{
+			CreateCheckerPool:    createCheckerPool,
+			CreateModuleResolver: newProgramModuleResolver,
+		},
 	)
 }
 

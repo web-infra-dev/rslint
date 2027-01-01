@@ -464,7 +464,15 @@ func (c *buildContext) createProjectProgram(singleThreaded bool, cwd string, tsc
 	if err != nil {
 		return nil, err
 	}
-	return hostfs.CreateProgramFromParsedConfigLenient(singleThreaded, config, c.newCompilerHostWithCache(cwd))
+	return hostfs.CreateProgramFromParsedConfigLenientWithFactories(
+		singleThreaded,
+		config,
+		c.newCompilerHostWithCache(cwd),
+		false,
+		compiler.ProgramFactories{
+			CreateModuleResolver: newProgramModuleResolver,
+		},
+	)
 }
 
 // parseConfig reads metadata without binding the source cache to a filesystem.
