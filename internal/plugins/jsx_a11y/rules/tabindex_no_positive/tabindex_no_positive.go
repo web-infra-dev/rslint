@@ -41,6 +41,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
@@ -51,7 +52,7 @@ var TabindexNoPositiveRule = rule.Rule{
 	Name:   "jsx-a11y/tabindex-no-positive",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
+		if !utils.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx

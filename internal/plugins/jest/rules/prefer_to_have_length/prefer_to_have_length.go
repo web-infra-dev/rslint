@@ -47,12 +47,7 @@ func buildFixes(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 		return nil
 	}
 
-	var comments []*ast.CommentRange
-	if ctx.Comments != nil {
-		comments = ctx.Comments.All()
-	}
-
-	lengthRanges, ok := testFramework.RemoveAccessorEntryRanges(ctx.SourceFile, comments, &match.LengthEntry)
+	lengthRanges, ok := testFramework.RemoveAccessorEntryRanges(ctx.SourceFile, ctx.Comments, &match.LengthEntry)
 	if !ok {
 		return nil
 	}
@@ -82,7 +77,7 @@ func buildFixes(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 		if !ok || openBracket.Kind != ast.KindOpenBracketToken || openBracket.Start >= matcherAccessor.End() {
 			return nil
 		}
-		if utils.HasCommentInSpan(comments, openBracket.Start, matcherAccessor.End()) {
+		if ctx.Comments.HasInRange(openBracket.Start, matcherAccessor.End()) {
 			matcherRange, matcherText, ok := testFramework.AccessorReplacement(
 				ctx.SourceFile,
 				parsed.MatcherEntry.Node,

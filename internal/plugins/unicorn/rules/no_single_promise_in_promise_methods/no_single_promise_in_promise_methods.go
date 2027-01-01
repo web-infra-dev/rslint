@@ -115,7 +115,7 @@ var NoSinglePromiseInPromiseMethodsRule = rule.Rule{
 
 func hasCommentsInside(ctx rule.RuleContext, node *ast.Node) bool {
 	r := utils.TrimNodeTextRange(ctx.SourceFile, node)
-	return utils.HasCommentInSpan(ctx.Comments.All(), r.Pos(), r.End())
+	return ctx.Comments.HasInRange(r.Pos(), r.End())
 }
 
 // Check only the wrappers of this expression, not constraints on outer results.

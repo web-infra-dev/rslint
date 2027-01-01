@@ -46,7 +46,7 @@ func checkBitwise(ctx *rule.RuleContext, node *ast.Node) {
 		if !ast.IsAssignmentOperator(operator.Kind) {
 			return replaceWithTruncatedOperand(ctx, node, sourceRange, left)
 		}
-		if utils.HasCommentInSpan(ctx.Comments.All(), sourceRange.Pos(), sourceRange.End()) ||
+		if ctx.Comments.HasInRange(sourceRange.Pos(), sourceRange.End()) ||
 			assignmentTargetHasSideEffect(left) {
 			return nil
 		}
@@ -372,9 +372,8 @@ func truncCallForOperand(ctx *rule.RuleContext, operand *ast.Node) string {
 }
 
 func hasCommentsOutside(ctx *rule.RuleContext, span, preserved core.TextRange) bool {
-	comments := ctx.Comments.All()
-	return utils.HasCommentInSpan(comments, span.Pos(), preserved.Pos()) ||
-		utils.HasCommentInSpan(comments, preserved.End(), span.End())
+	return ctx.Comments.HasInRange(span.Pos(), preserved.Pos()) ||
+		ctx.Comments.HasInRange(preserved.End(), span.End())
 }
 
 func replaceExpression(ctx *rule.RuleContext, node *ast.Node, sourceRange core.TextRange, text string) []rule.RuleFix {

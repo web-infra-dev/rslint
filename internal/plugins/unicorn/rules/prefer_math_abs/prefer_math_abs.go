@@ -220,7 +220,7 @@ func report(ctx *rule.RuleContext, node, value, threshold *ast.Node, operator as
 		if threshold != nil {
 			thresholdSpan = utils.TrimNodeTextRange(ctx.SourceFile, threshold)
 		}
-		for _, comment := range utils.CommentsInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
+		for _, comment := range ctx.Comments.InRange(span.Pos(), span.End()) {
 			if !comment.ContainedBy(valueSpan) && !comment.ContainedBy(thresholdSpan) {
 				return nil
 			}

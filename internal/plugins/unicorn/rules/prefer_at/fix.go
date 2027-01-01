@@ -13,7 +13,7 @@ import (
 
 func removeLength(ctx rule.RuleContext, length *ast.Node) (rule.RuleFix, bool) {
 	span := utils.TrimNodeTextRange(ctx.SourceFile, length)
-	if utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
+	if ctx.Comments.HasInRange(span.Pos(), span.End()) {
 		return rule.RuleFix{}, false
 	}
 	trailing := ctx.SourceFile.Text()[span.End():]
@@ -73,7 +73,7 @@ func indexFixes(ctx rule.RuleContext, node, length *ast.Node) []rule.RuleFix {
 func sliceFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall, result *ast.Node, method unicornutil.DotMethodCall) []rule.RuleFix {
 	source := ctx.SourceFile
 	start := utils.TrimNodeTextRange(source, call.Call).Pos()
-	if isObviouslyUnsupportedReceiver(ctx, call.Object) || utils.HasCommentInSpan(ctx.Comments.All(), start, result.End()) {
+	if isObviouslyUnsupportedReceiver(ctx, call.Object) || ctx.Comments.HasInRange(start, result.End()) {
 		return nil
 	}
 	fixes := []rule.RuleFix{rule.RuleFixReplace(source, call.Property, "at")}
@@ -93,9 +93,8 @@ func lastFunctionFixes(ctx rule.RuleContext, node, receiver *ast.Node) []rule.Ru
 	source := ctx.SourceFile
 	callRange := utils.TrimNodeTextRange(source, node)
 	receiverRange := utils.TrimNodeTextRange(source, receiver)
-	comments := ctx.Comments.All()
-	if utils.HasCommentInSpan(comments, callRange.Pos(), receiverRange.Pos()) ||
-		utils.HasCommentInSpan(comments, receiverRange.End(), callRange.End()) {
+	if ctx.Comments.HasInRange(callRange.Pos(), receiverRange.Pos()) ||
+		ctx.Comments.HasInRange(receiverRange.End(), callRange.End()) {
 		return nil
 	}
 	text := source.Text()[receiverRange.Pos():receiverRange.End()]

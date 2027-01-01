@@ -201,9 +201,8 @@ func buildBlockBodyFixes(
 
 	// commentsExistBetween(openingBrace, firstValueToken) ||
 	// commentsExistBetween(lastValueToken, closingBrace).
-	comments := ctx.Comments.All()
-	commentsExist := utils.HasCommentInSpan(comments, braceOpenStart+1, firstValueStart) ||
-		utils.HasCommentInSpan(comments, lastValueEnd, braceCloseStart)
+	commentsExist := ctx.Comments.HasInRange(braceOpenStart+1, firstValueStart) ||
+		ctx.Comments.HasInRange(lastValueEnd, braceCloseStart)
 
 	var fixes []rule.RuleFix
 	if commentsExist {

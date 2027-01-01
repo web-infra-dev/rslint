@@ -284,7 +284,7 @@ func reportReplaced(
 		eqRange := utils.TrimNodeTextRange(sourceFile, binExpr.OperatorToken)
 		opRange := utils.TrimNodeTextRange(sourceFile, rhsExpr.OperatorToken)
 
-		if utils.HasCommentInSpan(ctx.Comments.All(), eqRange.End(), opRange.Pos()) {
+		if ctx.Comments.HasInRange(eqRange.End(), opRange.Pos()) {
 			return nil
 		}
 
@@ -393,7 +393,7 @@ func checkNever(ctx *rule.RuleContext, node *ast.Node) {
 		nodeRange := utils.TrimNodeTextRange(sourceFile, node)
 		opRange := utils.TrimNodeTextRange(sourceFile, binExpr.OperatorToken)
 
-		if utils.HasCommentInSpan(ctx.Comments.All(), nodeRange.Pos(), opRange.Pos()) {
+		if ctx.Comments.HasInRange(nodeRange.Pos(), opRange.Pos()) {
 			return nil
 		}
 

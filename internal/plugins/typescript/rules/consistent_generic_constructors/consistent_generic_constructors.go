@@ -123,7 +123,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			}
 			annotationRange := core.NewTextRange(colon.Start, typeAnnotation.End())
 			var moved strings.Builder
-			for _, comment := range utils.CommentsInSpan(ctx.Comments.All(), annotationRange.Pos(), annotationRange.End()) {
+			for _, comment := range ctx.Comments.InRange(annotationRange.Pos(), annotationRange.End()) {
 				if comment.Pos() >= annotationRange.Pos() && comment.End() <= annotationRange.End() &&
 					(comment.Pos() < argsRange.Pos() || comment.End() > argsRange.End()) {
 					moved.WriteString(text[comment.Pos():comment.End()])

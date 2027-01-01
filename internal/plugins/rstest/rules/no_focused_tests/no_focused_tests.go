@@ -124,7 +124,7 @@ func removalFixes(
 	for _, entry := range entries {
 		entryRanges, ok := testFramework.RemoveAccessorEntryRanges(
 			ctx.SourceFile,
-			ctx.Comments.All(),
+			ctx.Comments,
 			&entry,
 		)
 		if !ok {

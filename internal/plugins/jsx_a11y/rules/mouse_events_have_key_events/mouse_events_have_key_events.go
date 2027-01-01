@@ -47,6 +47,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed mouse_events_have_key_events.schema.json
@@ -160,7 +161,7 @@ var MouseEventsHaveKeyEventsRule = rule.Rule{
 	Name:   "jsx-a11y/mouse-events-have-key-events",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
+		if !utils.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx

@@ -48,7 +48,7 @@ func checkConditionalExpression(ctx rule.RuleContext, node *ast.Node) {
 	ctx.ReportNodeWithDeferredSuggestions(undefined, uselessUndefined, func() []rule.RuleSuggestion {
 		source := ctx.SourceFile
 		span := utils.TrimNodeTextRange(source, node)
-		if unicornutil.IsReferenceContext(node) || utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
+		if unicornutil.IsReferenceContext(node) || ctx.Comments.HasInRange(span.Pos(), span.End()) {
 			return nil
 		}
 		// Keep TypeScript assertions on the selected branch.

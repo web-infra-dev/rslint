@@ -36,7 +36,7 @@ var NoConstantZeroExpressionRule = rule.Rule{
 				Id:          "no-constant-zero-expression/error",
 				Description: "This operation always evaluates to `0` (or `-0`/`NaN`), which is likely a mistake.",
 			}, func() []rule.RuleSuggestion {
-				if utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) || !withinEvaluationBudget(ctx, node) {
+				if ctx.Comments.HasInRange(span.Pos(), span.End()) || !withinEvaluationBudget(ctx, node) {
 					return nil
 				}
 				evaluator := rulectx.For(ctx)

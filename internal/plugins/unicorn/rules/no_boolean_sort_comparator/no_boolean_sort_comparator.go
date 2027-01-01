@@ -144,7 +144,7 @@ func comparatorSuggestion(ctx rule.RuleContext, booleans *unicornutil.BooleanAna
 		return nil
 	}
 	span := utils.TrimNodeTextRange(ctx.SourceFile, comparator)
-	if utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
+	if ctx.Comments.HasInRange(span.Pos(), span.End()) {
 		return nil
 	}
 	if operator == ast.KindLessThanToken || operator == ast.KindLessThanEqualsToken {

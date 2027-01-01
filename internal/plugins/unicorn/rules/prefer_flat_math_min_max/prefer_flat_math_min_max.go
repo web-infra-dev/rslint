@@ -43,7 +43,7 @@ var PreferFlatMathMinMaxRule = rule.Rule{
 				}
 				ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
 					callRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
-					if utils.HasCommentInSpan(ctx.Comments.All(), callRange.Pos(), callRange.End()) ||
+					if ctx.Comments.HasInRange(callRange.Pos(), callRange.End()) ||
 						!nestedArgumentsHaveSafeCoercion(ctx, rulectx.For(ctx), call, method) {
 						return nil
 					}

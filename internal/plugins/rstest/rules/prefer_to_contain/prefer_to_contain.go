@@ -184,7 +184,7 @@ var PreferToContainRule = shared.NewRule(shared.Config{
 		}
 		for _, call := range []*ast.Node{matched.Expect.HeadCall, matched.Expect.MatcherCall} {
 			if typeArguments, ok := testFramework.CallTypeArgumentListRange(ctx.SourceFile, call); ok {
-				if utils.HasCommentInSpan(ctx.Comments.All(), typeArguments.Pos(), typeArguments.End()) {
+				if ctx.Comments.HasInRange(typeArguments.Pos(), typeArguments.End()) {
 					return nil
 				}
 				fixes = append(fixes, rule.RuleFixRemoveRange(typeArguments))

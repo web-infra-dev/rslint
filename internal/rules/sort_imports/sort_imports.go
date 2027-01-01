@@ -231,16 +231,17 @@ func buildMemberFix(ctx rule.RuleContext, members []importMember, namedNode *ast
 		ranges[i] = utils.TrimNodeTextRange(ctx.SourceFile, member.node)
 	}
 	namedRange := utils.TrimNodeTextRange(ctx.SourceFile, namedNode)
-	comments := ctx.Comments.All()
-	gapStart := namedRange.Pos()
-	for _, memberRange := range ranges {
-		if utils.HasCommentInSpan(comments, gapStart, memberRange.Pos()) {
+	if namedComments := ctx.Comments.InRange(namedRange.Pos(), namedRange.End()); len(namedComments) > 0 {
+		gapStart := namedRange.Pos()
+		for _, memberRange := range ranges {
+			if utils.HasCommentInSpan(namedComments, gapStart, memberRange.Pos()) {
+				return nil
+			}
+			gapStart = memberRange.End()
+		}
+		if utils.HasCommentInSpan(namedComments, gapStart, namedRange.End()) {
 			return nil
 		}
-		gapStart = memberRange.End()
-	}
-	if utils.HasCommentInSpan(comments, gapStart, namedRange.End()) {
-		return nil
 	}
 	sorted := slices.Clone(members)
 	slices.SortStableFunc(sorted, func(a, b importMember) int {

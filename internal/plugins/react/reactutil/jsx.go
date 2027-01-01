@@ -2,19 +2,9 @@ package reactutil
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
-
-// SourceFileMayHaveJSXInContext reports whether ctx.SourceFile can contain any
-// JSX syntax node. It delegates to [utils.SourceFileMayHaveJSXInContext],
-// which checks the memoized FileCache.JSXMayHave() result first, peeks
-// SourceTextIndex only if it is already built, and falls back to zero-alloc
-// byte scanning without building an index.
-func SourceFileMayHaveJSXInContext(ctx rule.RuleContext) bool {
-	return utils.SourceFileMayHaveJSXInContext(ctx)
-}
 
 // GetJsxStringLiteralValue returns a direct JSX attribute string literal as
 // an ESTree parser exposes it. JSX parsers decode HTML character references in

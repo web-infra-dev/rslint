@@ -77,7 +77,7 @@ var PreferStringSliceRule = rule.Rule{
 						return
 					}
 					span := utils.TrimNodeTextRange(ctx.SourceFile, arg)
-					if utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
+					if ctx.Comments.HasInRange(span.Pos(), span.End()) {
 						aborted = true
 						return
 					}
@@ -353,7 +353,7 @@ func negativeIndex(ctx rule.RuleContext, arg, receiver *ast.Node) string {
 		return ""
 	}
 	// arg.Pos starts after the previous token, before its leading comments.
-	if utils.HasCommentInSpan(ctx.Comments.All(), arg.Pos(), arg.End()) {
+	if ctx.Comments.HasInRange(arg.Pos(), arg.End()) {
 		return ""
 	}
 	return "-" + utils.TrimmedNodeText(ctx.SourceFile, right)

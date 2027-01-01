@@ -169,7 +169,7 @@ func checkSimpleCompareSome(
 			classified = true
 			callbackRange = utils.TrimNodeTextRange(ctx.SourceFile, cb.callback)
 			if !isValidTextRange(callbackRange, len(ctx.SourceFile.Text())) ||
-				utils.HasCommentInSpan(ctx.Comments.All(), callbackRange.Pos(), callbackRange.End()) ||
+				ctx.Comments.HasInRange(callbackRange.Pos(), callbackRange.End()) ||
 				hasJSDocCastBetween(cb.callback, call.Call) {
 				return nil
 			}
@@ -229,7 +229,7 @@ func checkBooleanPredicateSome(ctx rule.RuleContext, call unicornutil.DotMethodC
 	ctx.ReportNodeWithDeferredFixes(call.Property, someOverIncludesError, func() []rule.RuleFix {
 		callbackRange := utils.TrimNodeTextRange(ctx.SourceFile, cb.callback)
 		if !isValidTextRange(callbackRange, len(ctx.SourceFile.Text())) ||
-			utils.HasCommentInSpan(ctx.Comments.All(), callbackRange.Pos(), callbackRange.End()) ||
+			ctx.Comments.HasInRange(callbackRange.Pos(), callbackRange.End()) ||
 			hasJSDocCastBetween(cb.callback, call.Call) {
 			return nil
 		}

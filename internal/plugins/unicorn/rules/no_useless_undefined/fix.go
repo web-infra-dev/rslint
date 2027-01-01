@@ -75,7 +75,7 @@ func reportInitializer(ctx rule.RuleContext, node, left, value *ast.Node, isType
 				optionalAt = colon.Start
 			}
 		}
-		if utils.HasCommentInSpan(ctx.Comments.All(), start, value.End()) {
+		if ctx.Comments.HasInRange(start, value.End()) {
 			return nil
 		}
 		fixes := []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(start, value.End()))}
@@ -116,7 +116,7 @@ func lastArgumentFix(ctx rule.RuleContext, argument *ast.Node, onlyArgument bool
 		// Keep a trailing comma for the previous argument when one is present.
 		start = comma.Start
 	}
-	if utils.HasCommentInSpan(ctx.Comments.All(), start, end) {
+	if ctx.Comments.HasInRange(start, end) {
 		return nil
 	}
 	return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(start, end))}

@@ -111,7 +111,7 @@ var PreferRegexpTestRule = rule.Rule{
 			}, func() []rule.RuleSuggestion {
 				if length != nil {
 					for _, span := range length.removals(ruleCtx) {
-						if utils.HasCommentInSpan(ruleCtx.Comments.All(), span.Pos(), span.End()) {
+						if ruleCtx.Comments.HasInRange(span.Pos(), span.End()) {
 							return nil
 						}
 					}
@@ -216,7 +216,7 @@ func parenthesizedEnd(node *ast.Node) int {
 }
 
 func canRemoveSearchTail(ctx rule.RuleContext, node, search *ast.Node) bool {
-	return search == nil || !utils.HasCommentInSpan(ctx.Comments.All(), parenthesizedEnd(node), search.End())
+	return search == nil || !ctx.Comments.HasInRange(parenthesizedEnd(node), search.End())
 }
 
 type regexpAutofix struct {

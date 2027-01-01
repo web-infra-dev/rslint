@@ -48,10 +48,9 @@ var NoChainedComparisonRule = rule.Rule{
 				firstRange := utils.TrimNodeTextRange(ctx.SourceFile, inner.Left)
 				lastRange := utils.TrimNodeTextRange(ctx.SourceFile, binary.Right)
 				nodeRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
-				comments := ctx.Comments.All()
-				if utils.HasCommentInSpan(comments, nodeRange.Pos(), firstRange.Pos()) ||
-					utils.HasCommentInSpan(comments, firstRange.End(), lastRange.Pos()) ||
-					utils.HasCommentInSpan(comments, lastRange.End(), nodeRange.End()) {
+				if ctx.Comments.HasInRange(nodeRange.Pos(), firstRange.Pos()) ||
+					ctx.Comments.HasInRange(firstRange.End(), lastRange.Pos()) ||
+					ctx.Comments.HasInRange(lastRange.End(), nodeRange.End()) {
 					return nil
 				}
 				replacement := utils.TrimmedNodeText(ctx.SourceFile, left) + " && " +

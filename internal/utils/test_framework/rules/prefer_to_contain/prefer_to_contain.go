@@ -145,7 +145,7 @@ func hasComment(ctx rule.RuleContext, node *ast.Node) bool {
 		return false
 	}
 	span := utils.TrimNodeTextRange(ctx.SourceFile, node)
-	return utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End())
+	return ctx.Comments.HasInRange(span.Pos(), span.End())
 }
 
 func callArgumentsHaveComment(ctx rule.RuleContext, call *ast.Node) bool {
@@ -153,7 +153,7 @@ func callArgumentsHaveComment(ctx rule.RuleContext, call *ast.Node) bool {
 		return false
 	}
 	span, ok := testFramework.CallArgumentListRange(ctx.SourceFile, call)
-	return ok && utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End())
+	return ok && ctx.Comments.HasInRange(span.Pos(), span.End())
 }
 
 func BuildFixes(ctx rule.RuleContext, matched Match) []rule.RuleFix {
@@ -190,7 +190,7 @@ func BuildFixes(ctx rule.RuleContext, matched Match) []rule.RuleFix {
 		}
 		fixes = append(fixes, rule.RuleFixReplaceRange(span, text))
 	case !matched.ShouldHaveNot && matched.NotEntry != nil:
-		ranges, ok := testFramework.RemoveAccessorEntryRanges(ctx.SourceFile, ctx.Comments.All(), matched.NotEntry)
+		ranges, ok := testFramework.RemoveAccessorEntryRanges(ctx.SourceFile, ctx.Comments, matched.NotEntry)
 		if !ok {
 			return nil
 		}

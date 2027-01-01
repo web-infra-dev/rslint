@@ -36,7 +36,7 @@ var NoUselessFallbackInSpreadRule = rule.Rule{
 			}, func() []rule.RuleFix {
 				// The raw left operand retains its parentheses and their comments.
 				start, end := binary.Left.End(), logical.End()
-				if utils.HasCommentInSpan(ctx.Comments.All(), start, end) {
+				if ctx.Comments.HasInRange(start, end) {
 					return nil
 				}
 				fixes := []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(start, end))}

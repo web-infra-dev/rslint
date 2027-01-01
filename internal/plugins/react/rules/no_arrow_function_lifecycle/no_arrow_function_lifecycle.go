@@ -371,8 +371,7 @@ func buildFixes(ctx rule.RuleContext, member, fn, rawValue *ast.Node) []rule.Rul
 	var commentsBefore []*ast.CommentRange
 	var commentsAfter []*ast.CommentRange
 	if body.Kind != ast.KindBlock {
-		allComments := ctx.Comments.All()
-		commentsBefore = utils.CommentsInSpan(allComments, arrow.EqualsGreaterThanToken.End(), bodyStart)
+		commentsBefore = ctx.Comments.InRange(arrow.EqualsGreaterThanToken.End(), bodyStart)
 
 		var afterLimit int
 		if hasSemi {
@@ -382,7 +381,7 @@ func buildFixes(ctx rule.RuleContext, member, fn, rawValue *ast.Node) []rule.Rul
 		} else {
 			afterLimit = len(sourceText)
 		}
-		for _, comment := range utils.CommentsInSpan(allComments, bodyRange.End(), afterLimit) {
+		for _, comment := range ctx.Comments.InRange(bodyRange.End(), afterLimit) {
 			if hasSemi || comment.Pos() < rawValueEnd {
 				commentsAfter = append(commentsAfter, comment)
 				continue
@@ -448,12 +447,11 @@ func buildFixes(ctx rule.RuleContext, member, fn, rawValue *ast.Node) []rule.Rul
 		// closing `)` tokens between `bodyRange.End()` and `rawValueEnd` whose
 		// matching `(` was consumed by the head fix above.
 		if rawValueEnd > bodyRange.End() {
-			allComments := ctx.Comments.All()
-			if utils.HasCommentInSpan(allComments, bodyRange.End(), rawValueEnd) {
+			if ctx.Comments.HasInRange(bodyRange.End(), rawValueEnd) {
 				return nil
 			}
 			removeEnd := rawValueEnd
-			if hasSemi && !utils.HasCommentInSpan(allComments, rawValueEnd, member.End()) {
+			if hasSemi && !ctx.Comments.HasInRange(rawValueEnd, member.End()) {
 				removeEnd = member.End()
 			}
 			fixes = append(fixes, rule.RuleFixRemoveRange(core.NewTextRange(bodyRange.End(), removeEnd)))

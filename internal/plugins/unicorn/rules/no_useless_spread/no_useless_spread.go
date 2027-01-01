@@ -181,7 +181,7 @@ func checkObjectAssign(ctx rule.RuleContext, node *ast.Node) {
 		Description: "`Object.assign(…)` source object with only spread properties is unnecessary.",
 	}, func() []rule.RuleSuggestion {
 		objectRange := utils.TrimNodeTextRange(ctx.SourceFile, replacement)
-		if utils.HasCommentInSpan(ctx.Comments.All(), objectRange.Pos(), objectRange.End()) {
+		if ctx.Comments.HasInRange(objectRange.Pos(), objectRange.End()) {
 			return nil
 		}
 		arguments := make([]string, 0, len(properties))

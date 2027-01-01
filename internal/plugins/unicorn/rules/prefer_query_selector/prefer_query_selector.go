@@ -181,7 +181,7 @@ func getFirstElementAccess(ctx rule.RuleContext, call *ast.Node) *ast.Node {
 	if !ok || methodCall.Callee != parent || !isZeroLiteral(access.Arguments()[0]) {
 		return nil
 	}
-	if unicornutil.IsReferenceTarget(access) || utils.HasCommentInSpan(ctx.Comments.All(), utils.OutermostParenthesizedExpression(call).End(), access.End()) {
+	if unicornutil.IsReferenceTarget(access) || ctx.Comments.HasInRange(utils.OutermostParenthesizedExpression(call).End(), access.End()) {
 		return nil
 	}
 	return access

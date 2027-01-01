@@ -37,7 +37,7 @@ var JsxSortPropsRule = rule.Rule{
 	Name:   "react/jsx-sort-props",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
+		if !utils.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx
@@ -429,7 +429,6 @@ func sortableGroups(ctx rule.RuleContext, element *ast.Node, attrs []*ast.Node) 
 			group = nil
 		}
 	}
-	comments := ctx.Comments.All()
 	text := ctx.SourceFile.Text()
 	elementEnd := utils.TrimNodeTextRange(ctx.SourceFile, element).End()
 	for index := 0; index < len(attrs); index++ {
@@ -453,7 +452,7 @@ func sortableGroups(ctx rule.RuleContext, element *ast.Node, attrs []*ast.Node) 
 		if next != nil {
 			limit = utils.TrimNodeTextRange(ctx.SourceFile, next).Pos()
 		}
-		between := utils.CommentsInSpan(comments, r.End(), limit)
+		between := ctx.Comments.InRange(r.End(), limit)
 		line := scanner.ComputeLineOfPosition(ctx.SourceFile.ECMALineMap(), r.Pos())
 		absorbNext := func() {
 			nextRange := utils.TrimNodeTextRange(ctx.SourceFile, next)
@@ -464,7 +463,7 @@ func sortableGroups(ctx rule.RuleContext, element *ast.Node, attrs []*ast.Node) 
 			if index+2 < len(attrs) {
 				afterNextLimit = utils.TrimNodeTextRange(ctx.SourceFile, attrs[index+2]).Pos()
 			}
-			nextComments := utils.CommentsInSpan(comments, item.end, afterNextLimit)
+			nextComments := ctx.Comments.InRange(item.end, afterNextLimit)
 			if len(nextComments) == 1 && scanner.ComputeLineOfPosition(ctx.SourceFile.ECMALineMap(), nextRange.Pos()) == scanner.ComputeLineOfPosition(ctx.SourceFile.ECMALineMap(), nextComments[0].Pos()) {
 				item.end = nextComments[0].End()
 				if nextComments[0].Kind == ast.KindSingleLineCommentTrivia {

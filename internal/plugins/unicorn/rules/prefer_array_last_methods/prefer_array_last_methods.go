@@ -70,7 +70,7 @@ var PreferArrayLastMethodsRule = rule.Rule{
 				reportRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, outer.Property)
 				callRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 				ruleCtx.ReportRangeWithDeferredSuggestions(reportRange, message, func() []rule.RuleSuggestion {
-					if utils.HasCommentInSpan(ruleCtx.Comments.All(), callRange.Pos(), callRange.End()) {
+					if ruleCtx.Comments.HasInRange(callRange.Pos(), callRange.End()) {
 						return nil
 					}
 					fixes := []rule.RuleFix{

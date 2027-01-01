@@ -25,13 +25,9 @@ func RemoveMemberAccessorFixes(
 	ctx rule.RuleContext,
 	entry *ParsedJestFnMemberEntry,
 ) ([]rule.RuleFix, bool) {
-	var comments []*ast.CommentRange
-	if ctx.Comments != nil {
-		comments = ctx.Comments.All()
-	}
 	ranges, ok := testFramework.RemoveAccessorEntryRanges(
 		ctx.SourceFile,
-		comments,
+		ctx.Comments,
 		entry,
 	)
 	if !ok {

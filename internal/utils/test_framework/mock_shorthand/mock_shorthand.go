@@ -489,11 +489,11 @@ func resolvesTo(ctx rule.RuleContext, identifier *ast.Node, declaration *ast.Nod
 func DropsComment(ctx rule.RuleContext, replaced *ast.Node, kept *ast.Node) bool {
 	replacedRange := utils.TrimNodeTextRange(ctx.SourceFile, replaced)
 	if kept == nil {
-		return utils.HasCommentInSpan(ctx.Comments.All(), replacedRange.Pos(), replacedRange.End())
+		return ctx.Comments.HasInRange(replacedRange.Pos(), replacedRange.End())
 	}
 	keptRange := utils.TrimNodeTextRange(ctx.SourceFile, ast.SkipParentheses(kept))
-	return utils.HasCommentInSpan(ctx.Comments.All(), replacedRange.Pos(), keptRange.Pos()) ||
-		utils.HasCommentInSpan(ctx.Comments.All(), keptRange.End(), replacedRange.End())
+	return ctx.Comments.HasInRange(replacedRange.Pos(), keptRange.Pos()) ||
+		ctx.Comments.HasInRange(keptRange.End(), replacedRange.End())
 }
 
 // ArgumentText renders the expression as a shorthand's argument.

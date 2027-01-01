@@ -74,24 +74,23 @@ func buildSpyOnFixes(ctx rule.RuleContext, target sharedPreferSpyOn.Target) []ru
 	leftStart := rslintUtils.TrimNodeTextRange(ctx.SourceFile, bin.Left).Pos()
 	innerLeftStart := rslintUtils.TrimNodeTextRange(ctx.SourceFile, left).Pos()
 
-	comments := ctx.Comments.All()
-	if rslintUtils.HasCommentInSpan(comments, leftStart, innerLeftStart) ||
-		rslintUtils.HasCommentInSpan(comments, obj.End(), prop.Pos()) {
+	if ctx.Comments.HasInRange(leftStart, innerLeftStart) ||
+		ctx.Comments.HasInRange(obj.End(), prop.Pos()) {
 		return nil
 	}
 	if keptArg != nil {
 		argRange := rslintUtils.TrimNodeTextRange(ctx.SourceFile, keptArg)
-		if rslintUtils.HasCommentInSpan(comments, prop.End(), argRange.Pos()) ||
-			rslintUtils.HasCommentInSpan(comments, argRange.End(), jestFnEnd) {
+		if ctx.Comments.HasInRange(prop.End(), argRange.Pos()) ||
+			ctx.Comments.HasInRange(argRange.End(), jestFnEnd) {
 			return nil
 		}
-	} else if rslintUtils.HasCommentInSpan(comments, prop.End(), jestFnEnd) {
+	} else if ctx.Comments.HasInRange(prop.End(), jestFnEnd) {
 		return nil
 	}
 
 	closingFixes := wrappedJestFnChainClosingParenFixes(outerFnCall, bin.Right)
 	for _, fix := range closingFixes {
-		if rslintUtils.HasCommentInSpan(comments, fix.Range.Pos(), fix.Range.End()) {
+		if ctx.Comments.HasInRange(fix.Range.Pos(), fix.Range.End()) {
 			return nil
 		}
 	}

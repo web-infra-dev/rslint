@@ -58,7 +58,7 @@ func runWithOptions(ctx rule.RuleContext, opts noEmptyFunctionOptions, includeMe
 		}
 		hasComment := false
 		if ctx.Comments != nil {
-			hasComment = utils.HasCommentInSpan(ctx.Comments.All(), innerRange.Pos(), innerRange.End())
+			hasComment = ctx.Comments.HasInRange(innerRange.Pos(), innerRange.End())
 		} else {
 			hasComment = utils.HasCommentInsideNode(ctx.SourceFile, body)
 		}

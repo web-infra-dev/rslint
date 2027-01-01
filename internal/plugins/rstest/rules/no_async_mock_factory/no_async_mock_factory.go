@@ -600,7 +600,7 @@ func (scan *fileScan) removeAsyncSuggestion(factory *ast.Node, returned []*ast.N
 			keyword.Pos(),
 			ecmascript.SkipLeadingWhitespace(text, keyword.End(), len(text)),
 		)
-		if utils.HasCommentInSpan(ctx.Comments.All(), removal.Pos(), removal.End()) {
+		if ctx.Comments.HasInRange(removal.Pos(), removal.End()) {
 			return nil
 		}
 		return []rule.RuleSuggestion{{
@@ -645,9 +645,8 @@ func (scan *fileScan) unwrapPromiseResolveSuggestion(factory *ast.Node, returned
 	// argument — would be deleted with it.
 	wrapperRange := utils.TrimNodeTextRange(ctx.SourceFile, wrapper)
 	resolvedRange := utils.TrimNodeTextRange(ctx.SourceFile, resolved)
-	comments := ctx.Comments.All()
-	if utils.HasCommentInSpan(comments, wrapperRange.Pos(), resolvedRange.Pos()) ||
-		utils.HasCommentInSpan(comments, resolvedRange.End(), wrapperRange.End()) {
+	if ctx.Comments.HasInRange(wrapperRange.Pos(), resolvedRange.Pos()) ||
+		ctx.Comments.HasInRange(resolvedRange.End(), wrapperRange.End()) {
 		return nil
 	}
 

@@ -16,7 +16,7 @@ var NoNamespaceRule = rule.Rule{
 	Name:   "react/no-namespace",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		hasJSX := reactutil.SourceFileMayHaveJSXInContext(ctx)
+		hasJSX := utils.SourceFileMayHaveJSXInContext(ctx)
 		hasCreateElement := utils.SourceFileMayHaveIdentifierInContext(ctx, "createElement")
 		if !hasJSX && !hasCreateElement {
 			return nil

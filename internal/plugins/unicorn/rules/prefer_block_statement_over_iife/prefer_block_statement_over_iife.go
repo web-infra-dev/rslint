@@ -72,9 +72,8 @@ var PreferBlockStatementOverIIFERule = rule.Rule{
 					}
 					statementStart := scanner.GetTokenPosOfNode(statement, file, false)
 					bodyStart := scanner.GetTokenPosOfNode(body, file, false)
-					comments := ctx.Comments.All()
-					if utils.HasCommentInSpan(comments, statementStart, bodyStart) ||
-						utils.HasCommentInSpan(comments, body.End(), statement.End()) {
+					if ctx.Comments.HasInRange(statementStart, bodyStart) ||
+						ctx.Comments.HasInRange(body.End(), statement.End()) {
 						return nil
 					}
 					return []rule.RuleFix{rule.RuleFixReplaceRange(

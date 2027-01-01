@@ -530,7 +530,7 @@ func hasUnpreservedComments(ctx *rule.RuleContext, nodeRange core.TextRange, pre
 	if ctx.Comments == nil {
 		return false
 	}
-	comments := utils.CommentsInSpan(ctx.Comments.All(), nodeRange.Pos(), nodeRange.End())
+	comments := ctx.Comments.InRange(nodeRange.Pos(), nodeRange.End())
 	if len(comments) == 0 {
 		return false
 	}

@@ -154,7 +154,7 @@ var PreferObjectHasOwnRule = rule.Rule{
 					calleeRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, callee)
 					// A comment anywhere inside the callee would be dropped by
 					// the replacement, so the diagnostic carries no fix.
-					if utils.HasCommentInSpan(ruleCtx.Comments.All(), calleeRange.Pos(), calleeRange.End()) {
+					if ruleCtx.Comments.HasInRange(calleeRange.Pos(), calleeRange.End()) {
 						return nil
 					}
 					// The replacement opens with an identifier, so it needs a

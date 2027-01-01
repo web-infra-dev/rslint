@@ -89,7 +89,7 @@ func buildSuggestionFixes(ctx rule.RuleContext, match shared.Match, equalityMatc
 	case !match.ShouldHaveNot && notModifier != nil:
 		ranges, ok := testFramework.RemoveAccessorEntryRanges(
 			ctx.SourceFile,
-			ctx.Comments.All(),
+			ctx.Comments,
 			notModifier,
 		)
 		if !ok {
@@ -108,5 +108,5 @@ func hasComment(ctx rule.RuleContext, node *ast.Node) bool {
 		return false
 	}
 	textRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
-	return utils.HasCommentInSpan(ctx.Comments.All(), textRange.Pos(), textRange.End())
+	return ctx.Comments.HasInRange(textRange.Pos(), textRange.End())
 }

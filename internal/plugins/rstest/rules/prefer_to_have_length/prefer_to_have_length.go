@@ -4,7 +4,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/prefer_to_have_length"
 )
@@ -65,7 +64,7 @@ func buildFixes(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 		return nil
 	}
 
-	lengthRanges, ok := testFramework.RemoveAccessorEntryRanges(ctx.SourceFile, ctx.Comments.All(), &match.LengthEntry)
+	lengthRanges, ok := testFramework.RemoveAccessorEntryRanges(ctx.SourceFile, ctx.Comments, &match.LengthEntry)
 	if !ok {
 		return nil
 	}
@@ -83,7 +82,7 @@ func buildFixes(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 	for _, call := range []*ast.Node{parsed.HeadCall, parsed.MatcherCall} {
 		if call.AsCallExpression().TypeArguments != nil {
 			typeRange, ok := testFramework.CallTypeArgumentListRange(ctx.SourceFile, call)
-			if !ok || utils.HasCommentInSpan(ctx.Comments.All(), typeRange.Pos(), typeRange.End()) {
+			if !ok || ctx.Comments.HasInRange(typeRange.Pos(), typeRange.End()) {
 				return nil
 			}
 			fixes = append(fixes, rule.RuleFixRemoveRange(typeRange))

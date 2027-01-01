@@ -154,9 +154,8 @@ func reportExtreme(ctx rule.RuleContext, node, source *ast.Node, method, extreme
 			return nil
 		}
 		sourceSpan := utils.TrimNodeTextRange(ctx.SourceFile, source)
-		comments := ctx.Comments.All()
-		if utils.HasCommentInSpan(comments, span.Pos(), sourceSpan.Pos()) ||
-			utils.HasCommentInSpan(comments, sourceSpan.End(), span.End()) {
+		if ctx.Comments.HasInRange(span.Pos(), sourceSpan.Pos()) ||
+			ctx.Comments.HasInRange(sourceSpan.End(), span.End()) {
 			return nil
 		}
 		sourceText := ctx.SourceFile.Text()[sourceSpan.Pos():sourceSpan.End()]

@@ -93,7 +93,7 @@ var PreferArrayIndexOfRule = rule.Rule{
 					if !classified {
 						classified = true
 						callbackRange = utils.TrimNodeTextRange(ctx.SourceFile, callback)
-						if utils.HasCommentInSpan(ctx.Comments.All(), callbackRange.Pos(), callbackRange.End()) {
+						if ctx.Comments.HasInRange(callbackRange.Pos(), callbackRange.End()) {
 							return nil
 						}
 						// A cast on the callback would become a cast on the search value.

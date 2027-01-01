@@ -177,7 +177,7 @@ var ForbidElementsRule = rule.Rule{
 		if len(indexed) == 0 {
 			return nil
 		}
-		hasJSX := reactutil.SourceFileMayHaveJSXInContext(ctx)
+		hasJSX := utils.SourceFileMayHaveJSXInContext(ctx)
 		hasCreateElement := utils.SourceFileMayHaveIdentifierInContext(ctx, "createElement")
 		if !hasJSX && !hasCreateElement {
 			return nil

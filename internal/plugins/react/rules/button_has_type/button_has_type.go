@@ -41,7 +41,7 @@ var ButtonHasTypeRule = rule.Rule{
 	Name:   "react/button-has-type",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		hasJSX := reactutil.SourceFileMayHaveJSXInContext(ctx)
+		hasJSX := utils.SourceFileMayHaveJSXInContext(ctx)
 		hasCreateElement := utils.SourceFileMayHaveIdentifierInContext(ctx, "createElement")
 		if !hasJSX && !hasCreateElement {
 			return nil

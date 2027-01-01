@@ -119,9 +119,8 @@ func checkLog(ctx rule.RuleContext, node *ast.Node) {
 	report(ctx, node, method, description, autofix, func() []rule.RuleFix {
 		nodeRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
 		argumentRange := utils.TrimNodeTextRange(ctx.SourceFile, argument)
-		comments := ctx.Comments.All()
-		if utils.HasCommentInSpan(comments, nodeRange.Pos(), argumentRange.Pos()) ||
-			utils.HasCommentInSpan(comments, argumentRange.End(), nodeRange.End()) {
+		if ctx.Comments.HasInRange(nodeRange.Pos(), argumentRange.Pos()) ||
+			ctx.Comments.HasInRange(argumentRange.End(), nodeRange.End()) {
 			return nil
 		}
 		return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node,
@@ -208,7 +207,7 @@ func checkSqrt(ctx *rule.RuleContext, node *ast.Node) {
 		for _, square := range squares {
 			left := square.AsBinaryExpression().Left
 			start, end := left.End(), square.End()
-			if utils.HasCommentInSpan(ctx.Comments.All(), start, end) {
+			if ctx.Comments.HasInRange(start, end) {
 				return nil
 			}
 			fixes = append(fixes, rule.RuleFixRemoveRange(core.NewTextRange(start, end)))

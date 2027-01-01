@@ -50,12 +50,11 @@ func (s *noUselessRenameState) hasCommentInSpan(start, end int) bool {
 	if start >= end {
 		return false
 	}
+	if s.ctx.Comments != nil {
+		return s.ctx.Comments.HasInRange(start, end)
+	}
 	if !s.commentsOk {
-		if s.ctx.Comments != nil {
-			s.comments = s.ctx.Comments.All()
-		} else {
-			s.comments = utils.CollectSourceFileComments(s.ctx.SourceFile)
-		}
+		s.comments = utils.CollectSourceFileComments(s.ctx.SourceFile)
 		s.commentsOk = true
 	}
 	return utils.HasCommentInSpan(s.comments, start, end)

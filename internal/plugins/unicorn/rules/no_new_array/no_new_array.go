@@ -36,7 +36,7 @@ var NoNewArrayRule = rule.Rule{
 						return nil
 					}
 					// Replacing the whole constructor must not discard comments.
-					if utils.HasCommentInSpan(ctx.Comments.All(), nodeRange.Pos(), nodeRange.End()) {
+					if ctx.Comments.HasInRange(nodeRange.Pos(), nodeRange.End()) {
 						return nil
 					}
 					if argument.Kind != ast.KindSpreadElement {
