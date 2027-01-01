@@ -205,12 +205,12 @@ export function createWorkerRuntime(deps: WorkerRuntimeDeps): {
       },
       include: ['**/*.ts'],
     };
-    // Config is delivered per-request over IPC (data.config → Go HandleLint),
-    // never read from the VFS, so the default volume only seeds the source
-    // file and its tsconfig.
+    // Config and source files arrive per-request over IPC (data.config and
+    // data.fileContents → Go OverlayVFS), so seed only the default tsconfig.
+    // Seeding a sample `/index.ts` would shadow same-basename `.tsx`/`.js`/`.jsx`
+    // overlays during TypeScript project discovery.
     const initialFiles: Record<string, string> = {
       '/tsconfig.json': JSON.stringify(tsconfig),
-      '/index.ts': 'let a:any; a.b = 10',
     };
     innerFs = memfs.Volume.fromJSON(initialFiles);
     // Store inner_fs globally so callers inspecting the worker global can access it

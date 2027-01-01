@@ -104,14 +104,27 @@ describe('rslint-wasm worker runtime', () => {
     expect(posted).toHaveLength(postedBeforeError);
   });
 
-  test('fs.readFileSync and fs.openSync return values from memfs', async () => {
+  test('fs.readFileSync and fs.openSync return values from memfs without pre-seeding /index.ts', async () => {
     const { fs, runtime } = setupRuntime();
     await runtime.handleRequest({
       data: { kind: 'init', data: { wasmURL: 'mock.wasm' } },
     } as MessageEvent);
 
-    const content = fs.readFileSync('/index.ts', 'utf8');
-    expect(content).toBe('let a:any; a.b = 10');
+    const innerFs = runtime.getInnerFs();
+    expect(innerFs.existsSync('/index.ts')).toBe(false);
+    const rootEntries = await new Promise<string[]>((resolve, reject) => {
+      fs.readdir('/', (err: Error | null, files: string[]) => {
+        if (err) reject(err);
+        else resolve(files);
+      });
+    });
+    expect(rootEntries).toEqual(['tsconfig.json']);
+
+    const content = fs.readFileSync('/tsconfig.json', 'utf8');
+    expect(JSON.parse(content)).toEqual({
+      compilerOptions: { strictNullChecks: true },
+      include: ['**/*.ts'],
+    });
 
     const fd = fs.openSync('/tsconfig.json', 'r');
     expect(typeof fd).toBe('number');
@@ -123,13 +136,14 @@ describe('rslint-wasm worker runtime', () => {
     await runtime.handleRequest({
       data: { kind: 'init', data: { wasmURL: 'mock.wasm' } },
     } as MessageEvent);
+    runtime.getInnerFs().writeFileSync('/sample.ts', 'let a:any; a.b = 10');
 
     // Case 1: stdin already has a queued message when reading a regular file
     await runtime.handleRequest({
       data: { id: 10, kind: 'lint', data: { tag: 'keep-me' } },
     } as MessageEvent);
 
-    const fd1 = fs.openSync('/index.ts', 'r');
+    const fd1 = fs.openSync('/sample.ts', 'r');
     const buf1 = new Uint8Array(64);
     let calls1 = 0;
     const bytesRead1 = await new Promise<number>((resolve, reject) => {
@@ -152,7 +166,7 @@ describe('rslint-wasm worker runtime', () => {
 
     // Case 2: stdin is empty when reading a regular file; a subsequent stdin
     // write must NOT re-invoke the file read callback or overwrite its buffer
-    const fd2 = fs.openSync('/index.ts', 'r');
+    const fd2 = fs.openSync('/sample.ts', 'r');
     const buf2 = new Uint8Array(64);
     let calls2 = 0;
     const bytesRead2 = await new Promise<number>((resolve, reject) => {
@@ -454,6 +468,7 @@ describe('rslint-wasm worker runtime', () => {
     );
 
     const innerFs = runtime.getInnerFs();
+    const initialTsconfig = innerFs.readFileSync('/tsconfig.json', 'utf8');
 
     const relativeReq = {
       id: 1,
@@ -465,6 +480,7 @@ describe('rslint-wasm worker runtime', () => {
         fileContents: {
           'src/entry.ts': 'const = ;',
           '/index.ts': 'export const overridden = 1;',
+          '/tsconfig.json': '{"compilerOptions":{}}',
         },
       },
     };
@@ -487,9 +503,10 @@ describe('rslint-wasm worker runtime', () => {
     );
 
     // Base memfs volume remains completely untouched by per-request overlays.
-    expect(innerFs.readFileSync('/index.ts', 'utf8')).toBe(
-      'let a:any; a.b = 10',
+    expect(innerFs.readFileSync('/tsconfig.json', 'utf8')).toBe(
+      initialTsconfig,
     );
+    expect(innerFs.existsSync('/index.ts')).toBe(false);
     expect(innerFs.existsSync('/src')).toBe(false);
     expect(innerFs.existsSync('/src/entry.ts')).toBe(false);
     expect(innerFs.existsSync('/project')).toBe(false);
@@ -567,8 +584,11 @@ describe('rslint-wasm worker runtime', () => {
     });
 
     const fileOpenErr = await new Promise<any>((resolve) => {
-      fs.open('/index.ts', fs.constants.O_DIRECTORY, 0, (err: Error | null) =>
-        resolve(err),
+      fs.open(
+        '/tsconfig.json',
+        fs.constants.O_DIRECTORY,
+        0,
+        (err: Error | null) => resolve(err),
       );
     });
     expect(fileOpenErr?.code).toBe('ENOTDIR');
