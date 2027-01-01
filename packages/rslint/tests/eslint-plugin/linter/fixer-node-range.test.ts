@@ -675,6 +675,42 @@ describe('applyOptionDefaults', () => {
     expect(filledFrozenSym[0][marked]).toBe('strict');
     expect(filledFrozenSym[0].added).toBe(true);
     expect('added' in frozenSymbolDefault).toBe(false);
+
+    // 5. Transparent Proxy defaults merge on partial plain overrides and fill
+    //    schema defaults on the real Proxy receiver (matching ESLint).
+    const proxyOverrideTarget = { mode: 'strict', warn: true };
+    const proxyOverride = applyOptionDefaults(
+      [{ policy: { warn: false } }],
+      undefined,
+      [{ policy: new Proxy(proxyOverrideTarget, {}) }],
+    ) as Array<{ policy: { mode: string; warn: boolean } }>;
+    expect(proxyOverride[0].policy).toEqual({ mode: 'strict', warn: false });
+    expect(proxyOverrideTarget.warn).toBe(true);
+
+    const proxySchemaTarget: { mode: string; warn: boolean; extra?: boolean } =
+      { mode: 'strict', warn: true };
+    const proxyPolicy = new Proxy(proxySchemaTarget, {});
+    const proxySchemaFilled = applyOptionDefaults(
+      [{ other: true }],
+      [
+        {
+          type: 'object',
+          properties: {
+            policy: {
+              type: 'object',
+              properties: { extra: { type: 'boolean', default: true } },
+            },
+          },
+        },
+      ],
+      [{ policy: proxyPolicy }],
+    ) as Array<{
+      policy: { mode: string; warn: boolean; extra?: boolean };
+      other: boolean;
+    }>;
+    expect(proxySchemaFilled[0].policy).toBe(proxyPolicy);
+    expect(proxySchemaFilled[0].policy.extra).toBe(true);
+    expect(proxySchemaFilled[0].policy.mode).toBe('strict');
   });
 
   test('clones Node Buffers and sibling binary views over one shared per-file ArrayBuffer', () => {

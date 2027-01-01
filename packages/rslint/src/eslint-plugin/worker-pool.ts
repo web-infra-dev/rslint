@@ -1285,8 +1285,7 @@ export class WorkerPool {
     if (this.opts.workerCount === 0) return;
 
     const onAbort = (): void => {
-      this.shutdownPromise ??= this.close(true);
-      void this.shutdownPromise.catch(() => undefined);
+      void this.beginShutdown(true).catch(() => undefined);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
     try {
@@ -1300,15 +1299,13 @@ export class WorkerPool {
         ),
       );
       if (signal?.aborted) {
-        this.shutdownPromise ??= this.close(true);
-        await this.shutdownPromise;
+        await this.beginShutdown(true);
         throw initAbortError(signal);
       }
       const failure = settled.find((result) => result.status === 'rejected');
       if (failure) {
         // Init failure and concurrent shutdown must await the same teardown.
-        this.shutdownPromise ??= this.close(true);
-        await this.shutdownPromise;
+        await this.beginShutdown(true);
         throw failure.reason instanceof Error
           ? failure.reason
           : new Error(`worker spawn rejected: ${String(failure.reason)}`);
@@ -2307,7 +2304,12 @@ export class WorkerPool {
   /** Graceful shutdown — message all workers, wait for exit. */
   // rslint-disable-next-line @typescript-eslint/promise-function-async -- Repeated calls share this exact promise.
   shutdown(): Promise<void> {
-    this.shutdownPromise ??= this.close();
+    return this.beginShutdown(false);
+  }
+
+  // rslint-disable-next-line @typescript-eslint/promise-function-async -- First caller chooses forced vs graceful; all callers join the same promise.
+  private beginShutdown(force = false): Promise<void> {
+    this.shutdownPromise ??= this.close(force);
     return this.shutdownPromise;
   }
 

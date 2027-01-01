@@ -1687,12 +1687,6 @@ func failedLookupPathSetMatches(failedLookups map[tspath.PathKey]struct{}, path 
 	})
 }
 
-func failedLookupKeyMatches(failedKey tspath.PathKey, path tspath.PathKey) bool {
-	return pathOrAncestorMatches(path, func(candidate tspath.PathKey) bool {
-		return failedKey == candidate
-	})
-}
-
 func (s *lintProgramState) failedLookupMatches(id *eventPathIdentity) bool {
 	if len(s.failedLookups) == 0 {
 		return false
@@ -1724,6 +1718,11 @@ func (s *lintProgramState) trackerSeenFileMatches(id *eventPathIdentity, baseFS 
 			return true
 		}
 	}
+	eventKeys := make(map[tspath.PathKey]struct{}, 4)
+	matchesProjectRoots(s.root, s.commandLines, id, func(key tspath.PathKey) bool {
+		eventKeys[key] = struct{}{}
+		return false
+	})
 	cs := hostfs.VFSCaseSensitivity(baseFS)
 	currentDirectory := ""
 	if s.program != nil {
@@ -1735,10 +1734,7 @@ func (s *lintProgramState) trackerSeenFileMatches(id *eventPathIdentity, baseFS 
 		if fileName == "" || tspath.GetBaseFileName(fileName) == lintProgramDirectoryWatchName {
 			return true
 		}
-		seenKey := hostfs.PathKey(fileName, currentDirectory, cs)
-		if matchesProjectRoots(s.root, s.commandLines, id, func(key tspath.PathKey) bool {
-			return key == seenKey
-		}) {
+		if _, ok := eventKeys[hostfs.PathKey(fileName, currentDirectory, cs)]; ok {
 			matched = true
 			return false
 		}
@@ -1756,6 +1752,14 @@ func (s *lintProgramState) trackerFailedLookupMatches(id *eventPathIdentity, bas
 	if s.tracker.failedLookups.Has(id.fileName) {
 		return true
 	}
+	ancestorKeys := make(map[tspath.PathKey]struct{}, 8)
+	matchesProjectRoots(s.root, s.commandLines, id, func(path tspath.PathKey) bool {
+		pathOrAncestorMatches(path, func(candidate tspath.PathKey) bool {
+			ancestorKeys[candidate] = struct{}{}
+			return false
+		})
+		return false
+	})
 	cs := hostfs.VFSCaseSensitivity(baseFS)
 	currentDirectory := ""
 	if s.program != nil {
@@ -1771,9 +1775,7 @@ func (s *lintProgramState) trackerFailedLookupMatches(id *eventPathIdentity, bas
 			return true
 		}
 		return forEachFailedLookupKey(fileName, currentDirectory, cs, lookupFS, func(failedKey tspath.PathKey) bool {
-			if matchesProjectRoots(s.root, s.commandLines, id, func(path tspath.PathKey) bool {
-				return failedLookupKeyMatches(failedKey, path)
-			}) {
+			if _, ok := ancestorKeys[failedKey]; ok {
 				matched = true
 				return false
 			}

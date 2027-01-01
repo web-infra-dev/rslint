@@ -92,17 +92,24 @@ func (c *singleFlightCache[K, V]) getOrCompute(
 	}
 }
 
-// NewProgramModuleResolver wraps TypeScript's per-Program DefaultResolver with
-// non-relative ancestor-directory canonicalization and single-flight
-// deduplication scoped strictly to one Program. Each Program retains its own
+// NewProgramModuleResolverWithScope wraps TypeScript's per-Program
+// DefaultResolver with non-relative ancestor-directory canonicalization and
+// single-flight deduplication scoped strictly to one Program, returning the
+// stronger [ProgramModuleResolver] interface. Each Program retains its own
 // private packagejson.InfoCache and resolution state, so sibling Programs never
 // share mutable caches or manifest entries.
-func NewProgramModuleResolver(opts module.ResolverOptions) module.Resolver {
+func NewProgramModuleResolverWithScope(opts module.ResolverOptions) ProgramModuleResolver {
 	if isNilInterface(opts.Host) || IsNilFS(opts.Host.FS()) {
 		return nil
 	}
 	inner := module.NewResolver(opts)
 	return WrapProgramModuleResolver(inner, opts.Host.FS(), opts.CompilerOptions, opts.TypingsLocation)
+}
+
+// NewProgramModuleResolver adapts [NewProgramModuleResolverWithScope] to the
+// exact [compiler.ProgramFactories.CreateModuleResolver] signature.
+func NewProgramModuleResolver(opts module.ResolverOptions) module.Resolver {
+	return NewProgramModuleResolverWithScope(opts)
 }
 
 // WrapProgramModuleResolver wraps an existing [*module.DefaultResolver] with

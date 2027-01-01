@@ -99,33 +99,9 @@ export function applyOptionDefaults(
   // eagerly.
   if (hasDefaultOptions) {
     let defaultSeen: Map<object, unknown> | undefined;
-    const singleDefaultSlot = defaultOptions.length === 1;
     for (let i = 0; i < defaultOptions.length; i++) {
       const d = defaultOptions[i];
       if (d === undefined) continue;
-      if (singleDefaultSlot && ua[i] === undefined) {
-        if (d !== null && typeof d === 'object') {
-          // Fast path for ordinary mutable plain-JSON defaultOptions (e.g.
-          // `unicorn/no-null` `[{ checkStrictEquality: false }]`): avoid
-          // allocating `Map` or running frozen-tree checks when no object in
-          // the tree is frozen, aliased, or non-plain.
-          const fast = walkPlainJson(
-            d,
-            'try-clone',
-            0,
-            new Set<object>(),
-            true,
-          );
-          if (fast !== NOT_PLAIN_JSON) {
-            hasObjectSlot = true;
-            ua[i] = fast;
-            continue;
-          }
-        } else {
-          ua[i] = d;
-          continue;
-        }
-      }
       if (d !== null && typeof d === 'object') {
         defaultSeen ??= new Map<object, unknown>();
         const merged = mergeDefault(ua[i], d, defaultSeen);
@@ -289,7 +265,12 @@ function fillSchemaPropertyDefaults(
 }
 
 function isPlainObject(value: unknown): value is Record<PropertyKey, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    Array.isArray(value) ||
+    types.isProxy(value)
+  ) {
     return false;
   }
   const proto: unknown = Object.getPrototypeOf(value);
@@ -303,8 +284,7 @@ function isBuiltInExoticObject(value: object): boolean {
     types.isMap(value) ||
     types.isSet(value) ||
     types.isAnyArrayBuffer(value) ||
-    ArrayBuffer.isView(value) ||
-    types.isProxy(value)
+    ArrayBuffer.isView(value)
   );
 }
 
@@ -581,7 +561,6 @@ function walkPlainJson(
   mode: PlainJsonWalkMode,
   depth: number,
   seen?: Set<object>,
-  bailOnFrozen = false,
 ): unknown {
   if (value === null || value === undefined) return value;
   const t = typeof value;
@@ -593,7 +572,6 @@ function walkPlainJson(
   if (validate) {
     if (
       depth > MAX_PLAIN_JSON_DEPTH ||
-      (bailOnFrozen && Object.isFrozen(value)) ||
       seen!.has(value) ||
       types.isProxy(value) ||
       Object.getOwnPropertySymbols(value).length !== 0
@@ -619,7 +597,7 @@ function walkPlainJson(
     for (let i = 0; i < len; i++) {
       const item = validate ? readOwnEnumerableDataValue(value, i) : value[i];
       if (item === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
-      const next = walkPlainJson(item, mode, depth + 1, seen, bailOnFrozen);
+      const next = walkPlainJson(item, mode, depth + 1, seen);
       if (next === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
       if (copy !== undefined) copy[i] = next;
     }
@@ -645,7 +623,7 @@ function walkPlainJson(
       ? readOwnEnumerableDataValue(value, key)
       : record[key];
     if (item === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
-    const next = walkPlainJson(item, mode, depth + 1, seen, bailOnFrozen);
+    const next = walkPlainJson(item, mode, depth + 1, seen);
     if (next === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
     if (copy !== undefined) setOwnDataProperty(copy, key, next);
   }
