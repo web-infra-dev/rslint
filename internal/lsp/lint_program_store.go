@@ -204,6 +204,7 @@ type lintProgramState struct {
 	// failedLookups so late reads of updated external files never leave stale
 	// CachedByFS / Cached / CachedByUniverse entries on cacheForCompiler(program).
 	pendingBorrowedUpdates map[tspath.PathKey]pendingBorrowedUpdate
+	ownerDocGenerations    map[lsproto.DocumentUri]uint64
 	metadata               *lintProjectMetadata
 }
 
@@ -220,6 +221,7 @@ type evictedProgramDeps struct {
 type lintProgramRequest struct {
 	store             *lintProgramStore
 	storeGeneration   uint64
+	docGeneration     uint64
 	ctx               context.Context
 	uri               lsproto.DocumentUri
 	overlayFiles      map[string]string
@@ -278,9 +280,14 @@ func (s *lintProgramStore) request(
 	if target.CanonicalParentPath != "" {
 		target.CanonicalParentPath = tspath.NormalizePath(target.CanonicalParentPath)
 	}
+	var docGeneration uint64
+	if s.server != nil {
+		docGeneration = s.server.docGeneration[uri]
+	}
 	return &lintProgramRequest{
 		store:             s,
 		storeGeneration:   s.generation,
+		docGeneration:     docGeneration,
 		ctx:               ctx,
 		uri:               uri,
 		target:            target,
@@ -486,6 +493,7 @@ func (r *lintProgramRequest) load(
 	state.tracker.reset()
 	program := state.program
 	allGraphsReused := true
+	declarationChanged := false
 	for _, dirtyPath := range sortedLintProgramPaths(state.dirtyFiles) {
 		oldSourceFile := program.GetSourceFileByPath(dirtyPath)
 		if oldSourceFile == nil {
@@ -507,6 +515,9 @@ func (r *lintProgramRequest) load(
 			!lintProgramGraphReusable(program, updated, oldSourceFile, newSourceFile) {
 			return r.rebuild(configFileName, state.metadata)
 		}
+		if oldSourceFile.IsDeclarationFile || (newSourceFile != nil && newSourceFile.IsDeclarationFile) {
+			declarationChanged = true
+		}
 		program = updated
 		if !graphReused {
 			allGraphsReused = false
@@ -520,6 +531,9 @@ func (r *lintProgramRequest) load(
 	state.program = program
 	state.overlayFS = r.overlayFS
 	if allGraphsReused {
+		if declarationChanged {
+			state.memoryWeight = lspProgramMemoryWeight(program)
+		}
 		state.sources.UpdateProgramForReusedGraph(program, r.overlayFS)
 	} else {
 		state.memoryWeight = lspProgramMemoryWeight(program)
@@ -674,6 +688,10 @@ func (r *lintProgramRequest) result(
 			r.borrowedState = state
 		}
 		state.rememberSelectedTarget(r.target, r.store.server.fs)
+		if state.ownerDocGenerations == nil {
+			state.ownerDocGenerations = make(map[lsproto.DocumentUri]uint64)
+		}
+		state.ownerDocGenerations[r.uri] = r.docGeneration
 		r.store.accessSeq++
 		state.lastUsed = r.store.accessSeq
 		r.usedKey = r.key(configFileName)
@@ -721,30 +739,75 @@ func (r *lintProgramRequest) finalizeCtx() context.Context {
 	return r.ctx
 }
 
-func (r *lintProgramRequest) requeueMatchedPendingOwners(updateOwner bool, open bool) {
+func (s *Server) invalidateMatchedPendingDocument(uri lsproto.DocumentUri) {
+	if s.docGeneration == nil {
+		s.docGeneration = make(map[lsproto.DocumentUri]uint64)
+	}
+	s.docGeneration[uri]++
+	delete(s.diagnostics, uri)
+	delete(s.diagnosticInputs, uri)
+	delete(s.codeActionSuppressed, uri)
+	if result := s.pendingDiagnosticResult; result != nil && result.uri == uri {
+		result.close()
+		s.pendingDiagnosticResult = nil
+	}
+	s.queueDiagnostics(uri)
+}
+
+func (r *lintProgramRequest) requeueMatchedPendingOwners(updateOwner bool, open bool, replaced bool) {
 	if r.store == nil || r.store.server == nil || !r.store.server.initialized {
 		return
 	}
 	server := r.store.server
-	affected := r.store.ownersForKeys(map[lintProgramKey]struct{}{r.usedKey: {}})
-	slices.Sort(affected)
-	queued := make(map[lsproto.DocumentUri]struct{}, len(affected)+1)
-	for _, owner := range affected {
-		if _, ownerOpen := server.documents[owner]; !ownerOpen {
-			continue
+	invalidateIfCurrent := func(uri lsproto.DocumentUri, expectedGen uint64, checkGen bool) {
+		if _, isOpen := server.documents[uri]; !isOpen {
+			return
 		}
-		if _, done := queued[owner]; done {
-			continue
+		if checkGen && server.docGeneration[uri] != expectedGen {
+			return
 		}
-		queued[owner] = struct{}{}
-		server.queueDiagnostics(owner)
+		server.invalidateMatchedPendingDocument(uri)
+	}
+	if r.usedState != nil && r.usedState.borrowers > 0 {
+		if open && (updateOwner || r.store.documentPrograms[r.uri] == r.usedKey) {
+			invalidateIfCurrent(r.uri, r.docGeneration, true)
+		}
+		return
+	}
+	var candidates []lsproto.DocumentUri
+	seen := make(map[lsproto.DocumentUri]struct{})
+	addCandidate := func(uri lsproto.DocumentUri) {
+		if _, exists := seen[uri]; !exists {
+			seen[uri] = struct{}{}
+			candidates = append(candidates, uri)
+		}
+	}
+	if r.usedState != nil {
+		for uri := range r.usedState.ownerDocGenerations {
+			addCandidate(uri)
+		}
+	}
+	if !replaced {
+		for _, owner := range r.store.ownersForKeys(map[lintProgramKey]struct{}{r.usedKey: {}}) {
+			addCandidate(owner)
+		}
 	}
 	if updateOwner && open {
-		if _, stillOpen := server.documents[r.uri]; stillOpen {
-			if _, done := queued[r.uri]; !done {
-				server.queueDiagnostics(r.uri)
+		addCandidate(r.uri)
+	}
+	slices.Sort(candidates)
+	for _, uri := range candidates {
+		if r.usedState != nil {
+			if expectedGen, tracked := r.usedState.ownerDocGenerations[uri]; tracked {
+				invalidateIfCurrent(uri, expectedGen, true)
+				continue
 			}
 		}
+		if uri == r.uri {
+			invalidateIfCurrent(uri, r.docGeneration, true)
+			continue
+		}
+		invalidateIfCurrent(uri, 0, false)
 	}
 }
 
@@ -755,7 +818,7 @@ func (r *lintProgramRequest) evictMatchedPendingState(updateOwner bool, open boo
 			r.store.deleteProjectMetadata(r.usedState.metadata.configPath)
 		}
 	}
-	r.requeueMatchedPendingOwners(updateOwner, open)
+	r.requeueMatchedPendingOwners(updateOwner, open, false)
 }
 
 func (r *lintProgramRequest) finalize() {
@@ -779,7 +842,7 @@ func (r *lintProgramRequest) finalize() {
 			if matched {
 				_, open := r.store.server.documents[r.uri]
 				updateOwner := open && r.store.documentPrograms[r.uri] == r.previousOwner
-				r.requeueMatchedPendingOwners(updateOwner, open)
+				r.requeueMatchedPendingOwners(updateOwner, open, true)
 			}
 		}
 		return
@@ -794,9 +857,13 @@ func (r *lintProgramRequest) finalize() {
 	}
 	ctx := r.finalizeCtx()
 	if ctx.Err() != nil {
-		if r.usedState != nil && r.usedState.borrowers == 0 && len(r.usedState.pendingBorrowedUpdates) > 0 {
-			if r.usedState.consumePendingBorrowedUpdatesMatchIncludingTracker(r.store.server.fs) {
-				r.evictMatchedPendingState(updateOwner, open)
+		if r.usedState != nil && len(r.usedState.pendingBorrowedUpdates) > 0 {
+			if r.usedState.borrowers == 0 {
+				if r.usedState.consumePendingBorrowedUpdatesMatchIncludingTracker(r.store.server.fs) {
+					r.evictMatchedPendingState(updateOwner, open)
+				}
+			} else if r.usedState.matchesPendingBorrowedUpdates(r.store.server.fs) {
+				r.requeueMatchedPendingOwners(updateOwner, open, false)
 			}
 		}
 		return
@@ -847,6 +914,13 @@ func (r *lintProgramRequest) finalize() {
 		if !owned {
 			return
 		}
+	} else if len(r.usedState.pendingBorrowedUpdates) > 0 &&
+		r.usedState.matchesPendingBorrowedUpdates(r.store.server.fs) {
+		if _, open := r.store.server.documents[r.uri]; updateOwner && open && r.store.programs[r.usedKey] == r.usedState {
+			r.store.documentPrograms[r.uri] = r.usedKey
+		}
+		r.requeueMatchedPendingOwners(updateOwner, open, false)
+		return
 	}
 	if _, open := r.store.server.documents[r.uri]; updateOwner && open && r.store.programs[r.usedKey] == r.usedState {
 		r.store.documentPrograms[r.uri] = r.usedKey
@@ -1711,6 +1785,41 @@ func forEachFailedLookupKey(
 	return true
 }
 
+func (s *lintProgramState) forEachSeenFileKey(
+	fileName string,
+	currentDirectory string,
+	cs tspath.CaseSensitivity,
+	resolver *canonicalSourcePathResolver,
+	visit func(tspath.PathKey) bool,
+) bool {
+	if !visit(hostfs.PathKey(fileName, currentDirectory, cs)) {
+		return false
+	}
+	resolved := tspath.NormalizePath(fileName)
+	if currentDirectory != "" && !tspath.IsRootedDiskPath(resolved) && !tspath.IsDynamicFileName(resolved) {
+		resolved = tspath.ResolvePath(currentDirectory, resolved)
+	}
+	if bundled.IsBundled(resolved) || !tspath.IsRootedDiskPath(resolved) {
+		return true
+	}
+	var canonical string
+	if s.overlayFS != nil {
+		pathID := lspLexicalPathID(resolved, resolver.caseSensitive)
+		if pathID == s.overlayFS.lexicalPathID || pathID == s.overlayFS.canonicalPathID {
+			canonical = s.overlayFS.canonicalPath
+		}
+	}
+	if canonical == "" {
+		canonical = resolver.resolveCanonicalPath(resolved)
+	}
+	if canonical != "" && canonical != resolved {
+		if !visit(hostfs.PathKey(canonical, currentDirectory, cs)) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *lintProgramState) recordLookups(
 	lookups lintProgramLookups,
 	lookupFS vfs.FS,
@@ -1730,11 +1839,17 @@ func (s *lintProgramState) recordLookups(
 			return true
 		})
 	}
-	for _, fileName := range lookups.seenFiles {
-		if fileName == "" || tspath.GetBaseFileName(fileName) == lintProgramDirectoryWatchName {
-			continue
+	if len(lookups.seenFiles) > 0 {
+		resolver := newCanonicalSourcePathResolver(lookupFS, baseFS)
+		for _, fileName := range lookups.seenFiles {
+			if fileName == "" || tspath.GetBaseFileName(fileName) == lintProgramDirectoryWatchName {
+				continue
+			}
+			s.forEachSeenFileKey(fileName, currentDirectory, cs, &resolver, func(key tspath.PathKey) bool {
+				s.seenFiles[key] = struct{}{}
+				return true
+			})
 		}
-		s.seenFiles[hostfs.PathKey(fileName, currentDirectory, cs)] = struct{}{}
 	}
 }
 
@@ -1803,17 +1918,24 @@ func (s *lintProgramState) trackerSeenFileMatches(id *eventPathIdentity, baseFS 
 	if s.program != nil {
 		currentDirectory = s.program.GetCurrentDirectory().AsString()
 	}
+	lookupFS := baseFS
+	if s.tracker.FS != nil && s.tracker.Inner != nil {
+		lookupFS = s.tracker.Inner
+	}
+	resolver := newCanonicalSourcePathResolver(lookupFS, baseFS)
 	matched := false
 	s.tracker.SeenFiles.Range(func(raw tspath.RootedPath) bool {
 		fileName := raw.AsString()
 		if fileName == "" || tspath.GetBaseFileName(fileName) == lintProgramDirectoryWatchName {
 			return true
 		}
-		if _, ok := eventKeys[hostfs.PathKey(fileName, currentDirectory, cs)]; ok {
-			matched = true
-			return false
-		}
-		return true
+		return s.forEachSeenFileKey(fileName, currentDirectory, cs, &resolver, func(key tspath.PathKey) bool {
+			if _, ok := eventKeys[key]; ok {
+				matched = true
+				return false
+			}
+			return true
+		})
 	})
 	return matched
 }

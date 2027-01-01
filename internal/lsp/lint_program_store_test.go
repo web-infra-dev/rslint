@@ -5176,3 +5176,144 @@ func TestLintProgramStoreUnownedFinalizePendingBorrowedUpdatesAndMetadataBound(t
 		}
 	})
 }
+
+func TestLintProgramStoreBorrowedSymlinkReadInvalidatesOnTargetEdit(t *testing.T) {
+	for _, order := range []string{"before", "after"} {
+		t.Run(order, func(t *testing.T) {
+			f := newLintProgramStoreFixture(t, "export const value = 1;\n")
+			s := f.server
+			s.fs = osvfs.FS()
+			s.lintPrograms = f.store
+			s.initialized = true
+
+			realName := tspath.ResolvePath(s.cwd, "external.ts")
+			alias := tspath.ResolvePath(s.cwd, "external-link.ts")
+			realURI := documentURIFromPath(realName)
+			const v1 = "export const ext = 1;"
+			const v2 = "export const ext = 2;"
+			if err := os.WriteFile(realName, []byte(v1), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realName, alias); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			s.documents[realURI] = v1
+
+			p1 := f.load(t)
+			key := f.store.documentPrograms[f.sourceURI]
+			state := f.store.programs[key]
+
+			load, _, finalize := f.request(f.sourceURI)
+			borrowed, _, err := load(f.configPath)
+			if err != nil || borrowed != p1 {
+				t.Fatalf("borrow failed: err=%v same=%v", err, borrowed == p1)
+			}
+
+			type cachedExtKey struct{ path string }
+			readCached := func(prog *compiler.Program) string {
+				return lintprogram.CachedByFS(lintprogram.NewFromCompiler(prog), cachedExtKey{alias}, func() string {
+					got, ok := prog.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(alias))
+					if !ok {
+						t.Fatalf("failed to read %q from program host FS", alias)
+					}
+					return got
+				})
+			}
+
+			if order == "before" {
+				if got := readCached(borrowed); got != v1 {
+					t.Fatalf("before-edit CachedByFS = %q, want %q", got, v1)
+				}
+			}
+			if err := s.handleDidChange(context.Background(), makeDidChangeParams(realURI, 2, v2)); err != nil {
+				t.Fatal(err)
+			}
+			if order == "after" {
+				if len(state.pendingBorrowedUpdates) == 0 {
+					t.Fatal("expected pendingBorrowedUpdates to record external edit")
+				}
+				if got := readCached(borrowed); got != v1 {
+					t.Fatalf("after-edit borrowed CachedByFS = %q, want %q", got, v1)
+				}
+			}
+
+			finalize()
+
+			if f.store.programs[key] == state {
+				t.Fatalf("%s: poisoned Program remained resident after symlink read + target edit", order)
+			}
+			if _, queued := s.lintSchedule.pending[f.sourceURI]; !queued {
+				t.Fatalf("%s: owner %s was not queued for refresh", order, f.sourceURI)
+			}
+
+			next := f.load(t)
+			if next == p1 {
+				t.Fatalf("%s: reused poisoned Program", order)
+			}
+			actual, ok := next.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(alias))
+			if !ok || actual != v2 {
+				t.Fatalf("%s: next host ReadFile = (%q, %v), want %q", order, actual, ok, v2)
+			}
+			if cached := readCached(next); cached != v2 {
+				t.Fatalf("%s: next CachedByFS = %q, want %q", order, cached, v2)
+			}
+		})
+	}
+}
+
+func TestLintProgramStoreIncrementalDeclarationWeightTriggersEviction(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+	f.server.fs = osvfs.FS()
+	const entry = "import type { Item } from './types';\nexport type T = Item;\n"
+	const dts = "export interface Item { id: number; }\n"
+	const configJSON = `{"compilerOptions":{"noLib":true,"moduleResolution":"bundler","types":[]},"files":["a.ts"]}`
+
+	var otherWeight int
+	for _, pkg := range []string{"b", "c"} {
+		cfg := f.writeFile(t, pkg+"/tsconfig.json", configJSON)
+		src := f.writeFile(t, pkg+"/a.ts", "export const x = 1;")
+		f.server.documents[documentURIFromPath(src)] = "export const x = 1;"
+		otherWeight += lspProgramMemoryWeight(f.load(t, cfg, src))
+	}
+	cfg := f.writeFile(t, "a/tsconfig.json", configJSON)
+	src := f.writeFile(t, "a/a.ts", entry)
+	dep := f.writeFile(t, "a/types.d.ts", dts)
+	depURI := documentURIFromPath(dep)
+	f.server.documents[documentURIFromPath(src)] = entry
+	f.server.documents[depURI] = dts
+
+	first := f.load(t, cfg, src)
+	key := lintProgramLexicalPathID(cfg, f.server.fs)
+	state := f.store.programs[key]
+	startWeight := state.memoryWeight
+	f.store.memoryBudget = otherWeight + startWeight
+	if len(f.store.programs) != 3 {
+		t.Fatalf("initial resident programs = %d, want 3", len(f.store.programs))
+	}
+
+	var grown strings.Builder
+	grown.WriteString(dts)
+	for i := range 5000 {
+		fmt.Fprintf(&grown, "export declare const field%d: number;\n", i)
+	}
+	f.server.documents[depURI] = grown.String()
+	f.store.DidChange(depURI, grown.String())
+	if len(state.dirtyFiles) != 1 {
+		t.Fatalf("dirtyFiles = %v, want 1", state.dirtyFiles)
+	}
+
+	next := f.load(t, cfg, src)
+	if next == first || f.store.programs[key] != state {
+		t.Fatal("expected graph-preserving incremental update on resident state")
+	}
+	actualWeight := lspProgramMemoryWeight(next)
+	if actualWeight <= startWeight {
+		t.Fatalf("expected declaration growth to increase measured weight: start=%d actual=%d", startWeight, actualWeight)
+	}
+	if state.memoryWeight != actualWeight {
+		t.Fatalf("state.memoryWeight = %d, want %d after incremental declaration edit", state.memoryWeight, actualWeight)
+	}
+	if len(f.store.programs) != 2 {
+		t.Fatalf("resident programs = %d, want 2 after weight exceeded budget %d", len(f.store.programs), f.store.memoryBudget)
+	}
+}
