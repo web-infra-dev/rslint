@@ -44,7 +44,16 @@ var NoForEachRule = rule.Rule{
 		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "forEach") {
 			return nil
 		}
-		var calls []unicornutil.DotMethodCall
+		var (
+			calls  []unicornutil.DotMethodCall
+			scopes *scope.Manager
+		)
+		getScopes := func() *scope.Manager {
+			if scopes == nil {
+				scopes = scopeanalysis.References(ctx, collectAllCallbackScopeNames(calls))
+			}
+			return scopes
+		}
 
 		reportCall := func(call unicornutil.DotMethodCall) {
 			if !ctx.WantsEdits() {
@@ -53,7 +62,7 @@ var NoForEachRule = rule.Rule{
 			}
 			if !ast.IsOptionalChainRoot(call.Callee) {
 				ctx.ReportNodeWithDeferredFixes(call.Property, messageError, func() []rule.RuleFix {
-					return buildFixes(ctx, call)
+					return buildFixes(ctx, call, getScopes)
 				})
 				return
 			}
@@ -75,13 +84,13 @@ var NoForEachRule = rule.Rule{
 					if checkSideEffect() {
 						return nil
 					}
-					return buildFixes(ctx, call)
+					return buildFixes(ctx, call, getScopes)
 				},
 				func() []rule.RuleSuggestion {
 					if !checkSideEffect() {
 						return nil
 					}
-					fixes := buildFixes(ctx, call)
+					fixes := buildFixes(ctx, call, getScopes)
 					if len(fixes) == 0 {
 						return nil
 					}
@@ -147,7 +156,7 @@ func isStrictCallbagBasicsNamespace(ctx rule.RuleContext, node *ast.Node) bool {
 	return false
 }
 
-func buildFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall) []rule.RuleFix {
+func buildFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall, getScopes func() *scope.Manager) []rule.RuleFix {
 	if !unicornutil.IsArray(ctx, call.Object) {
 		return nil
 	}
@@ -214,8 +223,7 @@ func buildFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall) []rule.Rul
 			return nil
 		}
 	}
-	neededNames := collectCallbackScopeNames(callback, parameters)
-	scopes := scopeanalysis.References(ctx, neededNames)
+	scopes := getScopes()
 	callbackScope := scopes.Acquire(callback)
 	callScope := scopes.Acquire(call.Call)
 	if !parameterExpressionsSafe(parameters, scopes) ||
@@ -315,15 +323,31 @@ func hasUnsafeCallbackSemantics(callback, body *ast.Node) bool {
 	return unsafe
 }
 
-func collectCallbackScopeNames(callback *ast.Node, parameters []*ast.Node) map[string]struct{} {
-	names := make(map[string]struct{}, len(parameters)+1)
-	for _, parameter := range parameters {
-		utils.CollectBindingNames(parameter.Name(), func(_ *ast.Node, name string) {
-			names[name] = struct{}{}
-		})
-	}
-	if ast.IsFunctionExpression(callback) && callback.Name() != nil && ast.IsIdentifier(callback.Name()) {
-		names[callback.Name().Text()] = struct{}{}
+func collectAllCallbackScopeNames(calls []unicornutil.DotMethodCall) map[string]struct{} {
+	names := make(map[string]struct{})
+	for _, call := range calls {
+		if len(call.Call.Arguments()) != 1 {
+			continue
+		}
+		callback := utils.ESTreeRuntimeExpression(call.Call.Arguments()[0])
+		if callback == nil || (!ast.IsArrowFunction(callback) && !ast.IsFunctionExpression(callback)) {
+			continue
+		}
+		parameters := callback.Parameters()
+		if len(parameters) < 1 || len(parameters) > 2 {
+			continue
+		}
+		for _, parameter := range parameters {
+			if parameter == nil || parameter.Kind != ast.KindParameter {
+				continue
+			}
+			utils.CollectBindingNames(parameter.Name(), func(_ *ast.Node, name string) {
+				names[name] = struct{}{}
+			})
+		}
+		if ast.IsFunctionExpression(callback) && callback.Name() != nil && ast.IsIdentifier(callback.Name()) {
+			names[callback.Name().Text()] = struct{}{}
+		}
 	}
 	return names
 }

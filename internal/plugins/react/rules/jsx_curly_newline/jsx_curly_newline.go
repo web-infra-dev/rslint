@@ -2,7 +2,6 @@ package jsx_curly_newline
 
 import (
 	_ "embed"
-	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -96,10 +95,7 @@ var JsxCurlyNewlineRule = rule.Rule{
 				// ESLint's token APIs exclude comments. Use the parser-backed comment
 				// ranges rather than scanning text, which would mistake comment-like
 				// content in strings, regexps, and templates for trivia.
-				var comments []*ast.CommentRange
-				if strings.IndexByte(text[innerLow:innerHigh], '/') >= 0 {
-					comments = ruleCtx.Comments.InRange(innerLow, innerHigh)
-				}
+				comments := ruleCtx.Comments.InRange(innerLow, innerHigh)
 				firstCode := skipLeadingComments(text, innerLow, innerHigh, comments)
 				lastCodeEnd := skipTrailingComments(text, innerLow, innerHigh, comments)
 				hasLeftNewline := ecmascript.ContainsLineTerminator(text, innerLow, firstCode)

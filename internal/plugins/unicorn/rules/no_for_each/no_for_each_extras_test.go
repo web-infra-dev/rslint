@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 func TestNoForEachExtras(t *testing.T) {
@@ -223,6 +224,51 @@ func createNoForEachProgram(t testing.TB, fileName, code string) (*compiler.Prog
 		t.Fatalf("source file %q not found", fileName)
 	}
 	return program, sourceFile
+}
+
+func TestNoForEachSharesScopeGraphAcrossMultipleAutofixes(t *testing.T) {
+	t.Parallel()
+
+	code := "[1].forEach(x => use(x));\n[2].forEach(y => use(y));\n[3].forEach(z => use(z));\n"
+	program, sourceFile := createNoForEachProgram(t, "multi.js", code)
+
+	var capturedCtx rule.RuleContext
+	var diagnostics []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     lintprogram.NewFromCompiler(program),
+		File:        sourceFile.FileName().AsString(),
+		HasTypeInfo: true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     no_for_each.NoForEachRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					capturedCtx = ctx
+					return no_for_each.NoForEachRule.Run(ctx, nil)
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAutofix,
+			Report: func(diagnostic rule.RuleDiagnostic) {
+				diagnostics = append(diagnostics, diagnostic)
+			},
+		},
+	})
+
+	if len(diagnostics) != 3 {
+		t.Fatalf("diagnostics = %d, want 3", len(diagnostics))
+	}
+	for i, d := range diagnostics {
+		if d.FixesPtr == nil || len(*d.FixesPtr) == 0 {
+			t.Fatalf("diagnostic %d missing autofix", i)
+		}
+	}
+	// Three distinct callback parameter sets must share one combined selective
+	// scope build rather than triggering three builds and promoting to complete.
+	if scopeanalysis.CachedCompleteReferences(capturedCtx) != nil {
+		t.Fatal("multiple forEach autofixes unexpectedly promoted to a complete scope graph")
+	}
 }
 
 func lintNoForEachWithDemand(program *compiler.Program, sourceFile *ast.SourceFile, demand rule.EditDemand) []rule.RuleDiagnostic {

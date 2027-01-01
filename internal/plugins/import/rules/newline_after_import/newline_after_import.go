@@ -238,7 +238,7 @@ func checkForNewLine(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node,
 // (on subsequent lines), because GetLeadingCommentRanges skips same-line comments
 // (collecting starts false until a newline is encountered).
 func checkCommentGap(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node *ast.Node, windowAnchorEnd int, text string, opts ruleOptions, typ string) bool {
-	if node.End() >= len(text) || strings.IndexByte(text[node.End():], '/') < 0 {
+	if node.End() >= len(text) {
 		return false
 	}
 	sf := ctx.SourceFile
