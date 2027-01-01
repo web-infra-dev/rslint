@@ -11,7 +11,6 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
-	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -84,49 +83,23 @@ func (t *pluginTask) usesTypeCheckers() bool {
 
 // typedPluginCheckerMemoryBytes returns the aggregate single-anchor checker
 // memory bytes (and per-checker bytes when exactly one distinct typed Program
-// is bound) over the distinct *program.Program instances actually bound to
-// typed plugin sessions in t.types.
+// is bound) computed while binding typed plugin sessions in t.types.
 func (t *pluginTask) typedPluginCheckerMemoryBytes() (totalBytes uint64, singlePerChecker uint64) {
 	if !t.usesTypeCheckers() {
 		return 0, 0
 	}
-	var first *program.Program
-	var seen map[*program.Program]struct{}
 	var est checkerMemoryEstimate
 	for _, lease := range t.types {
-		if lease == nil {
+		if lease == nil || lease.checkerEstimate.uniqueTyped == 0 {
 			continue
 		}
-		for _, id := range lease.ids {
-			pluginTypeSessions.RLock()
-			entry := pluginTypeSessions.byID[id]
-			var prog *program.Program
-			if entry != nil {
-				entry.mu.RLock()
-				prog = entry.program
-				entry.mu.RUnlock()
-			}
-			pluginTypeSessions.RUnlock()
-			if prog == nil {
-				continue
-			}
-			if first == nil {
-				first = prog
-			} else if prog == first {
-				continue
-			} else {
-				if seen == nil {
-					seen = map[*program.Program]struct{}{first: {}}
-				}
-				if _, dup := seen[prog]; dup {
-					continue
-				}
-				seen[prog] = struct{}{}
-			}
-			if perChecker, _ := program.EstimatedCheckerMemoryBytes(prog); perChecker > 0 {
-				est.add(perChecker, 1)
-			}
+		if est.uniqueTyped == 0 {
+			est = lease.checkerEstimate
+			continue
 		}
+		est.add(lease.checkerEstimate.total, 1)
+		est.uniqueTyped += lease.checkerEstimate.uniqueTyped - 1
+		est.singlePerChecker = 0
 	}
 	return est.result()
 }

@@ -3,7 +3,6 @@ package hostfs
 import (
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/module"
@@ -11,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
 )
 
 // ProgramModuleResolver extends [module.Resolver] with package.json scope
@@ -36,60 +36,9 @@ type localModuleResKey struct {
 	mode         core.ResolutionMode
 }
 
-type singleFlightEntry[V any] struct {
-	once sync.Once
-	done atomic.Bool
-	val  V
-	err  error
-}
-
-type singleFlightCache[K comparable, V any] struct {
-	entries sync.Map // K -> *singleFlightEntry[V]
-}
-
-func (c *singleFlightCache[K, V]) getOrCompute(
-	key K,
-	cloneKey func(K) K,
-	compute func(K) (V, error),
-) (V, error) {
-	if cached, ok := c.entries.Load(key); ok {
-		entry := cached.(*singleFlightEntry[V]) //nolint:forcetypeassert // Private map stores only *singleFlightEntry[V].
-		if entry.done.Load() {
-			return entry.val, entry.err
-		}
-	}
-	if cloneKey != nil {
-		key = cloneKey(key)
-	}
-	for {
-		var entry *singleFlightEntry[V]
-		if cached, ok := c.entries.Load(key); ok {
-			entry = cached.(*singleFlightEntry[V]) //nolint:forcetypeassert // Private map stores only *singleFlightEntry[V].
-			if entry.done.Load() {
-				return entry.val, entry.err
-			}
-		} else {
-			actual, _ := c.entries.LoadOrStore(key, &singleFlightEntry[V]{})
-			entry = actual.(*singleFlightEntry[V]) //nolint:forcetypeassert // Private map stores only *singleFlightEntry[V].
-		}
-		entry.once.Do(func() {
-			completed := false
-			defer func() {
-				if !completed {
-					c.entries.CompareAndDelete(key, entry)
-				}
-			}()
-			entry.val, entry.err = compute(key)
-			if entry.err != nil {
-				c.entries.CompareAndDelete(key, entry)
-			}
-			completed = true
-			entry.done.Store(true)
-		})
-		if entry.done.Load() {
-			return entry.val, entry.err
-		}
-	}
+type localModuleResResult struct {
+	resolved *module.ResolvedModule
+	err      error
 }
 
 // NewProgramModuleResolverWithScope wraps TypeScript's per-Program
@@ -142,7 +91,7 @@ type acceleratingModuleResolver struct {
 	fs              vfs.FS
 	typingsLocation tspath.RootedDirectoryPath
 	effectiveDirs   effectiveDirCache
-	localCache      singleFlightCache[localModuleResKey, *module.ResolvedModule]
+	localCache      singleflight.Map[localModuleResKey, localModuleResResult]
 }
 
 var _ module.Resolver = (*acceleratingModuleResolver)(nil)
@@ -206,18 +155,15 @@ func (r *acceleratingModuleResolver) resolveCanonicalNonRelative(
 		moduleName:   moduleName,
 		mode:         resolutionMode,
 	}
-	resolved, err := r.localCache.getOrCompute(
-		key,
-		func(k localModuleResKey) localModuleResKey {
-			k.moduleName = strings.Clone(k.moduleName)
-			return k
-		},
-		func(k localModuleResKey) (*module.ResolvedModule, error) {
-			res, _, err := r.inner.ResolveModuleNameFromDirectory(k.moduleName, k.effectiveDir, k.mode)
-			return res, err
-		},
-	)
-	return resolved, nil, err
+	if cached, ok := r.localCache.Load(key); ok {
+		return cached.resolved, nil, cached.err
+	}
+	key.moduleName = strings.Clone(key.moduleName)
+	res, _ := r.localCache.GetIf(key, func() (localModuleResResult, bool) {
+		resolved, _, err := r.inner.ResolveModuleNameFromDirectory(key.moduleName, key.effectiveDir, key.mode)
+		return localModuleResResult{resolved: resolved, err: err}, err == nil
+	})
+	return res.resolved, nil, res.err
 }
 
 func (c *effectiveDirCache) resolve(

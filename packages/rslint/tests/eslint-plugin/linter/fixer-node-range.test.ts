@@ -442,7 +442,7 @@ describe('applyOptionDefaults', () => {
           when: {
             type: 'object',
             properties: {
-              extra: { type: 'string', default: 'must-not-attach-to-date' },
+              extra: { type: 'string', default: 'attached-to-cloned-date' },
             },
           },
         },
@@ -465,8 +465,10 @@ describe('applyOptionDefaults', () => {
       expect(frozenNested).toEqual({ a: 1 });
       expect(filled[0].preset).toBe(untouchedPreset);
       expect(filled[0].when).toBeInstanceOf(Date);
+      expect(filled[0].when).not.toBe(frozenDate);
       expect(filled[0].when.getTime()).toBe(frozenDate.getTime());
-      expect('extra' in filled[0].when).toBe(false);
+      expect(filled[0].when.extra).toBe('attached-to-cloned-date');
+      expect('extra' in frozenDate).toBe(false);
     }
   });
 
@@ -711,6 +713,40 @@ describe('applyOptionDefaults', () => {
     expect(proxySchemaFilled[0].policy).toBe(proxyPolicy);
     expect(proxySchemaFilled[0].policy.extra).toBe(true);
     expect(proxySchemaFilled[0].policy.mode).toBe('strict');
+
+    // 6. Built-in objects (`Uint8Array`, `RegExp`) also follow ESLint's
+    //    non-null, non-array object merge and schema-fill semantics while
+    //    keeping shared defaults untouched.
+    const defaultBytes = new Uint8Array([10, 20]);
+    const overriddenBytes = applyOptionDefaults(
+      [{ policy: { 1: 99 } }],
+      undefined,
+      [{ policy: defaultBytes }],
+    ) as Array<{ policy: Record<string, number> }>;
+    expect(overriddenBytes[0].policy).toEqual({ 0: 10, 1: 99 });
+    expect([...defaultBytes]).toEqual([10, 20]);
+
+    const defaultRegex = /abc/u;
+    const filledRegex = applyOptionDefaults(
+      [{ other: true }],
+      [
+        {
+          type: 'object',
+          properties: {
+            policy: {
+              type: 'object',
+              properties: { warn: { type: 'boolean', default: true } },
+            },
+          },
+        },
+      ],
+      [{ policy: defaultRegex }],
+    ) as Array<{ policy: RegExp & { warn?: boolean } }>;
+    expect(filledRegex[0].policy).toBeInstanceOf(RegExp);
+    expect(filledRegex[0].policy.source).toBe('abc');
+    expect(filledRegex[0].policy.flags).toBe('u');
+    expect(filledRegex[0].policy.warn).toBe(true);
+    expect('warn' in defaultRegex).toBe(false);
   });
 
   test('clones Node Buffers and sibling binary views over one shared per-file ArrayBuffer', () => {

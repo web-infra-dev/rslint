@@ -238,7 +238,6 @@ type linkedSessionCtx struct {
 type pluginTypeSession struct {
 	syntaxOnly  bool
 	mu          sync.RWMutex
-	program     *program.Program
 	session     *typeservice.Session
 	generation  uint32
 	descriptor  func() (typeservice.Descriptor, error)
@@ -350,11 +349,12 @@ var estreeBuilderPool = sync.Pool{
 // pluginTypeLease contains opaque registry identities, never detached compiler
 // pointers. Closing it cancels pending reads before releasing the producer.
 type pluginTypeLease struct {
-	once           sync.Once
-	ids            []string
-	syntaxIDs      []string
-	release        ReleaseFunc
-	onSyntaxClosed func()
+	once            sync.Once
+	ids             []string
+	syntaxIDs       []string
+	checkerEstimate checkerMemoryEstimate
+	release         ReleaseFunc
+	onSyntaxClosed  func()
 }
 
 func (l *pluginTypeLease) setSyntaxSessionHooks(onParse func(), onClose func()) {
@@ -410,7 +410,6 @@ func (l *pluginTypeLease) close() {
 					if entry.session != nil {
 						entry.session.Close()
 					}
-					entry.program = nil
 					entry.targets = nil
 				}()
 			}
@@ -455,6 +454,10 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 			lease.close()
 		}
 	}()
+	var (
+		firstTypedProg *program.Program
+		seenTypedProgs map[*program.Program]struct{}
+	)
 	cursor := 0
 	for _, p := range plan.programs {
 		type matchedInput struct {
@@ -509,13 +512,8 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 				scopeLibs = scopeanalysis.ResolveScopeLibs(options)
 			}
 			id := fmt.Sprintf("%016x%016x", rand.Uint64(), rand.Uint64())
-			var sessionProgram *program.Program
-			if !syntaxOnly {
-				sessionProgram = p.program
-			}
 			entry := &pluginTypeSession{
 				syntaxOnly: syntaxOnly,
-				program:    sessionProgram,
 				session:    session,
 				descriptor: sync.OnceValues(session.Descriptor),
 				targets:    make(map[string]pluginTypeTarget, len(items)),
@@ -558,6 +556,24 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 				lease.syntaxIDs = append(lease.syntaxIDs, id)
 			} else {
 				lease.ids = append(lease.ids, id)
+				isNewProg := false
+				if firstTypedProg == nil {
+					firstTypedProg = p.program
+					isNewProg = true
+				} else if p.program != firstTypedProg {
+					if seenTypedProgs == nil {
+						seenTypedProgs = map[*program.Program]struct{}{firstTypedProg: {}}
+					}
+					if _, dup := seenTypedProgs[p.program]; !dup {
+						seenTypedProgs[p.program] = struct{}{}
+						isNewProg = true
+					}
+				}
+				if isNewProg {
+					if perChecker, _ := program.EstimatedCheckerMemoryBytes(p.program); perChecker > 0 {
+						lease.checkerEstimate.add(perChecker, 1)
+					}
+				}
 			}
 			return nil
 		}

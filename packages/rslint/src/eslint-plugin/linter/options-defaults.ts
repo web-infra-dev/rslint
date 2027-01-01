@@ -124,7 +124,7 @@ export function applyOptionDefaults(
   if (hasObjectSlot && schema != null) {
     for (let i = 0; i < ua.length; i++) {
       const slot = ua[i];
-      if (isRecordLikeObject(slot)) {
+      if (isObjectNotArray(slot)) {
         const slotSchema = schemaForSlot(schema, i);
         if (slotSchema) {
           ua[i] = fillSchemaPropertyDefaults(slot, slotSchema);
@@ -254,7 +254,7 @@ function fillSchemaPropertyDefaults(
     // just defaulted or supplied by the user — v10's ajv fills nested property
     // defaults at every depth.
     const current = out[key];
-    if (isRecordLikeObject(current)) {
+    if (isObjectNotArray(current)) {
       const next = fillSchemaPropertyDefaults(current, propSchema);
       if (next !== current) {
         setOwnDataProperty(ensureWritable(key), key, next);
@@ -277,26 +277,10 @@ function isPlainObject(value: unknown): value is Record<PropertyKey, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function isBuiltInExoticObject(value: object): boolean {
-  return (
-    types.isDate(value) ||
-    types.isRegExp(value) ||
-    types.isMap(value) ||
-    types.isSet(value) ||
-    types.isAnyArrayBuffer(value) ||
-    ArrayBuffer.isView(value)
-  );
-}
-
-function isRecordLikeObject(
+function isObjectNotArray(
   value: unknown,
 ): value is Record<PropertyKey, unknown> {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    !Array.isArray(value) &&
-    !isBuiltInExoticObject(value)
-  );
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isDeeplyFrozenPlainData(
@@ -356,7 +340,7 @@ function mergeDefault(
     }
     return cloneDefaultPreservingInstances(defaultValue, seen, true);
   }
-  if (isPlainObject(userValue) && isRecordLikeObject(defaultValue)) {
+  if (isPlainObject(userValue) && isObjectNotArray(defaultValue)) {
     const userRecord = userValue;
     const defaultRecord = defaultValue;
     const result: Record<PropertyKey, unknown> =

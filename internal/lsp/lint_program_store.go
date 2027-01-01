@@ -758,24 +758,20 @@ func (r *lintProgramRequest) finalize() {
 	// Covering drains and resets the shared filesystem tracker. The last
 	// borrower can cover all reads from this frozen Program.
 	if r.usedState.borrowers == 0 {
-		if !updateOwner && !r.store.hasProgramOwner(r.usedKey) {
-			if len(r.usedState.pendingBorrowedUpdates) > 0 {
-				if r.usedState.tracker != nil {
-					lookups := r.usedState.tracker.drain()
-					r.usedState.recordLookups(lookups, r.usedState.tracker.Inner, r.store.server.fs)
-				}
-				if r.usedState.consumePendingBorrowedUpdatesMatch() {
-					if r.store.programs[r.usedKey] == r.usedState {
-						delete(r.store.programs, r.usedKey)
-					}
-					if r.usedState.metadata != nil {
-						r.store.deleteProjectMetadata(r.usedState.metadata.configPath)
-					}
-				}
+		owned := updateOwner || r.store.hasProgramOwner(r.usedKey)
+		var added, safe bool
+		if owned {
+			added, safe = r.coverWithContext(ctx, r.usedState)
+		} else {
+			if len(r.usedState.pendingBorrowedUpdates) == 0 {
+				return
 			}
-			return
+			if r.usedState.tracker != nil {
+				lookups := r.usedState.tracker.drain()
+				r.usedState.recordLookups(lookups, r.usedState.tracker.Inner, r.store.server.fs)
+			}
+			safe = true
 		}
-		added, safe := r.coverWithContext(ctx, r.usedState)
 		matchedPending := r.usedState.consumePendingBorrowedUpdatesMatch()
 		if !safe || added || matchedPending {
 			if r.store.programs[r.usedKey] == r.usedState {
@@ -784,6 +780,9 @@ func (r *lintProgramRequest) finalize() {
 			if matchedPending && r.usedState.metadata != nil {
 				r.store.deleteProjectMetadata(r.usedState.metadata.configPath)
 			}
+			return
+		}
+		if !owned {
 			return
 		}
 	}
