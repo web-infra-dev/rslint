@@ -1,4 +1,4 @@
-// packages/rslint/generate-rule-option-types.ts
+// packages/rslint/plugins/generate-rule-option-types.ts
 //
 // rslib plugin: splices typed rule options into `dist/index.d.ts` once the
 // whole (multi-`lib`-entry) build finishes — `onAfterBuild` fires once for

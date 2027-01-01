@@ -389,12 +389,17 @@ jobs:
           CGO_ENABLED: 0
           GOMAXPROCS: 16
           GOCACHEPROG: ${{ steps.nocache.outputs.path }}
-          # Test WASM only verifies compilation and bundling without executing or
-          # publishing rslint.wasm, so skip DWARF, optimizations, and inlining.
-          GOFLAGS: "'-gcflags=all=-dwarf=false -N -l'"
         run: |
           pnpm --filter '@rslint/core' build:js
-          pnpm --filter '@rslint/wasm' build
+          # Test WASM only verifies compilation and bundling without executing or
+          # publishing rslint.wasm, so skip DWARF, optimizations, and inlining.
+          GOOS=js GOARCH=wasm go build -trimpath '-gcflags=all=-dwarf=false -N -l' -ldflags='-s -w' -o packages/rslint-wasm/rslint.wasm ./cmd/rslint
+          pnpm --filter '@rslint/wasm' build:js
+
+      - name: Test
+        env:
+          CI: true
+        run: pnpm --filter '@rslint/wasm' test run
   test-rust:
     name: Test Rust
     needs: changes
@@ -433,7 +438,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version: 1.27.0
-          cache-name: ci-test-wasm
+          cache-name: ci-test-rust
       - name: Build tsgo server
         run: pnpm --filter '@rslint/tsgo-server' build
 

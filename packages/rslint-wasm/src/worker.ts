@@ -47,6 +47,15 @@ function normalizeVfsPath(filePath: string): string {
   return trailingSlash && normalized.length > 1 ? normalized + '/' : normalized;
 }
 
+function dirnameVfsPath(normalizedPath: string): string {
+  const trimmed =
+    normalizedPath.length > 1 && normalizedPath.endsWith('/')
+      ? normalizedPath.slice(0, -1)
+      : normalizedPath;
+  const idx = trimmed.lastIndexOf('/');
+  return idx <= 0 ? '/' : trimmed.slice(0, idx);
+}
+
 /**
  * Decompress gzip data using DecompressionStream API
  */
@@ -273,6 +282,10 @@ export function createWorkerRuntime(deps: WorkerRuntimeDeps): {
         callback(err, stat);
       });
     };
+    fs.lstat = (path: any, callback: any) => innerFs.lstat(path, callback);
+    fs.readdir = (path: any, callback: any) => innerFs.readdir(path, callback);
+    fs.readlink = (path: any, callback: any) =>
+      innerFs.readlink(path, callback);
     fs.readFile = (path: any, callback: any) => {
       innerFs.readFile(path, (err: any, content: any) => {
         callback(err, content);
@@ -382,12 +395,19 @@ export function createWorkerRuntime(deps: WorkerRuntimeDeps): {
               if (
                 writtenFiles.get(key) === content &&
                 (typeof innerFs.existsSync !== 'function' ||
-                  innerFs.existsSync(path))
+                  innerFs.existsSync(key))
               ) {
                 continue;
               }
               try {
-                innerFs.writeFileSync(path, content);
+                const parentDir = dirnameVfsPath(key);
+                if (
+                  parentDir !== '/' &&
+                  typeof innerFs.mkdirSync === 'function'
+                ) {
+                  innerFs.mkdirSync(parentDir, { recursive: true });
+                }
+                innerFs.writeFileSync(key, content);
                 writtenFiles.set(key, content);
               } catch (e) {
                 writtenFiles.delete(key);

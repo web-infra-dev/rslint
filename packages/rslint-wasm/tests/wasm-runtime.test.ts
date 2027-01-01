@@ -539,81 +539,86 @@ describe('rslint-wasm worker runtime', () => {
     expect(writes).toEqual([
       '/extra.ts',
       '/index.ts',
-      '//extra.ts',
+      '/extra.ts',
       '/extra.ts',
     ]);
     expect(innerFs.readFileSync('/extra.ts', 'utf8')).toBe(
       'export const v = 1;',
     );
 
-    const origProcessCwd = process.cwd;
-    process.cwd = () => '/';
-    try {
-      await runtime.handleRequest(
-        new MessageEvent('message', {
-          data: {
-            id: 51,
-            kind: 'lint',
-            data: { fileContents: { '/dep.ts': 'v1' } },
-          },
-        }),
-      );
-      await runtime.handleRequest(
-        new MessageEvent('message', {
-          data: {
-            id: 52,
-            kind: 'lint',
-            data: { fileContents: { './dep.ts': 'v2' } },
-          },
-        }),
-      );
-      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v2');
-      await runtime.handleRequest(
-        new MessageEvent('message', {
-          data: {
-            id: 53,
-            kind: 'lint',
-            data: { fileContents: { '/dep.ts': 'v1' } },
-          },
-        }),
-      );
-      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v1');
+    // Relative paths (including nested dirs) resolve via normalized VFS keys
+    // without depending on process.cwd() being '/'.
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 51,
+          kind: 'lint',
+          data: { fileContents: { '/dep.ts': 'v1' } },
+        },
+      }),
+    );
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 52,
+          kind: 'lint',
+          data: { fileContents: { './dep.ts': 'v2' } },
+        },
+      }),
+    );
+    expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v2');
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 53,
+          kind: 'lint',
+          data: { fileContents: { '/dep.ts': 'v1' } },
+        },
+      }),
+    );
+    expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v1');
 
-      // Bare relative path (no './' prefix) and parent traversal share the same key.
-      await runtime.handleRequest(
-        new MessageEvent('message', {
+    // Bare relative path (no './' prefix), nested relative path, and parent
+    // traversal resolve against '/'.
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 54,
+          kind: 'lint',
           data: {
-            id: 54,
-            kind: 'lint',
-            data: { fileContents: { 'dep.ts': 'v3' } },
+            fileContents: {
+              'dep.ts': 'v3',
+              'nested/sub/app.ts': 'export const nested = 1;',
+            },
           },
-        }),
-      );
-      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v3');
-      const writesBeforeDedup = writes.length;
-      await runtime.handleRequest(
-        new MessageEvent('message', {
-          data: {
-            id: 55,
-            kind: 'lint',
-            data: { fileContents: { '/a/../dep.ts': 'v3' } },
-          },
-        }),
-      );
-      expect(writes).toHaveLength(writesBeforeDedup);
-      await runtime.handleRequest(
-        new MessageEvent('message', {
-          data: {
-            id: 56,
-            kind: 'lint',
-            data: { fileContents: { '/dep.ts': 'v1' } },
-          },
-        }),
-      );
-      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v1');
-    } finally {
-      process.cwd = origProcessCwd;
-    }
+        },
+      }),
+    );
+    expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v3');
+    expect(innerFs.readFileSync('/nested/sub/app.ts', 'utf8')).toBe(
+      'export const nested = 1;',
+    );
+    const writesBeforeDedup = writes.length;
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 55,
+          kind: 'lint',
+          data: { fileContents: { '/a/../dep.ts': 'v3' } },
+        },
+      }),
+    );
+    expect(writes).toHaveLength(writesBeforeDedup);
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 56,
+          kind: 'lint',
+          data: { fileContents: { '/dep.ts': 'v1' } },
+        },
+      }),
+    );
+    expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v1');
 
     // External unlink invalidates cache so identical content is restored.
     const writesBeforeUnlink = writes.length;
@@ -671,6 +676,75 @@ describe('rslint-wasm worker runtime', () => {
     expect(freshFs.readFileSync('/extra.ts', 'utf8')).toBe(
       'export const v = 1;',
     );
+  });
+
+  test('implements fs.readdir, fs.lstat, fs.readlink and creates parent dirs for nested fileContents paths', async () => {
+    const { fs, runtime } = setupRuntime();
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: { kind: 'init', data: { wasmURL: 'mock.wasm' } },
+      }),
+    );
+
+    // Nested paths in fileContents create parent directories automatically.
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 1,
+          kind: 'lint',
+          data: {
+            fileContents: {
+              '/src/nested/deep/app.ts': 'export const ok = true;',
+              '/src/nested/util.ts': 'export const n = 1;',
+            },
+          },
+        },
+      }),
+    );
+
+    const innerFs = runtime.getInnerFs();
+    expect(innerFs.readFileSync('/src/nested/deep/app.ts', 'utf8')).toBe(
+      'export const ok = true;',
+    );
+
+    // fs.readdir lists directory entries cleanly without ENOSYS.
+    const nestedEntries = await new Promise<string[]>((resolve, reject) => {
+      fs.readdir('/src/nested', (err: Error | null, files: string[]) => {
+        if (err) reject(err);
+        else resolve(files);
+      });
+    });
+    expect(nestedEntries.sort()).toEqual(['deep', 'util.ts']);
+
+    // fs.lstat reports directory vs file stats and symlink stats without following.
+    innerFs.symlinkSync('/src/nested/util.ts', '/src/nested/util-link.ts');
+    const dirStat = await new Promise<any>((resolve, reject) => {
+      fs.lstat('/src/nested/deep', (err: Error | null, st: any) => {
+        if (err) reject(err);
+        else resolve(st);
+      });
+    });
+    expect(dirStat.isDirectory()).toBe(true);
+
+    const linkStat = await new Promise<any>((resolve, reject) => {
+      fs.lstat('/src/nested/util-link.ts', (err: Error | null, st: any) => {
+        if (err) reject(err);
+        else resolve(st);
+      });
+    });
+    expect(linkStat.isSymbolicLink()).toBe(true);
+
+    // fs.readlink resolves the symlink target cleanly.
+    const target = await new Promise<string>((resolve, reject) => {
+      fs.readlink(
+        '/src/nested/util-link.ts',
+        (err: Error | null, dst: string) => {
+          if (err) reject(err);
+          else resolve(dst);
+        },
+      );
+    });
+    expect(target).toBe('/src/nested/util.ts');
   });
 });
 
