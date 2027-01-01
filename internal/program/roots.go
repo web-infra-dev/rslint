@@ -1309,6 +1309,15 @@ type RootOptions struct {
 	// construction), so published Programs never resolve against a later
 	// filesystem state.
 	LazyModuleResolution bool
+	// SkipBinding omits binder.BindSourceFile during NewFromRoots so pure
+	// syntax/ESTree consumers (such as source-only batches with zero native Go
+	// rules and no type checking) avoid building binder symbol tables and
+	// control-flow graphs. Callers must only enable this when no native Go
+	// rules and no type checking will run on the returned Program. Cannot be
+	// combined with Universe. Parser-populated node.Parent pointers and
+	// syntactic diagnostics remain identical; hosts that share bound ASTs
+	// across callers (such as ParseCache) may still return bound files.
+	SkipBinding bool
 }
 
 type parsedResolutionHost struct {
@@ -1422,13 +1431,17 @@ type parsedResult struct {
 	err                  error
 }
 
-// NewFromRoots parses, binds, and (unless opts.LazyModuleResolution is set)
-// resolves direct imports for one immutable source universe (or one streamed
-// batch within opts.Universe). The returned Program owns its source-file slice
-// and AST generation; callers must build a new Program after source changes.
+// NewFromRoots parses, binds (unless opts.SkipBinding is set), and (unless
+// opts.LazyModuleResolution is set) resolves direct imports for one immutable
+// source universe (or one streamed batch within opts.Universe). The returned
+// Program owns its source-file slice and AST generation; callers must build a
+// new Program after source changes.
 func NewFromRoots(opts RootOptions) (*Program, error) {
 	if opts.Universe != nil && opts.SharedResolver != nil {
 		return nil, errors.New("program: root construction cannot combine Universe and SharedResolver")
+	}
+	if opts.Universe != nil && opts.SkipBinding {
+		return nil, errors.New("program: root construction cannot combine Universe and SkipBinding")
 	}
 	if opts.Universe != nil {
 		if opts.Universe.resolver == nil || opts.Universe.cache == nil ||
@@ -1533,6 +1546,7 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 	}
 
 	lazyModuleResolution := opts.LazyModuleResolution
+	skipBinding := opts.SkipBinding
 	backend := &parsedBackend{
 		host:                 opts.Host,
 		fs:                   fs,
@@ -1563,7 +1577,9 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		if !lazyModuleResolution {
 			resolvedModules = backend.resolveImports(file, metadata, nil, "")
 		}
-		binder.BindSourceFile(file)
+		if !skipBinding {
+			binder.BindSourceFile(file)
+		}
 		results[index] = parsedResult{
 			file:                 file,
 			metadata:             metadata,

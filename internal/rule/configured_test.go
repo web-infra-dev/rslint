@@ -49,10 +49,11 @@ func TestFilterNonTypeAwareRules(t *testing.T) {
 
 func TestCreateRulePreservesRequiresTypeInfo(t *testing.T) {
 	configured := CreateRule(Rule{
-		Name:                 "test-rule",
-		RequiresTypeInfo:     true,
-		RequiresCrossFileAST: true,
-		Run:                  func(RuleContext, []any) RuleListeners { return nil },
+		Name:                     "test-rule",
+		RequiresTypeInfo:         true,
+		RequiresCrossFileAST:     true,
+		RequiresModuleResolution: true,
+		Run:                      func(RuleContext, []any) RuleListeners { return nil },
 	})
 
 	if configured.Name != "@typescript-eslint/test-rule" {
@@ -63,5 +64,8 @@ func TestCreateRulePreservesRequiresTypeInfo(t *testing.T) {
 	}
 	if !configured.RequiresCrossFileAST {
 		t.Fatal("RequiresCrossFileAST should survive CreateRule")
+	}
+	if !configured.RequiresModuleResolution {
+		t.Fatal("RequiresModuleResolution should survive CreateRule")
 	}
 }

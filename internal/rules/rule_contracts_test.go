@@ -327,6 +327,11 @@ func TestRuleStaticInvariants(t *testing.T) {
 		sort.Strings(violations)
 		t.Fatalf("rule static invariant violations:\n  %s", strings.Join(violations, "\n  "))
 	}
+
+	t.Run("RequiresModuleResolution", func(t *testing.T) {
+		t.Parallel()
+		checkAllRulesModuleResolutionInvariants(t)
+	})
 }
 
 func loadRatchetList(t *testing.T, listPath string) map[string]bool {

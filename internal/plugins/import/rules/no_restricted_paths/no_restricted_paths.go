@@ -134,8 +134,9 @@ type pathValidator struct {
 //
 // See: https://github.com/import-js/eslint-plugin-import/blob/main/src/rules/no-restricted-paths.js
 var NoRestrictedPathsRule = rule.Rule{
-	Name:   "import/no-restricted-paths",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                     "import/no-restricted-paths",
+	RequiresModuleResolution: true,
+	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		compiled := getCompiledOptions(ctx, options)
 		if len(compiled.opts.zones) == 0 || !program.FromContext(&ctx).IsValid() {

@@ -52,8 +52,9 @@ func getCompiledOptions(ctx rule.RuleContext, options []any) *compiledOptions {
 
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-internal-modules.js
 var NoInternalModulesRule = rule.Rule{
-	Name:   "import/no-internal-modules",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                     "import/no-internal-modules",
+	RequiresModuleResolution: true,
+	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		compiled := getCompiledOptions(ctx, options)
 		forbid := compiled.forbid

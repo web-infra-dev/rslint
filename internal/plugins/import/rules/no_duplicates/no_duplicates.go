@@ -39,8 +39,9 @@ func parseOptions(options []any) ruleOptions {
 
 // See: https://github.com/import-js/eslint-plugin-import/blob/main/docs/rules/no-duplicates.md
 var NoDuplicatesRule = rule.Rule{
-	Name:   "import/no-duplicates",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                     "import/no-duplicates",
+	RequiresModuleResolution: true,
+	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 

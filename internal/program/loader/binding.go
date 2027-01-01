@@ -972,13 +972,42 @@ func (s *Session) rootBatchCompilerHost(
 	return g, host, g.resolverVersion(), g.tracksWrites()
 }
 
+func alwaysAllowTarget(target.File) bool {
+	return true
+}
+
+// allTargetsSatisfyForGroup reports whether every target in group—and any
+// target mapped to its exact source path in lintTargetBySourcePath—satisfies
+// predicate. Returns false whenever predicate is nil, group is empty, or any
+// target returns false.
+func allTargetsSatisfyForGroup(
+	group []target.File,
+	lintTargetBySourcePath map[string]target.File,
+	predicate func(target.File) bool,
+) bool {
+	if predicate == nil || len(group) == 0 {
+		return false
+	}
+	for _, file := range group {
+		if !predicate(file) {
+			return false
+		}
+		if len(lintTargetBySourcePath) > 0 {
+			if mapped, ok := lintTargetBySourcePath[exactPathID(file.Path)]; ok && mapped != file && !predicate(mapped) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (s *Session) appendRootPrograms(
 	binding *LoadResult,
 	groups [][]target.File,
 	currentDirectory string,
 	singleThreaded bool,
 ) error {
-	return s.appendRootProgramsWithOptions(binding, groups, currentDirectory, singleThreaded, unboundSnapshotsReadWrite, false, nil)
+	return s.appendRootProgramsWithOptions(binding, groups, currentDirectory, singleThreaded, unboundSnapshotsReadWrite, false, nil, nil, nil)
 }
 
 func (s *Session) appendRootProgramsWithOptions(
@@ -988,6 +1017,8 @@ func (s *Session) appendRootProgramsWithOptions(
 	singleThreaded bool,
 	snapshotMode unboundSnapshotMode,
 	lazyModuleResolution bool,
+	lazyModuleResolutionForTarget func(target.File) bool,
+	skipSourceBinding func(target.File) bool,
 	sharedFSCaches *sharedFSCacheState,
 ) error {
 	cacheASTs := s.reuseASTsEnabled()
@@ -997,7 +1028,9 @@ func (s *Session) appendRootProgramsWithOptions(
 		sort.Slice(group, func(left, right int) bool {
 			return group[left].Path < group[right].Path
 		})
-		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, sharedFSCaches, nil, currentDirectory, singleThreaded, snapshotMode, cacheASTs, lazyModuleResolution); err != nil {
+		lazyResolution := lazyModuleResolution || allTargetsSatisfyForGroup(group, binding.LintTargetBySourcePath, lazyModuleResolutionForTarget)
+		skipBinding := allTargetsSatisfyForGroup(group, binding.LintTargetBySourcePath, skipSourceBinding)
+		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, sharedFSCaches, nil, currentDirectory, singleThreaded, snapshotMode, cacheASTs, lazyResolution, skipBinding); err != nil {
 			return err
 		}
 	}
@@ -1022,6 +1055,7 @@ func (s *Session) appendSortedRootGroup(
 	singleThreaded bool,
 	snapshotMode unboundSnapshotMode,
 	lazyModuleResolution bool,
+	skipBinding bool,
 ) error {
 	return s.appendSortedRootGroupWithCache(
 		binding,
@@ -1035,6 +1069,7 @@ func (s *Session) appendSortedRootGroup(
 		snapshotMode,
 		false,
 		lazyModuleResolution,
+		skipBinding,
 	)
 }
 
@@ -1050,6 +1085,7 @@ func (s *Session) appendSortedRootGroupWithCache(
 	snapshotMode unboundSnapshotMode,
 	cacheASTs bool,
 	lazyModuleResolution bool,
+	skipBinding bool,
 ) error {
 	rootFileNames := make([]string, len(group))
 	for index, target := range group {
@@ -1089,6 +1125,7 @@ func (s *Session) appendSortedRootGroupWithCache(
 		SharedResolver:       sharedResolver,
 		KnownRootPaths:       knownRootPaths,
 		LazyModuleResolution: lazyModuleResolution,
+		SkipBinding:          skipBinding && universe == nil,
 	})
 	var sharedFS *lintprogram.SharedFSCache
 	if universe == nil && (sharedResolver != nil || fsLease.active()) {
@@ -1144,7 +1181,7 @@ func (s *Session) LoadCLI(
 			// backend shares source snapshots, not bound compiler AST objects.
 			s.retainCompilerPrograms(binding.compilerPrograms)
 		}
-		if err := s.appendRootProgramsWithOptions(&binding, groups, currentDirectory, singleThreaded, unboundSnapshotsReadWrite, set.lazyModuleResolution, sharedFSCaches); err != nil {
+		if err := s.appendRootProgramsWithOptions(&binding, groups, currentDirectory, singleThreaded, unboundSnapshotsReadWrite, set.lazyModuleResolution, set.lazyModuleResolutionForTarget, set.skipSourceBinding, sharedFSCaches); err != nil {
 			return LoadResult{}, err
 		}
 		if s.reuseASTsEnabled() {

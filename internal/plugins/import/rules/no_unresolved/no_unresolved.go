@@ -75,8 +75,9 @@ func getOptions(ctx rule.RuleContext, options []any) parsedOptions {
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-unresolved.js
 // Upstream reports literal messages, without message IDs, fixes or suggestions.
 var NoUnresolvedRule = rule.Rule{
-	Name:   "import/no-unresolved",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                     "import/no-unresolved",
+	RequiresModuleResolution: true,
+	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := getOptions(ctx, options)
 		var resolver *import_utils.ImportResolver

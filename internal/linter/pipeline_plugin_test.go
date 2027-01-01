@@ -19,13 +19,16 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/api/encoder"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func typedPluginTestGeneration(t *testing.T, options string) Generation {
@@ -1201,4 +1204,205 @@ func TestPipelineTypedJSProjectsMatchingTSESTreeFrameAndOrigins(t *testing.T) {
 			t.Fatal("detached progressive dispatcher did not receive app.js")
 		}
 	})
+}
+
+func TestPipelineSkipBindingPluginOnlyAndSyntaxTypeserviceFallback(t *testing.T) {
+	t.Parallel()
+
+	const root = "/skip-binding-plugin-pipeline"
+	files := map[string]string{
+		root + "/mod.ts":   "export const answer: number = 42;\nexport function inc(x: number) { return x + answer; }\n",
+		root + "/view.tsx": "export const View = ({ name }: { name: string }) => <div>{name}</div>;\n",
+		root + "/plain.js": "export const flag = true;\n",
+	}
+	roots := []string{root + "/mod.ts", root + "/view.tsx", root + "/plain.js"}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	opts := program.SourceOnlyCompilerOptions()
+
+	boundProg, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:        roots,
+		Host:                 host,
+		CurrentDirectory:     root,
+		CompilerOptions:      opts,
+		LazyModuleResolution: true,
+		SkipBinding:          false,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots(bound): %v", err)
+	}
+	unboundProg, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:        roots,
+		Host:                 host,
+		CurrentDirectory:     root,
+		CompilerOptions:      opts,
+		LazyModuleResolution: true,
+		SkipBinding:          true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots(SkipBinding): %v", err)
+	}
+	for _, sf := range unboundProg.SourceFiles() {
+		if sf.IsBound() {
+			t.Fatalf("expected SkipBinding source %s to be unbound", sf.FileName())
+		}
+	}
+
+	makeGen := func(prog *program.Program) Generation {
+		return Generation{
+			Native: NativeGeneration{
+				Programs:         []*program.Program{prog},
+				TargetsByProgram: [][]string{roots},
+				Cwd:              root,
+				RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:               "community/check",
+						Severity:           rule.SeverityError,
+						IsEslintPluginRule: true,
+					}}
+				},
+			},
+			Target: TargetProjection{
+				ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
+					return source.Text(), nil
+				},
+			},
+			Plugin: &PluginGeneration{
+				Cwd: root,
+				ConfigForFile: func(string) EslintPluginFileConfig {
+					return EslintPluginFileConfig{ConfigKey: root}
+				},
+			},
+		}
+	}
+
+	type capturedFile struct {
+		frame       []byte
+		descriptor  typeservice.Descriptor
+		tree        []byte
+		origins     estree.OriginTables
+		sourceBytes []byte
+	}
+
+	collect := func(t *testing.T, prog *program.Program, progressive bool) map[string]capturedFile {
+		t.Helper()
+		var mu sync.Mutex
+		captured := make(map[string]capturedFile, len(roots))
+		dispatch := EslintPluginDispatchFunc(func(ctx context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			if len(req.Files) == 0 {
+				return &EslintPluginLintResult{}, nil
+			}
+			var wg sync.WaitGroup
+			errCh := make(chan error, len(req.Files))
+			results := make([]EslintPluginFileResult, len(req.Files))
+			for idx, f := range req.Files {
+				results[idx] = EslintPluginFileResult{FilePath: f.Path}
+				if f.TypeServices == nil || !f.TypeServices.SyntaxOnly {
+					errCh <- fmt.Errorf("%s: expected SyntaxOnly TypeServices, got %+v", f.Path, f.TypeServices)
+					continue
+				}
+				wg.Add(1)
+				go func(file EslintPluginLintFile) {
+					defer wg.Done()
+					name := file.TypeServices.Binding.SourceFileName
+					opened, openErr := QueryEslintPluginTypes(ctx, EslintPluginTypeRequest{
+						Session:    file.TypeServices.Session,
+						Generation: file.TypeServices.Binding.Generation,
+						Open:       true,
+						Projection: &name,
+					})
+					if openErr != nil {
+						errCh <- fmt.Errorf("%s open+projection: %w", file.Path, openErr)
+						return
+					}
+					if opened == nil || opened.Descriptor == nil || opened.Projection == nil || len(opened.Projection.Tree) == 0 {
+						errCh <- fmt.Errorf("%s incomplete open+projection: %+v", file.Path, opened)
+						return
+					}
+					srcRes, srcErr := QueryEslintPluginTypes(ctx, EslintPluginTypeRequest{
+						Session:    file.TypeServices.Session,
+						Generation: file.TypeServices.Binding.Generation,
+						Source:     &name,
+					})
+					if srcErr != nil {
+						errCh <- fmt.Errorf("%s source query: %w", file.Path, srcErr)
+						return
+					}
+					if srcRes == nil || srcRes.Source == nil || len(srcRes.Source.Tree) == 0 {
+						errCh <- fmt.Errorf("%s incomplete source query: res=%+v", file.Path, srcRes)
+						return
+					}
+					desc := *opened.Descriptor
+					desc.Generation = 0 // normalize per-session generation counter
+					mu.Lock()
+					captured[file.Path] = capturedFile{
+						frame:       bytes.Clone(file.Frame),
+						descriptor:  desc,
+						tree:        bytes.Clone(opened.Projection.Tree),
+						origins:     opened.Projection.OriginTables,
+						sourceBytes: bytes.Clone(srcRes.Source.Tree),
+					}
+					mu.Unlock()
+				}(f)
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				return nil, err
+			}
+			return &EslintPluginLintResult{Results: results}, nil
+		})
+		if progressive {
+			presentation := &pipelineProgressiveDiagnostics{}
+			if _, err := RunPipeline(t.Context(), NewProgressiveLintRequest(pipelineTestProvider(makeGen(prog), nil), ArtifactDemand{}, presentation)); err != nil {
+				t.Fatalf("RunPipeline(progressive): %v", err)
+			}
+			if presentation.run == nil {
+				t.Fatal("expected deferred progressive plugin run")
+			}
+			outcome, err := presentation.run.Run(t.Context(), dispatch)
+			if err := errors.Join(err, outcome.DispatchError); err != nil {
+				t.Fatalf("progressive plugin run: %v", err)
+			}
+		} else {
+			res, err := RunPipeline(t.Context(), NewLintRequest(pipelineTestProvider(makeGen(prog), nil), ObservationPolicy{}, dispatch))
+			outcome, _ := res.Observation.JoinedPluginOutcome()
+			if err := errors.Join(err, outcome.DispatchError); err != nil {
+				t.Fatalf("joined plugin run: %v", err)
+			}
+		}
+		if len(captured) != len(roots) {
+			t.Fatalf("captured %d files, want %d", len(captured), len(roots))
+		}
+		return captured
+	}
+
+	for _, progressive := range []bool{false, true} {
+		label := "joined"
+		if progressive {
+			label = "progressive"
+		}
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			want := collect(t, boundProg, progressive)
+			got := collect(t, unboundProg, progressive)
+			for _, path := range roots {
+				if !bytes.Equal(got[path].frame, want[path].frame) {
+					t.Fatalf("%s: ESTree frame bytes diverged under SkipBinding", path)
+				}
+				if !reflect.DeepEqual(got[path].descriptor, want[path].descriptor) {
+					t.Fatalf("%s: syntax Descriptor diverged:\ngot =%+v\nwant=%+v", path, got[path].descriptor, want[path].descriptor)
+				}
+				if !bytes.Equal(got[path].tree, want[path].tree) {
+					t.Fatalf("%s: syntax projection Tree bytes diverged under SkipBinding", path)
+				}
+				if !reflect.DeepEqual(got[path].origins, want[path].origins) {
+					t.Fatalf("%s: syntax OriginTables diverged under SkipBinding", path)
+				}
+				if !bytes.Equal(got[path].sourceBytes, want[path].sourceBytes) {
+					t.Fatalf("%s: syntax Source Tree bytes diverged under SkipBinding", path)
+				}
+			}
+		})
+	}
 }

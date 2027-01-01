@@ -65,8 +65,9 @@ func getOptions(ctx rule.RuleContext, options []any) parsedOptions {
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-relative-parent-imports.js
 // Upstream reports a literal message without a message ID, fixes or suggestions.
 var NoRelativeParentImportsRule = rule.Rule{
-	Name:   "import/no-relative-parent-imports",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                     "import/no-relative-parent-imports",
+	RequiresModuleResolution: true,
+	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// Native SourceFiles always have an absolute filename, unlike ESLint's
 		// special <text> input.

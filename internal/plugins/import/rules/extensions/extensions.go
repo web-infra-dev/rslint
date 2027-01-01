@@ -91,8 +91,9 @@ func getOptions(ctx rule.RuleContext, raw []any) options {
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/extensions.js
 // Upstream uses literal messages and provides no fixes or suggestions.
 var ExtensionsRule = rule.Rule{
-	Name:   "import/extensions",
-	Schema: rule.NewSchema(schemaJSON),
+	Name:                     "import/extensions",
+	RequiresModuleResolution: true,
+	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, raw []any) rule.RuleListeners {
 		opts := getOptions(ctx, raw)
 		settings := import_utils.SettingsFor(ctx)

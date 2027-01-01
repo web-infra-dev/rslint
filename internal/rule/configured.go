@@ -5,11 +5,12 @@ import "unsafe"
 // ConfiguredRule is one enabled rule after configuration resolution. It is a
 // rule-framework value: config produces it and linter consumes it.
 type ConfiguredRule struct {
-	Name                 string
-	Environment          *RuleEnvironment
-	Severity             DiagnosticSeverity
-	RequiresTypeInfo     bool
-	RequiresCrossFileAST bool
+	Name                     string
+	Environment              *RuleEnvironment
+	Severity                 DiagnosticSeverity
+	RequiresTypeInfo         bool
+	RequiresCrossFileAST     bool
+	RequiresModuleResolution bool
 	// IsEslintPluginRule marks a rule that executes in the Node plugin-lint
 	// worker rather than natively in Go. Run remains a no-op placeholder for
 	// those entries.

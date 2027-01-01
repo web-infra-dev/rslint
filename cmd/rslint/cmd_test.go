@@ -4141,3 +4141,443 @@ func TestCLIScopedContentMapperNoUnresolved(t *testing.T) {
 		}
 	})
 }
+
+type commandProbeCountingFS struct {
+	vfs.FS
+	mu     sync.Mutex
+	probed []string
+}
+
+func (f *commandProbeCountingFS) record(path string) {
+	f.mu.Lock()
+	f.probed = append(f.probed, tspath.NormalizePath(path))
+	f.mu.Unlock()
+}
+
+func (f *commandProbeCountingFS) snapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.probed)
+}
+
+func (f *commandProbeCountingFS) FileExists(path tspath.RootedFilePath) bool {
+	f.record(path.AsString())
+	return f.FS.FileExists(path)
+}
+
+func (f *commandProbeCountingFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	f.record(path.AsString())
+	return f.FS.DirectoryExists(path)
+}
+
+func (f *commandProbeCountingFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	f.record(path.AsString())
+	return f.FS.Stat(path)
+}
+
+func (f *commandProbeCountingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	f.record(path.AsString())
+	return f.FS.ReadFile(path)
+}
+
+func TestCLILazyModuleResolutionZeroProbesAndImportParity(t *testing.T) {
+	setupRepo := func(t *testing.T, fileCount int) (string, []string) {
+		t.Helper()
+		rawRoot := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(rawRoot); err == nil {
+			rawRoot = resolved
+		}
+		root := tspath.NormalizePath(rawRoot)
+		files := map[string]string{
+			"package.json":                       `{"name":"cli-lazy-mod","version":"1.0.0","type":"module"}`,
+			"node_modules/lazy-pkg/package.json": `{"name":"lazy-pkg","version":"1.0.0","main":"./index.js"}`,
+			"node_modules/lazy-pkg/index.js":     "export const v = 1;\n",
+			"src/dep.ts":                         "export const dep = 1;\n",
+		}
+		paths := make([]string, 0, fileCount)
+		for i := range fileCount {
+			rel := fmt.Sprintf("src/f_%03d.ts", i)
+			if i == 0 {
+				files[rel] = "import { v } from 'lazy-pkg';\nimport { dep } from './dep';\nimport { missing } from './never_exists';\nexport const out0 = [v, dep, missing];\n"
+			} else {
+				files[rel] = fmt.Sprintf("import { v } from 'lazy-pkg';\nimport { dep } from './dep';\nexport const out%d = [v, dep];\n", i)
+			}
+			paths = append(paths, tspath.ResolvePath(root, rel))
+		}
+		writeProgramTestFiles(t, rawRoot, files)
+		return root, paths
+	}
+
+	// Single-batch (<= 192 files) and multi-batch streamed (> 192 files) runs
+	// without module-resolving rules—including non-resolving import/* rules
+	// such as import/first—must not probe node_modules/lazy-pkg or ./never_exists.
+	for _, tc := range []struct {
+		name      string
+		fileCount int
+		fix       bool
+		plugins   []string
+		rules     rslintconfig.Rules
+	}{
+		{name: "single_batch_one_shot", fileCount: 3, fix: false, rules: rslintconfig.Rules{"no-debugger": "error"}},
+		{name: "single_batch_fix", fileCount: 3, fix: true, rules: rslintconfig.Rules{"no-debugger": "error"}},
+		{name: "single_batch_non_resolving_import_rule", fileCount: 3, fix: false, plugins: []string{"import"}, rules: rslintconfig.Rules{"import/first": "error"}},
+		{name: "streamed_multi_batch_one_shot", fileCount: 200, fix: false, rules: rslintconfig.Rules{"no-debugger": "error"}},
+	} {
+		t.Run("zero_probes/"+tc.name, func(t *testing.T) {
+			root, paths := setupRepo(t, tc.fileCount)
+			probeFS := &commandProbeCountingFS{FS: hostfs.NewCachedDiskFS()}
+			entries := rslintconfig.RslintConfig{{
+				Files:   []string{"src/**/*.ts"},
+				Plugins: tc.plugins,
+				Rules:   tc.rules,
+			}}
+			code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+				ConfigCatalog: explicitConfigCatalogForTest(root, entries),
+				AllowFiles:    paths,
+				Format:        "jsonline",
+				NoColor:       true,
+				Fix:           tc.fix,
+				FS:            probeFS,
+			})
+			if code != 0 || stderr != "" || strings.TrimSpace(stdout) != "" {
+				t.Fatalf("unexpected CLI output: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			for _, probed := range probeFS.snapshot() {
+				if strings.Contains(probed, "node_modules/lazy-pkg") || strings.Contains(probed, "never_exists") {
+					t.Fatalf("CLI without module-resolving rules eagerly probed %q", probed)
+				}
+			}
+		})
+	}
+
+	// Regression: on disk-backed CLI runs where a batch enables a rule with
+	// RequiresModuleResolution: true (such as import/no-self-import), direct
+	// imports stay eager during LoadCLI so files created on disk after loading
+	// (for example in CompleteConfigActivation) cannot alter the Program's
+	// point-in-time module resolution snapshot.
+	for _, tc := range []struct {
+		name      string
+		entries   rslintconfig.RslintConfig
+		ruleFlags []string
+	}{
+		{
+			name: "configured_import_no_self_import",
+			entries: rslintconfig.RslintConfig{{
+				Files:   []string{"pkg/**/*.js"},
+				Plugins: []string{"import"},
+				Rules:   rslintconfig.Rules{"import/no-self-import": "error"},
+			}},
+		},
+		{
+			name: "cli_rule_flag_override",
+			entries: rslintconfig.RslintConfig{{
+				Files:   []string{"pkg/**/*.js"},
+				Plugins: []string{"import"},
+				Rules:   rslintconfig.Rules{"import/first": "error"},
+			}},
+			ruleFlags: []string{"import/no-self-import:error"},
+		},
+	} {
+		t.Run("post_load_candidate_creation_preserves_snapshot/"+tc.name, func(t *testing.T) {
+			rawRoot := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(rawRoot); err == nil {
+				rawRoot = resolved
+			}
+			root := tspath.NormalizePath(rawRoot)
+			writeProgramTestFiles(t, rawRoot, map[string]string{
+				"package.json": `{"name":"cli-self-import-snapshot","version":"1.0.0","type":"module"}`,
+				"pkg/index.js": "import '../pkg';\n",
+			})
+			pkgIndexPath := tspath.ResolvePath(root, "pkg/index.js")
+			pkgSiblingPath := filepath.Join(rawRoot, "pkg.js")
+
+			activated := false
+			code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+				ConfigCatalog: explicitConfigCatalogForTest(root, tc.entries),
+				AllowFiles:    []string{pkgIndexPath},
+				RuleFlags:     tc.ruleFlags,
+				Format:        "jsonline",
+				NoColor:       true,
+				CompleteConfigActivation: func() error {
+					activated = true
+					return os.WriteFile(pkgSiblingPath, []byte("export const createdAfterLoad = true;\n"), 0o644)
+				},
+			})
+			if !activated {
+				t.Fatal("expected CompleteConfigActivation to run")
+			}
+			if code != 1 || stderr != "" {
+				t.Fatalf("expected exit code 1 with 1 self-import diagnostic after post-load pkg.js creation: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+			}
+			lines := strings.Split(strings.TrimSpace(stdout), "\n")
+			if len(lines) != 1 {
+				t.Fatalf("expected exactly 1 diagnostic, got %d: %q", len(lines), stdout)
+			}
+			var row struct {
+				RuleName string `json:"ruleName"`
+				FilePath string `json:"filePath"`
+			}
+			if err := json.Unmarshal([]byte(lines[0]), &row); err != nil {
+				t.Fatalf("invalid jsonline %q: %v", lines[0], err)
+			}
+			if row.RuleName != "import/no-self-import" || row.FilePath != "pkg/index.js" {
+				t.Fatalf("unexpected diagnostic: %+v", row)
+			}
+		})
+	}
+
+	t.Run("lazy_module_resolution_predicate", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		entries := rslintconfig.RslintConfig{
+			{
+				Files: []string{"src/none.ts"},
+				Rules: rslintconfig.Rules{},
+			},
+			{
+				Files: []string{"src/syntax.ts"},
+				Rules: rslintconfig.Rules{"no-debugger": "error"},
+			},
+			{
+				Files:   []string{"src/import-non-resolving.ts"},
+				Plugins: []string{"import"},
+				Rules:   rslintconfig.Rules{"import/first": "error"},
+			},
+			{
+				Files:   []string{"src/import-resolving.ts"},
+				Plugins: []string{"import"},
+				Rules:   rslintconfig.Rules{"import/no-self-import": "error"},
+			},
+			{
+				Files:   []string{"src/import-disabled.ts"},
+				Plugins: []string{"import"},
+				Rules:   rslintconfig.Rules{"import/no-self-import": "error"},
+			},
+			{
+				Files: []string{"src/import-disabled.ts"},
+				Rules: rslintconfig.Rules{"import/no-self-import": "off"},
+			},
+			{
+				Files:   []string{"src/plugin-only.ts"},
+				Plugins: []string{"custom"},
+				Rules:   rslintconfig.Rules{"custom/resolve-like": "error"},
+			},
+			{
+				Files:   []string{"src/plugin-shadowed-native.ts"},
+				Plugins: []string{"import"},
+				Rules:   rslintconfig.Rules{"import/no-self-import": "error"},
+			},
+		}
+		catalog, _ := rules.All().ForESLintPlugins([]rslintconfig.EslintPluginEntry{
+			{Prefix: "custom", RuleNames: []string{"resolve-like"}},
+			{Prefix: "import", RuleNames: []string{"no-self-import"}},
+		})
+		configMap := map[string]rslintconfig.RslintConfig{root: entries}
+		resolver := configLint.NewResolver(configLint.ResolverOptions{
+			ConfigsByOwner:       configMap,
+			Config:               entries,
+			ConfigDirectory:      root,
+			DefaultRootDirectory: root,
+			Catalog:              catalog,
+			PathSpaces:           rslintconfig.NewPathSpaceSnapshot(configMap, nil),
+		})
+		predicate := newLazyModuleResolutionPredicate(resolver)
+		for _, tc := range []struct {
+			rel   string
+			owner string
+			want  bool
+		}{
+			{rel: "src/none.ts", owner: root, want: true},
+			{rel: "src/syntax.ts", owner: root, want: true},
+			{rel: "src/import-non-resolving.ts", owner: root, want: true},
+			{rel: "src/import-resolving.ts", owner: root, want: false},
+			{rel: "src/import-disabled.ts", owner: root, want: true},
+			{rel: "src/plugin-only.ts", owner: root, want: true},
+			{rel: "src/plugin-shadowed-native.ts", owner: root, want: false},
+			{rel: "src/unmatched.ts", owner: root, want: true},
+			{rel: "src/unknown-owner.ts", owner: root + "/other", want: false},
+		} {
+			file := pluginTargetForTest(tspath.ResolvePath(root, tc.rel), tc.owner)
+			if got := predicate(file); got != tc.want {
+				t.Errorf("newLazyModuleResolutionPredicate(%s) = %v, want %v", tc.rel, got, tc.want)
+			}
+		}
+	})
+
+	// With import/* rules enabled, single-batch, streamed multi-batch (exercising
+	// ReleaseSnapshotsWhenComplete), and --fix must resolve lazily with exact parity.
+	for _, tc := range []struct {
+		name      string
+		fileCount int
+	}{
+		{name: "single_batch", fileCount: 3},
+		{name: "streamed_multi_batch", fileCount: 200},
+	} {
+		t.Run("import_rules_parity/"+tc.name, func(t *testing.T) {
+			root, paths := setupRepo(t, tc.fileCount)
+			entries := rslintconfig.RslintConfig{{
+				Files:   []string{"src/**/*.ts"},
+				Plugins: []string{"import"},
+				Rules:   rslintconfig.Rules{"import/no-unresolved": "error"},
+			}}
+			code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+				ConfigCatalog: explicitConfigCatalogForTest(root, entries),
+				AllowFiles:    paths,
+				Format:        "jsonline",
+				NoColor:       true,
+			})
+			if code != 1 || stderr != "" {
+				t.Fatalf("CLI import/no-unresolved: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+			}
+			lines := strings.Split(strings.TrimSpace(stdout), "\n")
+			if len(lines) != 1 {
+				t.Fatalf("expected exactly 1 unresolved diagnostic (for ./never_exists), got %d: %q", len(lines), stdout)
+			}
+			var row struct {
+				RuleName string `json:"ruleName"`
+				FilePath string `json:"filePath"`
+				Message  string `json:"message"`
+			}
+			if err := json.Unmarshal([]byte(lines[0]), &row); err != nil {
+				t.Fatalf("invalid jsonline %q: %v", lines[0], err)
+			}
+			if row.RuleName != "import/no-unresolved" || row.FilePath != "src/f_000.ts" || !strings.Contains(row.Message, "./never_exists") {
+				t.Fatalf("unexpected diagnostic: %+v", row)
+			}
+		})
+	}
+
+	t.Run("import_no_duplicates_autofix", func(t *testing.T) {
+		rawRoot := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(rawRoot); err == nil {
+			rawRoot = resolved
+		}
+		root := tspath.NormalizePath(rawRoot)
+		writeProgramTestFiles(t, rawRoot, map[string]string{
+			"package.json": `{"name":"cli-lazy-fix","version":"1.0.0","type":"module"}`,
+			"src/dep.ts":   "export const a = 1;\nexport const b = 2;\n",
+			"src/entry.ts": "import { a } from './dep';\nimport { b } from './dep';\nexport const sum = a + b;\n",
+		})
+		entryPath := tspath.ResolvePath(root, "src/entry.ts")
+		entries := rslintconfig.RslintConfig{{
+			Files:   []string{"src/**/*.ts"},
+			Plugins: []string{"import"},
+			Rules:   rslintconfig.Rules{"import/no-duplicates": "error"},
+		}}
+		code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+			ConfigCatalog: explicitConfigCatalogForTest(root, entries),
+			AllowFiles:    []string{entryPath},
+			Format:        "jsonline",
+			NoColor:       true,
+			Fix:           true,
+		})
+		if code != 0 || stderr != "" || strings.TrimSpace(stdout) != "" {
+			t.Fatalf("CLI --fix import/no-duplicates: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		fixed, err := os.ReadFile(filepath.FromSlash(entryPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(string(fixed), "from './dep'") != 1 {
+			t.Fatalf("expected merged duplicate import, got:\n%s", fixed)
+		}
+	})
+
+	// Regression: when a streamed multi-batch CLI run enables a cross-file rule
+	// (such as import/no-cycle) only in a later batch, earlier batches sharing
+	// the same RootUniverse must still resolve direct imports eagerly so a
+	// package.json entry-point change after batch 0 loads cannot hide a
+	// load-time cycle.
+	t.Run("cross_batch_cycle_preserves_snapshot_after_package_json_redirect", func(t *testing.T) {
+		const fillerCount = 191 // a.js + 191 fillers + pkg/src/z.js = 193 -> 2 streamed batches (97 + 96)
+		rawRoot := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(rawRoot); err == nil {
+			rawRoot = resolved
+		}
+		root := tspath.NormalizePath(rawRoot)
+		files := map[string]string{
+			"package.json":         `{"name":"cli-cross-batch-cycle","version":"1.0.0","type":"module"}`,
+			"a.js":                 "import './pkg';\n",
+			"pkg/package.json":     `{"main":"./src/z.js"}`,
+			"pkg/src/package.json": `{"type":"module"}`,
+			"pkg/src/z.js":         "import '../../a.js';\n",
+			"pkg/src/leaf.js":      "export const leaf = 1;\n",
+		}
+		paths := make([]string, 0, fillerCount+2)
+		aPath := tspath.ResolvePath(root, "a.js")
+		zPath := tspath.ResolvePath(root, "pkg/src/z.js")
+		paths = append(paths, aPath)
+		for i := range fillerCount {
+			rel := fmt.Sprintf("f_%03d.js", i)
+			files[rel] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+			paths = append(paths, tspath.ResolvePath(root, rel))
+		}
+		paths = append(paths, zPath)
+		writeProgramTestFiles(t, rawRoot, files)
+
+		entries := rslintconfig.RslintConfig{
+			{
+				Files:   []string{"a.js"},
+				Plugins: []string{"mock"},
+				Rules:   rslintconfig.Rules{"mock/on-a": "error"},
+			},
+			{
+				Files: []string{"f_*.js"},
+				Rules: rslintconfig.Rules{"no-debugger": "error"},
+			},
+			{
+				Files:   []string{"pkg/src/z.js"},
+				Plugins: []string{"import"},
+				Rules:   rslintconfig.Rules{"import/no-cycle": "error"},
+			},
+		}
+		catalog := explicitConfigCatalogForTest(root, entries)
+		catalog.EslintPlugins = []rslintconfig.EslintPluginEntry{{
+			Prefix:    "mock",
+			RuleNames: []string{"on-a"},
+		}}
+
+		pkgJSONDiskPath := filepath.Join(rawRoot, "pkg", "package.json")
+		var redirected atomic.Bool
+		dispatch := linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+			results := make([]linter.EslintPluginFileResult, len(req.Files))
+			for i, f := range req.Files {
+				results[i] = linter.EslintPluginFileResult{FilePath: f.Path}
+				if tspath.NormalizePath(f.Path) == aPath {
+					if err := os.WriteFile(pkgJSONDiskPath, []byte(`{"main":"./src/leaf.js"}`), 0o644); err != nil {
+						return nil, fmt.Errorf("redirect pkg/package.json: %w", err)
+					}
+					redirected.Store(true)
+				}
+			}
+			return &linter.EslintPluginLintResult{Results: results}, nil
+		})
+
+		code, stdout, stderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+			ConfigCatalog:  catalog,
+			AllowFiles:     paths,
+			Format:         "jsonline",
+			NoColor:        true,
+			SingleThreaded: true,
+		}, dispatch)
+		if !redirected.Load() {
+			t.Fatal("expected mock plugin on a.js to redirect pkg/package.json after batch 0 loaded")
+		}
+		if code != 1 || stderr != "" {
+			t.Fatalf("expected exit code 1 with 1 import/no-cycle diagnostic after post-load manifest redirect: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+		}
+		lines := strings.Split(strings.TrimSpace(stdout), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("expected exactly 1 diagnostic, got %d: %q", len(lines), stdout)
+		}
+		var row struct {
+			RuleName string `json:"ruleName"`
+			FilePath string `json:"filePath"`
+		}
+		if err := json.Unmarshal([]byte(lines[0]), &row); err != nil {
+			t.Fatalf("invalid jsonline %q: %v", lines[0], err)
+		}
+		if row.RuleName != "import/no-cycle" || row.FilePath != "pkg/src/z.js" {
+			t.Fatalf("unexpected diagnostic: %+v", row)
+		}
+	})
+}
