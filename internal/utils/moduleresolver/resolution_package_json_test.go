@@ -2016,3 +2016,67 @@ func BenchmarkResolveBareSpecifierCrossSubdir(b *testing.B) {
 		}
 	})
 }
+
+func TestPackageJSONCachePanicDoesNotPoison(t *testing.T) {
+	t.Parallel()
+
+	const root = "/pkg-json-panic"
+	pkgPath := root + "/node_modules/dep/package.json"
+	fsys := newCountingOverlayFS(map[string]string{
+		root + "/entry.js":                  `import "dep";`,
+		pkgPath:                             `{"name":"dep","exports":{".":"./index.js"}}`,
+		root + "/node_modules/dep/index.js": `export const ok = true;`,
+	})
+	p := programForCountingFS(t, fsys, root, root+"/entry.js")
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var panicked atomic.Bool
+	fsys.onReadFile = func(path string) {
+		if path == pkgPath && panicked.CompareAndSwap(false, true) {
+			close(started)
+			<-release
+			panic("transient package.json read panic")
+		}
+	}
+
+	opts := PrepareOptions(Options{Conditions: []string{"node", "import"}, NodeExports: true})
+
+	var winnerRecovered any
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		defer func() { winnerRecovered = recover() }()
+		_ = opts.Resolve(p, "dep", root+"/entry.js")
+	})
+	<-started
+
+	const waiters = 4
+	results := make([]Result, waiters)
+	var entered atomic.Int32
+	ready := make(chan struct{})
+	for i := range waiters {
+		wg.Go(func() {
+			if entered.Add(1) == waiters {
+				close(ready)
+			}
+			results[i] = opts.Resolve(p, "dep", root+"/entry.js")
+		})
+	}
+	<-ready
+	close(release)
+	wg.Wait()
+
+	if winnerRecovered != "transient package.json read panic" {
+		t.Fatalf("winner recovered = %#v, want transient package.json read panic", winnerRecovered)
+	}
+	wantPath := root + "/node_modules/dep/index.js"
+	for i, res := range results {
+		if res.Error != "" || res.Path != wantPath {
+			t.Fatalf("waiter %d got (%q, err=%q), want (%q, empty err)", i, res.Path, res.Error, wantPath)
+		}
+	}
+	// Subsequent lookup hits the now-cached entry cleanly.
+	if res := opts.Resolve(p, "dep", root+"/entry.js"); res.Error != "" || res.Path != wantPath {
+		t.Fatalf("subsequent Resolve got (%q, err=%q), want (%q, empty err)", res.Path, res.Error, wantPath)
+	}
+}

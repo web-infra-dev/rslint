@@ -1,14 +1,20 @@
 package valid_expect_in_promise
 
+// cspell:ignore atch finall
+
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func TestResolveFunctionCachesPositiveAndNegativeSymbols(t *testing.T) {
@@ -105,6 +111,8 @@ func TestSourceMayContainPromiseChain(t *testing.T) {
 		{source: `promise["then"](value => expect(value).toBe(1))`, want: true},
 		{source: "promise[`finally`](() => expect(cleanup).toHaveBeenCalled())", want: true},
 		{source: `promise["\x74hen"](value => expect(value).toBe(1))`, want: true},
+		{source: `promise["\x63atch"](error => expect(error).toBeDefined())`, want: true},
+		{source: `promise["finall\u0079"](() => expect(cleanup).toHaveBeenCalled())`, want: true},
 		// A key behind parentheses is the one chain the identifier table cannot
 		// answer, because the parser interns only a key that is a literal itself.
 		{source: `promise[("then")](value => expect(value).toBe(1))`, want: true},
@@ -144,9 +152,19 @@ func TestSourceMayContainPromiseChain(t *testing.T) {
 			testCase.source,
 			core.ScriptKindTS,
 		)
-		if got := sourceMayContainPromiseChain(sourceFile); got != testCase.want {
+		if got := sourceMayContainPromiseChain(rule.RuleContext{SourceFile: sourceFile}); got != testCase.want {
 			t.Errorf(
-				"sourceMayContainPromiseChain(%q) = %t, want %t",
+				"cold sourceMayContainPromiseChain(%q) = %t, want %t",
+				testCase.source,
+				got,
+				testCase.want,
+			)
+		}
+		warmCtx := (rule.RuleContext{SourceFile: sourceFile}).WithFileCache(rule.NewFileCache())
+		_ = internalUtils.SourceTextIndexFor(warmCtx)
+		if got := sourceMayContainPromiseChain(warmCtx); got != testCase.want {
+			t.Errorf(
+				"warm sourceMayContainPromiseChain(%q) = %t, want %t",
 				testCase.source,
 				got,
 				testCase.want,
@@ -156,7 +174,7 @@ func TestSourceMayContainPromiseChain(t *testing.T) {
 }
 
 func TestSourceMayContainPromiseChainKeepsUnknownSourceFile(t *testing.T) {
-	if !sourceMayContainPromiseChain(nil) {
+	if !sourceMayContainPromiseChain(rule.RuleContext{}) {
 		t.Error("nil source file must conservatively keep the rule enabled")
 	}
 }
@@ -170,14 +188,24 @@ func TestSourceMayContainPromiseChain_TryCatchDoesNotAllocateOrWalk(t *testing.T
 	idx := 0
 	var got bool
 	allocs := testing.AllocsPerRun(1, func() {
-		got = sourceMayContainPromiseChain(cold[idx])
+		got = sourceMayContainPromiseChain(rule.RuleContext{SourceFile: cold[idx]})
 		idx++
 	})
 	if got {
 		t.Fatal("try/catch/finally keywords must not be treated as a promise chain")
 	}
 	if allocs != 0 {
-		t.Fatalf("sourceMayContainPromiseChain allocated %.0f times on try/catch/finally file", allocs)
+		t.Fatalf("cold sourceMayContainPromiseChain allocated %.0f times on try/catch/finally file", allocs)
+	}
+	warmCtx := (rule.RuleContext{SourceFile: cold[0]}).WithFileCache(rule.NewFileCache())
+	_ = internalUtils.SourceTextIndexFor(warmCtx)
+	warmAllocs := testing.AllocsPerRun(10, func() {
+		if sourceMayContainPromiseChain(warmCtx) {
+			t.Fatal("warm try/catch/finally must not be treated as a promise chain")
+		}
+	})
+	if warmAllocs != 0 {
+		t.Fatalf("warm sourceMayContainPromiseChain allocated %.0f times on try/catch/finally file", warmAllocs)
 	}
 	if hasPromiseMemberVerbatim(code, "catch", true) || hasPromiseMemberVerbatim(code, "finally", true) {
 		t.Fatal("try/catch/finally keywords must not open the AST walk")
@@ -195,5 +223,100 @@ func TestSourceMayContainPromiseChain_TryCatchDoesNotAllocateOrWalk(t *testing.T
 		if !hasPromiseMemberVerbatim(commentBrace, "catch", true) {
 			t.Fatalf("comment ending in '}' must not hide promise member in %q", commentBrace)
 		}
+	}
+}
+
+func BenchmarkSourceMayContainPromiseChain(b *testing.B) {
+	var plainSB strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&plainSB, `test("case %d", () => {
+  const input = "row\t%d\nval";
+  const matched = input.match(/\d+/);
+  expect(matched?.[0]).toBe("%d");
+});
+`, i, i, i)
+	}
+
+	var tryCatchAllSB strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&tryCatchAllSB, `test("case %d", () => {
+  try {
+    run("row\t%d\nval");
+    expect(check(/\d+/)).toBe(true);
+  } catch (err) {
+    expect(err).toBeInstanceOf(Error);
+  } finally {
+    cleanup(%d);
+  }
+});
+`, i, i, i)
+	}
+
+	var singleTryCatchNoEscSB strings.Builder
+	singleTryCatchNoEscSB.WriteString(`test("case 0", () => {
+  try { run(); } catch (err) { expect(err).toBeDefined(); }
+});
+`)
+	for i := 1; i < 200; i++ {
+		fmt.Fprintf(&singleTryCatchNoEscSB, `test("case %d", () => {
+  const input = "row-%d-val";
+  expect(input.length).toBe(%d);
+});
+`, i, i, i)
+	}
+
+	var promiseChainSB strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&promiseChainSB, `test("case %d", () => {
+  const input = "row\t%d\nval";
+  expect(input).toBeDefined();
+});
+`, i, i)
+	}
+	promiseChainSB.WriteString(`test("async", () => {
+  return fetchData().then((v) => expect(v).toBe(1));
+});
+`)
+
+	cases := []struct {
+		name string
+		src  string
+		want bool
+	}{
+		{"Plain100", plainSB.String(), false},
+		{"TryCatchAll100", tryCatchAllSB.String(), false},
+		{"SingleTryCatchNoEscapes200", singleTryCatchNoEscSB.String(), false},
+		{"PromiseChainAtEnd100", promiseChainSB.String(), true},
+	}
+
+	for _, tc := range cases {
+		sf := parser.ParseSourceFile(
+			ast.SourceFileParseOptions{
+				FileName: tspath.RootedFilePath("/" + tc.name + ".test.ts"),
+				PathKey:  tspath.PathKey("/" + tc.name + ".test.ts"),
+			},
+			tc.src,
+			core.ScriptKindTS,
+		)
+		coldCtx := rule.RuleContext{SourceFile: sf}
+		warmCtx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
+		_ = internalUtils.SourceTextIndexFor(warmCtx)
+
+		b.Run(tc.name+"/Cold", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := sourceMayContainPromiseChain(coldCtx); got != tc.want {
+					b.Fatalf("got %v want %v", got, tc.want)
+				}
+			}
+		})
+		b.Run(tc.name+"/WarmIndex", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := sourceMayContainPromiseChain(warmCtx); got != tc.want {
+					b.Fatalf("got %v want %v", got, tc.want)
+				}
+			}
+		})
 	}
 }

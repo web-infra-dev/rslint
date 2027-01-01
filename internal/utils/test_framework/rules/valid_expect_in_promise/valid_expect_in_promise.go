@@ -106,17 +106,36 @@ func buildFloatingPromiseMessage(description string) rule.RuleMessage {
 // access keyed by a string or no-substitution template literal (including
 // parenthesized keys and escaped spellings).
 //
-// Verbatim occurrences of `catch` and `finally` immediately following `}` (past
-// whitespace) are `try`/`catch`/`finally` keywords rather than member accesses
-// and do not open the AST walk. Backslash escapes that cannot decode to any
-// promise-chain member name (such as `\n`, `\t`, `/\d+/`) are likewise skipped
-// without allocating SourceFile's identifier table or walking the AST.
-func sourceMayContainPromiseChain(sourceFile *ast.SourceFile) bool {
+// When a per-file SourceTextIndex is already built, hot-token bitmasks rule out
+// files lacking all three names in O(1) and skip redundant full-text and escape
+// scans for absent members. Verbatim occurrences of `catch` and `finally`
+// immediately following `}` (past whitespace) are `try`/`catch`/`finally`
+// keywords rather than member accesses and do not open the AST walk. Backslash
+// escapes that cannot decode to any promise-chain member name (such as `\n`,
+// `\t`, `/\d+/`) are likewise skipped without allocating SourceFile's
+// identifier table or walking the AST.
+func sourceMayContainPromiseChain(ctx rule.RuleContext) bool {
+	sourceFile := ctx.SourceFile
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
 	if len(sourceFile.Diagnostics()) != 0 || len(sourceFile.JSDocDiagnostics()) != 0 {
 		return nodeContainsPromiseChain(sourceFile.AsNode())
+	}
+	if idx := internalUtils.PeekSourceTextIndex(ctx); idx != nil {
+		if !idx.MayHaveAnyIdentifier(promiseChainMemberNames[:]...) {
+			return false
+		}
+		if idx.MayHaveIdentifier("then") {
+			return nodeContainsPromiseChain(sourceFile.AsNode())
+		}
+		text := sourceFile.Text()
+		if (idx.MayHaveIdentifier("catch") && hasPromiseMemberVerbatim(text, "catch", true)) ||
+			(idx.MayHaveIdentifier("finally") && hasPromiseMemberVerbatim(text, "finally", true)) ||
+			idx.MayHaveEscapedIdentifier("catch", "finally") {
+			return nodeContainsPromiseChain(sourceFile.AsNode())
+		}
+		return false
 	}
 	text := sourceFile.Text()
 	if hasPromiseMemberVerbatim(text, "then", false) ||
@@ -218,7 +237,7 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			if !sourceMayContainPromiseChain(ctx.SourceFile) {
+			if !sourceMayContainPromiseChain(ctx) {
 				return nil
 			}
 			runtime := config.Prepare(ctx)

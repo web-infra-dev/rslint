@@ -11,10 +11,11 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
 )
 
 type derivedValueCache struct {
-	values sync.Map // any -> *derivedValue
+	values singleflight.Map[any, derivedEntry]
 }
 
 // derivedCache belongs to one immutable source generation. Loader-assembled
@@ -24,7 +25,7 @@ type derivedValueCache struct {
 // because that would keep a weak compiler key alive through its own value.
 type derivedCache struct {
 	values         derivedValueCache
-	universeFiles  sync.Map // universeFileCacheKey -> *derivedValue
+	universeFiles  singleflight.Map[universeFileCacheKey, universeFileEntry]
 	isolatedDeclMu sync.RWMutex
 
 	defaultLibOnce     sync.Once
@@ -56,9 +57,12 @@ type derivedCache struct {
 	projectKey ProjectKey
 }
 
-type derivedValue struct {
-	once     sync.Once
-	done     atomic.Bool
+type derivedEntry struct {
+	value    any
+	external bool
+}
+
+type universeFileEntry struct {
 	value    any
 	external bool
 	missing  bool
@@ -132,40 +136,22 @@ func Cached[T any](p *Program, key any, build func() T) T {
 	return cachedIn(p, &p.cache.values, key, build)
 }
 
-func (cache *derivedValueCache) getOrCreate(key any) *derivedValue {
-	if stored, ok := cache.values.Load(key); ok {
-		entry, _ := stored.(*derivedValue)
-		return entry
-	}
-	candidate := &derivedValue{}
-	actual, _ := cache.values.LoadOrStore(key, candidate)
-	entry, _ := actual.(*derivedValue)
-	return entry
-}
-
-func (p *Program) buildDerivedEntry(entry *derivedValue, build func() any) {
-	tracker := p.externalTracker
-	entry.once.Do(func() {
-		if tracker == nil {
-			// A future tracked reader cannot infer an unobserved build's inputs.
-			entry.external = true
-			entry.value = build()
-		} else {
-			before := tracker.externalFS.Load()
-			entry.value = build()
-			entry.external = tracker.externalFS.Load() != before
-		}
-		entry.done.Store(true)
-	})
-}
-
 func cachedIn[T any](p *Program, cache *derivedValueCache, key any, build func() T) T {
 	if !p.IsValid() || cache == nil {
 		return build()
 	}
-	entry := cache.getOrCreate(key)
-	if !entry.done.Load() {
-		p.buildDerivedEntry(entry, func() any { return build() })
+	entry, ok := cache.values.Load(key)
+	if !ok {
+		entry = cache.values.Get(key, func() derivedEntry {
+			tracker := p.externalTracker
+			if tracker == nil {
+				// A future tracked reader cannot infer an unobserved build's inputs.
+				return derivedEntry{value: build(), external: true}
+			}
+			before := tracker.externalFS.Load()
+			val := build()
+			return derivedEntry{value: val, external: tracker.externalFS.Load() != before}
+		})
 	}
 	if entry.external {
 		p.noteExternalFSRead()
@@ -231,50 +217,6 @@ func CachedByFS[T any](p *Program, key any, build func() T) T {
 	return cachedIn(p, p.fsDerivedCache(), key, build)
 }
 
-func (p *Program) lookupUniverseFileEntry(kind any, pathKey tspath.PathKey) (*derivedValue, *ast.SourceFile, bool) {
-	cache := p.universeDerivedCache()
-	cacheKey := universeFileCacheKey{kind: kind, pathKey: pathKey}
-	if stored, ok := cache.universeFiles.Load(cacheKey); ok {
-		entry, _ := stored.(*derivedValue)
-		return entry, nil, true
-	}
-	file := p.source.sourceFileByPath(pathKey)
-	if file == nil && !p.source.hasUniverseFile(pathKey) {
-		return nil, nil, false
-	}
-	candidate := &derivedValue{}
-	actual, _ := cache.universeFiles.LoadOrStore(cacheKey, candidate)
-	entry, _ := actual.(*derivedValue)
-	return entry, file, true
-}
-
-func (p *Program) buildUniverseFileEntry(
-	entry *derivedValue,
-	pathKey tspath.PathKey,
-	file *ast.SourceFile,
-	extract func(UniverseFileView) any,
-) {
-	tracker := p.externalTracker
-	entry.once.Do(func() {
-		view, ok := p.source.universeFileView(p, pathKey, file)
-		if !ok {
-			entry.missing = true
-			entry.done.Store(true)
-			return
-		}
-		if tracker == nil {
-			// A future tracked reader cannot infer an unobserved build's inputs.
-			entry.external = true
-			entry.value = extract(view)
-		} else {
-			before := tracker.externalFS.Load()
-			entry.value = extract(view)
-			entry.external = tracker.externalFS.Load() != before
-		}
-		entry.done.Store(true)
-	})
-}
-
 // CachedUniverseFile returns an immutable summary extracted once per (kind,
 // pathKey) for a file in p's source universe. Returns (zero, false) when p is
 // invalid or pathKey is not part of the universe.
@@ -289,12 +231,28 @@ func CachedUniverseFile[T any](p *Program, kind any, pathKey tspath.PathKey, ext
 	if !p.IsValid() || pathKey == "" {
 		return zero, false
 	}
-	entry, file, ok := p.lookupUniverseFileEntry(kind, pathKey)
+	cache := p.universeDerivedCache()
+	cacheKey := universeFileCacheKey{kind: kind, pathKey: pathKey}
+	entry, ok := cache.universeFiles.Load(cacheKey)
 	if !ok {
-		return zero, false
-	}
-	if !entry.done.Load() {
-		p.buildUniverseFileEntry(entry, pathKey, file, func(view UniverseFileView) any { return extract(view) })
+		file := p.source.sourceFileByPath(pathKey)
+		if file == nil && !p.source.hasUniverseFile(pathKey) {
+			return zero, false
+		}
+		entry = cache.universeFiles.Get(cacheKey, func() universeFileEntry {
+			view, viewOK := p.source.universeFileView(p, pathKey, file)
+			if !viewOK {
+				return universeFileEntry{missing: true}
+			}
+			tracker := p.externalTracker
+			if tracker == nil {
+				// A future tracked reader cannot infer an unobserved build's inputs.
+				return universeFileEntry{value: extract(view), external: true}
+			}
+			before := tracker.externalFS.Load()
+			val := extract(view)
+			return universeFileEntry{value: val, external: tracker.externalFS.Load() != before}
+		})
 	}
 	if entry.missing {
 		return zero, false

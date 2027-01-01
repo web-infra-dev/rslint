@@ -37,6 +37,7 @@ type packageJSONCacheKey struct{}
 
 type packageJSONCacheEntry struct {
 	once sync.Once
+	done atomic.Bool
 	pkg  atomic.Pointer[packageJSON]
 }
 
@@ -108,29 +109,45 @@ func (f *nodeResolutionFS) hasCachedPackageJSON(physical string) bool {
 
 func (f *nodeResolutionFS) loadCachedPackageJSON(physical string) (*packageJSON, bool) {
 	key := f.packageJSONCacheKey(physical)
-	if cached, ok := f.packageCache.entries.Load(key); ok {
-		if entry, ok := cached.(*packageJSONCacheEntry); ok {
-			if pkg := entry.pkg.Load(); pkg != nil {
-				return pkg, true
+	for {
+		if cached, ok := f.packageCache.entries.Load(key); ok {
+			if entry, ok := cached.(*packageJSONCacheEntry); ok {
+				if pkg := entry.pkg.Load(); pkg != nil {
+					return pkg, true
+				}
 			}
 		}
-	}
-	actual, _ := f.packageCache.entries.LoadOrStore(key, &packageJSONCacheEntry{})
-	entry, _ := actual.(*packageJSONCacheEntry)
-	entry.once.Do(func() {
-		text, ok := f.baseReadFile(physical)
-		if !ok {
-			f.packageCache.entries.CompareAndDelete(key, entry)
-			return
+		actual, _ := f.packageCache.entries.LoadOrStore(key, &packageJSONCacheEntry{})
+		entry, _ := actual.(*packageJSONCacheEntry)
+		entry.once.Do(func() {
+			completed := false
+			defer func() {
+				if !completed {
+					f.packageCache.entries.CompareAndDelete(key, entry)
+				}
+			}()
+			text, ok := f.baseReadFile(physical)
+			if !ok {
+				f.packageCache.entries.CompareAndDelete(key, entry)
+				completed = true
+				entry.done.Store(true)
+				return
+			}
+			entry.pkg.Store(transformPackageJSON(text, f.options))
+			completed = true
+			entry.done.Store(true)
+		})
+		if !entry.done.Load() {
+			// Winning initializer panicked and removed entry; retry cleanly.
+			continue
 		}
-		entry.pkg.Store(transformPackageJSON(text, f.options))
-	})
-	pkg := entry.pkg.Load()
-	if pkg == nil {
-		f.packageCache.entries.CompareAndDelete(key, entry)
-		return nil, false
+		pkg := entry.pkg.Load()
+		if pkg == nil {
+			f.packageCache.entries.CompareAndDelete(key, entry)
+			return nil, false
+		}
+		return pkg, true
 	}
-	return pkg, true
 }
 
 func (f *nodeResolutionFS) ReadFile(path tspath.RootedFilePath) (string, bool) {

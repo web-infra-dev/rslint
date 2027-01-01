@@ -6215,6 +6215,60 @@ func TestCachedLockFreeConcurrentAndExternalReadTracker(t *testing.T) {
 	}
 }
 
+func TestCachedAndCachedUniverseFilePanicDoesNotPoison(t *testing.T) {
+	t.Parallel()
+
+	const root = "/panic-cache-recovery"
+	fileA := tspath.ResolvePath(root, "a.ts")
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		fileA: "export const a = 1;\n",
+	})
+	prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{fileA},
+		Host:            hostfs.CreateCompilerHost(root, fsys),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type panicKey struct{}
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_ = lintprogram.Cached(prog, panicKey{}, func() int { panic("cached boom") })
+	}()
+	if recovered != "cached boom" {
+		t.Fatalf("Cached recovered = %#v, want cached boom", recovered)
+	}
+	if got := lintprogram.Cached(prog, panicKey{}, func() int { return 42 }); got != 42 {
+		t.Fatalf("Cached retry after panic = %d, want 42", got)
+	}
+
+	sf := prog.GetSourceFile(fileA)
+	if sf == nil {
+		t.Fatalf("missing source file %s", fileA)
+	}
+	type universePanicKind struct{}
+	recovered = nil
+	func() {
+		defer func() { recovered = recover() }()
+		_, _ = lintprogram.CachedUniverseFile(prog, universePanicKind{}, sf.PathKey(), func(lintprogram.UniverseFileView) string {
+			panic("universe boom")
+		})
+	}()
+	if recovered != "universe boom" {
+		t.Fatalf("CachedUniverseFile recovered = %#v, want universe boom", recovered)
+	}
+	got, ok := lintprogram.CachedUniverseFile(prog, universePanicKind{}, sf.PathKey(), func(view lintprogram.UniverseFileView) string {
+		return view.File.FileName().AsString()
+	})
+	if !ok || got != fileA {
+		t.Fatalf("CachedUniverseFile retry after panic = (%q, %v), want (%q, true)", got, ok, fileA)
+	}
+}
+
 func TestCachedByFSSharingAndIsolation(t *testing.T) {
 	t.Parallel()
 

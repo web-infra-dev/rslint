@@ -146,22 +146,14 @@ func TestRuleContextFileScopedPreservesFileStateAndDropsReporter(t *testing.T) {
 	}
 }
 
-func TestFileCacheSourceIndexAndJSXHelpers(t *testing.T) {
+func TestFileCachePreFilterSlot(t *testing.T) {
 	t.Parallel()
 
 	// Nil receiver safety.
 	var nilCache *FileCache
-	if nilCache.SourceIndex() != nil {
-		t.Fatal("nil FileCache.SourceIndex() must be nil")
+	if nilCache.PreFilterSlot() != nil {
+		t.Fatal("nil FileCache.PreFilterSlot() must be nil")
 	}
-	nilCache.SetSourceIndex("ignored")
-	if got := nilCache.BumpSourceIndexProbes(3); got != 0 {
-		t.Fatalf("nil FileCache.BumpSourceIndexProbes(3) = %d, want 0", got)
-	}
-	if _, ok := nilCache.JSXMayHave(); ok {
-		t.Fatal("nil FileCache.JSXMayHave() must report ok=false")
-	}
-	nilCache.SetJSXMayHave(true)
 
 	cache := NewFileCache()
 	ctx := RuleContext{}.WithFileCache(cache)
@@ -172,52 +164,79 @@ func TestFileCacheSourceIndexAndJSXHelpers(t *testing.T) {
 		t.Fatal("zero RuleContext.FileCache() must be nil")
 	}
 
-	// Direct source index storage must not allocate the generic values map.
-	if cache.SourceIndex() != nil {
-		t.Fatal("fresh FileCache.SourceIndex() must be nil")
+	// Direct pre-filter storage must not allocate the generic values map.
+	slot := cache.PreFilterSlot()
+	if slot == nil {
+		t.Fatal("non-nil FileCache.PreFilterSlot() returned nil")
+	}
+	if slot.Value != nil || slot.State != 0 {
+		t.Fatalf("fresh PreFilterSlot = %+v, want zero value", *slot)
 	}
 	sentinel := new(int)
-	cache.SetSourceIndex(sentinel)
-	if cache.SourceIndex() != sentinel {
-		t.Fatal("FileCache.SourceIndex() did not return stored value")
+	slot.Value = sentinel
+	slot.State = 0x0002_0009
+	if got := cache.PreFilterSlot(); got != slot || got.Value != sentinel || got.State != 0x0002_0009 {
+		t.Fatalf("FileCache.PreFilterSlot() did not retain stored slot state: %+v", got)
 	}
 	if cache.values != nil {
-		t.Fatal("SetSourceIndex unexpectedly allocated FileCache.values map")
+		t.Fatal("PreFilterSlot unexpectedly allocated FileCache.values map")
 	}
+}
 
-	// Probe counter accumulation, non-positive no-op, and saturation.
-	if got := cache.BumpSourceIndexProbes(0); got != 0 {
-		t.Fatalf("BumpSourceIndexProbes(0) = %d, want 0", got)
+func BenchmarkFileCachePreFilterSlotVsMap(b *testing.B) {
+	type mapSlotState struct {
+		value any
+		state uint32
 	}
-	if got := cache.BumpSourceIndexProbes(-5); got != 0 {
-		t.Fatalf("BumpSourceIndexProbes(-5) = %d, want 0", got)
-	}
-	if got := cache.BumpSourceIndexProbes(3); got != 3 {
-		t.Fatalf("BumpSourceIndexProbes(3) = %d, want 3", got)
-	}
-	if got := cache.BumpSourceIndexProbes(6); got != 9 {
-		t.Fatalf("BumpSourceIndexProbes(6) = %d, want 9", got)
-	}
-	if got := cache.BumpSourceIndexProbes(1 << 20); got != ^uint16(0) {
-		t.Fatalf("BumpSourceIndexProbes(overflow) = %d, want %d", got, ^uint16(0))
-	}
-	if got := cache.BumpSourceIndexProbes(1); got != ^uint16(0) {
-		t.Fatalf("BumpSourceIndexProbes(post-saturation) = %d, want %d", got, ^uint16(0))
-	}
+	sentinel := new(int)
 
-	// Memoized JSX flag.
-	if _, ok := cache.JSXMayHave(); ok {
-		t.Fatal("fresh FileCache.JSXMayHave() must report ok=false")
-	}
-	cache.SetJSXMayHave(false)
-	if got, ok := cache.JSXMayHave(); !ok || got {
-		t.Fatalf("JSXMayHave() = (%v, %v), want (false, true)", got, ok)
-	}
-	cache.SetJSXMayHave(true)
-	if got, ok := cache.JSXMayHave(); !ok || !got {
-		t.Fatalf("JSXMayHave() = (%v, %v), want (true, true)", got, ok)
-	}
-	if cache.values != nil {
-		t.Fatal("JSXMayHave/BumpSourceIndexProbes unexpectedly allocated FileCache.values map")
-	}
+	b.Run("PreFilterSlot_Cold", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var cache FileCache
+			slot := cache.PreFilterSlot()
+			slot.State++
+			if slot.Value != nil {
+				b.Fatal("unexpected value")
+			}
+		}
+	})
+
+	b.Run("CachedByFile_Cold", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var cache FileCache
+			ctx := (RuleContext{}).WithFileCache(&cache)
+			s := CachedByFile(ctx, fileCacheTestKey{}, func() *mapSlotState {
+				return &mapSlotState{}
+			})
+			s.state++
+			if s.value != nil {
+				b.Fatal("unexpected value")
+			}
+		}
+	})
+
+	b.Run("PreFilterSlot_Warm", func(b *testing.B) {
+		cache := NewFileCache()
+		cache.PreFilterSlot().Value = sentinel
+		b.ReportAllocs()
+		for b.Loop() {
+			if cache.PreFilterSlot().Value != sentinel {
+				b.Fatal("mismatch")
+			}
+		}
+	})
+
+	b.Run("CachedByFile_Warm", func(b *testing.B) {
+		cache := NewFileCache()
+		ctx := (RuleContext{}).WithFileCache(cache)
+		_ = CachedByFile(ctx, fileCacheTestKey{}, func() *int { return sentinel })
+		b.ReportAllocs()
+		for b.Loop() {
+			if CachedByFile(ctx, fileCacheTestKey{}, func() *int { return nil }) != sentinel {
+				b.Fatal("mismatch")
+			}
+		}
+	})
 }
