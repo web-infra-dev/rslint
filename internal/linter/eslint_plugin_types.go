@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -348,11 +350,13 @@ var estreeBuilderPool = sync.Pool{
 // pluginTypeLease contains opaque registry identities, never detached compiler
 // pointers. Closing it cancels pending reads before releasing the producer.
 type pluginTypeLease struct {
-	once           sync.Once
-	ids            []string
-	syntaxIDs      []string
-	release        ReleaseFunc
-	onSyntaxClosed func()
+	once            sync.Once
+	ids             []string
+	perCheckerBytes []uint64 // parallel to ids; estimated per-checker bytes per typed session
+	syntaxIDs       []string
+	checkerEstimate checkerMemoryEstimate
+	release         ReleaseFunc
+	onSyntaxClosed  func()
 }
 
 func (l *pluginTypeLease) setSyntaxSessionHooks(onParse func(), onClose func()) {
@@ -415,12 +419,11 @@ func (l *pluginTypeLease) close() {
 	})
 }
 
-func (l *pluginTypeLease) shrinkCheckersAfterNative() int {
+func (l *pluginTypeLease) shrinkCheckersAfterNative() (slotsDropped int, releasedBytes uint64, materializedBytes uint64) {
 	if l == nil || len(l.ids) == 0 {
-		return 0
+		return 0, 0, 0
 	}
-	reclaimed := 0
-	for _, id := range l.ids {
+	for i, id := range l.ids {
 		pluginTypeSessions.RLock()
 		entry := pluginTypeSessions.byID[id]
 		if entry != nil {
@@ -433,10 +436,23 @@ func (l *pluginTypeLease) shrinkCheckersAfterNative() int {
 		session := entry.session
 		entry.mu.RUnlock()
 		if session != nil {
-			reclaimed += session.ShrinkProgramCheckers()
+			slots, materialized := session.ShrinkProgramCheckers()
+			slotsDropped += slots
+			var perChecker uint64
+			if i < len(l.perCheckerBytes) {
+				perChecker = l.perCheckerBytes[i]
+			}
+			if perChecker > 0 {
+				if slots > 0 {
+					releasedBytes = cappedAddUint64(releasedBytes, cappedMulUint64(slots, perChecker, math.MaxUint64), math.MaxUint64)
+				}
+				if materialized > 0 {
+					materializedBytes = cappedAddUint64(materializedBytes, cappedMulUint64(materialized, perChecker, math.MaxUint64), math.MaxUint64)
+				}
+			}
 		}
 	}
-	return reclaimed
+	return slotsDropped, releasedBytes, materializedBytes
 }
 
 //nolint:nilnil // No eligible plugin targets require no semantic lease.
@@ -451,6 +467,11 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 			lease.close()
 		}
 	}()
+	var (
+		firstTypedProg       *program.Program
+		firstTypedPerChecker uint64
+		seenTypedProgs       map[*program.Program]uint64
+	)
 	cursor := 0
 	for _, p := range plan.programs {
 		type matchedInput struct {
@@ -549,6 +570,31 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 				lease.syntaxIDs = append(lease.syntaxIDs, id)
 			} else {
 				lease.ids = append(lease.ids, id)
+				var perChecker uint64
+				isNewProg := false
+				if firstTypedProg == nil {
+					firstTypedProg = p.program
+					perChecker, _ = program.EstimatedCheckerMemoryBytes(p.program)
+					firstTypedPerChecker = perChecker
+					isNewProg = true
+				} else if p.program == firstTypedProg {
+					perChecker = firstTypedPerChecker
+				} else {
+					if seenTypedProgs == nil {
+						seenTypedProgs = map[*program.Program]uint64{firstTypedProg: firstTypedPerChecker}
+					}
+					if cached, dup := seenTypedProgs[p.program]; dup {
+						perChecker = cached
+					} else {
+						perChecker, _ = program.EstimatedCheckerMemoryBytes(p.program)
+						seenTypedProgs[p.program] = perChecker
+						isNewProg = true
+					}
+				}
+				lease.perCheckerBytes = append(lease.perCheckerBytes, perChecker)
+				if isNewProg && perChecker > 0 {
+					lease.checkerEstimate.add(perChecker, 1)
+				}
 			}
 			return nil
 		}

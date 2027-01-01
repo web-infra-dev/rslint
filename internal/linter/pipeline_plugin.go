@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -74,7 +75,7 @@ func (r *deferredPluginRun) Run(ctx context.Context, dispatcher EslintPluginDisp
 }
 func (t *pluginTask) usesTypeCheckers() bool {
 	for _, lease := range t.types {
-		if len(lease.ids) != 0 {
+		if lease != nil && len(lease.ids) != 0 {
 			return true
 		}
 	}
@@ -87,12 +88,14 @@ func (t pluginTask) closeTypes() {
 	}
 }
 
-func (t pluginTask) shrinkCheckersAfterNative() int {
-	reclaimed := 0
+func (t pluginTask) shrinkCheckersAfterNative() (slotsDropped int, releasedBytes uint64, materializedBytes uint64) {
 	for _, lease := range t.types {
-		reclaimed += lease.shrinkCheckersAfterNative()
+		slots, released, materialized := lease.shrinkCheckersAfterNative()
+		slotsDropped += slots
+		releasedBytes = cappedAddUint64(releasedBytes, released, math.MaxUint64)
+		materializedBytes = cappedAddUint64(materializedBytes, materialized, math.MaxUint64)
 	}
-	return reclaimed
+	return slotsDropped, releasedBytes, materializedBytes
 }
 
 func newDeferredPluginRun(task pluginTask) (DeferredPluginRun, error) {
@@ -149,7 +152,9 @@ func (t pluginTask) runRaw(ctx context.Context, dispatcher EslintPluginDispatche
 	if len(t.types) != 0 {
 		var retired []string
 		for _, lease := range t.types {
-			retired = append(retired, lease.ids...)
+			if lease != nil {
+				retired = append(retired, lease.ids...)
+			}
 		}
 		if len(retired) != 0 {
 			dispatchedSessions = make(map[string]struct{}, len(retired))

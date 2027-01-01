@@ -5594,7 +5594,10 @@ func TestReclaimableCheckerPoolLazySlotMaterialization(t *testing.T) {
 		// Pick an anchor mapped to a DIFFERENT shard without materializing it by
 		// checking names[1] (which under 4-slot balanced LPT lands on slot 1).
 		anchorSF := prog.GetSourceFile(names[1])
-		prog.ShrinkCheckersAfterNative(anchorSF)
+		slotsDropped, materializedDropped := prog.ShrinkCheckersAfterNative(anchorSF)
+		if slotsDropped != 3 || materializedDropped != 1 {
+			t.Fatalf("ShrinkCheckersAfterNative() = (%d, %d), want (3, 1)", slotsDropped, materializedDropped)
+		}
 		if got := prog.ConfiguredCheckerCount(); got != 1 {
 			t.Fatalf("ConfiguredCheckerCount after shrink = %d, want 1", got)
 		}
@@ -5625,6 +5628,24 @@ func TestReclaimableCheckerPoolLazySlotMaterialization(t *testing.T) {
 		}
 		if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 1 {
 			t.Fatalf("after post-shrink borrow: materialized = %d, want 1", got)
+		}
+	})
+
+	t.Run("ShrinkCheckersAfterNative on uninitialized pool reports dropped slots and zero materialized", func(t *testing.T) {
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false, cfg, host, false,
+			lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(raw)
+		slotsDropped, materializedDropped := prog.ShrinkCheckersAfterNative(prog.GetSourceFile(names[0]))
+		if slotsDropped != 3 || materializedDropped != 0 {
+			t.Fatalf("uninitialized ShrinkCheckersAfterNative() = (%d, %d), want (3, 0)", slotsDropped, materializedDropped)
+		}
+		if got := prog.ConfiguredCheckerCount(); got != 1 {
+			t.Fatalf("ConfiguredCheckerCount after uninitialized shrink = %d, want 1", got)
 		}
 	})
 

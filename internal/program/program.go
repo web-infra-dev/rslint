@@ -159,7 +159,7 @@ type typeBackend interface {
 	configuredCheckerCount() int
 	checkerSlotForFile(file *ast.SourceFile) (int, bool)
 	configureReclaimableTargets(targetCount int, targetPaths []string)
-	shrinkCheckersAfterNative(anchor *ast.SourceFile)
+	shrinkCheckersAfterNative(anchor *ast.SourceFile) (int, int)
 	enableNativeShardReclamation()
 	reclaimNativeShardChecker(file *ast.SourceFile) bool
 }
@@ -578,11 +578,14 @@ func (p *Program) CheckerSlotForFile(file *ast.SourceFile) (int, bool) {
 
 // ShrinkCheckersAfterNative retains only anchor's checker when p uses a
 // reclaimable one-shot checker pool, releasing extra checker instances for GC
-// before single-anchor plugin type-service sessions execute.
-func (p *Program) ShrinkCheckersAfterNative(anchor *ast.SourceFile) {
+// before single-anchor plugin type-service sessions execute. It returns the
+// number of checker slots dropped and the number of materialized checker
+// instances actually released.
+func (p *Program) ShrinkCheckersAfterNative(anchor *ast.SourceFile) (slotsDropped int, materializedDropped int) {
 	if p.IsValid() && p.types != nil {
-		p.types.shrinkCheckersAfterNative(anchor)
+		return p.types.shrinkCheckersAfterNative(anchor)
 	}
+	return 0, 0
 }
 
 // EnableNativeShardReclamation opts a reclaimable one-shot checker pool into
@@ -1261,10 +1264,11 @@ func (b *compilerBackend) checkerSlotForFile(file *ast.SourceFile) (int, bool) {
 	}
 	return 0, false
 }
-func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) {
+func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) (int, int) {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
-		pool.ShrinkToAnchor(anchor)
+		return pool.ShrinkToAnchor(anchor)
 	}
+	return 0, 0
 }
 func (b *compilerBackend) enableNativeShardReclamation() {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {

@@ -120,7 +120,7 @@ func prepareObservation(
 	if detachedPlugin {
 		for _, types := range pluginWork.types {
 			// File-scoped syntax reads own their frozen source pointers.
-			if len(types.ids) != 0 {
+			if types != nil && len(types.ids) != 0 {
 				types.release = lease.retain()
 			}
 		}
@@ -194,9 +194,19 @@ func prepareObservation(
 	}
 	actualCheckerCount := 0
 	allReclaimable := false
+	var seenActual map[*program.Program]struct{}
+	if len(generation.Native.Programs) > 1 {
+		seenActual = make(map[*program.Program]struct{}, len(generation.Native.Programs))
+	}
 	for _, prog := range generation.Native.Programs {
-		if prog == nil {
+		if prog == nil || !prog.CanProvideProgramDiagnostics() {
 			continue
+		}
+		if seenActual != nil {
+			if _, dup := seenActual[prog]; dup {
+				continue
+			}
+			seenActual[prog] = struct{}{}
 		}
 		if !prog.HasReclaimableCheckerPool() {
 			allReclaimable = false
@@ -209,35 +219,13 @@ func prepareObservation(
 	if !allReclaimable {
 		actualCheckerCount = 0
 	}
-	var typedPluginCheckerBytes uint64
-	var typedPluginPerCheckerBytes uint64
-	if pluginWork.usesTypeCheckers() {
-		var seen map[*program.Program]struct{}
-		if len(generation.Native.Programs) > 1 {
-			seen = make(map[*program.Program]struct{}, len(generation.Native.Programs))
-		}
-		uniqueTypedCount := 0
-		for _, prog := range generation.Native.Programs {
-			if prog == nil {
-				continue
-			}
-			if seen != nil {
-				if _, dup := seen[prog]; dup {
-					continue
-				}
-				seen[prog] = struct{}{}
-			}
-			if perChecker, _ := program.EstimatedCheckerMemoryBytes(prog); perChecker > 0 {
-				typedPluginCheckerBytes += perChecker
-				uniqueTypedCount++
-				if uniqueTypedCount == 1 {
-					typedPluginPerCheckerBytes = perChecker
-				} else {
-					typedPluginPerCheckerBytes = 0
-				}
-			}
-		}
+	var typedPluginCheckerBytes, typedPluginPerCheckerBytes uint64
+	if len(pluginWork.types) == 1 && pluginWork.types[0] != nil && len(pluginWork.types[0].ids) != 0 {
+		typedPluginCheckerBytes, typedPluginPerCheckerBytes = pluginWork.types[0].checkerEstimate.result()
+	} else if len(pluginWork.types) > 1 {
+		return preparedObservation{}, errors.New("linter pipeline: unexpected multiple plugin type leases in single observation")
 	}
+	nativeWork.execution.minPluginCheckerBytes = typedPluginCheckerBytes
 	prepared := preparedObservation{
 		native:                     nativeWork,
 		plugin:                     pluginWork,
@@ -540,23 +528,24 @@ func executeConcurrentObservation(
 			// Native checker shards and program-wide diagnostics have joined;
 			// shrink reclaimable pools to the single typeservice anchor
 			// checker so non-anchor checkers are garbage-collected before Node IPC,
-			// deducting only the weight of checkers actually released while keeping
-			// shared Program ASTs and sibling syntax caches accurately accounted.
-			reclaimedCheckers := pluginTask.shrinkCheckersAfterNative()
+			// deducting only the weight of dropped slots and crediting GC
+			// release pressure only for checkers that were actually materialized.
+			slotsDropped, releasedBytes, materializedBytes := pluginTask.shrinkCheckersAfterNative()
 			if reservation != nil {
 				minRetainedCheckerBytes := uint64(0)
-				if reclaimedCheckers > 0 {
+				if slotsDropped > 0 {
 					minRetainedCheckerBytes = typedPluginCheckerBytes
 				}
 				if canDowngradeAfterNative {
 					reservation.downgradeTypedAfterNativeWithReclaimed(
 						1,
-						reclaimedCheckers*perExtraCheckerWeight,
-						reclaimedCheckers,
+						slotsDropped*perExtraCheckerWeight,
+						releasedBytes,
+						materializedBytes,
 						minRetainedCheckerBytes,
 					)
-				} else if reclaimedCheckers > 0 {
-					reservation.releaseReclaimedCheckersRetaining(reclaimedCheckers, minRetainedCheckerBytes)
+				} else if releasedBytes > 0 {
+					reservation.releaseReclaimedCheckersRetaining(releasedBytes, materializedBytes, minRetainedCheckerBytes)
 				}
 			}
 		}

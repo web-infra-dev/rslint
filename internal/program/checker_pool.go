@@ -1102,9 +1102,11 @@ func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 // ShrinkToAnchor retains only anchor's checker slot when shrinking is enabled,
 // retiring global diagnostics from dropped checkers so non-anchor checkers and
 // fileAssociations become immediately GC-eligible before JS plugin execution.
-func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
+// It returns the number of checker slots dropped and the number of already-
+// materialized checker instances actually released.
+func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) (slotsDropped int, materializedDropped int) {
 	if !p.allowShrink {
-		return
+		return 0, 0
 	}
 	p.initMu.Lock()
 	defer p.initMu.Unlock()
@@ -1112,13 +1114,14 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 	v := p.view.Load()
 	if v == nil {
 		if p.configuredCount > 1 {
+			slotsDropped = p.configuredCount - 1
 			p.configuredCount = 1
 		}
 		p.targetPaths = nil
-		return
+		return slotsDropped, 0
 	}
 	if len(v.slots) <= 1 {
-		return
+		return 0, 0
 	}
 
 	for _, slot := range v.slots {
@@ -1132,6 +1135,7 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 	}
 	retired := slices.Clone(v.retiredGlobals)
 	hasGlobalBaseline := v.hasGlobalBaseline
+	slotsDropped = len(v.slots) - 1
 	for i, slot := range v.slots {
 		if i != anchorIdx {
 			if slot.retired || len(slot.retiredGlobals) > 0 {
@@ -1141,6 +1145,7 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 				retired = append(retired, slot.retiredGlobals...)
 			}
 			if slot.checker != nil {
+				materializedDropped++
 				hasGlobalBaseline = true
 				retired = append(retired, slot.checker.GetGlobalDiagnostics()...)
 			}
@@ -1159,6 +1164,7 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 	for i := len(v.slots) - 1; i >= 0; i-- {
 		v.slots[i].mu.Unlock()
 	}
+	return slotsDropped, materializedDropped
 }
 
 func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {

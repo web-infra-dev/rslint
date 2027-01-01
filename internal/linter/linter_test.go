@@ -1789,3 +1789,194 @@ func TestShardDiagnosticBufferCachesDetachedSource(t *testing.T) {
 		t.Fatal("diagnosticTextSource did not return already-detached *textSourceFile verbatim")
 	}
 }
+
+func TestListenerRegistryEOFOnlyWalkSkip(t *testing.T) {
+	t.Run("isOnlyEOF classification", func(t *testing.T) {
+		reg := newListenerRegistry()
+		if reg.isOnlyEOF() {
+			t.Fatal("empty registry reported isOnlyEOF = true")
+		}
+		reg.add(rule.ListenerOnExit(ast.KindEndOfFile), func(*ast.Node) {})
+		if !reg.isOnlyEOF() {
+			t.Fatal("single EOF:exit listener reported isOnlyEOF = false")
+		}
+		reg.add(rule.ListenerOnExit(ast.KindEndOfFile), func(*ast.Node) {})
+		if !reg.isOnlyEOF() {
+			t.Fatal("multiple EOF:exit listeners reported isOnlyEOF = false")
+		}
+		reg.add(ast.KindIdentifier, func(*ast.Node) {})
+		if reg.isOnlyEOF() {
+			t.Fatal("EOF:exit plus Identifier enter reported isOnlyEOF = true")
+		}
+		reg.reset()
+		reg.add(ast.KindEndOfFile, func(*ast.Node) {})
+		if !reg.isOnlyEOF() {
+			t.Fatal("EOF enter-only listener reported isOnlyEOF = false")
+		}
+		reg.add(rule.ListenerOnExit(ast.KindEndOfFile), func(*ast.Node) {})
+		if !reg.isOnlyEOF() {
+			t.Fatal("EOF enter+exit listeners reported isOnlyEOF = false")
+		}
+		reg.add(ast.KindIdentifier, func(*ast.Node) {})
+		if reg.isOnlyEOF() {
+			t.Fatal("EOF enter+exit plus Identifier enter reported isOnlyEOF = true")
+		}
+		reg.reset()
+		reg.add(rule.ListenerOnExit(ast.KindEndOfFile), func(*ast.Node) {})
+		reg.add(rule.ListenerOnExit(ast.KindIdentifier), func(*ast.Node) {})
+		if reg.isOnlyEOF() {
+			t.Fatal("EOF:exit plus Identifier:exit reported isOnlyEOF = true")
+		}
+		reg.reset()
+		reg.add(rule.ListenerOnExit(ast.KindEndOfFile), func(*ast.Node) {})
+		reg.add(ast.Kind(rule.ListenerSlotCount+1), func(*ast.Node) {})
+		if reg.isOnlyEOF() {
+			t.Fatal("EOF:exit plus overflow kind reported isOnlyEOF = true")
+		}
+	})
+
+	t.Run("EOF-only rules dispatch EndOfFileToken in registration order", func(t *testing.T) {
+		prog, paths := createTestProgramWithFiles(t, map[string]string{
+			"eof.ts": "export const alpha = 1;\nexport function f(x: number) { return x + alpha; }\n",
+		})
+		var calls []string
+		var gotKinds []ast.Kind
+		makeEOFRule := func(name string) rule.ConfiguredRule {
+			return rule.ConfiguredRule{
+				Name:     name,
+				Severity: rule.SeverityWarning,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return rule.RuleListeners{
+						rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
+							calls = append(calls, name)
+							gotKinds = append(gotKinds, node.Kind)
+							ctx.ReportNode(node, rule.RuleMessage{Id: name, Description: name})
+						},
+					}
+				},
+			}
+		}
+		var diagnostics []rule.RuleDiagnostic
+		wrapped := wrapTestPrograms(prog)
+		plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+			Programs:         wrapped,
+			SingleThreaded:   true,
+			TargetsByProgram: [][]string{{paths["eof.ts"]}},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{makeEOFRule("eof-first"), makeEOFRule("eof-second")}
+			},
+		})
+		_, err := RunLinter(RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       plan,
+			Consumer: rule.DiagnosticConsumer{
+				Report: func(d rule.RuleDiagnostic) {
+					diagnostics = append(diagnostics, d)
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunLinter: %v", err)
+		}
+		if !reflect.DeepEqual(calls, []string{"eof-first", "eof-second"}) {
+			t.Fatalf("EOF listener call order = %v, want [eof-first eof-second]", calls)
+		}
+		if !reflect.DeepEqual(gotKinds, []ast.Kind{ast.KindEndOfFile, ast.KindEndOfFile}) {
+			t.Fatalf("EOF listener node kinds = %v, want [KindEndOfFile KindEndOfFile]", gotKinds)
+		}
+		if len(diagnostics) != 2 || diagnostics[0].RuleName != "eof-first" || diagnostics[1].RuleName != "eof-second" {
+			t.Fatalf("unexpected diagnostics = %+v", diagnostics)
+		}
+	})
+
+	t.Run("EOF enter-only and enter+exit dispatch enter before exit on EndOfFileToken", func(t *testing.T) {
+		prog, paths := createTestProgramWithFiles(t, map[string]string{
+			"eof-both.ts": "export const beta = 2;\n",
+		})
+		wrapped := wrapTestPrograms(prog)
+		for _, tc := range []struct {
+			name      string
+			wantCalls []string
+			rules     func(record func(string)) []rule.ConfiguredRule
+		}{
+			{
+				name:      "enter-only",
+				wantCalls: []string{"enter-1", "enter-2"},
+				rules: func(record func(string)) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{
+						{
+							Name:     "enter-1",
+							Severity: rule.SeverityWarning,
+							Run: func(rule.RuleContext) rule.RuleListeners {
+								return rule.RuleListeners{
+									ast.KindEndOfFile: func(node *ast.Node) {
+										if node.Kind != ast.KindEndOfFile {
+											t.Errorf("got kind %v, want KindEndOfFile", node.Kind)
+										}
+										record("enter-1")
+									},
+								}
+							},
+						},
+						{
+							Name:     "enter-2",
+							Severity: rule.SeverityWarning,
+							Run: func(rule.RuleContext) rule.RuleListeners {
+								return rule.RuleListeners{
+									ast.KindEndOfFile: func(*ast.Node) { record("enter-2") },
+								}
+							},
+						},
+					}
+				},
+			},
+			{
+				name:      "enter+exit",
+				wantCalls: []string{"enter", "exit"},
+				rules: func(record func(string)) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{
+						{
+							Name:     "exit-registered-first",
+							Severity: rule.SeverityWarning,
+							Run: func(rule.RuleContext) rule.RuleListeners {
+								return rule.RuleListeners{
+									rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) { record("exit") },
+								}
+							},
+						},
+						{
+							Name:     "enter-registered-second",
+							Severity: rule.SeverityWarning,
+							Run: func(rule.RuleContext) rule.RuleListeners {
+								return rule.RuleListeners{
+									ast.KindEndOfFile: func(*ast.Node) { record("enter") },
+								}
+							},
+						},
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls []string
+				plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+					Programs:         wrapped,
+					SingleThreaded:   true,
+					TargetsByProgram: [][]string{{paths["eof-both.ts"]}},
+					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return tc.rules(func(label string) { calls = append(calls, label) })
+					},
+				})
+				if _, err := RunLinter(RunLinterOptions{
+					SingleThreaded: true,
+					LintPlan:       plan,
+				}); err != nil {
+					t.Fatalf("RunLinter: %v", err)
+				}
+				if !reflect.DeepEqual(calls, tc.wantCalls) {
+					t.Fatalf("calls = %v, want %v", calls, tc.wantCalls)
+				}
+			})
+		}
+	})
+}
