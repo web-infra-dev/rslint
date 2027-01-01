@@ -143,3 +143,20 @@ func TestLazyMapWarmPathKeyHitZeroAllocs(t *testing.T) {
 		t.Fatalf("warm LazyMap[PathKey].Get allocated %.1f times/op, want 0", allocs)
 	}
 }
+
+func TestLazyMapPanicDoesNotPoison(t *testing.T) {
+	t.Parallel()
+
+	var lazy utils.LazyMap[string, int]
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_ = lazy.Get("k", func() int { panic("lazy boom") })
+	}()
+	if recovered != "lazy boom" {
+		t.Fatalf("recovered = %#v, want lazy boom", recovered)
+	}
+	if got := lazy.Get("k", func() int { return 123 }); got != 123 {
+		t.Fatalf("retry after panic = %d, want 123", got)
+	}
+}

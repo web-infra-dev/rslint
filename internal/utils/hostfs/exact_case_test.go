@@ -274,15 +274,57 @@ func TestExactCaseVerifierSharesSingleDetachedDirectoryBuffer(t *testing.T) {
 			t.Fatalf("%s key %q allocated separate backing buffer (%p != %p)", kind, key, ptr, sharedPtr)
 		}
 	}
-	v.dirs.Range(func(k, _ any) bool {
-		checkKey("dirs", k.(string))
+	v.dirs.Range(func(k string, _ *exactCaseDirEntries) bool {
+		checkKey("dirs", k)
 		return true
 	})
-	v.prefixes.Range(func(k, _ any) bool {
-		checkKey("prefixes", k.(exactCasePrefixKey).dir)
+	v.prefixes.Range(func(k exactCasePrefixKey, _ bool) bool {
+		checkKey("prefixes", k.dir)
 		return true
 	})
 	if sharedPtr == nil {
 		t.Fatal("expected cached directory keys")
+	}
+}
+
+type panicOnceEntriesFS struct {
+	*countingEntriesFS
+	panicDir string
+	panicked atomic.Bool
+}
+
+func (f *panicOnceEntriesFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	if strings.EqualFold(path.AsString(), f.panicDir) && f.panicked.CompareAndSwap(false, true) {
+		panic("transient fs panic")
+	}
+	return f.countingEntriesFS.GetAccessibleEntries(path)
+}
+
+func TestExactCaseVerifierPanicDoesNotPoison(t *testing.T) {
+	t.Parallel()
+
+	base := &countingEntriesFS{
+		entries: map[string]vfs.Entries{
+			"/":         {Directories: []string{"Repo"}},
+			"/repo":     {Directories: []string{"Src"}},
+			"/repo/src": {Files: []string{"App.ts"}},
+		},
+	}
+
+	// Panic on parent directory listing inside recursive prefix computation:
+	// neither dirs["/Repo"] nor prefixes["/Repo/Src"] may be poisoned with false.
+	fsys := &panicOnceEntriesFS{countingEntriesFS: base, panicDir: "/Repo"}
+	v := NewExactCaseVerifier()
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_ = v.HasExactCase(fsys, "/Repo/Src/App.ts", "/", true)
+	}()
+	if recovered != "transient fs panic" {
+		t.Fatalf("recovered = %#v, want transient fs panic", recovered)
+	}
+	if !v.HasExactCase(fsys, "/Repo/Src/App.ts", "/", true) {
+		t.Fatal("retry after transient GetAccessibleEntries panic returned false, want true")
 	}
 }

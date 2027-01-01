@@ -5,6 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+
+	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
 )
 
 // environmentCache holds immutable derived values attached directly to one
@@ -12,13 +14,7 @@ import (
 // struct, entries are garbage-collected automatically when the environment is
 // dropped without global tables, weak pointers, or finalizer cleanups.
 type environmentCache struct {
-	entries sync.Map // key -> *environmentEntry
-}
-
-type environmentEntry struct {
-	done  atomic.Bool
-	once  sync.Once
-	value any
+	entries singleflight.Map[any, any]
 }
 
 func (e *RuleEnvironment) ensureCache() *environmentCache {
@@ -32,24 +28,11 @@ func (e *RuleEnvironment) ensureCache() *environmentCache {
 	return (*environmentCache)(atomic.LoadPointer(&e.cache))
 }
 
-func (c *environmentCache) getOrCreate(key any) *environmentEntry {
-	if stored, ok := c.entries.Load(key); ok {
-		return stored.(*environmentEntry) //nolint:forcetypeassert // Only *environmentEntry values are stored in entries.
-	}
-	stored, _ := c.entries.LoadOrStore(key, new(environmentEntry))
-	return stored.(*environmentEntry) //nolint:forcetypeassert // Only *environmentEntry values are stored in entries.
-}
-
-func (e *environmentEntry) build(fn func() any) {
-	e.once.Do(func() {
-		e.value = fn()
-		e.done.Store(true)
-	})
-}
-
 // CachedByEnvironment returns the value stored for ctx's bound
 // [RuleEnvironment] under key, calling build once across all files and
-// goroutines sharing that environment.
+// goroutines sharing that environment. If build panics, the in-flight entry is
+// evicted so racing waiters and subsequent callers retry cleanly instead of
+// observing a poisoned zero value.
 //
 // Unlike [program.CachedByEnvironment], lookup never calls ProgramBinding or
 // observes Program, so it preserves autofix cache purity for checker-free
@@ -65,11 +48,13 @@ func CachedByEnvironment[T any](ctx RuleContext, key any, build func() T) T {
 	if env == nil {
 		return build()
 	}
-	entry := env.ensureCache().getOrCreate(key)
-	if !entry.done.Load() {
-		entry.build(func() any { return build() })
+	cache := env.ensureCache()
+	if stored, ok := cache.entries.Load(key); ok {
+		value, _ := stored.(T)
+		return value
 	}
-	value, _ := entry.value.(T)
+	stored := cache.entries.Get(key, func() any { return build() })
+	value, _ := stored.(T)
 	return value
 }
 
@@ -87,10 +72,11 @@ type optionSpan struct {
 type optionEntry struct {
 	length int
 	once   sync.Once
+	done   atomic.Bool
 	value  any
 }
 
-func (c *OptionCache) entryFor(typ reflect.Type, options []any) *optionEntry {
+func (c *OptionCache) entryFor(typ reflect.Type, options []any) (*sync.Map, *optionEntry, bool) {
 	bucketVal, ok := c.byType.Load(typ)
 	if !ok {
 		bucketVal, _ = c.byType.LoadOrStore(typ, new(sync.Map))
@@ -108,9 +94,9 @@ func (c *OptionCache) entryFor(typ reflect.Type, options []any) *optionEntry {
 		if !ok {
 			stored, _ = bucket.LoadOrStore(span, &optionEntry{length: len(options)})
 		}
-		entry = stored.(*optionEntry) //nolint:forcetypeassert // Only *optionEntry values are stored in bucket.
+		return bucket, stored.(*optionEntry), true //nolint:forcetypeassert // Only *optionEntry values are stored in bucket.
 	}
-	return entry
+	return bucket, entry, false
 }
 
 // CachedByOptions shares values derived solely from immutable rule options.
@@ -121,13 +107,38 @@ func (c *OptionCache) entryFor(typ reflect.Type, options []any) *optionEntry {
 // avoid boxing a slice key in the common case where one backing array is only
 // used with one length. Slices sharing &options[0] with a different length
 // deterministically fall back to optionSpan. Callers can handle constant
-// defaults before this lookup.
+// defaults before this lookup. If build panics, the in-flight entry is evicted
+// so racing waiters and subsequent callers retry cleanly.
 func CachedByOptions[T any](ctx RuleContext, options []any, build func() T) T {
 	if len(options) == 0 || ctx.fileCache == nil || ctx.fileCache.Options == nil {
 		return build()
 	}
-	entry := ctx.fileCache.Options.entryFor(reflect.TypeFor[T](), options)
-	entry.once.Do(func() { entry.value = build() })
-	value, _ := entry.value.(T)
-	return value
+	typ := reflect.TypeFor[T]()
+	for {
+		bucket, entry, usedSpan := ctx.fileCache.Options.entryFor(typ, options)
+		if !entry.done.Load() {
+			entry.once.Do(func() {
+				completed := false
+				defer func() {
+					if !completed {
+						if usedSpan {
+							bucket.CompareAndDelete(optionSpan{first: &options[0], length: len(options)}, entry)
+						} else {
+							// Keep the primary slot's length pinned so secondary lengths
+							// sharing &options[0] continue routing to their optionSpan entries.
+							bucket.CompareAndSwap(&options[0], entry, &optionEntry{length: entry.length})
+						}
+					}
+				}()
+				entry.value = build()
+				completed = true
+				entry.done.Store(true)
+			})
+			if !entry.done.Load() {
+				continue
+			}
+		}
+		value, _ := entry.value.(T)
+		return value
+	}
 }

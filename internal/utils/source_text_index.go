@@ -156,28 +156,28 @@ type SourceTextIndex struct {
 // PeekSourceTextIndex returns the cached per-file SourceTextIndex from ctx's
 // FileCache if it has already been built, or nil without triggering a build.
 func PeekSourceTextIndex(ctx rule.RuleContext) *SourceTextIndex {
-	cache := ctx.FileCache()
-	if cache == nil {
+	slot := ctx.FileCache().PreFilterSlot()
+	if slot == nil {
 		return nil
 	}
-	idx, _ := cache.SourceIndex().(*SourceTextIndex)
+	idx, _ := slot.Value.(*SourceTextIndex)
 	return idx
 }
 
 // SourceTextIndexFor returns the per-file SourceTextIndex for ctx.SourceFile,
-// building it lazily on first access and storing it directly on ctx's FileCache
-// without allocating FileCache's generic map. Contexts without a FileCache
-// build a fresh index directly.
+// building it lazily on first access and storing it directly in ctx's FileCache
+// pre-filter slot without allocating FileCache's generic map. Contexts without
+// a FileCache build a fresh index directly.
 func SourceTextIndexFor(ctx rule.RuleContext) *SourceTextIndex {
-	cache := ctx.FileCache()
-	if cache == nil {
+	slot := ctx.FileCache().PreFilterSlot()
+	if slot == nil {
 		return BuildSourceTextIndex(ctx.SourceFile)
 	}
-	if idx, ok := cache.SourceIndex().(*SourceTextIndex); ok && idx != nil {
+	if idx, ok := slot.Value.(*SourceTextIndex); ok && idx != nil {
 		return idx
 	}
 	idx := BuildSourceTextIndex(ctx.SourceFile)
-	cache.SetSourceIndex(idx)
+	slot.Value = idx
 	return idx
 }
 
@@ -215,11 +215,9 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 		inWord    bool
 		skipWord  bool
 
-		decDigits int
-		inHex     bool
-		hexDigits int
-		prev      byte
-		prev2     byte
+		floatOverflow floatOverflowState
+		prev          byte
+		prev2         byte
 
 		hasJSDocOpen       bool
 		hasJSDocSigTagWord bool
@@ -245,36 +243,10 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 				wordHash *= fnvPrime64
 			}
 
-			if inHex {
-				if isHexDigit(c) {
-					hexDigits++
-					if hexDigits >= 256 {
-						idx.hasFloatOverflowCandidate = true
-					}
-				} else if c != '_' {
-					inHex = false
-					hexDigits = 0
-				}
-			}
-
 			if c >= '0' && c <= '9' {
-				idx.hasDigit = true
-				decDigits++
-				if decDigits >= 256 {
-					idx.hasFloatOverflowCandidate = true
-				}
-			} else if c == '_' && decDigits > 0 {
-				// Numeric separator inside a decimal/binary/octal digit run.
+				floatOverflow = floatOverflow.stepDigit()
 			} else {
-				if (c == 'e' || c == 'E') && ((prev >= '0' && prev <= '9') || (prev == '.' && prev2 >= '0' && prev2 <= '9')) &&
-					i+1 < n && (text[i+1] == '+' || text[i+1] == '-' || (text[i+1] >= '0' && text[i+1] <= '9')) {
-					idx.hasFloatOverflowCandidate = true
-				}
-				if (c == 'x' || c == 'X') && prev == '0' {
-					inHex = true
-					hexDigits = 0
-				}
-				decDigits = 0
+				floatOverflow = floatOverflow.stepNonDigitIdent(text, i, prev)
 			}
 
 			prev2 = prev
@@ -288,9 +260,7 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 			inWord = false
 		}
 		skipWord = false
-		decDigits = 0
-		inHex = false
-		hexDigits = 0
+		floatOverflow = floatOverflow.reset()
 
 		if c >= utf8.RuneSelf {
 			idx.hasNonASCII = true
@@ -304,25 +274,17 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 
 		if c == '\\' {
 			idx.hasBackslash = true
-			runEnd := i + 1
-			for runEnd < n && text[runEnd] == '\\' {
-				runEnd++
-			}
-			runLen := runEnd - i
+			runEnd, hasEscapedBackslash, hasActiveEscape := scanBackslashRun(text, i)
 			if runEnd < n && text[runEnd] == 'u' {
 				hasBackslashU = true
 			}
-			if runLen%2 == 0 {
+			if hasEscapedBackslash {
 				setASCIIMask(&idx.escapedAnyASCIIMask, '\\')
-			} else {
-				if runLen >= 3 {
-					setASCIIMask(&idx.escapedAnyASCIIMask, '\\')
-				}
-				if runEnd < n {
-					idx.recordEscape(text, runEnd)
-				}
 			}
-			if runLen >= 2 {
+			if hasActiveEscape {
+				idx.recordEscape(text, runEnd)
+			}
+			if runEnd-i >= 2 {
 				prev2 = '\\'
 				prev = '\\'
 			} else {
@@ -347,10 +309,8 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 				hasJSDocOpen = true
 			}
 		case '@':
-			if isJS && !hasJSDocSigTagWord {
-				if strings.HasPrefix(text[i:], "@callback") || strings.HasPrefix(text[i:], "@overload") {
-					hasJSDocSigTagWord = true
-				}
+			if isJS && !hasJSDocSigTagWord && hasJSDocSignatureTagPrefix(text[i:]) {
+				hasJSDocSigTagWord = true
 			}
 		}
 
@@ -369,60 +329,40 @@ func (idx *SourceTextIndex) scan(text string, isJS bool) {
 		}
 		idx.wordBloomSaturated = ones >= wordBloomSaturatedBitCutoff
 	}
+	idx.hasDigit = floatOverflow.hasDigit()
+	idx.hasFloatOverflowCandidate = floatOverflow.overflow()
 	idx.hasJSDocSignature = isJS && hasJSDocOpen && (hasJSDocSigTagWord || hasBackslashU)
 }
 
 func (idx *SourceTextIndex) recordEscape(text string, runEnd int) {
 	ch := text[runEnd]
-	switch ch {
-	case '\n', '\r':
-		// LineContinuation decodes to "" and can stitch arbitrary halves.
-		idx.hasLineContinuation = true
-	case 'b':
-		setASCIIMask(&idx.escapedAnyASCIIMask, '\b')
-	case 't':
-		setASCIIMask(&idx.escapedAnyASCIIMask, '\t')
-	case 'n':
-		setASCIIMask(&idx.escapedAnyASCIIMask, '\n')
-	case 'v':
-		setASCIIMask(&idx.escapedAnyASCIIMask, '\v')
-	case 'f':
-		setASCIIMask(&idx.escapedAnyASCIIMask, '\f')
-	case 'r':
-		setASCIIMask(&idx.escapedAnyASCIIMask, '\r')
-	case '\'', '"':
-		setASCIIMask(&idx.escapedAnyASCIIMask, ch)
-	case 'u':
-		if r, nextPos, ok := decodeUnicodeEscape(text, runEnd+1); ok {
-			idx.recordDecodedRune(r, text, nextPos, true)
-		}
-	case 'x':
-		if r, nextPos, ok := decodeHexEscape(text, runEnd+1); ok {
-			idx.recordDecodedRune(r, text, nextPos, false)
-		}
-	case '0', '1', '2', '3', '4', '5', '6', '7':
-		r, nextPos := decodeOctalEscape(text, runEnd)
-		idx.recordDecodedRune(r, text, nextPos, false)
-	default:
-		if ch >= utf8.RuneSelf {
-			r, _ := utf8.DecodeRuneInString(text[runEnd:])
-			if r == '\u2028' || r == '\u2029' {
-				idx.hasLineContinuation = true
-			} else {
-				idx.hasEscapedNonASCII = true
+	if ch < utf8.RuneSelf {
+		switch tag := escapeFastTable[ch]; tag {
+		case escapeFastIdentity:
+			idx.recordDecodedASCII(ch, text, runEnd+1, false)
+		case escapeFastLineCont:
+			idx.hasLineContinuation = true
+		case escapeFastComplex:
+			kind, r, nextPos, _ := decodeComplexEscape(text, runEnd)
+			if kind == escapeUnicodeRune || kind == escapeOtherRune {
+				if r < utf8.RuneSelf {
+					idx.recordDecodedASCII(byte(r), text, nextPos, kind == escapeUnicodeRune)
+				} else {
+					idx.hasEscapedNonASCII = true
+				}
 			}
-			return
+		default:
+			setASCIIMask(&idx.escapedAnyASCIIMask, tag)
 		}
-		idx.recordDecodedASCII(ch, text, runEnd+1, false)
-	}
-}
-
-func (idx *SourceTextIndex) recordDecodedRune(r rune, text string, nextPos int, allowIdentEnd bool) {
-	if r < utf8.RuneSelf {
-		idx.recordDecodedASCII(byte(r), text, nextPos, allowIdentEnd)
 		return
 	}
-	idx.hasEscapedNonASCII = true
+	kind, _, _, _ := decodeComplexEscape(text, runEnd)
+	switch kind {
+	case escapeLineContinuation:
+		idx.hasLineContinuation = true
+	case escapeOtherRune:
+		idx.hasEscapedNonASCII = true
+	}
 }
 
 func (idx *SourceTextIndex) recordDecodedASCII(b byte, text string, nextPos int, allowIdentEnd bool) {
@@ -437,11 +377,7 @@ func (idx *SourceTextIndex) recordDecodedASCII(b byte, text string, nextPos int,
 		setASCIIMask(&idx.escapedAnyASCIIMask, b)
 		return
 	}
-	if allowIdentEnd {
-		if !asciiIdentPartTable[b] || !asciiIdentPartTable[next] {
-			setASCIIMask(&idx.escapedEndASCIIMask, b)
-		}
-	} else if next == '\'' || next == '"' || next == '`' {
+	if escapedASCIIByteCanEnd(b, next, allowIdentEnd) {
 		setASCIIMask(&idx.escapedEndASCIIMask, b)
 	}
 	idx.addBytePair(b, next)
@@ -606,6 +542,31 @@ func (idx *SourceTextIndex) MayHaveJSX(sf *ast.SourceFile) bool {
 	return idx.syntaxMask&jsxSyntaxMask == jsxSyntaxMask
 }
 
+// MayHaveEscapedIdentifier reports whether any element of names could be
+// produced by a backslash escape sequence or line continuation in the indexed
+// source file (ignoring verbatim occurrences). Returning false guarantees no
+// escape sequence in the file can synthesize any of names.
+func (idx *SourceTextIndex) MayHaveEscapedIdentifier(names ...string) bool {
+	if len(names) == 0 {
+		return false
+	}
+	if idx == nil || !idx.validFile || idx.hasDiagnostics {
+		return true
+	}
+	if !idx.hasBackslash {
+		return false
+	}
+	if idx.hasLineContinuation {
+		return true
+	}
+	for _, name := range names {
+		if name == "" || idx.mayHaveEscapedName(name) {
+			return true
+		}
+	}
+	return false
+}
+
 func (idx *SourceTextIndex) mayHaveNonVerbatimIdent(name string) bool {
 	if idx.hasDigit {
 		if name[0] >= '0' && name[0] <= '9' {
@@ -670,20 +631,27 @@ func (idx *SourceTextIndex) mayHaveNonIdent(name string, confirmBloom bool) (boo
 	if idx.hasLineContinuation {
 		return true, checkedVerbatim
 	}
+	return idx.mayHaveEscapedName(name), checkedVerbatim
+}
+
+func (idx *SourceTextIndex) mayHaveEscapedName(name string) bool {
 	hasNonASCII := false
-	for i := range len(name) {
-		b := name[i]
-		if b >= utf8.RuneSelf {
-			hasNonASCII = true
-		} else if hasASCIIMask(idx.escapedAnyASCIIMask, b) {
-			return true, checkedVerbatim
+	checkAnyASCII := idx.escapedAnyASCIIMask != ([2]uint64{})
+	if checkAnyASCII || idx.hasEscapedNonASCII {
+		for i := range len(name) {
+			b := name[i]
+			if b >= utf8.RuneSelf {
+				hasNonASCII = true
+			} else if checkAnyASCII && hasASCIIMask(idx.escapedAnyASCIIMask, b) {
+				return true
+			}
 		}
 	}
 	if hasNonASCII && idx.hasEscapedNonASCII {
-		return true, checkedVerbatim
+		return true
 	}
 	if last := name[len(name)-1]; last < utf8.RuneSelf && hasASCIIMask(idx.escapedEndASCIIMask, last) {
-		return true, checkedVerbatim
+		return true
 	}
 	if (idx.hasEscapedIdentBytePair || idx.hasEscapedOtherBytePair) && len(name) >= 2 {
 		for i := range len(name) - 1 {
@@ -693,14 +661,14 @@ func (idx *SourceTextIndex) mayHaveNonIdent(name string, confirmBloom bool) (boo
 			}
 			if asciiIdentPartTable[a] && asciiIdentPartTable[b] {
 				if idx.hasEscapedIdentBytePair && idx.hasIdentBytePair(a, b) {
-					return true, checkedVerbatim
+					return true
 				}
 			} else if idx.hasEscapedOtherBytePair && idx.hasOtherBytePair(a, b) {
-				return true, checkedVerbatim
+				return true
 			}
 		}
 	}
-	return false, checkedVerbatim
+	return false
 }
 
 func (idx *SourceTextIndex) mayHaveNonIdentVerbatim(name string) bool {

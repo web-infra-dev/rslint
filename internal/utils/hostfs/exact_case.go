@@ -3,20 +3,19 @@ package hostfs
 import (
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
 )
 
 type exactCaseDirEntries struct {
-	once        sync.Once
 	files       []string
 	directories []string
 }
 
-func (e *exactCaseDirEntries) load(fsys vfs.FS, rootedDir tspath.RootedDirectoryPath) {
+func loadExactCaseDirEntries(fsys vfs.FS, rootedDir tspath.RootedDirectoryPath) *exactCaseDirEntries {
 	entries := fsys.GetAccessibleEntries(rootedDir)
 	files := entries.Files
 	if !slices.IsSorted(files) {
@@ -28,8 +27,10 @@ func (e *exactCaseDirEntries) load(fsys vfs.FS, rootedDir tspath.RootedDirectory
 		dirs = slices.Clone(dirs)
 		slices.Sort(dirs)
 	}
-	e.files = files
-	e.directories = dirs
+	return &exactCaseDirEntries{
+		files:       files,
+		directories: dirs,
+	}
 }
 
 func (e *exactCaseDirEntries) contains(name string) bool {
@@ -46,11 +47,6 @@ type exactCasePrefixKey struct {
 	strict bool
 }
 
-type exactCasePrefixEntry struct {
-	once  sync.Once
-	valid bool
-}
-
 // ExactCaseVerifier checks whether filesystem paths match the exact entry
 // casing reported by a vfs.FS. It caches sorted per-directory entry lists for
 // O(log E) membership checks and recursively memoizes verified parent directory
@@ -59,8 +55,8 @@ type exactCasePrefixEntry struct {
 // It retains no vfs.FS, Program, or AST references and is safe for concurrent
 // use across goroutines within one immutable filesystem generation.
 type ExactCaseVerifier struct {
-	dirs     sync.Map // string -> *exactCaseDirEntries
-	prefixes sync.Map // exactCasePrefixKey -> *exactCasePrefixEntry
+	dirs     singleflight.Map[string, *exactCaseDirEntries]
+	prefixes singleflight.Map[exactCasePrefixKey, bool]
 }
 
 // NewExactCaseVerifier constructs an empty ExactCaseVerifier.
@@ -95,8 +91,8 @@ func (v *ExactCaseVerifier) HasExactCase(fsys vfs.FS, path, cwd string, strict b
 	}
 	name := tspath.GetBaseFileName(path)
 	detachedDir := false
-	entry := v.loadDirEntries(fsys, directory, rootedDir)
-	if entry == nil {
+	entry, ok := v.dirs.Load(directory)
+	if !ok {
 		directory = strings.Clone(directory)
 		detachedDir = true
 		entry = v.getOrLoadDirEntries(fsys, directory, rootedDir)
@@ -111,28 +107,12 @@ func (v *ExactCaseVerifier) HasExactCase(fsys vfs.FS, path, cwd string, strict b
 	return v.hasExactCaseDir(fsys, directory, cacheCwd, strict, detachedDir, false)
 }
 
-func (v *ExactCaseVerifier) loadDirEntries(fsys vfs.FS, directory string, rootedDir tspath.RootedDirectoryPath) *exactCaseDirEntries {
-	cached, ok := v.dirs.Load(directory)
-	if !ok {
-		return nil
-	}
-	entry, _ := cached.(*exactCaseDirEntries)
-	entry.once.Do(func() { entry.load(fsys, rootedDir) })
-	return entry
-}
-
 // getOrLoadDirEntries expects directory to be already detached from any caller
 // AST buffer so recursive ancestor keys share one backing string.
 func (v *ExactCaseVerifier) getOrLoadDirEntries(fsys vfs.FS, directory string, rootedDir tspath.RootedDirectoryPath) *exactCaseDirEntries {
-	if cached, ok := v.dirs.Load(directory); ok {
-		entry, _ := cached.(*exactCaseDirEntries)
-		entry.once.Do(func() { entry.load(fsys, rootedDir) })
-		return entry
-	}
-	actual, _ := v.dirs.LoadOrStore(directory, &exactCaseDirEntries{})
-	entry, _ := actual.(*exactCaseDirEntries)
-	entry.once.Do(func() { entry.load(fsys, rootedDir) })
-	return entry
+	return v.dirs.Get(directory, func() *exactCaseDirEntries {
+		return loadExactCaseDirEntries(fsys, rootedDir)
+	})
 }
 
 func (v *ExactCaseVerifier) hasExactCaseDir(fsys vfs.FS, dir, cacheCwd string, strict, detachedDir, detachedCwd bool) bool {
@@ -147,12 +127,8 @@ func (v *ExactCaseVerifier) hasExactCaseDir(fsys vfs.FS, dir, cacheCwd string, s
 		return true
 	}
 	key := exactCasePrefixKey{dir: dir, cwd: cacheCwd, strict: strict}
-	if cached, ok := v.prefixes.Load(key); ok {
-		entry, _ := cached.(*exactCasePrefixEntry)
-		entry.once.Do(func() {
-			entry.valid = v.computeExactCaseDir(fsys, dir, parent, cacheCwd, strict, detachedDir, detachedCwd)
-		})
-		return entry.valid
+	if valid, ok := v.prefixes.Load(key); ok {
+		return valid
 	}
 	if !detachedDir {
 		dir = strings.Clone(dir)
@@ -168,12 +144,9 @@ func (v *ExactCaseVerifier) hasExactCaseDir(fsys vfs.FS, dir, cacheCwd string, s
 		cwd:    cacheCwd,
 		strict: strict,
 	}
-	actual, _ := v.prefixes.LoadOrStore(clonedKey, &exactCasePrefixEntry{})
-	entry, _ := actual.(*exactCasePrefixEntry)
-	entry.once.Do(func() {
-		entry.valid = v.computeExactCaseDir(fsys, dir, parent, cacheCwd, strict, detachedDir, detachedCwd)
+	return v.prefixes.Get(clonedKey, func() bool {
+		return v.computeExactCaseDir(fsys, dir, parent, cacheCwd, strict, detachedDir, detachedCwd)
 	})
-	return entry.valid
 }
 
 func (v *ExactCaseVerifier) computeExactCaseDir(fsys vfs.FS, dir, parent, cacheCwd string, strict, detachedDir, detachedCwd bool) bool {

@@ -1,5 +1,7 @@
 package utils
 
+// cspell:ignore noinline
+
 import (
 	"strings"
 	"unicode/utf8"
@@ -18,16 +20,71 @@ import (
 // serve all remaining probes in O(1).
 const sourceIndexPromoteThreshold = 8
 
+// Bit layout inside rule.FilePreFilterSlot.State (owned exclusively by this
+// package so package rule stays decoupled from lexical pre-filter internals):
+//   - bits 0..15: direct lexical probe counter (saturating uint16)
+//   - bits 16..17: memoized JSX pre-filter state (0=unset, 1=false, 2=true)
+const (
+	preFilterProbeMask uint32 = 0xFFFF
+	preFilterJSXShift         = 16
+	preFilterJSXMask   uint32 = 0x3 << preFilterJSXShift
+	preFilterJSXFalse  uint32 = 1 << preFilterJSXShift
+	preFilterJSXTrue   uint32 = 2 << preFilterJSXShift
+)
+
+func bumpPreFilterProbes(slot *rule.FilePreFilterSlot, delta int) uint16 {
+	if slot == nil {
+		return 0
+	}
+	probes := uint16(slot.State & preFilterProbeMask)
+	if delta <= 0 {
+		return probes
+	}
+	const maxProbes = ^uint16(0)
+	if delta >= int(maxProbes-probes) {
+		probes = maxProbes
+	} else {
+		probes += uint16(delta)
+	}
+	slot.State = (slot.State &^ preFilterProbeMask) | uint32(probes)
+	return probes
+}
+
+func peekPreFilterJSX(slot *rule.FilePreFilterSlot) (mayHave bool, ok bool) {
+	if slot == nil {
+		return false, false
+	}
+	switch slot.State & preFilterJSXMask {
+	case preFilterJSXFalse:
+		return false, true
+	case preFilterJSXTrue:
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+func setPreFilterJSX(slot *rule.FilePreFilterSlot, mayHave bool) {
+	if slot == nil {
+		return
+	}
+	flag := preFilterJSXFalse
+	if mayHave {
+		flag = preFilterJSXTrue
+	}
+	slot.State = (slot.State &^ preFilterJSXMask) | flag
+}
+
 // SourceFileMayHaveIdentifierInContext is the adaptive file-cached equivalent
 // of [SourceFileMayHaveIdentifier]. It uses a zero-allocation direct text scan
 // for low-probe single-rule runs and promotes to [SourceTextIndexFor] once a file
 // exceeds the probe threshold (or immediately when an index is already cached).
 func SourceFileMayHaveIdentifierInContext(ctx rule.RuleContext, name string) bool {
-	if cache := ctx.FileCache(); cache != nil {
-		if idx := PeekSourceTextIndex(ctx); idx != nil {
+	if slot := ctx.FileCache().PreFilterSlot(); slot != nil {
+		if idx, ok := slot.Value.(*SourceTextIndex); ok && idx != nil {
 			return idx.MayHaveIdentifier(name)
 		}
-		if cache.BumpSourceIndexProbes(1) > sourceIndexPromoteThreshold {
+		if bumpPreFilterProbes(slot, 1) > sourceIndexPromoteThreshold {
 			return SourceTextIndexFor(ctx).MayHaveIdentifier(name)
 		}
 	}
@@ -51,16 +108,16 @@ func SourceFileMayHaveAnyIdentifierInContext(ctx rule.RuleContext, names ...stri
 	if sf == nil || sf.AsNode().Kind != ast.KindSourceFile || hasParseDiagnostics(sf) {
 		return true
 	}
-	cache := ctx.FileCache()
-	if cache == nil {
+	slot := ctx.FileCache().PreFilterSlot()
+	if slot == nil {
 		return SourceFileMayHaveAnyIdentifier(sf, names...)
 	}
-	if idx := PeekSourceTextIndex(ctx); idx != nil {
+	if idx, ok := slot.Value.(*SourceTextIndex); ok && idx != nil {
 		return idx.MayHaveAnyIdentifier(names...)
 	}
 	text := sf.Text()
 	for _, name := range names {
-		if cache.BumpSourceIndexProbes(1) > sourceIndexPromoteThreshold {
+		if bumpPreFilterProbes(slot, 1) > sourceIndexPromoteThreshold {
 			return SourceTextIndexFor(ctx).MayHaveAnyIdentifier(names...)
 		}
 		if hasValidVerbatimOccurrence(text, name) {
@@ -92,17 +149,17 @@ func SourceFileMayHaveMatchingIdentifierInContext(ctx rule.RuleContext, names []
 		}
 		return false
 	}
-	cache := ctx.FileCache()
-	if cache == nil {
+	slot := ctx.FileCache().PreFilterSlot()
+	if slot == nil {
 		return SourceFileMayHaveMatchingIdentifier(sf, names, match)
 	}
-	if idx := PeekSourceTextIndex(ctx); idx != nil {
+	if idx, ok := slot.Value.(*SourceTextIndex); ok && idx != nil {
 		return idx.MayHaveMatchingIdentifier(names, match)
 	}
 	text := sf.Text()
 	state := escapeMaskState{remaining: len(names)}
 	for i, name := range names {
-		if cache.BumpSourceIndexProbes(1) > sourceIndexPromoteThreshold {
+		if bumpPreFilterProbes(slot, 1) > sourceIndexPromoteThreshold {
 			idx := SourceTextIndexFor(ctx)
 			if state.remaining == len(names) {
 				return idx.MayHaveMatchingIdentifier(names, match)
@@ -138,21 +195,19 @@ func SourceFileMayHaveJSXInContext(ctx rule.RuleContext) bool {
 	if sf == nil || sf.LanguageVariant != core.LanguageVariantJSX {
 		return false
 	}
-	cache := ctx.FileCache()
-	if cache != nil {
-		if mayHave, ok := cache.JSXMayHave(); ok {
+	slot := ctx.FileCache().PreFilterSlot()
+	if slot != nil {
+		if mayHave, ok := peekPreFilterJSX(slot); ok {
 			return mayHave
 		}
-		if idx := PeekSourceTextIndex(ctx); idx != nil {
+		if idx, ok := slot.Value.(*SourceTextIndex); ok && idx != nil {
 			mayHave := idx.MayHaveJSX(sf)
-			cache.SetJSXMayHave(mayHave)
+			setPreFilterJSX(slot, mayHave)
 			return mayHave
 		}
 	}
 	mayHave := sourceFileMayHaveJSXDirect(sf)
-	if cache != nil {
-		cache.SetJSXMayHave(mayHave)
-	}
+	setPreFilterJSX(slot, mayHave)
 	return mayHave
 }
 
@@ -403,13 +458,13 @@ func addNameToMasks(name string, asciiMask *[2]uint64, lastCharMask *[2]uint64, 
 	for i := range len(name) {
 		b := name[i]
 		if b < utf8.RuneSelf {
-			asciiMask[b>>6] |= 1 << (b & 63)
+			setASCIIMask(asciiMask, b)
 		} else {
 			*hasNonASCII = true
 		}
 	}
 	if last := name[len(name)-1]; last < utf8.RuneSelf {
-		lastCharMask[last>>6] |= 1 << (last & 63)
+		setASCIIMask(lastCharMask, last)
 	}
 }
 
@@ -453,47 +508,161 @@ func couldBeNormalizedNumericLiteral(text string, name string) bool {
 	return name == "Infinity" && mayOverflowFloat64(text)
 }
 
+// Shared JS/TS lexical pre-filter helpers used by both the direct scanner
+// (source_identifiers.go) and the single-pass per-file index
+// (source_text_index.go) so float64 overflow detection, JSDoc signature tag
+// matching, and backslash escape decoding stay in exact parity.
+const (
+	// 256 hex digits = 16^256 = 2^1024, the shortest non-scientific numeric
+	// literal capable of overflowing IEEE-754 float64 to "Infinity".
+	floatOverflowMinDigits = 256
+
+	jsdocOpenPrefix     = "/**"
+	jsdocCallbackTag    = "@callback"
+	jsdocOverloadTag    = "@overload"
+	unicodeEscapePrefix = `\u`
+)
+
+func isExponentSignOrDigit(b byte) bool {
+	return b == '+' || b == '-' || (b >= '0' && b <= '9')
+}
+
+// floatOverflowState packs the lexical float64-overflow scanner state into one
+// register-sized uint64 so SourceTextIndex.scan and mayOverflowFloat64 share
+// one exact implementation without spilling scanner state to the stack:
+//   - bit  0:      any ASCII digit seen in text (sticky)
+//   - bit  1:      float64 overflow candidate observed (sticky)
+//   - bits 2..10:  decimal/binary/octal digit count, saturated at 256 (run state)
+//   - bit  11:     currently scanning hex digits after 0x/0X (run state)
+//   - bits 12..20: hex digit count, saturated at 256 (run state)
+//
+// Because sticky flags occupy bits 0..1 and hex state begins at bit 11:
+//   - `s < floatStateDecOne` tests that no numeric run is active.
+//   - `s < floatStateDecFastLimit` tests `!inHex && decDigits < 255` in one compare.
+type floatOverflowState uint64
+
+const (
+	floatStateHasDigit     floatOverflowState = 1 << 0
+	floatStateOverflow     floatOverflowState = 1 << 1
+	floatStateDecShift                        = 2
+	floatStateDecOne       floatOverflowState = 1 << floatStateDecShift
+	floatStateDecMask      floatOverflowState = 0x1FF << floatStateDecShift
+	floatStateDecFastLimit floatOverflowState = (floatOverflowMinDigits - 1) << floatStateDecShift
+	floatStateInHex        floatOverflowState = 1 << 11
+	floatStateHexShift                        = 12
+	floatStateHexMask      floatOverflowState = 0x1FF << floatStateHexShift
+	floatStateRunMask                         = floatStateDecMask | floatStateInHex | floatStateHexMask
+)
+
+func (s floatOverflowState) hasDigit() bool { return s&floatStateHasDigit != 0 }
+func (s floatOverflowState) overflow() bool { return s&floatStateOverflow != 0 }
+func (s floatOverflowState) reset() floatOverflowState {
+	return s &^ floatStateRunMask
+}
+
+func (s floatOverflowState) stepDigit() floatOverflowState {
+	if s < floatStateDecFastLimit {
+		return (s + floatStateDecOne) | floatStateHasDigit
+	}
+	return s.stepDigitSlow()
+}
+
+//go:noinline
+func (s floatOverflowState) stepDigitSlow() floatOverflowState {
+	if s&floatStateInHex != 0 {
+		hexDigits := int((s & floatStateHexMask) >> floatStateHexShift)
+		if hexDigits < floatOverflowMinDigits {
+			hexDigits++
+			s = (s &^ floatStateHexMask) | (floatOverflowState(hexDigits) << floatStateHexShift)
+		}
+		if hexDigits >= floatOverflowMinDigits {
+			s |= floatStateOverflow
+		}
+	}
+	decDigits := int((s & floatStateDecMask) >> floatStateDecShift)
+	if decDigits < floatOverflowMinDigits {
+		decDigits++
+		s = (s &^ floatStateDecMask) | (floatOverflowState(decDigits) << floatStateDecShift)
+	}
+	if decDigits >= floatOverflowMinDigits {
+		s |= floatStateOverflow
+	}
+	return s | floatStateHasDigit
+}
+
+func (s floatOverflowState) stepNonDigitIdent(text string, i int, prev byte) floatOverflowState {
+	if s >= floatStateDecOne || prev == '.' {
+		return s.stepNonDigitIdentSlow(text, i)
+	}
+	return s
+}
+
+func (s floatOverflowState) stepNonDigitIdentSlow(text string, i int) floatOverflowState {
+	c := text[i]
+	var prev, prev2 byte
+	if i > 0 {
+		prev = text[i-1]
+	}
+	if i > 1 {
+		prev2 = text[i-2]
+	}
+	if s&floatStateInHex != 0 {
+		if isHexDigit(c) {
+			hexDigits := int((s & floatStateHexMask) >> floatStateHexShift)
+			if hexDigits < floatOverflowMinDigits {
+				hexDigits++
+				s = (s &^ floatStateHexMask) | (floatOverflowState(hexDigits) << floatStateHexShift)
+			}
+			if hexDigits >= floatOverflowMinDigits {
+				s |= floatStateOverflow
+			}
+		} else if c != '_' {
+			s &^= floatStateInHex | floatStateHexMask
+		}
+	}
+	if c == '_' && s&floatStateDecMask != 0 {
+		// Numeric separator inside a decimal/binary/octal digit run.
+		return s
+	}
+	if (c == 'e' || c == 'E') &&
+		((prev >= '0' && prev <= '9') || (prev == '.' && prev2 >= '0' && prev2 <= '9')) &&
+		i+1 < len(text) && isExponentSignOrDigit(text[i+1]) {
+		s |= floatStateOverflow
+	}
+	if (c == 'x' || c == 'X') && prev == '0' {
+		s = (s &^ floatStateHexMask) | floatStateInHex
+	}
+	return s &^ floatStateDecMask
+}
+
 // mayOverflowFloat64 reports whether text contains a numeric literal shape that
-// can overflow IEEE-754 float64 to "Infinity": scientific notation (`[0-9.]`
-// followed by `e`/`E`), or at least 256 digits in a decimal/binary/octal/hex
-// literal (256 hex digits = 16^256 = 2^1024, the shortest non-scientific form).
+// can overflow IEEE-754 float64 to "Infinity".
 func mayOverflowFloat64(text string) bool {
-	digits := 0
+	var state floatOverflowState
+	var prev byte
 	for i := range len(text) {
 		c := text[i]
-		if c >= '0' && c <= '9' {
-			digits++
-			if digits >= 256 {
+		if asciiIdentPartTable[c] {
+			if c >= '0' && c <= '9' {
+				state = state.stepDigit()
+			} else {
+				state = state.stepNonDigitIdent(text, i, prev)
+			}
+			if state.overflow() {
 				return true
 			}
-			continue
+		} else {
+			state = state.reset()
 		}
-		if c == '_' && digits > 0 {
-			continue
-		}
-		if (c == 'e' || c == 'E') && i > 0 {
-			prev := text[i-1]
-			if (prev >= '0' && prev <= '9') || prev == '.' {
-				return true
-			}
-		}
-		if (c == 'x' || c == 'X') && i > 0 && text[i-1] == '0' {
-			hexDigits := 0
-			for j := i + 1; j < len(text); j++ {
-				h := text[j]
-				if (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F') {
-					hexDigits++
-					if hexDigits >= 256 {
-						return true
-					}
-				} else if h != '_' {
-					break
-				}
-			}
-		}
-		digits = 0
+		prev = c
 	}
 	return false
+}
+
+// hasJSDocSignatureTagPrefix reports whether s starts with one of the JSDoc
+// tags that trigger TypeScript's JS JSDoc signature reparser.
+func hasJSDocSignatureTagPrefix(s string) bool {
+	return strings.HasPrefix(s, jsdocCallbackTag) || strings.HasPrefix(s, jsdocOverloadTag)
 }
 
 // hasJSDocSignatureTag reports whether a JS source file may trigger
@@ -501,12 +670,110 @@ func mayOverflowFloat64(text string) bool {
 // identifier characters with '_' in @callback / @overload tags (including
 // tags written with mid-tag Unicode escapes).
 func hasJSDocSignatureTag(sourceFile *ast.SourceFile, text string) bool {
-	if !sourceFile.IsJS() || !strings.Contains(text, "/**") {
+	if !sourceFile.IsJS() || !strings.Contains(text, jsdocOpenPrefix) {
 		return false
 	}
-	return strings.Contains(text, "@callback") ||
-		strings.Contains(text, "@overload") ||
-		strings.Contains(text, `\u`)
+	return strings.Contains(text, jsdocCallbackTag) ||
+		strings.Contains(text, jsdocOverloadTag) ||
+		strings.Contains(text, unicodeEscapePrefix)
+}
+
+const (
+	escapeFastIdentity byte = 0
+	escapeFastLineCont byte = 0xFE
+	escapeFastComplex  byte = 0xFF
+)
+
+// escapeFastTable classifies every ASCII starter byte after an odd backslash
+// run in a single lookup:
+//   - escapeFastIdentity (0): ASCII identity escape (`\<ch>` -> `ch`)
+//   - 1..127: simple escape decoded byte (`\b`, `\t`, `\n`, `\v`, `\f`, `\r`, `\'`, `\"`)
+//   - escapeFastLineCont (0xFE): line continuation (`\<LF>`, `\<CR>`)
+//   - escapeFastComplex (0xFF): multi-byte escape (`\u`, `\x`, octal `\0`..`\7`)
+var escapeFastTable = func() [utf8.RuneSelf]byte {
+	var t [utf8.RuneSelf]byte
+	t['b'] = '\b'
+	t['t'] = '\t'
+	t['n'] = '\n'
+	t['v'] = '\v'
+	t['f'] = '\f'
+	t['r'] = '\r'
+	t['\''] = '\''
+	t['"'] = '"'
+	t['\n'] = escapeFastLineCont
+	t['\r'] = escapeFastLineCont
+	t['u'] = escapeFastComplex
+	t['x'] = escapeFastComplex
+	for c := '0'; c <= '7'; c++ {
+		t[c] = escapeFastComplex
+	}
+	return t
+}()
+
+type escapeKind uint8
+
+const (
+	escapeNone escapeKind = iota
+	escapeLineContinuation
+	escapeUnicodeRune
+	escapeOtherRune
+)
+
+// scanBackslashRun consumes a maximal run of consecutive '\' bytes starting at
+// text[start] (assumed to be '\\'). Inside any string or template literal
+// (which never starts with '\'), an even run pairs completely into literal '\'
+// characters and cannot escape text[runEnd]; an odd run emits (runLen-1)/2
+// literal '\' characters followed by one active escape at text[runEnd].
+func scanBackslashRun(text string, start int) (runEnd int, hasEscapedBackslash bool, hasActiveEscape bool) {
+	runEnd = start + 1
+	for runEnd < len(text) && text[runEnd] == '\\' {
+		runEnd++
+	}
+	runLen := runEnd - start
+	if runLen%2 == 0 {
+		return runEnd, true, false
+	}
+	return runEnd, runLen >= 3, runEnd < len(text)
+}
+
+// decodeComplexEscape decodes multi-byte and non-ASCII JS/TS escapes
+// (`\u`, `\x`, octal `\0`..`\7`, and non-ASCII starter bytes `>= 0x80`).
+// Common ASCII simple, identity, and CR/LF line-continuation escapes are
+// classified directly via escapeFastTable.
+func decodeComplexEscape(text string, runEnd int) (kind escapeKind, r rune, nextPos int, advance int) {
+	ch := text[runEnd]
+	switch ch {
+	case 'u':
+		if decoded, end, ok := decodeUnicodeEscape(text, runEnd+1); ok {
+			return escapeUnicodeRune, decoded, end, runEnd + 1
+		}
+		return escapeNone, 0, 0, runEnd + 1
+	case 'x':
+		if decoded, end, ok := decodeHexEscape(text, runEnd+1); ok {
+			return escapeOtherRune, decoded, end, runEnd + 1
+		}
+		return escapeNone, 0, 0, runEnd + 1
+	case '0', '1', '2', '3', '4', '5', '6', '7':
+		decoded, end := decodeOctalEscape(text, runEnd)
+		return escapeOtherRune, decoded, end, runEnd + 1
+	default:
+		decoded, size := utf8.DecodeRuneInString(text[runEnd:])
+		if decoded == '\u2028' || decoded == '\u2029' {
+			// LineContinuation (`\<LS>` / `\<PS>`) decodes to "".
+			return escapeLineContinuation, 0, 0, runEnd + size
+		}
+		return escapeOtherRune, decoded, runEnd + size, runEnd + size
+	}
+}
+
+// escapedASCIIByteCanEnd reports whether an escape decoding to ASCII byte ch
+// immediately followed by non-backslash byte next can end a token whose final
+// byte is ch.
+func escapedASCIIByteCanEnd(ch, next byte, allowIdentEnd bool) bool {
+	if allowIdentEnd {
+		return !asciiIdentPartTable[ch] || !asciiIdentPartTable[next]
+	}
+	return next == '\'' || next == '"' || next == '`'
 }
 
 func mayHaveNonVerbatimSingle(sourceFile *ast.SourceFile, text string, name string) bool {
@@ -724,97 +991,58 @@ func mayContainEscaped(
 			return false
 		}
 		pos := i + rel
-		runEnd := pos + 1
-		for runEnd < len(text) && text[runEnd] == '\\' {
-			runEnd++
-		}
-		runLen := runEnd - pos
-
-		if runLen%2 == 0 {
-			// Inside any string or template literal (which never begins with '\'),
-			// an even backslash run pairs completely into literal '\' characters
-			// and cannot escape text[runEnd].
-			if hasASCIIMask(state.asciiMask, '\\') {
-				if res := matchCandidatesWithByte('\\', names, match, state); res != escapeMatchNone {
-					return res == escapeMatchFound
-				}
-			}
-			i = runEnd
-			continue
-		}
-
-		// Odd run: (runLen-1)/2 literal '\\' pairs followed by an active escape
-		// starting at runEnd-1.
-		if runLen >= 3 && hasASCIIMask(state.asciiMask, '\\') {
+		runEnd, hasEscapedBackslash, hasActiveEscape := scanBackslashRun(text, pos)
+		if hasEscapedBackslash && hasASCIIMask(state.asciiMask, '\\') {
 			if res := matchCandidatesWithByte('\\', names, match, state); res != escapeMatchNone {
 				return res == escapeMatchFound
 			}
 		}
-		if runEnd >= len(text) {
-			return false
+		if !hasActiveEscape {
+			if runEnd >= len(text) {
+				return false
+			}
+			i = runEnd
+			continue
 		}
 		ch := text[runEnd]
 		var res escapeMatchResult
-		switch ch {
-		case '\n', '\r':
-			// LineContinuation decodes to "" and can stitch any two halves of name.
-			return matchAllCandidates(names, match, state)
-		case 'b', 't', 'n', 'v', 'f', 'r', '\'', '"':
-			var decoded byte
-			switch ch {
-			case 'b':
-				decoded = '\b'
-			case 't':
-				decoded = '\t'
-			case 'n':
-				decoded = '\n'
-			case 'v':
-				decoded = '\v'
-			case 'f':
-				decoded = '\f'
-			case 'r':
-				decoded = '\r'
+		if ch < utf8.RuneSelf {
+			switch tag := escapeFastTable[ch]; tag {
+			case escapeFastIdentity:
+				if hasASCIIMask(state.asciiMask, ch) {
+					res = matchEscapedASCIIByte(text, runEnd+1, ch, false, singleName, names, match, state)
+				}
+			case escapeFastLineCont:
+				return matchAllCandidates(names, match, state)
+			case escapeFastComplex:
+				kind, r, nextPos, _ := decodeComplexEscape(text, runEnd)
+				if kind == escapeUnicodeRune || kind == escapeOtherRune {
+					res = matchEscapedRune(text, nextPos, r, kind == escapeUnicodeRune, singleName, names, match, state)
+				}
 			default:
-				decoded = ch
-			}
-			if hasASCIIMask(state.asciiMask, decoded) {
-				res = matchCandidatesWithByte(decoded, names, match, state)
-			}
-		case 'u':
-			if r, nextPos, ok := decodeUnicodeEscape(text, runEnd+1); ok {
-				res = matchEscapedRune(text, nextPos, r, true, singleName, names, match, state)
-			}
-		case 'x':
-			if r, nextPos, ok := decodeHexEscape(text, runEnd+1); ok {
-				res = matchEscapedRune(text, nextPos, r, false, singleName, names, match, state)
-			}
-		case '0', '1', '2', '3', '4', '5', '6', '7':
-			r, nextPos := decodeOctalEscape(text, runEnd)
-			res = matchEscapedRune(text, nextPos, r, false, singleName, names, match, state)
-		default:
-			if ch >= utf8.RuneSelf {
-				r, size := utf8.DecodeRuneInString(text[runEnd:])
-				if r == '\u2028' || r == '\u2029' {
-					// LineContinuation (`\<LS>` / `\<PS>`) decodes to "".
-					return matchAllCandidates(names, match, state)
+				if hasASCIIMask(state.asciiMask, tag) {
+					res = matchCandidatesWithByte(tag, names, match, state)
 				}
-				if state.hasNonASCII {
-					if res := matchCandidatesWithNonASCIIRune(r, singleName, names, match, state); res != escapeMatchNone {
-						return res == escapeMatchFound
-					}
-				}
-				i = runEnd + size
-				continue
 			}
-			// ASCII identity escape (`\<ch>` -> `ch`).
-			if hasASCIIMask(state.asciiMask, ch) {
-				res = matchEscapedASCIIByte(text, runEnd+1, ch, false, singleName, names, match, state)
+			if res != escapeMatchNone {
+				return res == escapeMatchFound
+			}
+			i = runEnd + 1
+			continue
+		}
+		kind, r, _, advance := decodeComplexEscape(text, runEnd)
+		switch kind {
+		case escapeLineContinuation:
+			return matchAllCandidates(names, match, state)
+		case escapeOtherRune:
+			if state.hasNonASCII {
+				res = matchCandidatesWithNonASCIIRune(r, singleName, names, match, state)
 			}
 		}
 		if res != escapeMatchNone {
 			return res == escapeMatchFound
 		}
-		i = runEnd + 1
+		i = advance
 	}
 }
 
@@ -960,17 +1188,15 @@ func escapedASCIIByteMatchesName(
 			continue
 		}
 		// ch is the last byte of name.
-		if allowIdentEnd {
-			if nextPos >= len(text) || !asciiIdentPartTable[name[len(name)-1]] || !asciiIdentPartTable[text[nextPos]] {
+		if nextPos >= len(text) {
+			if allowIdentEnd {
 				return true
 			}
 			continue
 		}
-		if nextPos < len(text) {
-			switch text[nextPos] {
-			case '\'', '"', '`', '\\':
-				return true
-			}
+		next := text[nextPos]
+		if next == '\\' || escapedASCIIByteCanEnd(ch, next, allowIdentEnd) {
+			return true
 		}
 	}
 	return false

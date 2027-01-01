@@ -156,20 +156,20 @@ func TestMayHavePromiseSignalsMemoizedLargePrefix(t *testing.T) {
 		// Warm the per-file signal bitmask.
 		checkAll()
 
-		cache := ctx.FileCache()
-		if cache.SourceIndex() == nil {
+		slot := ctx.FileCache().PreFilterSlot()
+		if slot.Value == nil {
 			t.Fatal("expected initial signal evaluation to promote SourceTextIndex")
 		}
 		// Clear only the cached SourceTextIndex pointer while keeping the
 		// FileCache and signal bitmask intact: cached hits must not re-probe
 		// or re-build SourceTextIndex.
-		cache.SetSourceIndex(nil)
-		probesBefore := cache.BumpSourceIndexProbes(0)
+		slot.Value = nil
+		stateBefore := slot.State
 
 		allocs := testing.AllocsPerRun(100, func() {
 			checkAll()
 		})
-		if cache.SourceIndex() != nil || cache.BumpSourceIndexProbes(0) != probesBefore {
+		if slot.Value != nil || slot.State != stateBefore {
 			t.Fatal("cached positive promise signal queries re-probed SourceTextIndex instead of using cached bits")
 		}
 		if allocs != 0 {
@@ -192,15 +192,15 @@ func TestMayHavePromiseSignalsMemoizedLargePrefix(t *testing.T) {
 		}
 
 		checkNone()
-		cache := ctx.FileCache()
-		if cache.SourceIndex() == nil {
+		slot := ctx.FileCache().PreFilterSlot()
+		if slot.Value == nil {
 			t.Fatal("expected initial miss evaluation to promote SourceTextIndex")
 		}
-		cache.SetSourceIndex(nil)
-		probesBefore := cache.BumpSourceIndexProbes(0)
+		slot.Value = nil
+		stateBefore := slot.State
 
 		checkNone()
-		if cache.SourceIndex() != nil || cache.BumpSourceIndexProbes(0) != probesBefore {
+		if slot.Value != nil || slot.State != stateBefore {
 			t.Fatal("cached negative promise signal queries re-probed SourceTextIndex instead of using cached bits")
 		}
 	})

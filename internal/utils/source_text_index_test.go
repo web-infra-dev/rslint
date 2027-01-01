@@ -1,6 +1,6 @@
 package utils
 
-// cspell:ignore romise omise Promis allback llback erload mred ntch ilter
+// cspell:ignore romise omise Promis allback llback erload mred ntch ilter atch catc
 
 import (
 	"fmt"
@@ -959,7 +959,7 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	if PeekSourceTextIndex(earlyCtx) != nil {
 		t.Fatal("12-name cold call with candidate-0 hit unexpectedly built SourceTextIndex")
 	}
-	if got := earlyCache.BumpSourceIndexProbes(0); got != 1 {
+	if got := bumpPreFilterProbes(earlyCache.PreFilterSlot(), 0); got != 1 {
 		t.Fatalf("12-name cold call with candidate-0 hit charged %d probes, want 1", got)
 	}
 	earlyAllocs := testing.AllocsPerRun(50, func() {
@@ -985,7 +985,7 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	if PeekSourceTextIndex(allMissCtx) == nil {
 		t.Fatal("12-name all-miss cold call did not promote SourceTextIndex")
 	}
-	if got := allMissCache.BumpSourceIndexProbes(0); got != 9 {
+	if got := bumpPreFilterProbes(allMissCache.PreFilterSlot(), 0); got != 9 {
 		t.Fatalf("12-name all-miss cold call charged %d probes before promotion, want 9", got)
 	}
 
@@ -1004,7 +1004,7 @@ func TestSourceTextIndex_AdaptivePromotionAndZeroAllocSingleRule(t *testing.T) {
 	// not promote; miss through candidate 1 promotes on candidate 2 (probe #9).
 	partialHitSF := parseSource("xs.filter(fn);\n"+sb.String(), "/partial_hit.ts", core.ScriptKindTS)
 	partialHitCache := rule.NewFileCache()
-	partialHitCache.BumpSourceIndexProbes(6)
+	bumpPreFilterProbes(partialHitCache.PreFilterSlot(), 6)
 	partialHitCtx := (rule.RuleContext{SourceFile: partialHitSF}).WithFileCache(partialHitCache)
 	if !SourceFileMayHaveAnyIdentifierInContext(partialHitCtx, twelveNames...) {
 		t.Fatal("expected hit on candidate 1 within remaining cold budget")
@@ -1119,6 +1119,109 @@ func TestSourceTextIndex_HotTokensAndTwoByteSyntax(t *testing.T) {
 		for _, target := range []string{"Promise", "return", "Infinity"} {
 			if !escIdx.MayHaveIdentifier(target) {
 				t.Fatalf("escaped/normalized hot token %q had FALSE NEGATIVE", target)
+			}
+		}
+	})
+
+	t.Run("pre-filter slot probe saturation and JSX bit packing", func(t *testing.T) {
+		t.Parallel()
+		var nilSlot *rule.FilePreFilterSlot
+		if got := bumpPreFilterProbes(nilSlot, 3); got != 0 {
+			t.Fatalf("bumpPreFilterProbes(nil, 3) = %d, want 0", got)
+		}
+		if _, ok := peekPreFilterJSX(nilSlot); ok {
+			t.Fatal("peekPreFilterJSX(nil) must report ok=false")
+		}
+		setPreFilterJSX(nilSlot, true)
+
+		var slot rule.FilePreFilterSlot
+		if got := bumpPreFilterProbes(&slot, 0); got != 0 {
+			t.Fatalf("bumpPreFilterProbes(0) = %d, want 0", got)
+		}
+		if got := bumpPreFilterProbes(&slot, -5); got != 0 {
+			t.Fatalf("bumpPreFilterProbes(-5) = %d, want 0", got)
+		}
+		if got := bumpPreFilterProbes(&slot, 3); got != 3 {
+			t.Fatalf("bumpPreFilterProbes(3) = %d, want 3", got)
+		}
+		setPreFilterJSX(&slot, false)
+		if got, ok := peekPreFilterJSX(&slot); !ok || got {
+			t.Fatalf("peekPreFilterJSX() = (%v, %v), want (false, true)", got, ok)
+		}
+		if got := bumpPreFilterProbes(&slot, 6); got != 9 {
+			t.Fatalf("bumpPreFilterProbes(6) = %d, want 9", got)
+		}
+		// Bumping probes must not clobber JSX bits and vice versa.
+		if got, ok := peekPreFilterJSX(&slot); !ok || got {
+			t.Fatalf("peekPreFilterJSX() after probe bump = (%v, %v), want (false, true)", got, ok)
+		}
+		setPreFilterJSX(&slot, true)
+		if got, ok := peekPreFilterJSX(&slot); !ok || !got {
+			t.Fatalf("peekPreFilterJSX() = (%v, %v), want (true, true)", got, ok)
+		}
+		if got := bumpPreFilterProbes(&slot, 1<<20); got != ^uint16(0) {
+			t.Fatalf("bumpPreFilterProbes(overflow) = %d, want %d", got, ^uint16(0))
+		}
+		if got := bumpPreFilterProbes(&slot, 1); got != ^uint16(0) {
+			t.Fatalf("bumpPreFilterProbes(post-saturation) = %d, want %d", got, ^uint16(0))
+		}
+		if got, ok := peekPreFilterJSX(&slot); !ok || !got {
+			t.Fatalf("peekPreFilterJSX() after saturation = (%v, %v), want (true, true)", got, ok)
+		}
+	})
+
+	t.Run("MayHaveEscapedIdentifier", func(t *testing.T) {
+		t.Parallel()
+		plainSF := parseSource(`try { run("a\tb\n"); /\d+/.test("1"); } catch (e) {} finally {}`, "/plain.ts", core.ScriptKindTS)
+		plainIdx := BuildSourceTextIndex(plainSF)
+		if plainIdx.MayHaveEscapedIdentifier() {
+			t.Fatal("empty MayHaveEscapedIdentifier must return false")
+		}
+		if plainIdx.MayHaveEscapedIdentifier("catch", "finally") {
+			t.Fatal("unrelated escapes must not trigger MayHaveEscapedIdentifier")
+		}
+		if !plainIdx.MayHaveEscapedIdentifier("a\tb") {
+			t.Fatal("expected MayHaveEscapedIdentifier hit for tab escape")
+		}
+
+		for _, tc := range []struct {
+			name   string
+			code   string
+			target string
+		}{
+			{"hex escape", `promise["\x63atch"](fn)`, "catch"},
+			{"unicode end escape", `promise["catc\u0068"](fn)`, "catch"},
+			{"line continuation", "promise[\"cat\\\nch\"](fn)", "catch"},
+			{"non-ASCII escape", `const s = "caf\xe9";`, "café"},
+		} {
+			sf := parseSource(tc.code, "/"+tc.name+".ts", core.ScriptKindTS)
+			idx := BuildSourceTextIndex(sf)
+			if !idx.MayHaveEscapedIdentifier(tc.target) {
+				t.Fatalf("%s: MayHaveEscapedIdentifier(%q) = false, want true", tc.name, tc.target)
+			}
+		}
+
+		var nilIdx *SourceTextIndex
+		if !nilIdx.MayHaveEscapedIdentifier("catch") {
+			t.Fatal("nil index must conservatively return true for non-empty names")
+		}
+		if nilIdx.MayHaveEscapedIdentifier() {
+			t.Fatal("nil index must return false for empty names")
+		}
+	})
+
+	t.Run("mayOverflowFloat64 parity", func(t *testing.T) {
+		t.Parallel()
+		if mayOverflowFloat64(`foo.eval(); bar.enter();`) {
+			t.Fatal("property accesses like foo.eval() must not trigger float64 overflow candidate")
+		}
+		for _, src := range []string{
+			`1e400`, `1.e+400`, `.5e-400`,
+			`0x` + strings.Repeat("f_", 255) + `f`,
+			`2` + strings.Repeat("_0", 308),
+		} {
+			if !mayOverflowFloat64(src) {
+				t.Fatalf("mayOverflowFloat64(%q) = false, want true", src)
 			}
 		}
 	})

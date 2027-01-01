@@ -308,6 +308,146 @@ func TestCachedByOptionsZeroAlloc(t *testing.T) {
 	}
 }
 
+func TestCachedByEnvironmentAndOptionsPanicDoesNotPoison(t *testing.T) {
+	t.Run("CachedByEnvironment", func(t *testing.T) {
+		type panicKey struct{}
+		env := &RuleEnvironment{Settings: map[string]any{"k": "v"}}
+		ctx := RuleContext{Settings: env.Settings}.WithFileCache(NewFileCacheWithEnvironment("/", env))
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = CachedByEnvironment(ctx, panicKey{}, func() int { panic("env boom") })
+		}()
+		if recovered != "env boom" {
+			t.Fatalf("recovered = %#v, want env boom", recovered)
+		}
+		if got := CachedByEnvironment(ctx, panicKey{}, func() int { return 42 }); got != 42 {
+			t.Fatalf("retry after panic = %d, want 42", got)
+		}
+	})
+
+	t.Run("CachedByOptions primary and span keys", func(t *testing.T) {
+		type optVal int
+		ctx := (RuleContext{}).WithFileCache(&FileCache{Options: new(OptionCache)})
+		options := []any{"first", "second", "third"}
+
+		// Panic on primary (&options[0]) slot.
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = CachedByOptions(ctx, options[:1], func() optVal { panic("opt1 boom") })
+		}()
+		if recovered != "opt1 boom" {
+			t.Fatalf("recovered = %#v, want opt1 boom", recovered)
+		}
+		if got := CachedByOptions(ctx, options[:1], func() optVal { return 11 }); got != 11 {
+			t.Fatalf("primary retry = %d, want 11", got)
+		}
+
+		// Panic on secondary optionSpan slot (same backing array, different length).
+		recovered = nil
+		func() {
+			defer func() { recovered = recover() }()
+			_ = CachedByOptions(ctx, options[:2], func() optVal { panic("opt2 boom") })
+		}()
+		if recovered != "opt2 boom" {
+			t.Fatalf("recovered = %#v, want opt2 boom", recovered)
+		}
+		if got := CachedByOptions(ctx, options[:2], func() optVal { return 22 }); got != 22 {
+			t.Fatalf("span retry = %d, want 22", got)
+		}
+		if got := CachedByOptions(ctx, options[:1], func() optVal { return -1 }); got != 11 {
+			t.Fatalf("primary entry corrupted = %d, want 11", got)
+		}
+	})
+
+	t.Run("CachedByOptions concurrent waiters retry after panic", func(t *testing.T) {
+		type raceOpt int
+		ctx := (RuleContext{}).WithFileCache(&FileCache{Options: new(OptionCache)})
+		options := []any{"x"}
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		const waiters = 8
+		results := make([]raceOpt, waiters)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			defer func() { _ = recover() }()
+			_ = CachedByOptions(ctx, options, func() raceOpt {
+				close(started)
+				<-release
+				panic("race boom")
+			})
+		})
+		<-started
+
+		var entered atomic.Int32
+		ready := make(chan struct{})
+		for i := range waiters {
+			wg.Go(func() {
+				if entered.Add(1) == waiters {
+					close(ready)
+				}
+				results[i] = CachedByOptions(ctx, options, func() raceOpt { return 77 })
+			})
+		}
+		<-ready
+		close(release)
+		wg.Wait()
+
+		for i, got := range results {
+			if got != 77 {
+				t.Fatalf("waiter %d got %d, want 77", i, got)
+			}
+		}
+	})
+
+	t.Run("CachedByOptionsPrimaryPanicPreservesSecondarySpanEntry", func(t *testing.T) {
+		type parsed struct{ n int }
+		ctx := (RuleContext{}).WithFileCache(&FileCache{Options: new(OptionCache)})
+		options := []any{"a", "b"}
+		started := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan any, 1)
+
+		go func() {
+			defer func() { done <- recover() }()
+			_ = CachedByOptions(ctx, options[:1], func() *parsed {
+				close(started)
+				<-release
+				panic("primary boom")
+			})
+		}()
+		<-started
+
+		var len2Calls int
+		firstLen2 := CachedByOptions(ctx, options[:2], func() *parsed {
+			len2Calls++
+			return &parsed{n: 2}
+		})
+		close(release)
+		if recovered := <-done; recovered != "primary boom" {
+			t.Fatalf("recovered = %#v, want primary boom", recovered)
+		}
+
+		secondLen2 := CachedByOptions(ctx, options[:2], func() *parsed {
+			len2Calls++
+			return &parsed{n: 22}
+		})
+		if len2Calls != 1 || secondLen2 != firstLen2 {
+			t.Fatalf("secondary span rebuilt after primary panic: calls=%d first=%p second=%p", len2Calls, firstLen2, secondLen2)
+		}
+
+		retriedLen1 := CachedByOptions(ctx, options[:1], func() *parsed {
+			return &parsed{n: 1}
+		})
+		if retriedLen1 == nil || retriedLen1.n != 1 {
+			t.Fatalf("primary retry got %+v, want {n:1}", retriedLen1)
+		}
+	})
+}
+
 func BenchmarkCachedByOptions(b *testing.B) {
 	type parsed struct{ n int }
 	ctx := (RuleContext{}).WithFileCache(&FileCache{Options: new(OptionCache)})
