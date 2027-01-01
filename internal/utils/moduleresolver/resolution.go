@@ -63,10 +63,6 @@ type Options struct {
 	// bare package lookup (such as a package target inside `imports`) resolves
 	// from `node_modules` rather than self-referencing the host package.
 	NoSelfReference bool `json:"noSelfReference,omitempty"`
-
-	// prepared optionally binds a read-only Options value returned by
-	// (*PreparedOptions).SnapshotOptions back to its immutable snapshot.
-	prepared *PreparedOptions
 }
 
 // DefaultExtensions returns the runtime lookup defaults in search order.
@@ -109,9 +105,6 @@ func ResolveModuleWithError(p *program.Program, name, containingFile string, opt
 func Resolve(p *program.Program, name, containingFile string, options Options) Result {
 	if p.FS() == nil {
 		return Result{}
-	}
-	if prepared := options.Prepared(); prepared != nil {
-		return prepared.Resolve(p, name, containingFile)
 	}
 	return resolveWithOptions(p, name, containingFile, options, encodeOptionsDigest(options), nil)
 }

@@ -4541,3 +4541,118 @@ func TestProjectKeyClearedOnMidBuildSnapshotRotation(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanLoadsProjectKeyClearedOnMidBuildSnapshotRotation(t *testing.T) {
+	for _, sc := range []struct {
+		name  string
+		scope ProjectScope
+	}{
+		{name: "AllDeclared", scope: AllDeclared},
+		{name: "ActiveOwners", scope: ActiveOwners},
+	} {
+		t.Run(sc.name, func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			app := tspath.ResolvePath(root, "pkg-a/app.ts")
+			pkg := tspath.ResolvePath(root, "pkg-a/package.json")
+			sibling := tspath.ResolvePath(root, "pkg-b/b.ts")
+			writeProgramBuildFixture(t, root, map[string]string{
+				"pkg-a/tsconfig.json": `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true,"types":[]},"files":["str.ts","num.ts","app.ts"]}`,
+				"pkg-a/str.ts":        "export const v = 'ok';",
+				"pkg-a/num.ts":        "export const v = 42;",
+				"pkg-a/app.ts":        "import { v } from '#value'; export const s: string = v;",
+				"pkg-a/package.json":  `{"name":"remap-test","imports":{"#value":"./str.ts"}}`,
+				"pkg-b/tsconfig.json": `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true,"types":[]},"files":["b.ts"]}`,
+				"pkg-b/b.ts":          "export const b = 1;",
+			})
+			disk := bundled.WrapFS(osvfs.FS())
+			fs := &parallelProgramTestFS{FS: disk}
+			parent := NewSession(fs)
+			parent.EnableASTReuse()
+			child := parent.WithOverlay(hostfs.NewTypedOverlayVFS(fs, nil))
+			fileA := testLintTarget(fs, root, app)
+			fileB := testLintTarget(fs, root, sibling)
+			decl := &rslintconfig.ProjectDeclaration{
+				BaseDirectory: root,
+				Patterns:      rslintconfig.ProjectPaths{"./pkg-a/tsconfig.json", "./pkg-b/tsconfig.json"},
+			}
+			req := ProjectBuildRequest{
+				Configs: map[string]rslintconfig.RslintConfig{
+					root: projectConfig("./pkg-a/tsconfig.json", "./pkg-b/tsconfig.json"),
+				},
+				Targets: target.Plan{Files: []target.File{fileA, fileB}},
+				Policies: map[target.File]rslintconfig.ProjectPolicy{
+					fileA: {ExplicitProject: decl},
+					fileB: {ExplicitProject: decl},
+				},
+				Scope:          sc.scope,
+				SingleThreaded: true,
+			}
+
+			armed, rotated := false, false
+			fs.readFile = func(path tspath.RootedFilePath) (string, bool) {
+				txt, ok := disk.ReadFile(path)
+				if armed && path.AsString() == pkg && !rotated {
+					rotated = true
+					if err := os.WriteFile(filepath.FromSlash(pkg), []byte(`{"name":"remap-test","imports":{"#value":"./num.ts"}}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					parent.InvalidateSourceSnapshots()
+				}
+				return txt, ok
+			}
+
+			firstLoads, err := child.PlanLoads(req, root, false)
+			if err != nil || len(firstLoads) != 2 {
+				t.Fatalf("first PlanLoads: len=%d err=%v", len(firstLoads), err)
+			}
+			armed = true
+			resA, err := firstLoads[0].Load()
+			armed = false
+			if err != nil || len(resA.Programs) != 1 {
+				t.Fatalf("firstLoads[0].Load(): len=%d err=%v", len(resA.Programs), err)
+			}
+			if !rotated {
+				t.Fatal("mid-build snapshot rotation did not trigger during PlanLoads configured Load()")
+			}
+			before := resA.Programs[0]
+			if before.ProjectKey() != (lintprogram.ProjectKey{}) {
+				t.Fatalf("stale PlanLoads program unexpectedly received ProjectKey %v after mid-build snapshot rotation", before.ProjectKey())
+			}
+
+			resB, err := firstLoads[1].Load()
+			if err != nil || len(resB.Programs) != 1 {
+				t.Fatalf("firstLoads[1].Load(): len=%d err=%v", len(resB.Programs), err)
+			}
+			type fsCacheProbeKey struct{}
+			if got := lintprogram.CachedByFS(before, fsCacheProbeKey{}, func() string { return "stale" }); got != "stale" {
+				t.Fatalf("CachedByFS(before) = %q, want stale", got)
+			}
+			if got := lintprogram.CachedByFS(resB.Programs[0], fsCacheProbeKey{}, func() string { return "fresh" }); got != "fresh" {
+				t.Fatalf("sibling PlanLoads program reused evicted SharedFSCache: got %q, want fresh", got)
+			}
+
+			secondLoads, err := child.PlanLoads(req, root, false)
+			if err != nil || len(secondLoads) != 2 {
+				t.Fatalf("second PlanLoads: len=%d err=%v", len(secondLoads), err)
+			}
+			afterResA, err := secondLoads[0].Load()
+			if err != nil || len(afterResA.Programs) != 1 {
+				t.Fatalf("secondLoads[0].Load(): len=%d err=%v", len(afterResA.Programs), err)
+			}
+			if _, err := secondLoads[1].Load(); err != nil {
+				t.Fatalf("secondLoads[1].Load(): %v", err)
+			}
+			after := afterResA.Programs[0]
+			if after.ProjectKey() == (lintprogram.ProjectKey{}) {
+				t.Fatal("stable PlanLoads build did not receive a ProjectKey")
+			}
+			var codes []int
+			for _, d := range after.NoEmitDiagnostics(t.Context()) {
+				codes = append(codes, int(d.Code()))
+			}
+			if !slices.Contains(codes, 2322) {
+				t.Fatalf("second PlanLoads build diagnostics = %v, want TS2322", codes)
+			}
+		})
+	}
+}

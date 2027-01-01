@@ -588,8 +588,7 @@ func TestOptionsDigestCoversAllFields(t *testing.T) {
 	t.Parallel()
 
 	// Guard against adding a field to Options, Alias, or MainField without updating encodeOptionsDigest.
-	// Options has 19 exported fields plus 1 unexported cached snapshot pointer (prepared).
-	if got := reflect.TypeFor[Options]().NumField(); got != 20 {
+	if got := reflect.TypeFor[Options]().NumField(); got != 19 {
 		t.Fatalf("Options has %d fields, update encodeOptionsDigest and this test", got)
 	}
 	if got := reflect.TypeFor[Alias]().NumField(); got != 4 {
@@ -1432,10 +1431,10 @@ func TestPlainRelativeFileTerminalMissFastPath(t *testing.T) {
 	}
 }
 
-func TestPreparedOptionsSnapshotBindingAndInvalidation(t *testing.T) {
+func TestPreparedOptionsRawOptions(t *testing.T) {
 	t.Parallel()
 
-	const root = "/snapshot-binding"
+	const root = "/raw-options"
 	fsys := newCountingOverlayFS(map[string]string{
 		root + "/entry.js":      "export {};",
 		root + "/dir/index.js":  "export {};",
@@ -1445,90 +1444,42 @@ func TestPreparedOptionsSnapshotBindingAndInvalidation(t *testing.T) {
 	})
 	p := programForCountingFS(t, fsys, root, root+"/entry.js")
 
+	if got := (*PreparedOptions)(nil).RawOptions(); !reflect.DeepEqual(got, Options{}) {
+		t.Fatalf("nil RawOptions() = %#v, want zero Options", got)
+	}
+
 	prepared := PrepareOptions(Options{
 		Extensions:       []string{".js"},
 		ExtensionAliases: map[string][]string{".js": {".js"}},
 	})
-	snap := prepared.SnapshotOptions()
-	if snap.Prepared() != prepared {
-		t.Fatal("untouched SnapshotOptions() lost its Prepared() binding")
+	raw := prepared.RawOptions()
+	if raw.Modules != nil || raw.Conditions != nil {
+		t.Fatalf("RawOptions() unexpectedly populated defaults: modules=%v conditions=%v", raw.Modules, raw.Conditions)
 	}
-	if got := Resolve(p, "./dir", root+"/entry.js", snap); got.Path != root+"/dir/index.js" {
-		t.Fatalf("bound snapshot Resolve(./dir) = %+v", got)
+	if got := prepared.Resolve(p, "./dir", root+"/entry.js"); got.Path != root+"/dir/index.js" {
+		t.Fatalf("prepared.Resolve(./dir) = %+v", got)
 	}
 
-	// Mutating scalar, slice, or map fields must invalidate Prepared() so Resolve
-	// hashes the mutated Options rather than reusing the old snapshot.
-	mutatedBool := snap
+	// Modifying a derived copy of RawOptions must not affect the original snapshot.
+	mutatedBool := raw
 	mutatedBool.NoDirectory = true
-	if mutatedBool.Prepared() != nil {
-		t.Fatal("mutating NoDirectory did not invalidate Prepared()")
-	}
 	if got := Resolve(p, "./dir", root+"/entry.js", mutatedBool); got.Error == "" {
 		t.Fatalf("mutated NoDirectory unexpectedly resolved %+v", got)
 	}
+	if got := prepared.Resolve(p, "./dir", root+"/entry.js"); got.Path != root+"/dir/index.js" {
+		t.Fatalf("original prepared snapshot changed after modifying copy: %+v", got)
+	}
 
-	mutatedSlice := snap
+	mutatedSlice := raw
 	mutatedSlice.Extensions = []string{".ts"}
-	if mutatedSlice.Prepared() != nil {
-		t.Fatal("mutating Extensions did not invalidate Prepared()")
-	}
-	if got := Resolve(p, "./item", root+"/entry.js", mutatedSlice); got.Path != root+"/item.ts" {
-		t.Fatalf("mutated Extensions Resolve(./item) = %+v, want item.ts", got)
+	if got := PrepareOptions(mutatedSlice).Resolve(p, "./item", root+"/entry.js"); got.Path != root+"/item.ts" {
+		t.Fatalf("derived Extensions Resolve(./item) = %+v, want item.ts", got)
 	}
 
-	mutatedMap := snap
+	mutatedMap := raw
 	mutatedMap.ExtensionAliases = map[string][]string{".js": {".ts"}}
-	if mutatedMap.Prepared() != nil {
-		t.Fatal("mutating ExtensionAliases did not invalidate Prepared()")
-	}
-	if got := Resolve(p, "./item.js", root+"/entry.js", mutatedMap); got.Path != root+"/item.ts" {
-		t.Fatalf("mutated ExtensionAliases Resolve(./item.js) = %+v, want item.ts", got)
-	}
-
-	// Replacing ExtensionAliases with a distinct map carrying identical entries
-	// must still invalidate Prepared() in O(1), while an unchanged map with many
-	// entries stays O(1) with zero allocations.
-	manyAliases := make(map[string][]string, 64)
-	manyAliasesCopy := make(map[string][]string, 64)
-	for i := range 64 {
-		k := fmt.Sprintf(".ext%02d", i)
-		v := []string{".ts", ".js"}
-		manyAliases[k] = v
-		manyAliasesCopy[k] = v
-	}
-	preparedMany := PrepareOptions(Options{
-		Extensions:       []string{".js"},
-		ExtensionAliases: manyAliases,
-	})
-	snapMany := preparedMany.SnapshotOptions()
-	if snapMany.Prepared() != preparedMany {
-		t.Fatal("unchanged 64-entry ExtensionAliases snapshot lost Prepared() binding")
-	}
-	replacedSameContent := snapMany
-	replacedSameContent.ExtensionAliases = manyAliasesCopy
-	if replacedSameContent.Prepared() != nil {
-		t.Fatal("replacement ExtensionAliases map with identical entries did not invalidate Prepared()")
-	}
-}
-
-func TestPreparedOptionsPreparedZeroAllocs(t *testing.T) {
-	// Intentionally non-parallel so testing.AllocsPerRun reflects only this goroutine.
-	manyAliases := make(map[string][]string, 64)
-	for i := range 64 {
-		manyAliases[fmt.Sprintf(".ext%02d", i)] = []string{".ts", ".js"}
-	}
-	prepared := PrepareOptions(Options{
-		Extensions:       []string{".js"},
-		ExtensionAliases: manyAliases,
-	})
-	snap := prepared.SnapshotOptions()
-	if allocs := testing.AllocsPerRun(100, func() {
-		if snap.Prepared() != prepared {
-			t.Fatal("Prepared() returned unexpected snapshot")
-		}
-	}); allocs != 0 {
-		t.Fatalf("Options.Prepared() with 64 ExtensionAliases allocated %v times, want 0", allocs)
+	if got := PrepareOptions(mutatedMap).Resolve(p, "./item.js", root+"/entry.js"); got.Path != root+"/item.ts" {
+		t.Fatalf("derived ExtensionAliases Resolve(./item.js) = %+v, want item.ts", got)
 	}
 }
 

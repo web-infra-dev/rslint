@@ -367,14 +367,14 @@ func TestImportResolutionProcessDirectory(t *testing.T) {
 			if cwd != "" {
 				ctx.Settings["cwd"] = cwd
 			}
-			for _, resolution := range []moduleresolver.Options{ImportResolutionOptions(ctx, false, options), RequireResolutionOptions(ctx, options)} {
+			for _, resolution := range []*moduleresolver.PreparedOptions{PreparedImportResolutionOptions(ctx, false, options), PreparedRequireResolutionOptions(ctx, options)} {
 				want := tspath.ResolvePath("/process", cwd, "deps/node_modules/pkg/index.js")
-				if got := moduleresolver.ResolveModule(p, "pkg", fileName, resolution); got != want {
+				if got := resolution.Resolve(p, "pkg", fileName).Path; got != want {
 					t.Errorf("process-relative lookup = %q, want %q", got, want)
 				}
 				// tsconfigPath uses process.cwd even when settings.cwd redirects
 				// module lookup. The selected JSX map resolves view.js to TSX.
-				if got := ImportResolveError(p, "./view.js", fileName, false, resolution); got != "" {
+				if got := PreparedImportResolveError(p, "./view.js", fileName, false, resolution); got != "" {
 					t.Errorf("process-relative tsconfigPath: %s", got)
 				}
 			}
@@ -389,6 +389,7 @@ func TestImportFilePathLexicalFallback(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		fileName = "C:/project/client/input.js"
 	}
+	emptyPrepared := moduleresolver.PrepareOptions(moduleresolver.Options{})
 	for _, tc := range []struct {
 		name, posix, windows string
 	}{
@@ -407,12 +408,12 @@ func TestImportFilePathLexicalFallback(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			want = tc.windows
 		}
-		if got := ImportFilePath(nil, tc.name, fileName, false, moduleresolver.Options{}); got != want {
-			t.Errorf("ImportFilePath(%q) = %q, want %q", tc.name, got, want)
+		if got := PreparedImportFilePath(nil, tc.name, fileName, false, emptyPrepared); got != want {
+			t.Errorf("PreparedImportFilePath(%q) = %q, want %q", tc.name, got, want)
 		}
 	}
 	if runtime.GOOS == "windows" {
-		got := ImportFilePath(nil, "../../missing", "//server/share/client/input.js", false, moduleresolver.Options{})
+		got := PreparedImportFilePath(nil, "../../missing", "//server/share/client/input.js", false, emptyPrepared)
 		if got != `\\server\share\missing` {
 			t.Errorf("UNC fallback = %q", got)
 		}
@@ -446,8 +447,8 @@ func TestResolverOverrides(t *testing.T) {
 					t.Errorf("native path = %q, want %q", got, local)
 				}
 			}
-			options := moduleresolver.Options{Aliases: []moduleresolver.Alias{{Name: tspath.ResolvePath(root, "node_modules/pkg/index.js"), Targets: []string{local + "?from-alias"}}}}
-			if got := RequireFilePath(p, "pkg", fileName, options); got != filepath.FromSlash(local)+"?from-alias" {
+			options := moduleresolver.PrepareOptions(moduleresolver.Options{Aliases: []moduleresolver.Alias{{Name: tspath.ResolvePath(root, "node_modules/pkg/index.js"), Targets: []string{local + "?from-alias"}}}})
+			if got := PreparedRequireFilePath(p, "pkg", fileName, options); got != filepath.FromSlash(local)+"?from-alias" {
 				t.Errorf("file alias query = %q", got)
 			}
 
@@ -462,7 +463,7 @@ func TestResolverOverrides(t *testing.T) {
 			} {
 				var options moduleresolver.Options
 				applyResolverConfig(&options, config(map[string]any{"virtual": query.target}))
-				if got := RequireFilePath(p, query.request, fileName, options); got != filepath.FromSlash(local)+query.suffix {
+				if got := PreparedRequireFilePath(p, query.request, fileName, moduleresolver.PrepareOptions(options)); got != filepath.FromSlash(local)+query.suffix {
 					t.Errorf("alias query = %q", got)
 				}
 				if got := moduleresolver.ResolveModule(p, query.request, fileName, options); got != local {
@@ -501,9 +502,9 @@ func TestResolverOverrides(t *testing.T) {
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					ctx := program.BindContext(rule.RuleContext{SourceFile: p.SourceFiles()[0], Settings: map[string]any{"node": map[string]any{"resolverConfig": test.config}}}, p)
-					options := RequireResolutionOptions(ctx, nil)
-					if got := moduleresolver.ResolveModule(p, test.name, fileName, options); got != test.want {
-						t.Errorf("moduleresolver.ResolveModule(%q, %#v) = %q, want %q", test.name, test.config, got, test.want)
+					options := PreparedRequireResolutionOptions(ctx, nil)
+					if got := options.Resolve(p, test.name, fileName).Path; got != test.want {
+						t.Errorf("PreparedOptions.Resolve(%q, %#v) = %q, want %q", test.name, test.config, got, test.want)
 					}
 				})
 			}
@@ -750,7 +751,7 @@ func TestResolverEntryFields(t *testing.T) {
 				} {
 					var options moduleresolver.Options
 					applyResolverConfig(&options, tc.config)
-					result := resolveImport(p, tc.request, tspath.ResolvePath(root, "input.js"), false, options)
+					result := resolvePreparedImport(p, tc.request, tspath.ResolvePath(root, "input.js"), false, moduleresolver.PrepareOptions(options), false)
 					want := tc.want
 					if want != "" {
 						want = tspath.ResolvePath(root, want)
@@ -1067,80 +1068,59 @@ func TestImportResolutionOptionsPreparedCachingAndSkipRealpath(t *testing.T) {
 	}
 
 	// Sibling files sharing RuleEnvironment and tsconfig reuse the exact same *PreparedOptions.
-	optsA1 := ImportResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), false, nil)
-	optsA2 := ImportResolutionOptions(ctxFor(root+"/pkg-a/src/a2.ts"), false, nil)
-	if optsA1.Prepared() == nil || optsA1.Prepared() != optsA2.Prepared() {
-		t.Fatalf("sibling files did not share PreparedOptions (%p vs %p)", optsA1.Prepared(), optsA2.Prepared())
+	prepA1 := PreparedImportResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), false, nil)
+	prepA2 := PreparedImportResolutionOptions(ctxFor(root+"/pkg-a/src/a2.ts"), false, nil)
+	if prepA1 == nil || prepA1 != prepA2 {
+		t.Fatalf("sibling files did not share PreparedOptions (%p vs %p)", prepA1, prepA2)
 	}
 
 	// Distinct typeOnly, tsconfig directory, or rule options do not collide.
-	optsA1Type := ImportResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), true, nil)
-	optsB1 := ImportResolutionOptions(ctxFor(root+"/pkg-b/lib/b1.ts"), false, nil)
-	optsCustom := ImportResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), false, map[string]any{"tryExtensions": []any{".ts"}})
-	if optsA1Type.Prepared() == optsA1.Prepared() {
+	prepA1Type := PreparedImportResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), true, nil)
+	prepB1 := PreparedImportResolutionOptions(ctxFor(root+"/pkg-b/lib/b1.ts"), false, nil)
+	prepCustom := PreparedImportResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), false, map[string]any{"tryExtensions": []any{".ts"}})
+	if prepA1Type == prepA1 {
 		t.Fatal("typeOnly=true collided with typeOnly=false PreparedOptions")
 	}
-	if optsB1.Prepared() == optsA1.Prepared() {
+	if prepB1 == prepA1 {
 		t.Fatal("distinct tsconfig collided with pkg-a PreparedOptions")
 	}
-	if optsCustom.Prepared() == optsA1.Prepared() {
+	if prepCustom == prepA1 {
 		t.Fatal("custom rule options collided with default PreparedOptions")
 	}
 
-	// ImportResolveError and RequireResolveError resolve tsconfig aliases and
-	// relative files without invoking fsys.Realpath.
-	spyFS.resetRealpathCalls()
-	if errMsg := ImportResolveError(p, "@a/util.js", root+"/pkg-a/src/a1.ts", false, optsA1); errMsg != "" {
-		t.Fatalf("ImportResolveError(@a/util.js) = %q, want empty", errMsg)
-	}
-	if errMsg := ImportResolveError(p, "./util.js", root+"/pkg-a/src/a1.ts", false, optsA1); errMsg != "" {
-		t.Fatalf("ImportResolveError(./util.js) = %q, want empty", errMsg)
-	}
-	if errMsg := ImportResolveError(p, "@b/target.js", root+"/pkg-b/lib/b1.ts", false, optsB1); errMsg != "" {
-		t.Fatalf("ImportResolveError(@b/target.js) = %q, want empty", errMsg)
-	}
-	if errMsg := ImportResolveError(p, "@a/missing.js", root+"/pkg-a/src/a1.ts", false, optsA1); errMsg == "" {
-		t.Fatal("ImportResolveError(@a/missing.js) unexpectedly succeeded")
-	}
-	reqOptsA1 := RequireResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), nil)
-	if errMsg := RequireResolveError(p, "./util.js", root+"/pkg-a/src/a1.ts", reqOptsA1); errMsg != "" {
-		t.Fatalf("RequireResolveError(./util.js) = %q, want empty", errMsg)
-	}
-	reqOptsJS := RequireResolutionOptions(ctxFor(root+"/pkg-a/src/plain.js"), nil)
-	if errMsg := RequireResolveError(p, "./plain.js", root+"/pkg-a/src/plain.js", reqOptsJS); errMsg != "" {
-		t.Fatalf("RequireResolveError(./plain.js from JS) = %q, want empty", errMsg)
-	}
-	if calls := spyFS.getRealpathCalls(); calls != 0 {
-		t.Fatalf("ImportResolveError/RequireResolveError called Realpath %d times, want 0", calls)
-	}
-
-	// ImportFilePath and RequireFilePath still compute Realpath for resolved targets.
-	if got := ImportFilePath(p, "@a/util.js", root+"/pkg-a/src/a1.ts", false, optsA1); got != filepath.FromSlash(root+"/pkg-a/src/util.ts") {
-		t.Fatalf("ImportFilePath(@a/util.js) = %q", got)
-	}
-	if calls := spyFS.getRealpathCalls(); calls == 0 {
-		t.Fatal("ImportFilePath skipped Realpath when PreserveSymlinks was false")
-	}
-
-	// Direct *PreparedOptions APIs share the exact same snapshot without
-	// round-tripping through Options.Prepared() on every import.
-	prepA1 := PreparedImportResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), false, nil)
-	if prepA1 != optsA1.Prepared() {
-		t.Fatalf("PreparedImportResolutionOptions returned %p, want %p", prepA1, optsA1.Prepared())
-	}
+	// PreparedImportResolveError and PreparedRequireResolveError resolve tsconfig
+	// aliases and relative files without invoking fsys.Realpath.
 	spyFS.resetRealpathCalls()
 	if errMsg := PreparedImportResolveError(p, "@a/util.js", root+"/pkg-a/src/a1.ts", false, prepA1); errMsg != "" {
 		t.Fatalf("PreparedImportResolveError(@a/util.js) = %q, want empty", errMsg)
+	}
+	if errMsg := PreparedImportResolveError(p, "./util.js", root+"/pkg-a/src/a1.ts", false, prepA1); errMsg != "" {
+		t.Fatalf("PreparedImportResolveError(./util.js) = %q, want empty", errMsg)
+	}
+	if errMsg := PreparedImportResolveError(p, "@b/target.js", root+"/pkg-b/lib/b1.ts", false, prepB1); errMsg != "" {
+		t.Fatalf("PreparedImportResolveError(@b/target.js) = %q, want empty", errMsg)
+	}
+	if errMsg := PreparedImportResolveError(p, "@a/missing.js", root+"/pkg-a/src/a1.ts", false, prepA1); errMsg == "" {
+		t.Fatal("PreparedImportResolveError(@a/missing.js) unexpectedly succeeded")
 	}
 	prepReqA1 := PreparedRequireResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), nil)
 	if errMsg := PreparedRequireResolveError(p, "./util.js", root+"/pkg-a/src/a1.ts", prepReqA1); errMsg != "" {
 		t.Fatalf("PreparedRequireResolveError(./util.js) = %q, want empty", errMsg)
 	}
+	prepReqJS := PreparedRequireResolutionOptions(ctxFor(root+"/pkg-a/src/plain.js"), nil)
+	if errMsg := PreparedRequireResolveError(p, "./plain.js", root+"/pkg-a/src/plain.js", prepReqJS); errMsg != "" {
+		t.Fatalf("PreparedRequireResolveError(./plain.js from JS) = %q, want empty", errMsg)
+	}
 	if calls := spyFS.getRealpathCalls(); calls != 0 {
 		t.Fatalf("Prepared*ResolveError called Realpath %d times, want 0", calls)
 	}
+
+	// PreparedImportFilePath and PreparedRequireFilePath still compute Realpath for resolved targets.
 	if got := PreparedImportFilePath(p, "@a/util.js", root+"/pkg-a/src/a1.ts", false, prepA1); got != filepath.FromSlash(root+"/pkg-a/src/util.ts") {
 		t.Fatalf("PreparedImportFilePath(@a/util.js) = %q", got)
+	}
+	if calls := spyFS.getRealpathCalls(); calls == 0 {
+		t.Fatal("PreparedImportFilePath skipped Realpath when PreserveSymlinks was false")
 	}
 	if got := PreparedRequireFilePath(p, "./util.js", root+"/pkg-a/src/a1.ts", prepReqA1); got != filepath.FromSlash(root+"/pkg-a/src/util.ts") {
 		t.Fatalf("PreparedRequireFilePath(./util.js) = %q", got)
@@ -1151,11 +1131,11 @@ func TestImportResolutionOptionsPreparedCachingAndSkipRealpath(t *testing.T) {
 	trackedP := p.WithExternalReadTracker(&tracker)
 	trackedCtx := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(root + "/pkg-a/src/a2.ts")}, trackedP).
 		WithFileCache(rule.NewFileCacheWithEnvironment(root, env))
-	cachedOpts := ImportResolutionOptions(trackedCtx, false, nil)
-	if errMsg := ImportResolveError(trackedP, "@a/util.js", root+"/pkg-a/src/a2.ts", false, cachedOpts); errMsg != "" {
-		t.Fatalf("tracked ImportResolveError(@a/util.js) = %q", errMsg)
+	cachedOpts := PreparedImportResolutionOptions(trackedCtx, false, nil)
+	if errMsg := PreparedImportResolveError(trackedP, "@a/util.js", root+"/pkg-a/src/a2.ts", false, cachedOpts); errMsg != "" {
+		t.Fatalf("tracked PreparedImportResolveError(@a/util.js) = %q", errMsg)
 	}
 	if !tracker.ObservedExternalFS() {
-		t.Fatal("warm prepared ImportResolveError did not propagate ObservedExternalFS")
+		t.Fatal("warm prepared PreparedImportResolveError did not propagate ObservedExternalFS")
 	}
 }

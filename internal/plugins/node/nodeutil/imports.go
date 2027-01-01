@@ -110,30 +110,17 @@ func HasTypeScriptAlias(p *program.Program, fileName, name string) bool {
 	return false
 }
 
-// ImportResolveError checks actual targets, including TypeScript path aliases.
+// PreparedImportResolveError checks actual targets, including TypeScript path
+// aliases, using an immutable *moduleresolver.PreparedOptions snapshot.
 // Extraneous-dependency rules intentionally use HasTypeScriptAlias instead:
 // their upstream contract exempts an alias even when its target is missing.
-func ImportResolveError(p *program.Program, name, fileName string, typeOnly bool, options moduleresolver.Options) string {
-	return resolveImportWithPolicy(p, name, fileName, typeOnly, options, true).Error
-}
-
-// PreparedImportResolveError checks actual targets using an immutable
-// *moduleresolver.PreparedOptions snapshot without re-validating Options fields.
 func PreparedImportResolveError(p *program.Program, name, fileName string, typeOnly bool, options *moduleresolver.PreparedOptions) string {
 	return resolvePreparedImport(p, name, fileName, typeOnly, options, true).Error
 }
 
-// RequireResolveError checks CommonJS targets, including directory entries and
-// TypeScript aliases. Builtins are exempt even when resolver aliases are set.
-func RequireResolveError(p *program.Program, name, fileName string, options moduleresolver.Options) string {
-	if modules.IsNodeBuiltin(name) {
-		return ""
-	}
-	return resolveWithTypeScriptAliases(p, name, fileName, options, true).Error
-}
-
-// PreparedRequireResolveError checks CommonJS targets using an immutable
-// *moduleresolver.PreparedOptions snapshot without re-validating Options fields.
+// PreparedRequireResolveError checks CommonJS targets, including directory
+// entries and TypeScript aliases, using an immutable *moduleresolver.PreparedOptions
+// snapshot. Builtins are exempt even when resolver aliases are set.
 func PreparedRequireResolveError(p *program.Program, name, fileName string, options *moduleresolver.PreparedOptions) string {
 	if modules.IsNodeBuiltin(name) {
 		return ""
@@ -141,29 +128,17 @@ func PreparedRequireResolveError(p *program.Program, name, fileName string, opti
 	return resolvePrepared(p, options, name, fileName, false, true).Error
 }
 
-// ImportFilePath supplies the target for import rules. Missing
-// local imports retain their lexical path; unresolved packages have no path.
-func ImportFilePath(p *program.Program, name, fileName string, typeOnly bool, options moduleresolver.Options) string {
-	resolved := resolveImportWithPolicy(p, name, fileName, typeOnly, options, false)
-	return moduleFilePath(name, fileName, resolved)
-}
-
 // PreparedImportFilePath supplies the target for import rules using an
-// immutable *moduleresolver.PreparedOptions snapshot.
+// immutable *moduleresolver.PreparedOptions snapshot. Missing local imports
+// retain their lexical path; unresolved packages have no path.
 func PreparedImportFilePath(p *program.Program, name, fileName string, typeOnly bool, options *moduleresolver.PreparedOptions) string {
 	resolved := resolvePreparedImport(p, name, fileName, typeOnly, options, false)
 	return moduleFilePath(name, fileName, resolved)
 }
 
-// RequireFilePath uses CommonJS directory and alias resolution for restrictions.
-// Missing local targets share the import rule's lexical-path fallback.
-func RequireFilePath(p *program.Program, name, fileName string, options moduleresolver.Options) string {
-	resolved := resolveWithTypeScriptAliases(p, name, fileName, options, false)
-	return moduleFilePath(name, fileName, resolved)
-}
-
 // PreparedRequireFilePath uses CommonJS directory and alias resolution with an
-// immutable *moduleresolver.PreparedOptions snapshot.
+// immutable *moduleresolver.PreparedOptions snapshot. Missing local targets
+// share the import rule's lexical-path fallback.
 func PreparedRequireFilePath(p *program.Program, name, fileName string, options *moduleresolver.PreparedOptions) string {
 	resolved := resolvePrepared(p, options, name, fileName, false, false)
 	return moduleFilePath(name, fileName, resolved)
@@ -256,7 +231,7 @@ func resolvePrepared(p *program.Program, base *moduleresolver.PreparedOptions, n
 		skipRealpath: effectiveSkipRealpath,
 	}
 	derived := program.CachedByFS(p, key, func() *moduleresolver.PreparedOptions {
-		opts := base.SnapshotOptions()
+		opts := base.RawOptions()
 		if local {
 			if opts.MainFields == nil {
 				opts.MainFields = []moduleresolver.MainField{}
@@ -275,49 +250,6 @@ func resolvePrepared(p *program.Program, base *moduleresolver.PreparedOptions, n
 		return moduleresolver.PrepareOptions(opts)
 	})
 	return derived.Resolve(p, name, fileName)
-}
-
-func resolveImport(p *program.Program, name, fileName string, typeOnly bool, options moduleresolver.Options) moduleresolver.Result {
-	return resolveImportWithPolicy(p, name, fileName, typeOnly, options, false)
-}
-
-func resolveImportWithPolicy(p *program.Program, name, fileName string, typeOnly bool, options moduleresolver.Options, skipRealpath bool) moduleresolver.Result {
-	if !typeOnly && isImportURL(name) {
-		return moduleresolver.Result{Path: name}
-	}
-	moduleName, _ := ImportModuleName(name)
-	local := moduleName == "" && !modules.IsNodeBuiltin(name)
-	if base := options.Prepared(); base != nil {
-		return resolvePrepared(p, base, name, fileName, local, skipRealpath)
-	}
-	if local {
-		if options.MainFields == nil {
-			options.MainFields = []moduleresolver.MainField{}
-		}
-		if options.MainFiles == nil {
-			options.MainFiles = []string{}
-		}
-		options.NoDirectory = len(options.MainFields) == 0 && len(options.MainFiles) == 0
-	}
-	return resolveWithTypeScriptAliases(p, name, fileName, options, skipRealpath)
-}
-
-func resolveWithTypeScriptAliases(p *program.Program, name, fileName string, options moduleresolver.Options, skipRealpath bool) moduleresolver.Result {
-	if p == nil {
-		return moduleresolver.Result{}
-	}
-	if base := options.Prepared(); base != nil {
-		return resolvePrepared(p, base, name, fileName, false, skipRealpath)
-	}
-	if skipRealpath {
-		options.PreserveSymlinks = true
-	}
-	if options.Aliases == nil && tspath.HasTSFileExtension(fileName) {
-		if config := tsconfig.FindNearest(p, fileName); config != nil && config.Paths != nil && config.Paths.Size() > 0 {
-			options.Aliases = tsconfigAliases(p, config)
-		}
-	}
-	return moduleresolver.Resolve(p, name, fileName, options)
 }
 
 type resolutionKind uint8
@@ -347,16 +279,10 @@ func hasResolutionRuleOption(options map[string]any) bool {
 	return false
 }
 
-// ImportResolutionOptions implements the documented resolverConfig.modules
-// option and the shared Node extension/lookup settings. convertPath is accepted
-// by the extraneous rules' schemas but, as upstream, does not affect these checks.
-func ImportResolutionOptions(ctx rule.RuleContext, typeOnly bool, options map[string]any) moduleresolver.Options {
-	return PreparedImportResolutionOptions(ctx, typeOnly, options).SnapshotOptions()
-}
-
-// PreparedImportResolutionOptions returns the immutable prepared snapshot for
-// import resolution so rules can reuse it directly without re-validating
-// moduleresolver.Options headers on every import.
+// PreparedImportResolutionOptions implements the documented resolverConfig.modules
+// option and the shared Node extension/lookup settings, returning an immutable
+// prepared snapshot so rules reuse it directly. convertPath is accepted by the
+// extraneous rules' schemas but, as upstream, does not affect these checks.
 func PreparedImportResolutionOptions(ctx rule.RuleContext, typeOnly bool, options map[string]any) *moduleresolver.PreparedOptions {
 	kind := resolutionKindImport
 	if typeOnly {
@@ -438,14 +364,9 @@ func buildImportResolutionOptions(ctx rule.RuleContext, kind resolutionKind, cwd
 	return result
 }
 
-// RequireResolutionOptions uses the same lookup and TypeScript settings as
-// imports, but CommonJS does not activate the import or types export conditions.
-func RequireResolutionOptions(ctx rule.RuleContext, options map[string]any) moduleresolver.Options {
-	return PreparedRequireResolutionOptions(ctx, options).SnapshotOptions()
-}
-
-// PreparedRequireResolutionOptions returns the immutable prepared snapshot for
-// CommonJS require resolution.
+// PreparedRequireResolutionOptions uses the same lookup and TypeScript settings
+// as imports, returning an immutable prepared snapshot without activating the
+// import or types export conditions.
 func PreparedRequireResolutionOptions(ctx rule.RuleContext, options map[string]any) *moduleresolver.PreparedOptions {
 	return importPreparedResolutionOptions(ctx, resolutionKindRequire, options)
 }

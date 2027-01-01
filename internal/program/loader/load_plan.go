@@ -444,17 +444,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 						releaseWhenComplete()
 					}
 				}()
-				genBefore := s.refreshSnapshots()
-				versionBefore := genBefore.resolverVersion()
-				tracksWrites := genBefore.tracksWrites()
-				var sharedFS *lintprogram.SharedFSCache
-				if tracksWrites {
-					if versionBefore.writeInFlight() {
-						sharedFSCaches.evict(nil, versionBefore)
-					} else {
-						sharedFS = sharedFSCaches.get(genBefore.compilerFS(), versionBefore)
-					}
-				}
+				genBefore, fsLease := s.beginSharedFSCache(sharedFSCaches)
 				cp, err := s.context.createProjectProgramFromParsedConfigWithPool(
 					request.SingleThreaded,
 					spec.programCwd,
@@ -462,25 +452,12 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					spec.sourceReferences,
 					poolFactory,
 				)
-				if sharedFS != nil {
-					afterGen := s.refreshSnapshots()
-					afterVersion := afterGen.resolverVersion()
-					fsMismatch := cp != nil && (cp.Host() == nil || !sameComparableFS(cp.Host().FS(), genBefore.compilerFS()))
-					if afterGen != genBefore || afterVersion != versionBefore || fsMismatch {
-						sharedFSCaches.evict(sharedFS, afterVersion)
-						sharedFS = nil
-					}
-				}
+				sharedFS := fsLease.commit(s, cp)
 				if err != nil {
 					return LoadResult{}, fmt.Errorf("create TypeScript Program from %q: %w", spec.tsconfigPath, err)
 				}
 				compilerPrograms := []*compiler.Program{cp}
-				programs := s.wrapCompilerPrograms(compilerPrograms)
-				if sharedFS != nil {
-					for i, prog := range programs {
-						programs[i] = prog.WithSharedFSCache(sharedFS)
-					}
-				}
+				programs := s.wrapCompilerProgramsWithSharedFSCache(compilerPrograms, genBefore, sharedFS)
 				binding := LoadResult{Programs: programs}
 				if request.SkipLintBinding {
 					for _, file := range validationFiles {
