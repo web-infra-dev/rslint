@@ -2230,7 +2230,14 @@ func TestEditorPluginDiagnosticsAndFixAllPreserveJSXScope(t *testing.T) {
 }
 
 func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate(t *testing.T) {
-	for _, order := range []string{"before dispatch", "during release drain", "after replacement"} {
+	for _, order := range []string{
+		"before dispatch",
+		"during release drain",
+		"after replacement",
+		"queued edit without replacement",
+		"queued edit with replacement",
+		"edit after publication with replacement",
+	} {
 		t.Run(order, func(t *testing.T) {
 			const text = "export const value = 1;\n"
 			s, uri, queue := newPushDiagnosticsPluginFixture(t, text, config.RslintConfig{{
@@ -2260,8 +2267,11 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 				configPath: tspath.ResolvePath(s.cwd, "tsconfig.json"),
 				sourceURI:  uri,
 			}
+			queuedEdit := strings.HasPrefix(order, "queued edit")
+			afterPublication := order == "edit after publication with replacement"
+			replace := order == "after replacement" || order == "queued edit with replacement" || afterPublication
 			var peerURI, unrelatedURI lsproto.DocumentUri
-			if order == "after replacement" {
+			if replace || queuedEdit {
 				for _, rel := range []string{"src/peer.ts", "unrelated.ts"} {
 					name := tspath.ResolvePath(s.cwd, rel)
 					if err := os.WriteFile(name, []byte(text), 0o644); err != nil {
@@ -2338,12 +2348,14 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 			handle := s.inflightPluginDispatch[uri]
 			s.inflightPluginDispatchMu.Unlock()
 
-			if order == "after replacement" {
+			if replace || queuedEdit {
 				// An unrelated edit prevents reusing this borrowed program for another owner,
 				// detaching state while uri's worker still holds its borrow.
 				if err := s.handleDidChange(ctx, makeDidChangeParams(unrelatedURI, 2, text+"// unrelated")); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if replace {
 				loadPeer, _, releasePeer := fixture.request(peerURI)
 				replacement, _, err := loadPeer(fixture.configPath)
 				if err != nil || replacement == firstProg {
@@ -2358,11 +2370,13 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 				}
 			}
 
-			if err := s.handleDidChange(ctx, makeDidChangeParams(depURI, 2, newContent)); err != nil {
-				t.Fatal(err)
-			}
-			if len(state.pendingBorrowedUpdates) == 0 {
-				t.Fatal("expected pendingBorrowedUpdates to record external edit")
+			if !queuedEdit && !afterPublication {
+				if err := s.handleDidChange(ctx, makeDidChangeParams(depURI, 2, newContent)); err != nil {
+					t.Fatal(err)
+				}
+				if len(state.pendingBorrowedUpdates) == 0 {
+					t.Fatal("expected pendingBorrowedUpdates to record external edit")
+				}
 			}
 
 			finishWorker := func() {
@@ -2388,6 +2402,40 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 				if _, queued := s.lintSchedule.pending[uri]; !queued {
 					t.Fatal("owner was not queued for refresh after detached matched update")
 				}
+			}
+
+			if queuedEdit {
+				// Both the worker result and the edit are ready. Let dispatchLoop
+				// choose the order of finalization, didChange and publication.
+				if len(s.pluginResultCh) != 1 {
+					t.Fatal("expected a buffered plugin result")
+				}
+				s.requestQueue = make(chan *lsproto.RequestMessage, 1)
+				s.requestQueue <- lsproto.TextDocumentDidChangeInfo.NewNotificationMessage(
+					makeDidChangeParams(depURI, 2, newContent))
+			}
+			if afterPublication {
+				// This result is current at publication time. Editing its input
+				// afterwards must invalidate it and schedule another lint.
+				s.mergePluginDiagnostics(<-s.pluginResultCh)
+				select {
+				case msg := <-queue:
+					published := msg.AsRequest().Params.(*lsproto.PublishDiagnosticsParams)
+					if published.Uri != uri || len(published.Diagnostics) != 1 ||
+						!strings.Contains(*published.Diagnostics[0].Message.String, oldContent) {
+						t.Fatalf("expected initial value from the external file, got %+v", published)
+					}
+				case <-ctx.Done():
+					t.Fatal("expected initial plugin diagnostic")
+				}
+				gen := s.docGeneration[uri]
+				if err := s.handleDidChange(ctx, makeDidChangeParams(depURI, 2, newContent)); err != nil {
+					t.Fatal(err)
+				}
+				if _, queued := s.lintSchedule.pending[uri]; !queued || s.docGeneration[uri] == gen {
+					t.Fatalf("edit after publication: generation %d -> %d, refresh queued=%v", gen, s.docGeneration[uri], queued)
+				}
+				return
 			}
 
 			loopDone := make(chan error, 1)

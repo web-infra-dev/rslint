@@ -213,10 +213,11 @@ type lintProgramState struct {
 // open tabs whose resident Program was evicted by the residency cap. It holds
 // no *compiler.Program, checker, overlay, source AST, or VFS refs.
 type evictedProgramDeps struct {
-	root          projectRootIdentity
-	commandLines  []projectCommandLine
-	sourcePaths   map[tspath.PathKey]struct{}
-	failedLookups map[tspath.PathKey]struct{}
+	root                projectRootIdentity
+	commandLines        []projectCommandLine
+	sourcePaths         map[tspath.PathKey]struct{}
+	failedLookups       map[tspath.PathKey]struct{}
+	ownerDocGenerations map[lsproto.DocumentUri]uint64
 }
 
 type lintProgramRequest struct {
@@ -600,11 +601,40 @@ func (s *lintProgramStore) removeResidentProgram(key lintProgramKey) {
 	}
 }
 
+func (s *lintProgramStore) preserveEvictedProgramDeps(key lintProgramKey, state *lintProgramState) {
+	if state == nil {
+		return
+	}
+	if state.tracker != nil && state.borrowers == 0 {
+		var lookupFS vfs.FS
+		if state.tracker.FS != nil {
+			lookupFS = state.tracker.Inner
+		}
+		if lookups := state.tracker.drain(); len(lookups.seenFiles) > 0 || len(lookups.failedLookups) > 0 {
+			if state.program != nil {
+				state.recordLookups(lookups, lookupFS, s.server.fs)
+			}
+		}
+	}
+	if existing := s.evictedPrograms[key]; existing != nil {
+		existing.mergeLookupsFrom(state)
+		s.mergeOwnerDocGenerations(&existing.ownerDocGenerations, state.ownerDocGenerations, key)
+		return
+	}
+	deps := newEvictedProgramDeps(state, s.server.fs)
+	s.mergeOwnerDocGenerations(&deps.ownerDocGenerations, state.ownerDocGenerations, key)
+	s.evictedPrograms[key] = deps
+}
+
 func (r *lintProgramRequest) rebuild(
 	configFileName string,
 	metadata *lintProjectMetadata,
 ) (*compiler.Program, *ast.SourceFile, error) {
-	r.store.removeResidentProgram(r.key(configFileName))
+	key := r.key(configFileName)
+	if prev := r.store.programs[key]; prev != nil && prev.borrowers == 0 && r.store.hasProgramOwner(key) {
+		r.store.preserveEvictedProgramDeps(key, prev)
+	}
+	r.store.removeResidentProgram(key)
 	if metadata == nil {
 		var err error
 		metadata, err = r.metadata(configFileName)
@@ -678,7 +708,22 @@ func (r *lintProgramRequest) rebuild(
 		state.recordProjectReferences(tracker.Inner, r.store.server.fs)
 		r.store.deleteProjectMetadata(configFileName)
 		key := r.key(configFileName)
-		delete(r.store.evictedPrograms, key)
+		if evicted := r.store.evictedPrograms[key]; evicted != nil {
+			if r.store.hasProgramOwner(key) {
+				if len(evicted.sourcePaths) > 0 {
+					maps.Copy(state.seenFiles, evicted.sourcePaths)
+				}
+				if len(evicted.failedLookups) > 0 {
+					maps.Copy(state.failedLookups, evicted.failedLookups)
+				}
+				r.store.mergeOwnerDocGenerations(&state.ownerDocGenerations, evicted.ownerDocGenerations, key)
+			}
+			delete(r.store.evictedPrograms, key)
+		}
+		if prev := r.store.programs[key]; prev != nil && prev.borrowers == 0 && r.store.hasProgramOwner(key) {
+			state.mergeLookupsFrom(prev)
+			r.store.mergeOwnerDocGenerations(&state.ownerDocGenerations, prev.ownerDocGenerations, key)
+		}
 		r.store.removeResidentProgram(key)
 		r.store.programs[key] = state
 		return r.result(configFileName, state)
@@ -772,7 +817,12 @@ func (s *Server) invalidateMatchedPendingDocument(uri lsproto.DocumentUri) {
 	s.queueDiagnostics(uri)
 }
 
-func (r *lintProgramRequest) requeueMatchedPendingOwners(updateOwner bool, open bool, replaced bool) {
+func (r *lintProgramRequest) requeueMatchedPendingOwners(
+	updateOwner bool,
+	open bool,
+	replaced bool,
+	includePeerBorrowers bool,
+) {
 	if r.store == nil || r.store.server == nil || !r.store.server.initialized {
 		return
 	}
@@ -786,7 +836,7 @@ func (r *lintProgramRequest) requeueMatchedPendingOwners(updateOwner bool, open 
 		}
 		server.invalidateMatchedPendingDocument(uri)
 	}
-	if r.usedState != nil && r.usedState.borrowers > 0 {
+	if !includePeerBorrowers && r.usedState != nil && r.usedState.borrowers > 0 {
 		if open && (updateOwner || r.store.documentPrograms[r.uri] == r.usedKey) {
 			invalidateIfCurrent(r.uri, r.docGeneration, true)
 		}
@@ -836,7 +886,34 @@ func (r *lintProgramRequest) evictMatchedPendingState(updateOwner bool, open boo
 			r.store.deleteProjectMetadata(r.usedState.metadata.configPath)
 		}
 	}
-	r.requeueMatchedPendingOwners(updateOwner, open, false)
+	r.requeueMatchedPendingOwners(updateOwner, open, false, false)
+}
+
+func (s *lintProgramStore) mergeOwnerDocGenerations(
+	dst *map[lsproto.DocumentUri]uint64,
+	src map[lsproto.DocumentUri]uint64,
+	key lintProgramKey,
+) {
+	if s == nil || s.server == nil || len(src) == 0 {
+		return
+	}
+	for uri, gen := range src {
+		if _, open := s.server.documents[uri]; !open {
+			continue
+		}
+		if s.documentPrograms[uri] != key {
+			continue
+		}
+		if s.server.docGeneration[uri] != gen {
+			continue
+		}
+		if *dst == nil {
+			*dst = make(map[lsproto.DocumentUri]uint64, len(src))
+		}
+		if _, exists := (*dst)[uri]; !exists {
+			(*dst)[uri] = gen
+		}
+	}
 }
 
 func (s *lintProgramStore) pruneOwnerDocGenerations(key lintProgramKey, state *lintProgramState) {
@@ -847,6 +924,73 @@ func (s *lintProgramStore) pruneOwnerDocGenerations(key lintProgramKey, state *l
 		if _, open := s.server.documents[uri]; !open || s.documentPrograms[uri] != key {
 			delete(state.ownerDocGenerations, uri)
 		}
+	}
+}
+
+func (r *lintProgramRequest) carryForwardReplacedStateLookups(updateOwner bool, open bool) {
+	var lookups lintProgramLookups
+	var lookupFS vfs.FS
+	if r.usedState.tracker != nil {
+		if r.usedState.tracker.FS != nil {
+			lookupFS = r.usedState.tracker.Inner
+		}
+		if r.usedState.borrowers == 0 {
+			lookups = r.usedState.tracker.drain()
+			if r.usedState.program != nil {
+				r.usedState.recordLookups(lookups, lookupFS, r.store.server.fs)
+			}
+		} else {
+			lookups = r.usedState.snapshotTrackerLookups()
+		}
+	}
+	current := r.store.programs[r.usedKey]
+	evicted := r.store.evictedPrograms[r.usedKey]
+	if current == nil && evicted == nil {
+		if len(lookups.seenFiles) > 0 || (updateOwner && open) || r.store.hasProgramOwner(r.usedKey) {
+			r.requeueMatchedPendingOwners(updateOwner, open, true, true)
+		}
+		return
+	}
+	if len(lookups.seenFiles) > 0 && r.store.Usable() {
+		ctx := r.finalizeCtx()
+		if ctx.Err() != nil {
+			r.requeueMatchedPendingOwners(updateOwner, open, true, true)
+		} else {
+			currentDir := ""
+			if r.usedState.program != nil {
+				currentDir = r.usedState.program.GetCurrentDirectory().AsString()
+			}
+			added, safe := r.store.ensureCoverage(ctx, lookups.seenFiles, currentDir)
+			if !safe || added {
+				r.requeueMatchedPendingOwners(updateOwner, open, true, true)
+				return
+			}
+		}
+	}
+	if current != nil {
+		current.mergeLookupsFrom(r.usedState)
+		r.store.mergeOwnerDocGenerations(&current.ownerDocGenerations, r.usedState.ownerDocGenerations, r.usedKey)
+		if r.usedState.borrowers > 0 && (len(lookups.seenFiles) > 0 || len(lookups.failedLookups) > 0) {
+			if current.seenFiles == nil {
+				current.seenFiles = make(map[tspath.PathKey]struct{})
+			}
+			if current.failedLookups == nil {
+				current.failedLookups = make(map[tspath.PathKey]struct{})
+			}
+			r.usedState.copyLookupsInto(lookups, lookupFS, r.store.server.fs, current.seenFiles, current.failedLookups)
+		}
+		return
+	}
+	evicted.mergeLookupsFrom(r.usedState)
+	r.store.mergeOwnerDocGenerations(&evicted.ownerDocGenerations, r.usedState.ownerDocGenerations, r.usedKey)
+	if r.usedState.borrowers > 0 && (len(lookups.seenFiles) > 0 || len(lookups.failedLookups) > 0) {
+		if evicted.sourcePaths == nil {
+			evicted.sourcePaths = make(map[tspath.PathKey]struct{})
+		}
+		if evicted.failedLookups == nil {
+			evicted.failedLookups = make(map[tspath.PathKey]struct{})
+		}
+		r.usedState.copyLookupsInto(lookups, lookupFS, r.store.server.fs, evicted.sourcePaths, evicted.failedLookups)
 	}
 }
 
@@ -862,9 +1006,13 @@ func (r *lintProgramRequest) finalize() {
 	// A detached semantic borrower may finish after a configuration invalidation
 	// or another owner selection. It can cover only its own resident state.
 	if r.usedState != nil && r.store.programs[r.usedKey] != r.usedState {
-		if len(r.usedState.pendingBorrowedUpdates) > 0 &&
-			r.storeGeneration == r.store.generation &&
-			r.store.server != nil && !r.store.server.shuttingDown.Load() {
+		if r.storeGeneration != r.store.generation ||
+			r.store.server == nil || r.store.server.shuttingDown.Load() {
+			return
+		}
+		_, open := r.store.server.documents[r.uri]
+		updateOwner := open && r.store.documentPrograms[r.uri] == r.previousOwner
+		if len(r.usedState.pendingBorrowedUpdates) > 0 {
 			var matched bool
 			if r.usedState.borrowers == 0 {
 				matched = r.usedState.consumePendingBorrowedUpdatesMatchIncludingTracker(r.store.server.fs)
@@ -872,11 +1020,11 @@ func (r *lintProgramRequest) finalize() {
 				matched = r.usedState.matchesPendingBorrowedUpdates(r.store.server.fs)
 			}
 			if matched {
-				_, open := r.store.server.documents[r.uri]
-				updateOwner := open && r.store.documentPrograms[r.uri] == r.previousOwner
-				r.requeueMatchedPendingOwners(updateOwner, open, true)
+				r.requeueMatchedPendingOwners(updateOwner, open, true, false)
+				return
 			}
 		}
+		r.carryForwardReplacedStateLookups(updateOwner, open)
 		return
 	}
 	_, open := r.store.server.documents[r.uri]
@@ -886,6 +1034,9 @@ func (r *lintProgramRequest) finalize() {
 		if r.previousOwner != "" && r.previousOwner != r.usedKey {
 			if prevState := r.store.programs[r.previousOwner]; prevState != nil && prevState.borrowers == 0 {
 				delete(prevState.ownerDocGenerations, r.uri)
+			}
+			if prevEvicted := r.store.evictedPrograms[r.previousOwner]; prevEvicted != nil {
+				delete(prevEvicted.ownerDocGenerations, r.uri)
 			}
 		}
 	}
@@ -900,7 +1051,7 @@ func (r *lintProgramRequest) finalize() {
 					r.evictMatchedPendingState(updateOwner, open)
 				}
 			} else if r.usedState.matchesPendingBorrowedUpdates(r.store.server.fs) {
-				r.requeueMatchedPendingOwners(updateOwner, open, false)
+				r.requeueMatchedPendingOwners(updateOwner, open, false, false)
 			}
 		}
 		return
@@ -956,7 +1107,7 @@ func (r *lintProgramRequest) finalize() {
 		if _, open := r.store.server.documents[r.uri]; updateOwner && open && r.store.programs[r.usedKey] == r.usedState {
 			r.store.documentPrograms[r.uri] = r.usedKey
 		}
-		r.requeueMatchedPendingOwners(updateOwner, open, false)
+		r.requeueMatchedPendingOwners(updateOwner, open, false, false)
 		return
 	}
 	if _, open := r.store.server.documents[r.uri]; updateOwner && open && r.store.programs[r.usedKey] == r.usedState {
@@ -973,6 +1124,9 @@ func (s *Server) releaseDocumentProgram(uri lsproto.DocumentUri) {
 			delete(s.lintPrograms.documentPrograms, uri)
 			if state := s.lintPrograms.programs[key]; state != nil && state.borrowers == 0 {
 				delete(state.ownerDocGenerations, uri)
+			}
+			if evicted := s.lintPrograms.evictedPrograms[key]; evicted != nil {
+				delete(evicted.ownerDocGenerations, uri)
 			}
 		}
 		s.lintPrograms.prune()
@@ -1053,7 +1207,7 @@ func (s *lintProgramStore) prune() {
 				s.deleteProjectMetadata(state.metadata.configPath)
 			}
 			if live[key] {
-				s.evictedPrograms[key] = newEvictedProgramDeps(state, s.server.fs)
+				s.preserveEvictedProgramDeps(key, state)
 			}
 		}
 	}
@@ -1150,6 +1304,9 @@ func (s *lintProgramStore) DidClose(uri lsproto.DocumentUri) []lsproto.DocumentU
 		delete(s.documentPrograms, uri)
 		if state := s.programs[key]; state != nil && state.borrowers == 0 {
 			delete(state.ownerDocGenerations, uri)
+		}
+		if evicted := s.evictedPrograms[key]; evicted != nil {
+			delete(evicted.ownerDocGenerations, uri)
 		}
 	}
 	defer s.prune()
@@ -1620,7 +1777,7 @@ func (s *lintProgramStore) applyContentUpdate(
 				s.deleteProjectMetadata(state.metadata.configPath)
 			}
 			if retainEvicted && s.hasProgramOwner(configFileName) {
-				s.evictedPrograms[configFileName] = newEvictedProgramDeps(state, s.server.fs)
+				s.preserveEvictedProgramDeps(configFileName, state)
 			}
 			changed[configFileName] = struct{}{}
 		}
@@ -1876,11 +2033,70 @@ func (s *lintProgramState) forEachSeenFileKey(
 	return true
 }
 
-func (s *lintProgramState) recordLookups(
+func (s *lintProgramState) mergeLookupsFrom(other *lintProgramState) {
+	if s == nil || other == nil {
+		return
+	}
+	if len(other.seenFiles) > 0 {
+		if s.seenFiles == nil {
+			s.seenFiles = make(map[tspath.PathKey]struct{}, len(other.seenFiles))
+		}
+		maps.Copy(s.seenFiles, other.seenFiles)
+	}
+	if len(other.failedLookups) > 0 {
+		if s.failedLookups == nil {
+			s.failedLookups = make(map[tspath.PathKey]struct{}, len(other.failedLookups))
+		}
+		maps.Copy(s.failedLookups, other.failedLookups)
+	}
+}
+
+func (d *evictedProgramDeps) mergeLookupsFrom(other *lintProgramState) {
+	if d == nil || other == nil {
+		return
+	}
+	if len(other.seenFiles) > 0 {
+		if d.sourcePaths == nil {
+			d.sourcePaths = make(map[tspath.PathKey]struct{}, len(other.seenFiles))
+		}
+		maps.Copy(d.sourcePaths, other.seenFiles)
+	}
+	if len(other.failedLookups) > 0 {
+		if d.failedLookups == nil {
+			d.failedLookups = make(map[tspath.PathKey]struct{}, len(other.failedLookups))
+		}
+		maps.Copy(d.failedLookups, other.failedLookups)
+	}
+}
+
+func (s *lintProgramState) snapshotTrackerLookups() lintProgramLookups {
+	if s == nil || s.tracker == nil {
+		return lintProgramLookups{}
+	}
+	var lookups lintProgramLookups
+	if s.tracker.FS != nil && !s.tracker.SeenFiles.IsEmpty() {
+		rawSeen := s.tracker.SeenFiles.ToSlice()
+		lookups.seenFiles = make([]string, len(rawSeen))
+		for i, path := range rawSeen {
+			lookups.seenFiles[i] = path.AsString()
+		}
+	}
+	if s.tracker.failedLookups != nil && !s.tracker.failedLookups.IsEmpty() {
+		lookups.failedLookups = s.tracker.failedLookups.ToSlice()
+	}
+	return lookups
+}
+
+func (s *lintProgramState) copyLookupsInto(
 	lookups lintProgramLookups,
 	lookupFS vfs.FS,
 	baseFS vfs.FS,
+	seenTarget map[tspath.PathKey]struct{},
+	failedTarget map[tspath.PathKey]struct{},
 ) {
+	if s == nil || s.program == nil {
+		return
+	}
 	if lookupFS == nil {
 		lookupFS = baseFS
 	}
@@ -1891,7 +2107,7 @@ func (s *lintProgramState) recordLookups(
 			continue
 		}
 		forEachFailedLookupKey(fileName, currentDirectory, cs, lookupFS, func(key tspath.PathKey) bool {
-			s.failedLookups[key] = struct{}{}
+			failedTarget[key] = struct{}{}
 			return true
 		})
 	}
@@ -1902,11 +2118,25 @@ func (s *lintProgramState) recordLookups(
 				continue
 			}
 			s.forEachSeenFileKey(fileName, currentDirectory, cs, &resolver, func(key tspath.PathKey) bool {
-				s.seenFiles[key] = struct{}{}
+				seenTarget[key] = struct{}{}
 				return true
 			})
 		}
 	}
+}
+
+func (s *lintProgramState) recordLookups(
+	lookups lintProgramLookups,
+	lookupFS vfs.FS,
+	baseFS vfs.FS,
+) {
+	if s.seenFiles == nil {
+		s.seenFiles = make(map[tspath.PathKey]struct{})
+	}
+	if s.failedLookups == nil {
+		s.failedLookups = make(map[tspath.PathKey]struct{})
+	}
+	s.copyLookupsInto(lookups, lookupFS, baseFS, s.seenFiles, s.failedLookups)
 }
 
 func pathOrAncestorMatches(path tspath.PathKey, match func(tspath.PathKey) bool) bool {
