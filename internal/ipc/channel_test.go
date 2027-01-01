@@ -2087,8 +2087,10 @@ func TestChannelRequestOutputRollbackAndClose(t *testing.T) {
 		if err := client.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := out.TryAllocate(8); err == nil || !strings.Contains(err.Error(), "closed") {
-			t.Fatalf("TryAllocate(closed pool) = %v, want closed error", err)
+		for _, size := range []int{0, 8, MemorySlotCount * MemorySlotSize, MemorySlotCount*MemorySlotSize + 1} {
+			if _, err := out.TryAllocate(size); err == nil || !strings.Contains(err.Error(), "closed") {
+				t.Fatalf("TryAllocate(closed pool, size=%d) = %v, want closed error", size, err)
+			}
 		}
 	})
 }

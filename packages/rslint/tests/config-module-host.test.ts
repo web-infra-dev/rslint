@@ -967,6 +967,71 @@ describe('ConfigModuleHost', () => {
       });
       expect(active.transactionId).toBe('tx-replace-load');
       raceHost.deleteSession('tx-replace-load');
+
+      // 5. Aborting the first load on a newly-created session must not delete
+      //    the session while a second load is already queued on it; once both
+      //    abort, the empty session is removed cleanly.
+      const queuedStart = deferred<void>();
+      const queuedRelease = deferred<void>();
+      const queuedHost = new ConfigModuleHost({
+        loadCached: async (configPath) => {
+          if (configPath === one.configPath) {
+            queuedStart.resolve();
+            await queuedRelease.promise;
+          }
+          return [{ rules: { 'no-console': 'error' } }];
+        },
+      });
+      const abortA = new AbortController();
+      const loadA = queuedHost.loadConfigs(
+        request('tx-queued-abort', [one]),
+        abortA.signal,
+      );
+      await queuedStart.promise;
+      const loadB = queuedHost.loadConfigs(request('tx-queued-abort', [other]));
+      abortA.abort(new Error('cancel A'));
+      queuedRelease.resolve();
+
+      await expect(loadA).rejects.toThrow('cancel A');
+      const resB = await loadB;
+      expect(resB.results.map((r) => ({ id: r.id, status: r.status }))).toEqual(
+        [{ id: 'other', status: 'loaded' }],
+      );
+      const activatedB = await queuedHost.activateConfigs({
+        protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        transactionId: 'tx-queued-abort',
+        effectiveConfigIds: ['other'],
+      });
+      expect(activatedB.transactionId).toBe('tx-queued-abort');
+      expect(queuedHost.deleteSession('tx-queued-abort')).toBe(true);
+
+      // If all queued loads on a newly-created session abort, no empty session leaks.
+      const bothStart = deferred<void>();
+      const bothRelease = deferred<void>();
+      const bothAbortHost = new ConfigModuleHost({
+        loadCached: async () => {
+          bothStart.resolve();
+          await bothRelease.promise;
+          return [];
+        },
+      });
+      const abortFirst = new AbortController();
+      const abortSecond = new AbortController();
+      const first = bothAbortHost.loadConfigs(
+        request('tx-both-abort', [one]),
+        abortFirst.signal,
+      );
+      await bothStart.promise;
+      const second = bothAbortHost.loadConfigs(
+        request('tx-both-abort', [other]),
+        abortSecond.signal,
+      );
+      abortFirst.abort(new Error('cancel first'));
+      abortSecond.abort(new Error('cancel second'));
+      bothRelease.resolve();
+      await expect(first).rejects.toThrow('cancel first');
+      await expect(second).rejects.toThrow('cancel second');
+      expect(bothAbortHost.deleteSession('tx-both-abort')).toBe(false);
     } finally {
       await cleanupTempDir(root);
     }

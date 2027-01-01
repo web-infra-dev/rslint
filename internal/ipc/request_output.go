@@ -82,14 +82,19 @@ func (o *RequestOutput) TryAllocate(size int) ([]byte, error) {
 		return nil, errors.New("ipc: invalid output size")
 	}
 	p := o.pool
-	if p == nil || size == 0 || size > MemorySlotCount*MemorySlotSize {
+	if p == nil {
 		return make([]byte, size), nil
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closing {
+		p.mu.Unlock()
 		return nil, errors.New("ipc: channel output is closed")
 	}
+	if size == 0 || size > MemorySlotCount*MemorySlotSize {
+		p.mu.Unlock()
+		return make([]byte, size), nil
+	}
+	defer p.mu.Unlock()
 	block := len(o.blocks) - 1
 	if block >= 0 {
 		b := &o.blocks[block]
