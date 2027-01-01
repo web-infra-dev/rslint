@@ -1006,12 +1006,10 @@ describe('Global bindings and prepared rule isolation', () => {
   });
 
   test('preserves shared/repeated object references inside meta.defaultOptions via structuredClone fallback', () => {
-    const shared = Object.freeze({ value: 123 });
+    const shared = { value: 123 };
     const rule = Object.freeze({
       meta: Object.freeze({
-        defaultOptions: Object.freeze([
-          Object.freeze({ left: shared, right: shared }),
-        ]),
+        defaultOptions: [{ left: shared, right: shared }],
       }),
       create(ctx: {
         options: Array<{ left: { value: number }; right: { value: number } }>;
