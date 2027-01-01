@@ -104,14 +104,27 @@ describe('rslint-wasm worker runtime', () => {
     expect(posted).toHaveLength(postedBeforeError);
   });
 
-  test('fs.readFileSync and fs.openSync return values from memfs', async () => {
+  test('fs.readFileSync and fs.openSync return values from memfs without pre-seeding /index.ts', async () => {
     const { fs, runtime } = setupRuntime();
     await runtime.handleRequest({
       data: { kind: 'init', data: { wasmURL: 'mock.wasm' } },
     } as MessageEvent);
 
-    const content = fs.readFileSync('/index.ts', 'utf8');
-    expect(content).toBe('let a:any; a.b = 10');
+    const innerFs = runtime.getInnerFs();
+    expect(innerFs.existsSync('/index.ts')).toBe(false);
+    const rootEntries = await new Promise<string[]>((resolve, reject) => {
+      fs.readdir('/', (err: Error | null, files: string[]) => {
+        if (err) reject(err);
+        else resolve(files);
+      });
+    });
+    expect(rootEntries).toEqual(['tsconfig.json']);
+
+    const content = fs.readFileSync('/tsconfig.json', 'utf8');
+    expect(JSON.parse(content)).toEqual({
+      compilerOptions: { strictNullChecks: true },
+      include: ['**/*.ts'],
+    });
 
     const fd = fs.openSync('/tsconfig.json', 'r');
     expect(typeof fd).toBe('number');
@@ -123,13 +136,14 @@ describe('rslint-wasm worker runtime', () => {
     await runtime.handleRequest({
       data: { kind: 'init', data: { wasmURL: 'mock.wasm' } },
     } as MessageEvent);
+    runtime.getInnerFs().writeFileSync('/sample.ts', 'let a:any; a.b = 10');
 
     // Case 1: stdin already has a queued message when reading a regular file
     await runtime.handleRequest({
       data: { id: 10, kind: 'lint', data: { tag: 'keep-me' } },
     } as MessageEvent);
 
-    const fd1 = fs.openSync('/index.ts', 'r');
+    const fd1 = fs.openSync('/sample.ts', 'r');
     const buf1 = new Uint8Array(64);
     let calls1 = 0;
     const bytesRead1 = await new Promise<number>((resolve, reject) => {
@@ -152,7 +166,7 @@ describe('rslint-wasm worker runtime', () => {
 
     // Case 2: stdin is empty when reading a regular file; a subsequent stdin
     // write must NOT re-invoke the file read callback or overwrite its buffer
-    const fd2 = fs.openSync('/index.ts', 'r');
+    const fd2 = fs.openSync('/sample.ts', 'r');
     const buf2 = new Uint8Array(64);
     let calls2 = 0;
     const bytesRead2 = await new Promise<number>((resolve, reject) => {
@@ -445,8 +459,8 @@ describe('rslint-wasm worker runtime', () => {
     });
   });
 
-  test('skips redundant memfs writes for unchanged content and invalidates on change, removal, and reset', async () => {
-    const { runtime } = setupRuntime();
+  test('keeps request fileContents isolated from memfs while forwarding payloads verbatim to Go', async () => {
+    const { fs, runtime } = setupRuntime();
     await runtime.handleRequest(
       new MessageEvent('message', {
         data: { kind: 'init', data: { wasmURL: 'mock.wasm' } },
@@ -454,223 +468,174 @@ describe('rslint-wasm worker runtime', () => {
     );
 
     const innerFs = runtime.getInnerFs();
-    const writes: string[] = [];
-    const origWriteFileSync = innerFs.writeFileSync.bind(innerFs);
-    innerFs.writeFileSync = (filePath: string, content: string) => {
-      writes.push(filePath);
-      origWriteFileSync(filePath, content);
+    const initialTsconfig = innerFs.readFileSync('/tsconfig.json', 'utf8');
+
+    const relativeReq = {
+      id: 1,
+      kind: 'lint',
+      data: {
+        workingDirectory: '/project',
+        configDirectory: '/',
+        files: ['src/entry.ts', '/src/entry.ts'],
+        fileContents: {
+          'src/entry.ts': 'const = ;',
+          '/index.ts': 'export const overridden = 1;',
+          '/tsconfig.json': '{"compilerOptions":{}}',
+        },
+      },
+    };
+    const virtualPatternReq = {
+      id: 2,
+      kind: 'lint',
+      data: {
+        patterns: ['src/[virtual].ts'],
+        fileContents: {
+          '/src/[virtual].ts': 'const = ;',
+        },
+      },
     };
 
-    // Initial seeded files are already tracked, so matching content skips write.
     await runtime.handleRequest(
-      new MessageEvent('message', {
-        data: {
-          id: 1,
-          kind: 'lint',
-          data: {
-            fileContents: {
-              '/index.ts': 'let a:any; a.b = 10',
-              '/extra.ts': 'export const v = 1;',
-            },
-          },
-        },
-      }),
-    );
-    expect(writes).toEqual(['/extra.ts']);
-
-    // Repeating exact same content skips both files.
-    await runtime.handleRequest(
-      new MessageEvent('message', {
-        data: {
-          id: 2,
-          kind: 'lint',
-          data: {
-            fileContents: {
-              '/index.ts': 'let a:any; a.b = 10',
-              '/extra.ts': 'export const v = 1;',
-            },
-          },
-        },
-      }),
-    );
-    expect(writes).toEqual(['/extra.ts']);
-
-    // Updating only one file writes only the changed path.
-    await runtime.handleRequest(
-      new MessageEvent('message', {
-        data: {
-          id: 3,
-          kind: 'lint',
-          data: {
-            fileContents: {
-              '/index.ts': 'let a:any; a.b = 20',
-              '/extra.ts': 'export const v = 1;',
-            },
-          },
-        },
-      }),
-    );
-    expect(writes).toEqual(['/extra.ts', '/index.ts']);
-    expect(innerFs.readFileSync('/index.ts', 'utf8')).toBe(
-      'let a:any; a.b = 20',
-    );
-
-    // Path alias writes (double slash, relative './', bare relative, and '..')
-    // resolve against '/' so reverting via the canonical absolute path is never
-    // skipped as a stale cache hit.
-    await runtime.handleRequest(
-      new MessageEvent('message', {
-        data: {
-          id: 4,
-          kind: 'lint',
-          data: { fileContents: { '//extra.ts': 'export const v = 2;' } },
-        },
-      }),
+      new MessageEvent('message', { data: relativeReq }),
     );
     await runtime.handleRequest(
-      new MessageEvent('message', {
-        data: {
-          id: 5,
-          kind: 'lint',
-          data: { fileContents: { '/extra.ts': 'export const v = 1;' } },
-        },
-      }),
-    );
-    expect(writes).toEqual([
-      '/extra.ts',
-      '/index.ts',
-      '//extra.ts',
-      '/extra.ts',
-    ]);
-    expect(innerFs.readFileSync('/extra.ts', 'utf8')).toBe(
-      'export const v = 1;',
+      new MessageEvent('message', { data: virtualPatternReq }),
     );
 
-    const origProcessCwd = process.cwd;
-    process.cwd = () => '/';
-    try {
-      await runtime.handleRequest(
-        new MessageEvent('message', {
-          data: {
-            id: 51,
-            kind: 'lint',
-            data: { fileContents: { '/dep.ts': 'v1' } },
-          },
-        }),
-      );
-      await runtime.handleRequest(
-        new MessageEvent('message', {
-          data: {
-            id: 52,
-            kind: 'lint',
-            data: { fileContents: { './dep.ts': 'v2' } },
-          },
-        }),
-      );
-      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v2');
-      await runtime.handleRequest(
-        new MessageEvent('message', {
-          data: {
-            id: 53,
-            kind: 'lint',
-            data: { fileContents: { '/dep.ts': 'v1' } },
-          },
-        }),
-      );
-      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v1');
-
-      // Bare relative path (no './' prefix) and parent traversal share the same key.
-      await runtime.handleRequest(
-        new MessageEvent('message', {
-          data: {
-            id: 54,
-            kind: 'lint',
-            data: { fileContents: { 'dep.ts': 'v3' } },
-          },
-        }),
-      );
-      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v3');
-      const writesBeforeDedup = writes.length;
-      await runtime.handleRequest(
-        new MessageEvent('message', {
-          data: {
-            id: 55,
-            kind: 'lint',
-            data: { fileContents: { '/a/../dep.ts': 'v3' } },
-          },
-        }),
-      );
-      expect(writes).toHaveLength(writesBeforeDedup);
-      await runtime.handleRequest(
-        new MessageEvent('message', {
-          data: {
-            id: 56,
-            kind: 'lint',
-            data: { fileContents: { '/dep.ts': 'v1' } },
-          },
-        }),
-      );
-      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v1');
-    } finally {
-      process.cwd = origProcessCwd;
-    }
-
-    // External unlink invalidates cache so identical content is restored.
-    const writesBeforeUnlink = writes.length;
-    innerFs.unlinkSync('/extra.ts');
-    expect(innerFs.existsSync('/extra.ts')).toBe(false);
-    await runtime.handleRequest(
-      new MessageEvent('message', {
-        data: {
-          id: 6,
-          kind: 'lint',
-          data: { fileContents: { '/extra.ts': 'export const v = 1;' } },
-        },
-      }),
+    // Base memfs volume remains completely untouched by per-request overlays.
+    expect(innerFs.readFileSync('/tsconfig.json', 'utf8')).toBe(
+      initialTsconfig,
     );
-    expect(innerFs.existsSync('/extra.ts')).toBe(true);
-    expect(innerFs.readFileSync('/extra.ts', 'utf8')).toBe(
-      'export const v = 1;',
-    );
-    expect(writes).toHaveLength(writesBeforeUnlink + 1);
+    expect(innerFs.existsSync('/index.ts')).toBe(false);
+    expect(innerFs.existsSync('/src')).toBe(false);
+    expect(innerFs.existsSync('/src/entry.ts')).toBe(false);
+    expect(innerFs.existsSync('/project')).toBe(false);
+    expect(innerFs.existsSync('/src/[virtual].ts')).toBe(false);
 
-    // Volume reset invalidates cache so identical content is rewritten.
-    innerFs.reset();
-    await runtime.handleRequest(
-      new MessageEvent('message', {
-        data: {
-          id: 7,
-          kind: 'lint',
-          data: { fileContents: { '/extra.ts': 'export const v = 1;' } },
-        },
-      }),
-    );
-    expect(innerFs.readFileSync('/extra.ts', 'utf8')).toBe(
-      'export const v = 1;',
-    );
-    expect(writes).toHaveLength(writesBeforeUnlink + 2);
+    // Go receives the exact request payloads to resolve via OverlayVFS.
+    expect(readAllStdinFrames(fs, 2)).toEqual([relativeReq, virtualPatternReq]);
 
-    // Re-init creates a fresh volume and resets the cache cleanly.
+    // Re-init creates a fresh volume cleanly.
     await runtime.handleRequest(
       new MessageEvent('message', {
         data: { kind: 'init', data: { wasmURL: 'mock.wasm' } },
       }),
     );
-    const freshFs = runtime.getInnerFs();
-    expect(freshFs).not.toBe(innerFs);
-    expect(freshFs.existsSync('/extra.ts')).toBe(false);
+    expect(runtime.getInnerFs()).not.toBe(innerFs);
+  });
+
+  test('populates fs.constants (including O_DIRECTORY) and implements fs.readdir, fs.lstat, and fs.readlink', async () => {
+    const { fs, runtime } = setupRuntime();
+    // Simulate wasm_exec.js's initial -1 placeholder constants.
+    fs.constants = {
+      O_WRONLY: -1,
+      O_RDWR: -1,
+      O_CREAT: -1,
+      O_TRUNC: -1,
+      O_APPEND: -1,
+      O_EXCL: -1,
+      O_DIRECTORY: -1,
+    };
+
     await runtime.handleRequest(
       new MessageEvent('message', {
-        data: {
-          id: 8,
-          kind: 'lint',
-          data: { fileContents: { '/extra.ts': 'export const v = 1;' } },
-        },
+        data: { kind: 'init', data: { wasmURL: 'mock.wasm' } },
       }),
     );
-    expect(freshFs.readFileSync('/extra.ts', 'utf8')).toBe(
-      'export const v = 1;',
-    );
+
+    // Open flags must be replaced with valid non-negative bitmasks before initWasm.
+    expect(fs.constants.O_DIRECTORY).toBeGreaterThan(0);
+    for (const flag of [
+      'O_WRONLY',
+      'O_RDWR',
+      'O_CREAT',
+      'O_TRUNC',
+      'O_APPEND',
+      'O_EXCL',
+      'O_DIRECTORY',
+    ]) {
+      expect(fs.constants[flag]).toBeGreaterThanOrEqual(0);
+    }
+
+    // Opening a directory with O_DIRECTORY succeeds; opening a file fails with ENOTDIR.
+    const rootFd = await new Promise<number>((resolve, reject) => {
+      fs.open(
+        '/',
+        fs.constants.O_DIRECTORY,
+        0,
+        (err: Error | null, fd: number) => {
+          if (err) reject(err);
+          else resolve(fd);
+        },
+      );
+    });
+    const rootStat = await new Promise<any>((resolve, reject) => {
+      fs.fstat(rootFd, (err: Error | null, st: any) => {
+        if (err) reject(err);
+        else resolve(st);
+      });
+    });
+    expect(rootStat.isDirectory()).toBe(true);
+    await new Promise<void>((resolve, reject) => {
+      fs.close(rootFd, (err: Error | null) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+
+    const fileOpenErr = await new Promise<any>((resolve) => {
+      fs.open(
+        '/tsconfig.json',
+        fs.constants.O_DIRECTORY,
+        0,
+        (err: Error | null) => resolve(err),
+      );
+    });
+    expect(fileOpenErr?.code).toBe('ENOTDIR');
+
+    const innerFs = runtime.getInnerFs();
+    innerFs.mkdirSync('/src/nested/deep', { recursive: true });
+    innerFs.writeFileSync('/src/nested/deep/app.ts', 'export const ok = true;');
+    innerFs.writeFileSync('/src/nested/util.ts', 'export const n = 1;');
+
+    // fs.readdir lists directory entries cleanly without ENOSYS.
+    const nestedEntries = await new Promise<string[]>((resolve, reject) => {
+      fs.readdir('/src/nested', (err: Error | null, files: string[]) => {
+        if (err) reject(err);
+        else resolve(files);
+      });
+    });
+    expect(nestedEntries.sort()).toEqual(['deep', 'util.ts']);
+
+    // fs.lstat reports directory vs file stats and symlink stats without following.
+    innerFs.symlinkSync('/src/nested/util.ts', '/src/nested/util-link.ts');
+    const dirStat = await new Promise<any>((resolve, reject) => {
+      fs.lstat('/src/nested/deep', (err: Error | null, st: any) => {
+        if (err) reject(err);
+        else resolve(st);
+      });
+    });
+    expect(dirStat.isDirectory()).toBe(true);
+
+    const linkStat = await new Promise<any>((resolve, reject) => {
+      fs.lstat('/src/nested/util-link.ts', (err: Error | null, st: any) => {
+        if (err) reject(err);
+        else resolve(st);
+      });
+    });
+    expect(linkStat.isSymbolicLink()).toBe(true);
+
+    // fs.readlink resolves the symlink target cleanly.
+    const target = await new Promise<string>((resolve, reject) => {
+      fs.readlink(
+        '/src/nested/util-link.ts',
+        (err: Error | null, dst: string) => {
+          if (err) reject(err);
+          else resolve(dst);
+        },
+      );
+    });
+    expect(target).toBe('/src/nested/util.ts');
   });
 });
 

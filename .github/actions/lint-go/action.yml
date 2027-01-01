@@ -1,6 +1,6 @@
 name: Lint Go
 description: Select affected Go packages and run golangci-lint and go fmt
-# cspell:ignore linkobj PKGDEF
+# cspell:ignore linkobj PKGDEF nocache
 
 inputs:
   go-version:
@@ -26,9 +26,9 @@ runs:
         go-version: ${{ inputs.go-version }}
         cache-name: ci-go-lint
 
-    - name: Test Go package selector
+    - name: Test Go CI helpers
       shell: bash
-      run: go test -count=1 ./.github/actions/select-go-packages
+      run: go test -count=1 ./.github/actions/select-go-packages ./.github/actions/go-nocache-prog
 
     - name: Select Go lint packages
       id: selection
@@ -65,7 +65,7 @@ runs:
           fi
         fi
         if [[ "$mode" == full ]]; then
-          printf '%s\n' './cmd/...' './internal/...' './.github/actions/select-go-packages' > "$targets"
+          printf '%s\n' './cmd/...' './internal/...' './.github/actions/select-go-packages' './.github/actions/go-nocache-prog' > "$targets"
         fi
         if [[ "$mode" == skip ]]; then
           args=''

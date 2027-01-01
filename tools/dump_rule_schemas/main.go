@@ -2,7 +2,7 @@
 // name and options JSON Schema as JSON on stdout, straight from
 // the shared rule catalog — the single source of truth for rule
 // IDs/prefixes and declared schemas. It's a build-time tool invocation for
-// scripts/generate-rule-option-types.mjs, not part of the rslint CLI surface
+// packages/rslint/plugins/generate-rule-option-types.ts, not part of the rslint CLI surface
 // (see cmd/rslint), which is why it's a standalone command rather than a
 // flag on that binary.
 package main

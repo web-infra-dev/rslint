@@ -12,7 +12,7 @@ if (Number.isNaN(stampFd)) {
 }
 
 // The CLI launches the Go binary through `spawn` (see runEngine in
-// packages/rslint/src/engine.ts), so that is the call to stamp. Match on the
+// packages/rslint/src/cli/engine.ts), so that is the call to stamp. Match on the
 // binary name instead of stamping the first call so unrelated spawns the CLI
 // may grow later never shift the measurement.
 const GO_BINARY_NAME = process.platform === 'win32' ? 'rslint.exe' : 'rslint';
