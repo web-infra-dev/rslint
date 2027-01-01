@@ -2,8 +2,6 @@ package loader
 
 import (
 	"fmt"
-	"reflect"
-	"slices"
 	"sort"
 	"sync"
 
@@ -31,6 +29,8 @@ type LoadResult struct {
 	// ProgramRootIdentities is the optional immutable projection requested by
 	// ProjectBuildRequest.IncludeProgramRootIdentities.
 	ProgramRootIdentities []string
+
+	exactSourceTargets map[string]struct{}
 }
 
 func rootedFilePathsToStrings(paths []tspath.RootedFilePath) []string {
@@ -81,18 +81,51 @@ func seedCanonicalTargetIdentityHints(
 	}
 }
 
-func storeSourceTargetMapping(
-	mapping map[string]target.File,
+func (b *LoadResult) storeSourceTargetMapping(
 	sourcePath string,
 	canonicalSourcePath string,
-	target target.File,
+	lintTarget target.File,
+) {
+	if b == nil {
+		return
+	}
+	if b.LintTargetBySourcePath == nil {
+		b.LintTargetBySourcePath = make(map[string]target.File)
+	}
+	if b.exactSourceTargets == nil {
+		b.exactSourceTargets = make(map[string]struct{})
+	}
+	storeSourceTargetMapping(
+		b.LintTargetBySourcePath,
+		b.exactSourceTargets,
+		sourcePath,
+		canonicalSourcePath,
+		lintTarget,
+	)
+}
+
+func storeSourceTargetMapping(
+	mapping map[string]target.File,
+	exactKeys map[string]struct{},
+	sourcePath string,
+	canonicalSourcePath string,
+	lintTarget target.File,
 ) {
 	if mapping == nil {
 		return
 	}
-	mapping[exactPathID(sourcePath)] = target
+	sourceID := exactPathID(sourcePath)
+	mapping[sourceID] = lintTarget
+	if exactKeys != nil {
+		exactKeys[sourceID] = struct{}{}
+	}
 	if canonicalSourcePath != "" {
-		mapping[exactPathID(canonicalSourcePath)] = target
+		canonicalID := exactPathID(canonicalSourcePath)
+		if canonicalID != sourceID {
+			if _, hasExact := exactKeys[canonicalID]; !hasExact {
+				mapping[canonicalID] = lintTarget
+			}
+		}
 	}
 }
 
@@ -569,7 +602,7 @@ func (s *Session) appendCompatibilityProgramsWithOptions(
 			}
 			sourcePath := sourceFile.FileName().AsString()
 			binding.TargetsByProgram[programIndex] = append(binding.TargetsByProgram[programIndex], sourcePath)
-			storeSourceTargetMapping(binding.LintTargetBySourcePath, sourcePath, target.CanonicalPath, target)
+			binding.storeSourceTargetMapping(sourcePath, target.CanonicalPath, target)
 		}
 	}
 	return nil
@@ -582,6 +615,7 @@ func finalizeResult(binding *LoadResult) {
 			binding.Programs[i].ConfigureReclaimableTargets(len(binding.TargetsByProgram[i]), binding.TargetsByProgram[i])
 		}
 	}
+	binding.exactSourceTargets = nil
 	if len(binding.LintTargetBySourcePath) == 0 {
 		binding.LintTargetBySourcePath = nil
 	}
@@ -647,57 +681,8 @@ type batchResolverCache struct {
 	minVersion batchResolverVersion
 	fs         vfs.FS
 	cwd        tspath.RootedDirectoryPath
-	options    *core.CompilerOptions
 	resolver   *lintprogram.SharedResolver
 	closed     bool
-}
-
-func isComparableFS(fs vfs.FS) bool {
-	return fs != nil && reflect.ValueOf(fs).Comparable()
-}
-
-func sameComparableFS(left, right vfs.FS) bool {
-	if left == nil || right == nil {
-		return left == right
-	}
-	leftVal, rightVal := reflect.ValueOf(left), reflect.ValueOf(right)
-	if leftVal.Type() != rightVal.Type() {
-		return false
-	}
-	if !leftVal.Comparable() || !rightVal.Comparable() {
-		return false
-	}
-	return left == right
-}
-
-func cloneCompilerOptionsForCache(options *core.CompilerOptions) *core.CompilerOptions {
-	if options == nil {
-		return nil
-	}
-	cloned := options.Clone()
-	cloned.CustomConditions = slices.Clone(options.CustomConditions)
-	cloned.Lib = slices.Clone(options.Lib)
-	cloned.ModuleSuffixes = slices.Clone(options.ModuleSuffixes)
-	cloned.Plugins = slices.Clone(options.Plugins)
-	cloned.RootDirs = slices.Clone(options.RootDirs)
-	cloned.TypeRoots = slices.Clone(options.TypeRoots)
-	cloned.Types = slices.Clone(options.Types)
-	if options.Paths != nil {
-		paths := options.Paths.Clone()
-		for k, v := range options.Paths.Entries() {
-			paths.Set(k, slices.Clone(v))
-		}
-		cloned.Paths = paths
-	}
-	if options.MaxNodeModuleJsDepth != nil {
-		depth := *options.MaxNodeModuleJsDepth
-		cloned.MaxNodeModuleJsDepth = &depth
-	}
-	if options.Checkers != nil {
-		checkers := *options.Checkers
-		cloned.Checkers = &checkers
-	}
-	return cloned
 }
 
 func (c *batchResolverCache) get(
@@ -715,7 +700,7 @@ func (c *batchResolverCache) get(
 	}); ok {
 		cwd = h.GetCurrentDirectory()
 	}
-	if isNilFS(fs) || cwd == "" || !isComparableFS(fs) {
+	if hostfs.IsNilFS(fs) || cwd == "" || !hostfs.IsComparableFS(fs) {
 		return nil
 	}
 	c.mu.Lock()
@@ -728,14 +713,13 @@ func (c *batchResolverCache) get(
 		// epoch under concurrent Load() + InvalidateSourceSnapshots()/WriteFile().
 		return nil
 	}
-	if c.resolver != nil && c.version == version && sameComparableFS(c.fs, fs) && c.cwd == cwd && options.Equals(c.options) {
+	if c.resolver != nil && c.version == version && hostfs.SameComparableFS(c.fs, fs) && c.cwd == cwd && c.resolver.EqualCompilerOptions(options) {
 		return c.resolver
 	}
-	clonedOptions := cloneCompilerOptionsForCache(options)
 	built, err := lintprogram.NewSharedResolver(lintprogram.SharedResolverOptions{
 		FS:               fs,
 		CurrentDirectory: cwd.AsString(),
-		CompilerOptions:  clonedOptions,
+		CompilerOptions:  options,
 	})
 	if err != nil {
 		return nil
@@ -744,7 +728,6 @@ func (c *batchResolverCache) get(
 	c.minVersion = c.minVersion.mergeMax(version)
 	c.fs = fs
 	c.cwd = cwd
-	c.options = clonedOptions
 	c.resolver = built
 	return built
 }
@@ -763,7 +746,6 @@ func (c *batchResolverCache) evict(resolver *lintprogram.SharedResolver, observe
 		c.version = batchResolverVersion{}
 		c.fs = nil
 		c.cwd = ""
-		c.options = nil
 		c.resolver = nil
 	}
 	c.mu.Unlock()
@@ -778,7 +760,6 @@ func (c *batchResolverCache) release() {
 	c.minVersion = batchResolverVersion{}
 	c.fs = nil
 	c.cwd = ""
-	c.options = nil
 	c.resolver = nil
 	c.closed = true
 	c.mu.Unlock()
@@ -803,7 +784,7 @@ func (c *sharedFSCacheState) get(
 	fs vfs.FS,
 	version batchResolverVersion,
 ) *lintprogram.SharedFSCache {
-	if c == nil || isNilFS(fs) || !isComparableFS(fs) || version.writeInFlight() {
+	if c == nil || hostfs.IsNilFS(fs) || !hostfs.IsComparableFS(fs) || version.writeInFlight() {
 		return nil
 	}
 	c.mu.Lock()
@@ -816,7 +797,7 @@ func (c *sharedFSCacheState) get(
 		// epoch under concurrent Load() + InvalidateSourceSnapshots()/WriteFile().
 		return nil
 	}
-	if c.cache != nil && c.version == version && sameComparableFS(c.fs, fs) {
+	if c.cache != nil && c.version == version && hostfs.SameComparableFS(c.fs, fs) {
 		return c.cache
 	}
 	built := lintprogram.NewSharedFSCache()
@@ -923,7 +904,7 @@ func (l sharedFSCacheLease) commit(s *Session, cp *compiler.Program) *lintprogra
 	}
 	afterGen := s.refreshSnapshots()
 	afterVersion := afterGen.resolverVersion()
-	fsMismatch := cp != nil && (cp.Host() == nil || !sameComparableFS(cp.Host().FS(), l.fs))
+	fsMismatch := cp != nil && (cp.Host() == nil || !hostfs.SameComparableFS(cp.Host().FS(), l.fs))
 	return l.commitWithSnapshot(afterGen, afterVersion, fsMismatch)
 }
 
@@ -936,7 +917,7 @@ func (s *Session) sharedFSCacheForProjectSet(set ProjectSet, unboundGroupCount i
 		if gen != nil && gen.tracksWrites() {
 			version := gen.resolverVersion()
 			fs := gen.compilerFS()
-			if !version.writeInFlight() && version == set.fsCacheVersion && sameComparableFS(fs, set.fsCacheFS) {
+			if !version.writeInFlight() && version == set.fsCacheVersion && hostfs.SameComparableFS(fs, set.fsCacheFS) {
 				return &sharedFSCacheState{
 					version:    version,
 					minVersion: version,
@@ -959,15 +940,18 @@ func (s *Session) rootBatchCompilerHost(
 ) (*sourceGeneration, compiler.CompilerHost, batchResolverVersion, bool) {
 	g := s.refreshSnapshots()
 	host := s.context.compilerHostForGeneration(g, cwd)
+	var local *hostfs.ParseCache
 	if cacheASTs {
-		host = hostfs.WithCompilerCaches(host, s.context.parseCache, g.sources)
-	} else {
-		switch snapshotMode {
-		case unboundSnapshotsReadWrite:
-			host = hostfs.WithSourceSnapshots(host, g.sources)
-		case unboundSnapshotsReadOnly:
-			host = hostfs.WithReadOnlySourceSnapshots(host, g.sources)
-		}
+		local = s.context.parseCache
+	}
+	shared := s.context.sharedParseCache
+	switch snapshotMode {
+	case unboundSnapshotsReadWrite:
+		host = hostfs.WithReadThroughCompilerCaches(host, shared, local, g.sources)
+	case unboundSnapshotsReadOnly:
+		host = hostfs.WithReadOnlyReadThroughCompilerCaches(host, shared, local, g.sources)
+	default:
+		host = hostfs.WithReadThroughASTCache(host, shared, local)
 	}
 	return g, host, g.resolverVersion(), g.tracksWrites()
 }
@@ -1131,7 +1115,7 @@ func (s *Session) appendSortedRootGroupWithCache(
 	if universe == nil && (sharedResolver != nil || fsLease.active()) {
 		afterGen := s.refreshSnapshots()
 		afterVersion := afterGen.resolverVersion()
-		fsMismatch := fsLease.active() && !sameComparableFS(afterGen.compilerFS(), fsLease.fs)
+		fsMismatch := fsLease.active() && !hostfs.SameComparableFS(afterGen.compilerFS(), fsLease.fs)
 		if sharedResolver != nil && (afterGen != gen || afterVersion != versionBefore || fsMismatch) {
 			sharedResolvers.evict(sharedResolver, afterVersion)
 		}

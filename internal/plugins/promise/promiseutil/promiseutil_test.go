@@ -139,7 +139,7 @@ func TestMayHavePromiseSignalsSoundness(t *testing.T) {
 func TestMayHavePromiseSignalsMemoizedLargePrefix(t *testing.T) {
 	prefix := strings.Repeat("emit(0);\n", 4096)
 
-	t.Run("positive hits reuse cached signal bits without re-querying sourceindex", func(t *testing.T) {
+	t.Run("positive hits reuse cached signal bits without re-querying SourceTextIndex", func(t *testing.T) {
 		sf := parseTS(prefix + "Promise.resolve(1).then(value => value);\n")
 		ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
 

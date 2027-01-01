@@ -348,7 +348,7 @@ func bindTargetToProgram(
 	}
 	sourcePath := sourceFile.FileName().AsString()
 	binding.TargetsByProgram[programIndex] = append(binding.TargetsByProgram[programIndex], sourcePath)
-	storeSourceTargetMapping(binding.LintTargetBySourcePath, sourcePath, target.CanonicalPath, target)
+	binding.storeSourceTargetMapping(sourcePath, target.CanonicalPath, target)
 	return true
 }
 
@@ -375,7 +375,7 @@ func (s *Session) bindTargetsToProjects(
 		// retained for another target or for program-wide type checking.
 		if directOwners[targetIndex] < 0 {
 			unbound = append(unbound, target)
-			storeSourceTargetMapping(binding.LintTargetBySourcePath, target.Path, target.CanonicalPath, target)
+			binding.storeSourceTargetMapping(target.Path, target.CanonicalPath, target)
 			continue
 		}
 		programIndexes := projectIndexesForTarget(target, set.targetProjects, programIndexesByConfig, func(owner string) []int {
@@ -410,7 +410,7 @@ func (s *Session) bindTargetsToProjects(
 		}
 		if !bound {
 			unbound = append(unbound, target)
-			storeSourceTargetMapping(binding.LintTargetBySourcePath, target.Path, target.CanonicalPath, target)
+			binding.storeSourceTargetMapping(target.Path, target.CanonicalPath, target)
 		}
 	}
 	return binding, unbound

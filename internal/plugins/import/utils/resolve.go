@@ -16,6 +16,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
@@ -675,7 +676,7 @@ func tsResolutionFS(p *program.Program, fsys vfs.FS) vfs.FS {
 	return fsys
 }
 
-func newNoPathsResolver(fsys vfs.FS, currentDirectory string, options *core.CompilerOptions, contentMappers *module.ContentMapperResolution) *module.DefaultResolver {
+func newNoPathsResolver(fsys vfs.FS, currentDirectory string, options *core.CompilerOptions, contentMappers *module.ContentMapperResolution) module.Resolver {
 	var cloned *core.CompilerOptions
 	if options != nil {
 		cloned = options.Clone()
@@ -686,25 +687,25 @@ func newNoPathsResolver(fsys vfs.FS, currentDirectory string, options *core.Comp
 	cloned.PathsBasePath = ""
 	cloned.RootDirs = nil
 	cloned.TraceResolution = core.TSFalse
-	return module.NewResolver(module.ResolverOptions{
+	return hostfs.NewProgramModuleResolver(module.ResolverOptions{
 		Host:            resolutionHost{fs: fsys, currentDirectory: rootedDirectoryPath(currentDirectory)},
 		CompilerOptions: cloned,
 		ContentMappers:  contentMappers,
 	})
 }
 
-func noPathsResolver(p *program.Program, redirect module.ResolvedProjectReference, options *core.CompilerOptions) *module.DefaultResolver {
-	return program.Cached(p, noPathsResolverKey{effectiveConfigPath(redirect, options)}, func() *module.DefaultResolver {
+func noPathsResolver(p *program.Program, redirect module.ResolvedProjectReference, options *core.CompilerOptions) module.Resolver {
+	return program.Cached(p, noPathsResolverKey{effectiveConfigPath(redirect, options)}, func() module.Resolver {
 		return newNoPathsResolver(tsResolutionFS(p, nil), p.CurrentDirectory(), options, p.ContentMapperResolutionFor(redirect))
 	})
 }
 
-func noPathsResolverWithFS(p *program.Program, fsys vfs.FS, redirect module.ResolvedProjectReference, options *core.CompilerOptions) *module.DefaultResolver {
+func noPathsResolverWithFS(p *program.Program, fsys vfs.FS, redirect module.ResolvedProjectReference, options *core.CompilerOptions) module.Resolver {
 	if fsys == nil {
 		return noPathsResolver(p, redirect, options)
 	}
 	if cf, ok := fsys.(cacheableFS); ok {
-		return program.Cached(p, fsNoPathsResolverKey{cf.fsCacheKey(), effectiveConfigPath(redirect, options)}, func() *module.DefaultResolver {
+		return program.Cached(p, fsNoPathsResolverKey{cf.fsCacheKey(), effectiveConfigPath(redirect, options)}, func() module.Resolver {
 			return newNoPathsResolver(tsResolutionFS(p, fsys), p.CurrentDirectory(), options, p.ContentMapperResolutionFor(redirect))
 		})
 	}
@@ -729,8 +730,8 @@ func pathCandidateResolverWithFS(p *program.Program, fsys vfs.FS, redirect modul
 	return moduleresolver.NewPathAliasCandidateResolver(tsResolutionFS(p, fsys), p.CurrentDirectory(), options, p.ContentMapperResolutionFor(redirect))
 }
 
-func tsModuleResolverWithFS(p *program.Program, fsys vfs.FS) *module.DefaultResolver {
-	build := func() *module.DefaultResolver {
+func tsModuleResolverWithFS(p *program.Program, fsys vfs.FS) module.Resolver {
+	build := func() module.Resolver {
 		var cloned *core.CompilerOptions
 		if rootOptions := p.Options(); rootOptions != nil {
 			cloned = rootOptions.Clone()
@@ -738,7 +739,7 @@ func tsModuleResolverWithFS(p *program.Program, fsys vfs.FS) *module.DefaultReso
 			cloned = &core.CompilerOptions{}
 		}
 		cloned.TraceResolution = core.TSFalse
-		return module.NewResolver(module.ResolverOptions{
+		return hostfs.NewProgramModuleResolver(module.ResolverOptions{
 			Host:            resolutionHost{fs: tsResolutionFS(p, fsys), currentDirectory: rootedDirectoryPath(p.CurrentDirectory())},
 			CompilerOptions: cloned,
 			ContentMappers:  p.ContentMapperResolutionFor(nil),

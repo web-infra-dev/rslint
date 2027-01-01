@@ -21,7 +21,7 @@ import (
 // Apply it before NewSession, and put each fix generation's memory overlay
 // above the returned view. Unknown paths retain their current coordinates.
 func WithFrozenIO(baseFS vfs.FS, pathSpaces *config.PathSpaceSnapshot, files []target.File) (vfs.FS, error) {
-	if isNilFS(baseFS) {
+	if hostfs.IsNilFS(baseFS) {
 		return nil, errors.New("program loader: frozen IO requires a filesystem")
 	}
 	directories := pathSpaces.DirectoryIdentities()

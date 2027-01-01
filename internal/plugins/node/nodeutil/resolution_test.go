@@ -326,23 +326,22 @@ func TestPathAliasRequestContext(t *testing.T) {
 	if sourceFile == nil || sourceFile.Statements == nil || len(sourceFile.Statements.Nodes) != 2 {
 		t.Fatal("alias fixture must contain both resolution-mode requests")
 	}
-	resolver := moduleresolver.NewPathAliasResolver(p)
 	for index, want := range []bool{false, true} {
 		source := modules.SourceFromSpecifier(sourceFile.Statements.Nodes[index].AsImportDeclaration().ModuleSpecifier)
-		if got := resolver.HasAliasAt(sourceFile, "alias", source); got != want {
+		if got := moduleresolver.HasPathAliasAt(p, sourceFile, "alias", source); got != want {
 			t.Errorf("alias request %d resolved = %v, want %v", index, got, want)
 		}
-		if resolver.HasAliasAt(sourceFile, "missing", source) {
+		if moduleresolver.HasPathAliasAt(p, sourceFile, "missing", source) {
 			t.Error("a missing paths pattern resolved")
 		}
-		if resolver.HasAliasAt(create().GetSourceFile(fileName), "alias", source) {
+		if moduleresolver.HasPathAliasAt(p, create().GetSourceFile(fileName), "alias", source) {
 			t.Error("a source from another Program generation resolved")
 		}
-		if moduleresolver.NewPathAliasResolver(nil).HasAliasAt(sourceFile, "alias", source) {
+		if moduleresolver.HasPathAliasAt(nil, sourceFile, "alias", source) {
 			t.Error("an invalid Program resolved")
 		}
 	}
-	if resolver.HasAliasAt(sourceFile, "alias", modules.SourceFromSpecifier(nil)) {
+	if moduleresolver.HasPathAliasAt(p, sourceFile, "alias", modules.SourceFromSpecifier(nil)) {
 		t.Error("a missing source reference resolved")
 	}
 	if sourceFile.Text() != files[fileName] {

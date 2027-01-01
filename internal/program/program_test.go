@@ -3,6 +3,7 @@ package program_test
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -2331,6 +2332,58 @@ func TestProgramResolutionFSProjectReferenceRedirects(t *testing.T) {
 	if progNoRedirect.ResolutionFS().FileExists(tspath.RootedFilePathFromAbsolute(dtsFile)) {
 		t.Fatal("expected un-emitted declaration file to remain absent when source redirects are inactive")
 	}
+
+	t.Run("NewFromBoundSources preserves projectReferenceDtsData", func(t *testing.T) {
+		host := hostfs.CreateCompilerHost(root, fsys)
+		raw, err := hostfs.CreateProgramUsingProjectReferenceSources(true, fsys, root, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("CreateProgramUsingProjectReferenceSources: %v", err)
+		}
+		bound, err := lintprogram.NewFromBoundSources(raw, raw.GetSourceFiles())
+		if err != nil {
+			t.Fatalf("NewFromBoundSources: %v", err)
+		}
+		resFS := bound.ResolutionFS()
+		if resFS == nil || resFS == bound.FS() {
+			t.Fatal("expected NewFromBoundSources ResolutionFS to preserve project-reference redirects")
+		}
+		if !resFS.DirectoryExists(tspath.RootedDirectoryPathFromAbsolute(distDir)) {
+			t.Fatalf("bound ResolutionFS.DirectoryExists(%q) = false, want true", distDir)
+		}
+		if !resFS.FileExists(tspath.RootedFilePathFromAbsolute(dtsFile)) {
+			t.Fatalf("bound ResolutionFS.FileExists(%q) = false, want true", dtsFile)
+		}
+	})
+
+	t.Run("separate facades on same compiler Program do not share stale ResolutionFS cache across FS swaps", func(t *testing.T) {
+		type swappableFS struct {
+			vfs.FS
+		}
+		extraFile := tspath.ResolvePath(root, "extra.ts")
+		baseFS := bundled.WrapFS(osvfs.FS())
+		fsV1 := hostfs.NewOverlayVFS(baseFS, files)
+		filesV2 := maps.Clone(files)
+		filesV2[extraFile] = "export const extra = 1;"
+		fsV2 := hostfs.NewOverlayVFS(baseFS, filesV2)
+		holder := &swappableFS{FS: fsV1}
+
+		host := hostfs.CreateCompilerHost(root, holder)
+		raw, err := hostfs.CreateProgramUsingProjectReferenceSources(true, holder, root, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("CreateProgramUsingProjectReferenceSources: %v", err)
+		}
+		prog1 := lintprogram.NewFromCompiler(raw)
+		if prog1.ResolutionFS().FileExists(tspath.RootedFilePathFromAbsolute(extraFile)) {
+			t.Fatal("facade 1 unexpectedly saw extra.ts before FS swap")
+		}
+
+		// Simulate LSP swapping tracker.Inner on a clean reuse of raw.
+		holder.FS = fsV2
+		prog2 := lintprogram.NewFromCompiler(raw)
+		if !prog2.ResolutionFS().FileExists(tspath.RootedFilePathFromAbsolute(extraFile)) {
+			t.Fatal("facade 2 observed stale cached ResolutionFS after underlying FS swap")
+		}
+	})
 }
 
 type countingProgramVFS struct {
@@ -6473,4 +6526,38 @@ func TestCachedByFSSharingAndIsolation(t *testing.T) {
 	waitForProgramCacheCollection(t, func() bool { return cached.Value() == nil })
 	runtime.KeepAlive(rawA)
 	runtime.KeepAlive(rawB)
+}
+
+func TestEstimatedCheckerMemoryBytesMemoization(t *testing.T) {
+	t.Parallel()
+
+	const root = "/estimated-checker-memory-memoization"
+	files := make(map[string]string, 16)
+	names := make([]string, 0, 16)
+	for i := range 16 {
+		p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+		names = append(names, p)
+		files[p] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+	}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	four := 4
+	cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}, names, host)
+
+	raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false, cfg, host, false,
+		lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
+	)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	prog := lintprogram.NewFromCompiler(raw)
+	perFirst, countFirst := lintprogram.EstimatedCheckerMemoryBytes(prog)
+	perSecond, countSecond := lintprogram.EstimatedCheckerMemoryBytes(prog)
+	if perFirst == 0 || perFirst != perSecond || countFirst != countSecond || countFirst != 4 {
+		t.Fatalf("EstimatedCheckerMemoryBytes = (%d,%d) vs (%d,%d), want identical non-zero with 4 checkers", perFirst, countFirst, perSecond, countSecond)
+	}
+	if lintprogram.HasInitializedReclaimableCheckersForTest(t, raw) {
+		t.Fatal("EstimatedCheckerMemoryBytes unexpectedly initialized reclaimable checker pool")
+	}
 }

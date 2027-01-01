@@ -1760,8 +1760,8 @@ func TestLoadedProgramWeightCountsTransitiveSourceFiles(t *testing.T) {
 	}
 	// 1 first-party .ts (8 eighths) + 2 tiny .d.ts (1 eighth each) = 10 eighths -> 2 weighted units;
 	// bundled lib.*.d.ts files are excluded completely.
-	if got := loadedProgramWeightFiles(smallProg); got != 2 {
-		t.Fatalf("loadedProgramWeightFiles(1 root + 2 tiny .d.ts + libs) = %d, want 2", got)
+	if got := program.WeightedSourceFileUnits(smallProg); got != 2 {
+		t.Fatalf("WeightedSourceFileUnits(1 root + 2 tiny .d.ts + libs) = %d, want 2", got)
 	}
 
 	var secondRealpathCalls atomic.Int32
@@ -2484,36 +2484,36 @@ func TestRunLinterScalesConcurrentProgramsOnHighResourceHost(t *testing.T) {
 }
 
 func TestSourceFileWeightEighthsPricingAndConstrainedProtection(t *testing.T) {
-	if got := externalDeclarationWeightEighths(nil); got != 0 {
-		t.Fatalf("externalDeclarationWeightEighths(nil) = %d, want 0", got)
+	if got := program.ExternalDeclarationWeightEighths(nil); got != 0 {
+		t.Fatalf("ExternalDeclarationWeightEighths(nil) = %d, want 0", got)
 	}
-	if got := weightUnitsFromEighths(0); got != 0 {
-		t.Fatalf("weightUnitsFromEighths(0) = %d, want 0", got)
+	if got := program.SourceFileWeightUnitsFromEighths(0); got != 0 {
+		t.Fatalf("SourceFileWeightUnitsFromEighths(0) = %d, want 0", got)
 	}
 
 	impl := &ast.SourceFile{IsDeclarationFile: false, NodeCount: 10}
-	if got := externalDeclarationWeightEighths(impl); got != 8 {
+	if got := program.ExternalDeclarationWeightEighths(impl); got != 8 {
 		t.Fatalf("implementation file weight = %d eighths, want 8 (1.0 unit)", got)
 	}
 
 	tinyDecl := &ast.SourceFile{IsDeclarationFile: true, NodeCount: 10}
-	if got := externalDeclarationWeightEighths(tinyDecl); got != 1 {
+	if got := program.ExternalDeclarationWeightEighths(tinyDecl); got != 1 {
 		t.Fatalf("tiny declaration file weight = %d eighths, want 1 (0.125 unit)", got)
 	}
 
 	mediumDecl := &ast.SourceFile{IsDeclarationFile: true, NodeCount: 1_000}
-	if got := externalDeclarationWeightEighths(mediumDecl); got != 3 {
+	if got := program.ExternalDeclarationWeightEighths(mediumDecl); got != 3 {
 		t.Fatalf("1,000-node declaration file weight = %d eighths, want 3", got)
 	}
 
 	giantDecl := &ast.SourceFile{IsDeclarationFile: true, NodeCount: 300_000}
-	if got := externalDeclarationWeightEighths(giantDecl); got != 601 {
+	if got := program.ExternalDeclarationWeightEighths(giantDecl); got != 601 {
 		t.Fatalf("300,000-node declaration file weight = %d eighths, want 601", got)
 	}
 
 	// 10,000 tiny .d.ts stubs still weigh 1,250 units (+150 base = 1,400 > 1,200),
 	// keeping constrained 2-4 GiB containers strictly protected from concurrent overload.
-	stubUnits := weightUnitsFromEighths(10_000 * externalDeclarationWeightEighths(tinyDecl))
+	stubUnits := program.SourceFileWeightUnitsFromEighths(10_000 * program.ExternalDeclarationWeightEighths(tinyDecl))
 	if stubUnits != 1250 {
 		t.Fatalf("10,000 tiny .d.ts stubs = %d units, want 1250", stubUnits)
 	}
@@ -2532,8 +2532,8 @@ func TestSourceFileWeightEighthsPricingAndConstrainedProtection(t *testing.T) {
 	astsA := packProgramWeightASTs([]*ast.SourceFile{ownA}, sharedDecls)
 	astsB := packProgramWeightASTs([]*ast.SourceFile{ownB}, sharedDecls)
 
-	weightA := estimateProgramMemoryWeight(true, weightUnitsFromEighths(8+960), 1, 1) // 150 + 121 = 271
-	weightB := estimateProgramMemoryWeight(true, weightUnitsFromEighths(8+960), 1, 1) // 150 + 121 = 271
+	weightA := estimateProgramMemoryWeight(true, program.SourceFileWeightUnitsFromEighths(8+960), 1, 1) // 150 + 121 = 271
+	weightB := estimateProgramMemoryWeight(true, program.SourceFileWeightUnitsFromEighths(8+960), 1, 1) // 150 + 121 = 271
 	if weightA != 271 || weightB != 271 {
 		t.Fatalf("solo weights = (%d, %d), want (271, 271)", weightA, weightB)
 	}
@@ -2919,8 +2919,8 @@ func TestRunTypeCheckAcrossProgramsEnforcesCheckerMemoryBudget(t *testing.T) {
 		if got := len(prog.SourceFiles()); got != graphFiles {
 			t.Fatalf("%s SourceFiles = %d, want %d", pkg, got, graphFiles)
 		}
-		if got := loadedProgramWeightFiles(prog); got != 385 {
-			t.Fatalf("%s loadedProgramWeightFiles = %d, want 385 (535 total weight <= 600)", pkg, got)
+		if got := program.WeightedSourceFileUnits(prog); got != 385 {
+			t.Fatalf("%s WeightedSourceFileUnits = %d, want 385 (535 total weight <= 600)", pkg, got)
 		}
 		perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
 		if perChecker != wantPerCheck || count != 1 {

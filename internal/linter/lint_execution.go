@@ -556,38 +556,8 @@ const (
 	typedProgramBaseWeight  = 150 // bundled lib.d.ts, @types/*, and first checker
 	maxExtraCheckerWeight   = 80  // per additional checker in a medium/large Program
 	minExtraCheckerWeight   = 35  // per additional checker in a small Program
-	untypedProgramMinWeight = 60  // minimum floor for checker-free AST batches
-
-	// Fixed-point sub-unit pricing for ASTs in liveASTs and loaded-graph weights
-	// (8 eighths = 1.0 first-party file unit ≈ 1 MiB incl. GC headroom).
-	// First-party files (including first-party root .d.ts files returned by
-	// Program.FirstPartySourceFiles) keep full 1.0-unit pricing. External /
-	// non-root declaration files (.d.ts) have no function bodies, CFG, or lint
-	// traversal overhead unless explicitly targeted (floored via targetCount),
-	// so they carry a 1/8-unit per-file metadata floor plus 1/8 unit per 500
-	// syntax units (~500 AST nodes or ~50 KiB text, ~128 KiB incl. GC headroom).
-	sourceFileWeightUnitEighths      = 8
-	declarationSyntaxWeightPerEighth = 500
-	declarationTextWeightDivisor     = 100
+	untypedProgramMinWeight = 60 // minimum floor for checker-free AST batches
 )
-
-func externalDeclarationWeightEighths(sf *ast.SourceFile) int {
-	if sf == nil {
-		return 0
-	}
-	if !sf.IsDeclarationFile {
-		return sourceFileWeightUnitEighths
-	}
-	syntaxWeight := max(0, sf.NodeCount) + len(sf.Text())/declarationTextWeightDivisor
-	return 1 + (syntaxWeight+declarationSyntaxWeightPerEighth/2)/declarationSyntaxWeightPerEighth
-}
-
-func weightUnitsFromEighths(totalEighths int) int {
-	if totalEighths <= 0 {
-		return 0
-	}
-	return (totalEighths + sourceFileWeightUnitEighths - 1) / sourceFileWeightUnitEighths
-}
 
 // packProgramWeightASTs encodes full-weight ASTs and external declaration ASTs
 // into one slice separated by a single nil sentinel when external declarations
@@ -605,7 +575,7 @@ func packProgramWeightASTs(fullWeightASTs, externalDeclASTs []*ast.SourceFile) [
 
 // collectProgramWeightASTs gathers all non-default-library ASTs across programs
 // and prices first-party files at 1.0 unit (8 eighths) while pricing external /
-// non-root declaration files by externalDeclarationWeightEighths.
+// non-root declaration files by program.ExternalDeclarationWeightEighths.
 func collectProgramWeightASTs(programs []*program.Program) (hasPrograms bool, weightedFiles int, packedASTs []*ast.SourceFile) {
 	var single *program.Program
 	var nonNil []*program.Program
@@ -644,7 +614,7 @@ func collectProgramWeightASTs(programs []*program.Program) (hasPrograms bool, we
 		}
 		fullWeight := firstParty
 		externalDecls := make([]*ast.SourceFile, 0, len(nonDefault)-len(firstParty))
-		totalEighths := len(firstParty) * sourceFileWeightUnitEighths
+		totalEighths := len(firstParty) * program.SourceFileWeightUnitEighths
 		copiedFull := false
 		for _, sf := range nonDefault {
 			if sf == nil {
@@ -659,13 +629,13 @@ func collectProgramWeightASTs(programs []*program.Program) (hasPrograms bool, we
 					copiedFull = true
 				}
 				fullWeight = append(fullWeight, sf)
-				totalEighths += sourceFileWeightUnitEighths
+				totalEighths += program.SourceFileWeightUnitEighths
 				continue
 			}
 			externalDecls = append(externalDecls, sf)
-			totalEighths += externalDeclarationWeightEighths(sf)
+			totalEighths += program.ExternalDeclarationWeightEighths(sf)
 		}
-		return true, weightUnitsFromEighths(totalEighths), packProgramWeightASTs(fullWeight, externalDecls)
+		return true, program.SourceFileWeightUnitsFromEighths(totalEighths), packProgramWeightASTs(fullWeight, externalDecls)
 	}
 
 	fullSeen := make(map[*ast.SourceFile]struct{})
@@ -683,7 +653,7 @@ func collectProgramWeightASTs(programs []*program.Program) (hasPrograms bool, we
 	}
 	extSeen := make(map[*ast.SourceFile]struct{})
 	var externalDecls []*ast.SourceFile
-	totalEighths := len(fullWeight) * sourceFileWeightUnitEighths
+	totalEighths := len(fullWeight) * program.SourceFileWeightUnitEighths
 	for _, prog := range nonNil {
 		for _, sf := range prog.NonDefaultLibrarySourceFiles() {
 			if sf == nil {
@@ -695,17 +665,17 @@ func collectProgramWeightASTs(programs []*program.Program) (hasPrograms bool, we
 			if !sf.IsDeclarationFile {
 				fullSeen[sf] = struct{}{}
 				fullWeight = append(fullWeight, sf)
-				totalEighths += sourceFileWeightUnitEighths
+				totalEighths += program.SourceFileWeightUnitEighths
 				continue
 			}
 			if _, dup := extSeen[sf]; !dup {
 				extSeen[sf] = struct{}{}
 				externalDecls = append(externalDecls, sf)
-				totalEighths += externalDeclarationWeightEighths(sf)
+				totalEighths += program.ExternalDeclarationWeightEighths(sf)
 			}
 		}
 	}
-	return true, weightUnitsFromEighths(totalEighths), packProgramWeightASTs(fullWeight, externalDecls)
+	return true, program.SourceFileWeightUnitsFromEighths(totalEighths), packProgramWeightASTs(fullWeight, externalDecls)
 }
 
 func extraCheckerMemoryWeight(files int) int {
@@ -725,47 +695,13 @@ func estimateProgramMemoryWeight(typed bool, rootFileCount, targetCount, checker
 	return typedProgramBaseWeight + files + extraCheckers*extraCheckerMemoryWeight(files)
 }
 
-// loadedProgramWeightFiles computes the weighted non-default-library source-file
-// equivalents in an already constructed Program: first-party files keep full
-// 1.0-unit pricing while external/imported .d.ts files scale with per-file
-// metadata overhead plus AST/text syntax size, without double-counting bundled
-// lib.*.d.ts on top of typedProgramBaseWeight.
-func loadedProgramWeightFiles(prog *program.Program) int {
-	if prog == nil {
-		return 0
-	}
-	firstParty := prog.FirstPartySourceFiles()
-	nonDefault := prog.NonDefaultLibrarySourceFiles()
-	if len(firstParty) >= len(nonDefault) {
-		return len(firstParty)
-	}
-	firstPartySet := make(map[*ast.SourceFile]struct{}, len(firstParty))
-	for _, sf := range firstParty {
-		if sf != nil {
-			firstPartySet[sf] = struct{}{}
-		}
-	}
-	totalEighths := 0
-	for _, sf := range nonDefault {
-		if sf == nil {
-			continue
-		}
-		if _, ok := firstPartySet[sf]; ok || !sf.IsDeclarationFile {
-			totalEighths += sourceFileWeightUnitEighths
-		} else {
-			totalEighths += externalDeclarationWeightEighths(sf)
-		}
-	}
-	return weightUnitsFromEighths(totalEighths)
-}
-
 func (e *lintExecution) estimateProgramMemoryWeight(plan *programLintPlan) int {
 	typed := plan.program.CanProvideProgramDiagnostics()
 	checkers := 0
 	if typed {
 		checkers = programCheckerHint(plan.program)
 	}
-	return estimateProgramMemoryWeight(typed, loadedProgramWeightFiles(plan.program), len(plan.files), checkers)
+	return estimateProgramMemoryWeight(typed, program.WeightedSourceFileUnits(plan.program), len(plan.files), checkers)
 }
 
 type scheduledProgramTask struct {
@@ -785,13 +721,13 @@ type liveASTRefs struct {
 	fullProgram     int32 // live Programs holding sf at full 1.0-unit weight (8 eighths)
 	externalProgram int32 // live Programs holding sf as external .d.ts (extWeight eighths)
 	retained        int32 // post-native syntax plugin / retained response AST refs
-	extWeight       int32 // cached externalDeclarationWeightEighths(sf)
+	extWeight       int32 // cached program.ExternalDeclarationWeightEighths(sf)
 }
 
 func (r liveASTRefs) programWeightEighths() int {
 	weight := 0
 	if r.fullProgram > 0 {
-		weight = sourceFileWeightUnitEighths
+		weight = program.SourceFileWeightUnitEighths
 	}
 	if r.externalProgram > 0 && int(r.extWeight) > weight {
 		weight = int(r.extWeight)
@@ -801,7 +737,7 @@ func (r liveASTRefs) programWeightEighths() int {
 
 func (r liveASTRefs) retainedWeightEighths() int {
 	if r.fullProgram == 0 && r.externalProgram == 0 && r.retained > 0 {
-		return sourceFileWeightUnitEighths
+		return program.SourceFileWeightUnitEighths
 	}
 	return 0
 }
@@ -924,8 +860,8 @@ type programReservation struct {
 
 func (a *programAdmission) memUsedLocked() int {
 	return a.privateMemUsed +
-		(7*a.programASTWeightEighths)/(8*sourceFileWeightUnitEighths) +
-		(a.retainedASTWeightEighths+2*sourceFileWeightUnitEighths-1)/(2*sourceFileWeightUnitEighths)
+		(7*a.programASTWeightEighths)/(8*program.SourceFileWeightUnitEighths) +
+		(a.retainedASTWeightEighths+2*program.SourceFileWeightUnitEighths-1)/(2*program.SourceFileWeightUnitEighths)
 }
 
 func (a *programAdmission) recordWavePeakMemLocked() {
@@ -962,12 +898,12 @@ func (a *programAdmission) addProgramASTLocked(sf *ast.SourceFile, externalDecl 
 	var weight int
 	if externalDecl {
 		if newRefs.extWeight == 0 {
-			newRefs.extWeight = int32(externalDeclarationWeightEighths(sf))
+			newRefs.extWeight = int32(program.ExternalDeclarationWeightEighths(sf))
 		}
 		weight = int(newRefs.extWeight)
 		newRefs.externalProgram++
 	} else {
-		weight = sourceFileWeightUnitEighths
+		weight = program.SourceFileWeightUnitEighths
 		newRefs.fullProgram++
 	}
 	a.updateASTRefsLocked(sf, oldRefs, newRefs)
@@ -1877,7 +1813,7 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 				totalEighths += a.addProgramASTLocked(sf, external)
 			}
 			r.programASTs = asts
-			poolShare = (7 * totalEighths) / (8 * sourceFileWeightUnitEighths)
+			poolShare = (7 * totalEighths) / (8 * program.SourceFileWeightUnitEighths)
 		}
 		privateWeight := max(0, actualFullWeight-poolShare)
 		a.privateMemUsed += privateWeight - r.memWeight

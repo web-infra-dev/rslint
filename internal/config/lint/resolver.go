@@ -11,6 +11,7 @@ import (
 	"sort"
 	"sync/atomic"
 
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -350,4 +351,55 @@ func (resolver *Resolver) EnabledRulesForSourcePath(sourcePath string) []rule.Co
 		return nil
 	}
 	return resolved.EnabledRules
+}
+
+// TargetRuleAbsencePredicate returns a concurrency-safe target predicate
+// reporting whether every enabled rule on a target fails disallows, memoized
+// per merged configuration.
+func (resolver *Resolver) TargetRuleAbsencePredicate(disallows func(rule.ConfiguredRule) bool) func(target.File) bool {
+	if resolver == nil || disallows == nil {
+		return nil
+	}
+	var disallowedByMerged collections.SyncMap[*config.MergedConfig, bool]
+	return func(file target.File) bool {
+		resolved, ok := resolver.ResolveTarget(file)
+		if !ok {
+			return false
+		}
+		if resolved.MergedConfig == nil {
+			return true
+		}
+		if disallowed, found := disallowedByMerged.Load(resolved.MergedConfig); found {
+			return !disallowed
+		}
+		disallowed := false
+		for _, configured := range resolved.EnabledRules {
+			if disallows(configured) {
+				disallowed = true
+				break
+			}
+		}
+		disallowedByMerged.Store(resolved.MergedConfig, disallowed)
+		return !disallowed
+	}
+}
+
+// LazyModuleResolutionPredicate returns a concurrency-safe target predicate
+// reporting whether a target has zero enabled native Go rules declaring
+// RequiresModuleResolution, allowing source-only root batches composed solely
+// of such targets to defer direct module resolution.
+func (resolver *Resolver) LazyModuleResolutionPredicate() func(target.File) bool {
+	return resolver.TargetRuleAbsencePredicate(func(configured rule.ConfiguredRule) bool {
+		return !configured.IsEslintPluginRule && configured.RequiresModuleResolution
+	})
+}
+
+// SkipSourceBindingPredicate returns a concurrency-safe target predicate
+// reporting whether a target has zero native Go rules configured (such as pure
+// JS-plugin-only or zero-rule targets), allowing source-only root batches that
+// contain only such targets to skip binder.BindSourceFile.
+func (resolver *Resolver) SkipSourceBindingPredicate() func(target.File) bool {
+	return resolver.TargetRuleAbsencePredicate(func(configured rule.ConfiguredRule) bool {
+		return !configured.IsEslintPluginRule
+	})
 }

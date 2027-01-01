@@ -495,6 +495,7 @@ func (c *ParseCache) bindSourceSnapshotFS(fs vfs.FS) bool {
 // GetResolvedProjectReference) are delegated through interface embedding.
 type cachingCompilerHost struct {
 	compiler.CompilerHost
+	readThrough     *ParseCache
 	asts            *ParseCache
 	sources         *ParseCache
 	readOnlySources bool
@@ -535,7 +536,7 @@ func WithParseCache(host compiler.CompilerHost, cache *ParseCache) compiler.Comp
 // WithCompilerCaches allows a request to reuse content-keyed ASTs across
 // distinct source views. The source cache binds to exactly one filesystem.
 func WithCompilerCaches(host compiler.CompilerHost, asts, sources *ParseCache) compiler.CompilerHost {
-	return withCompilerCaches(host, asts, sources, false)
+	return withCompilerCaches(host, nil, asts, sources, false)
 }
 
 // WithReadOnlyCompilerCaches wraps host with asts and a read-only view of
@@ -543,21 +544,43 @@ func WithCompilerCaches(host compiler.CompilerHost, asts, sources *ParseCache) c
 // disk, while misses fall back to host.FS() without inserting new entries into
 // sources.
 func WithReadOnlyCompilerCaches(host compiler.CompilerHost, asts, sources *ParseCache) compiler.CompilerHost {
-	return withCompilerCaches(host, asts, sources, true)
+	return withCompilerCaches(host, nil, asts, sources, true)
 }
 
-func withCompilerCaches(host compiler.CompilerHost, asts, sources *ParseCache, readOnlySources bool) compiler.CompilerHost {
-	if asts == nil && sources == nil {
+// WithReadThroughCompilerCaches wraps host so GetSourceFile checks shared
+// (read-only) before falling back to local (optional, read-write) or parsing
+// directly, while capturing and reusing immutable source snapshots in sources.
+// shared is never mutated, so speculative or transient edits cannot leak into a
+// long-lived resident cache.
+func WithReadThroughCompilerCaches(host compiler.CompilerHost, shared, local, sources *ParseCache) compiler.CompilerHost {
+	return withCompilerCaches(host, shared, local, sources, false)
+}
+
+// WithReadOnlyReadThroughCompilerCaches wraps host like
+// [WithReadThroughCompilerCaches], except sources is accessed read-only:
+// already-captured source snapshots are returned without reading from disk,
+// while misses fall back to host.FS() without inserting new entries into
+// sources.
+func WithReadOnlyReadThroughCompilerCaches(host compiler.CompilerHost, shared, local, sources *ParseCache) compiler.CompilerHost {
+	return withCompilerCaches(host, shared, local, sources, true)
+}
+
+func withCompilerCaches(host compiler.CompilerHost, readThrough, asts, sources *ParseCache, readOnlySources bool) compiler.CompilerHost {
+	if readThrough == asts {
+		readThrough = nil
+	}
+	if readThrough == nil && asts == nil && sources == nil {
 		return host
 	}
 	if sources != nil && !sources.bindSourceSnapshotFS(host.FS()) {
 		sources = nil
 	}
-	if asts == nil && sources == nil {
+	if readThrough == nil && asts == nil && sources == nil {
 		return host
 	}
 	return &cachingCompilerHost{
 		CompilerHost:    host,
+		readThrough:     readThrough,
 		asts:            asts,
 		sources:         sources,
 		readOnlySources: readOnlySources,
@@ -576,46 +599,7 @@ func WithASTCache(host compiler.CompilerHost, cache *ParseCache) compiler.Compil
 // shared is never mutated, so speculative or transient edits cannot leak into a
 // long-lived resident cache.
 func WithReadThroughASTCache(host compiler.CompilerHost, shared, local *ParseCache) compiler.CompilerHost {
-	if shared == nil && local == nil {
-		return host
-	}
-	if shared == nil {
-		return WithASTCache(host, local)
-	}
-	return &readThroughASTCompilerHost{
-		CompilerHost: host,
-		shared:       shared,
-		local:        local,
-	}
-}
-
-type readThroughASTCompilerHost struct {
-	compiler.CompilerHost
-	shared *ParseCache
-	local  *ParseCache
-}
-
-func (h *readThroughASTCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
-	return HostCurrentDirectory(h.CompilerHost)
-}
-
-func (h *readThroughASTCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
-	text, ok := h.FS().ReadFile(opts.FileName)
-	if !ok {
-		return nil
-	}
-	scriptKind := core.EnsureScriptKindFromFileName(opts.FileName)
-	hash := xxh3.HashString128(text)
-	key := project.NewParseCacheKey(opts, hash, scriptKind)
-	if value, ok := h.shared.m.Load(key); ok {
-		if sourceFile := cachedSourceFile(value); sourceFile != nil {
-			return sourceFile
-		}
-	}
-	if h.local != nil {
-		return h.local.acquireSnapshot(opts, sourceSnapshot{text: text, hash: hash})
-	}
-	return parser.ParseSourceFile(opts, text, scriptKind)
+	return WithReadThroughCompilerCaches(host, shared, local, nil)
 }
 
 // WithSourceSnapshots reuses the invocation's immutable source bytes without
@@ -696,25 +680,35 @@ func (g *sourceSnapshotGeneration) lookup(fileName string) (sourceSnapshot, bool
 	return sourceSnapshot{}, false
 }
 
+func (h *cachingCompilerHost) sourceFileFromSnapshot(opts ast.SourceFileParseOptions, snapshot sourceSnapshot) *ast.SourceFile {
+	scriptKind := core.EnsureScriptKindFromFileName(opts.FileName)
+	if h.readThrough != nil {
+		key := project.NewParseCacheKey(opts, snapshot.hash, scriptKind)
+		if value, ok := h.readThrough.m.Load(key); ok {
+			if sourceFile := cachedSourceFile(value); sourceFile != nil {
+				return sourceFile
+			}
+		}
+	}
+	if h.asts != nil {
+		return h.asts.acquireSnapshot(opts, snapshot)
+	}
+	return parser.ParseSourceFile(opts, snapshot.text, scriptKind)
+}
+
 func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
 	if h.sources != nil {
 		generation := h.sources.currentSourceGeneration() // I7: capture exactly one generation
 		if h.readOnlySources {
 			if snapshot, ok := generation.lookup(opts.FileName.AsString()); ok {
-				if h.asts != nil {
-					return h.asts.acquireSnapshot(opts, snapshot)
-				}
-				return parser.ParseSourceFile(opts, snapshot.text, core.EnsureScriptKindFromFileName(opts.FileName))
+				return h.sourceFileFromSnapshot(opts, snapshot)
 			}
 		} else {
 			snapshot, ok := h.sources.acquireSourceSnapshot(h.FS(), generation, opts.FileName)
 			if !ok {
 				return nil // I1: failed reads are never published
 			}
-			if h.asts != nil {
-				return h.asts.acquireSnapshot(opts, snapshot)
-			}
-			return parser.ParseSourceFile(opts, snapshot.text, core.EnsureScriptKindFromFileName(opts.FileName))
+			return h.sourceFileFromSnapshot(opts, snapshot)
 		}
 	}
 
@@ -722,8 +716,11 @@ func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *as
 	if !ok {
 		return nil // same as the default host, and never cached
 	}
-	if h.asts != nil {
-		return h.asts.acquire(opts, text)
+	if h.readThrough != nil || h.asts != nil {
+		return h.sourceFileFromSnapshot(opts, sourceSnapshot{
+			text: text,
+			hash: xxh3.HashString128(text),
+		})
 	}
 	return parser.ParseSourceFile(opts, text, core.EnsureScriptKindFromFileName(opts.FileName))
 }

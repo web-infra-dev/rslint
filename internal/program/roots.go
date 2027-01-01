@@ -25,6 +25,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
@@ -452,6 +453,7 @@ func (s *rootUniverseSnapshotFS) storeAliasResult(
 	wantDir bool,
 	res snapshotAliasResult,
 ) {
+	name = strings.Clone(name)
 	listing.aliasMu.Lock()
 	if wantDir {
 		if listing.dirAliases == nil {
@@ -861,7 +863,7 @@ func (s *rootUniverseSnapshotFS) GetAccessibleEntries(path tspath.RootedDirector
 		if s.ancestorEntries == nil {
 			s.ancestorEntries = make(map[tspath.PathKey]vfs.Entries)
 		}
-		s.ancestorEntries[key] = merged
+		s.ancestorEntries[tspath.PathKey(strings.Clone(string(key)))] = merged
 		s.ancestorMu.Unlock()
 		return merged
 	}
@@ -1062,10 +1064,14 @@ type RootUniverse struct {
 	fs               vfs.FS
 	currentDirectory tspath.RootedDirectoryPath
 	options          *core.CompilerOptions
-	resolver         *module.DefaultResolver
+	resolver         hostfs.ProgramModuleResolver
 	files            []ModuleFileIdentity
 	fileByPath       map[tspath.PathKey]tspath.RootedFilePath
 	cache            *derivedCache
+}
+
+func newProgramResolver(opts module.ResolverOptions) hostfs.ProgramModuleResolver {
+	return hostfs.NewProgramModuleResolverWithScope(opts)
 }
 
 // NewRootUniverse validates, normalizes, and captures one immutable raw UTF-8
@@ -1081,7 +1087,7 @@ func NewRootUniverse(opts RootUniverseOptions) (*RootUniverse, error) {
 		return nil, errors.New("program: root universe requires compiler options")
 	}
 	fs := opts.Host.FS()
-	if isNilInterface(fs) {
+	if hostfs.IsNilFS(fs) {
 		return nil, errors.New("program: root universe requires a filesystem")
 	}
 	currentDirectory := resolveRootCurrentDirectory(opts.CurrentDirectory, opts.Host, opts.RootFileNames)
@@ -1178,14 +1184,14 @@ func NewRootUniverse(opts RootUniverseOptions) (*RootUniverse, error) {
 		fs:               snapshotFS,
 		currentDirectory: currentDirectory,
 	}
-	clonedOptions := cloneCompilerOptions(opts.CompilerOptions)
+	clonedOptions := CloneCompilerOptions(opts.CompilerOptions)
 	return &RootUniverse{
 		callerHost:       opts.Host,
 		snapshotHost:     snapshotHost,
 		fs:               snapshotFS,
 		currentDirectory: currentDirectory,
 		options:          clonedOptions,
-		resolver: module.NewResolver(module.ResolverOptions{
+		resolver: newProgramResolver(module.ResolverOptions{
 			Host:            &parsedResolutionHost{fs: snapshotFS, currentDirectory: currentDirectory},
 			CompilerOptions: clonedOptions,
 		}),
@@ -1247,17 +1253,23 @@ type SharedResolver struct {
 	fs               vfs.FS
 	currentDirectory tspath.RootedDirectoryPath
 	options          *core.CompilerOptions
-	resolver         *module.DefaultResolver
+	resolver         hostfs.ProgramModuleResolver
+}
+
+// EqualCompilerOptions reports whether r was constructed with compiler options
+// equal to options.
+func (r *SharedResolver) EqualCompilerOptions(options *core.CompilerOptions) bool {
+	return r != nil && options != nil && options.Equals(r.options)
 }
 
 // NewSharedResolver constructs a concurrency-safe module resolver that can be
 // reused across sibling non-universe NewFromRoots batches sharing the same
 // filesystem, rooted current directory, and compiler options.
 func NewSharedResolver(opts SharedResolverOptions) (*SharedResolver, error) {
-	if isNilInterface(opts.FS) {
+	if hostfs.IsNilFS(opts.FS) {
 		return nil, errors.New("program: shared resolver requires a filesystem")
 	}
-	if !isComparableValue(opts.FS) {
+	if !hostfs.IsComparableFS(opts.FS) {
 		return nil, errors.New("program: shared resolver requires a comparable filesystem")
 	}
 	if opts.CompilerOptions == nil {
@@ -1267,12 +1279,12 @@ func NewSharedResolver(opts SharedResolverOptions) (*SharedResolver, error) {
 	if !ok {
 		return nil, errors.New("program: shared resolver requires an absolute current directory")
 	}
-	clonedOptions := cloneCompilerOptions(opts.CompilerOptions)
+	clonedOptions := CloneCompilerOptions(opts.CompilerOptions)
 	return &SharedResolver{
 		fs:               opts.FS,
 		currentDirectory: currentDirectory,
 		options:          clonedOptions,
-		resolver: module.NewResolver(module.ResolverOptions{
+		resolver: newProgramResolver(module.ResolverOptions{
 			Host:            &parsedResolutionHost{fs: opts.FS, currentDirectory: currentDirectory},
 			CompilerOptions: clonedOptions,
 		}),
@@ -1402,10 +1414,13 @@ func redirectConfigName(redirect module.ResolvedProjectReference) tspath.RootedF
 type parsedBackend struct {
 	host                          compiler.CompilerHost
 	fs                            vfs.FS
+	projectRefDts                 *projectReferenceDtsData
+	resolutionFSOnce              sync.Once
+	resFS                         vfs.FS
 	currentDirectory              tspath.RootedDirectoryPath
 	options                       *core.CompilerOptions
 	contentMappers                *module.ContentMapperResolution
-	resolver                      *module.DefaultResolver
+	resolver                      hostfs.ProgramModuleResolver
 	sharedResolver                bool
 	lazyModuleResolution          bool
 	universe                      *RootUniverse
@@ -1445,7 +1460,7 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 	}
 	if opts.Universe != nil {
 		if opts.Universe.resolver == nil || opts.Universe.cache == nil ||
-			isNilInterface(opts.Universe.fs) || isNilInterface(opts.Universe.callerHost) ||
+			hostfs.IsNilFS(opts.Universe.fs) || isNilInterface(opts.Universe.callerHost) ||
 			isNilInterface(opts.Universe.snapshotHost) || opts.Universe.options == nil {
 			return nil, errors.New("program: root universe must be created with NewRootUniverse")
 		}
@@ -1470,7 +1485,7 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		return nil, errors.New("program: root construction requires compiler options")
 	}
 	fs := opts.Host.FS()
-	if isNilInterface(fs) {
+	if hostfs.IsNilFS(fs) {
 		return nil, errors.New("program: root construction requires a filesystem")
 	}
 	currentDirectory := resolveRootCurrentDirectory(opts.CurrentDirectory, opts.Host, opts.RootFileNames)
@@ -1479,7 +1494,7 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		return nil, err
 	}
 
-	var resolver *module.DefaultResolver
+	var resolver hostfs.ProgramModuleResolver
 	var sharedResolver bool
 	var universeCache *derivedCache
 	var resolvedOptions *core.CompilerOptions
@@ -1518,10 +1533,10 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		universeCache = opts.Universe.cache
 		resolvedOptions = opts.Universe.options
 	} else if opts.SharedResolver != nil {
-		if opts.SharedResolver.resolver == nil || isNilInterface(opts.SharedResolver.fs) || opts.SharedResolver.options == nil {
+		if opts.SharedResolver.resolver == nil || hostfs.IsNilFS(opts.SharedResolver.fs) || opts.SharedResolver.options == nil {
 			return nil, errors.New("program: shared resolver must be created with NewSharedResolver")
 		}
-		if !sameInterfaceValue(fs, opts.SharedResolver.fs) {
+		if !hostfs.SameComparableFS(fs, opts.SharedResolver.fs) {
 			return nil, errors.New("program: batch filesystem does not match shared resolver")
 		}
 		if currentDirectory != opts.SharedResolver.currentDirectory {
@@ -1538,8 +1553,8 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		sharedResolver = true
 		resolvedOptions = opts.SharedResolver.options
 	} else {
-		resolvedOptions = cloneCompilerOptions(opts.CompilerOptions)
-		resolver = module.NewResolver(module.ResolverOptions{
+		resolvedOptions = CloneCompilerOptions(opts.CompilerOptions)
+		resolver = newProgramResolver(module.ResolverOptions{
 			Host:            &parsedResolutionHost{fs: fs, currentDirectory: currentDirectory},
 			CompilerOptions: resolvedOptions,
 		})
@@ -1667,13 +1682,6 @@ func isNilInterface(value any) bool {
 	}
 }
 
-func isComparableValue(value any) bool {
-	if value == nil {
-		return true
-	}
-	return reflect.ValueOf(value).Comparable()
-}
-
 func sameInterfaceValue(left, right any) bool {
 	if left == nil || right == nil {
 		return left == right
@@ -1688,7 +1696,9 @@ func sameInterfaceValue(left, right any) bool {
 	return left == right
 }
 
-func cloneCompilerOptions(options *core.CompilerOptions) *core.CompilerOptions {
+// CloneCompilerOptions returns a deep copy of options suitable for caching or
+// mutating independently of the caller's slice/map/pointer fields.
+func CloneCompilerOptions(options *core.CompilerOptions) *core.CompilerOptions {
 	if options == nil {
 		return nil
 	}
@@ -1739,12 +1749,13 @@ func NewFromBoundSources(
 		return nil, errors.New("program: bound-source construction requires a compiler host")
 	}
 	fs := host.FS()
-	if isNilInterface(fs) {
+	if hostfs.IsNilFS(fs) {
 		return nil, errors.New("program: bound-source construction requires a filesystem")
 	}
 	currentDirectory := typeScript.GetCurrentDirectory()
 
 	contentMappers := buildContentMapperResolution(typeScript, nil)
+	projectRefDts := buildProjectReferenceDtsData(typeScript)
 	pkgCache := packagejson.NewInfoCache(fs.CaseSensitivity())
 	hasPkgEntries := false
 	typeScript.PackageJsonCacheEntries(func(_ tspath.PathKey, entry *packagejson.InfoCacheEntry) bool {
@@ -1758,21 +1769,22 @@ func NewFromBoundSources(
 		pkgCache = pkgCache.Clone()
 	}
 	backend := &parsedBackend{
-		host:             host,
-		fs:               fs,
-		currentDirectory: currentDirectory,
-		options:          options,
-		contentMappers:   contentMappers,
-		resolver: module.NewResolver(module.ResolverOptions{
-			Host:             &parsedResolutionHost{fs: fs, currentDirectory: currentDirectory},
-			CompilerOptions:  options,
-			ContentMappers:   contentMappers,
-			PackageJsonCache: pkgCache,
-		}),
+		host:                    host,
+		fs:                      fs,
+		projectRefDts:           projectRefDts,
+		currentDirectory:        currentDirectory,
+		options:                 options,
+		contentMappers:          contentMappers,
 		metadataByPath:          make(map[tspath.PathKey]ast.SourceFileMetaData, len(files)),
 		sourcesByPath:           make(map[tspath.PathKey]*ast.SourceFile, len(files)),
 		recordedResolvedModules: make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(files)),
 	}
+	backend.resolver = newProgramResolver(module.ResolverOptions{
+		Host:             &parsedResolutionHost{fs: backend.resolutionFS(), currentDirectory: currentDirectory},
+		CompilerOptions:  options,
+		ContentMappers:   contentMappers,
+		PackageJsonCache: pkgCache,
+	})
 	normalized, err := normalizeSourceFiles(files)
 	if err != nil {
 		return nil, err
@@ -1868,7 +1880,7 @@ func (p *parsedBackend) sourceFileMetaData(fileName tspath.RootedFilePath) ast.S
 	return sourceFileMetaDataFor(p.resolver, p.options, fileName)
 }
 
-func sourceFileMetaDataFor(resolver *module.DefaultResolver, options *core.CompilerOptions, fileName tspath.RootedFilePath) ast.SourceFileMetaData {
+func sourceFileMetaDataFor(resolver hostfs.ProgramModuleResolver, options *core.CompilerOptions, fileName tspath.RootedFilePath) ast.SourceFileMetaData {
 	packageJSONScope := resolver.GetPackageScopeForPath(fileName.Directory())
 	moduleResolutionKind := options.GetModuleResolutionKind()
 

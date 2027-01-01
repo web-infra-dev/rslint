@@ -97,6 +97,12 @@ type ProjectBuildRequest struct {
 	// RightSizeCheckerPools. Leave false (the default) when built Programs may
 	// be reused across multiple runs.
 	ReclaimCheckers bool
+	// RetainBuildCache keeps the Session's AST ParseCache populated after the
+	// final planned load completes (instead of calling ReleaseBuildCache inside
+	// PlanLoads) so callers that post-process loaded bindings—such as API alias
+	// reconciliation via NewReadThroughASTSession—can reuse unchanged ASTs on
+	// the final load before releasing the build cache explicitly.
+	RetainBuildCache bool
 	// LazyModuleResolution defers per-file direct import and string-literal
 	// module-augmentation resolution in source-only root Programs until first
 	// query. Callers must only enable this when the supplied filesystem view is
@@ -507,7 +513,7 @@ func (s *Session) resolveProjectSetFSCache(
 		return nil, nil, batchResolverVersion{}
 	}
 	targetFS := afterGen.compilerFS()
-	if isNilFS(targetFS) || !isComparableFS(targetFS) {
+	if hostfs.IsNilFS(targetFS) || !hostfs.IsComparableFS(targetFS) {
 		return nil, nil, batchResolverVersion{}
 	}
 	for _, cp := range compilerPrograms {
@@ -515,7 +521,7 @@ func (s *Session) resolveProjectSetFSCache(
 			continue
 		}
 		host := cp.Host()
-		if host == nil || !sameComparableFS(host.FS(), targetFS) {
+		if host == nil || !hostfs.SameComparableFS(host.FS(), targetFS) {
 			return nil, nil, batchResolverVersion{}
 		}
 	}

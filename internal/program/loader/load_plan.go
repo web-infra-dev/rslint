@@ -215,7 +215,9 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	releaseWhenComplete := func() {
 		if remainingLoads.Add(-1) == 0 {
 			sharedFSCaches.release()
-			s.ReleaseBuildCache()
+			if !request.RetainBuildCache {
+				s.ReleaseBuildCache()
+			}
 		}
 	}
 	snapshots := newOneShotSnapshotTracker(request.OneShot, s, cwd)
@@ -292,7 +294,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								LintTargetBySourcePath: make(map[string]target.File, len(batch)*2),
 							}
 							for _, file := range batch {
-								storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
+								binding.storeSourceTargetMapping(file.Path, file.CanonicalPath, file)
 							}
 							var universe *lintprogram.RootUniverse
 							if hasCrossFilePolicy {
@@ -368,7 +370,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					var err error
 					binding := LoadResult{LintTargetBySourcePath: make(map[string]target.File)}
 					for _, file := range files {
-						storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
+						binding.storeSourceTargetMapping(file.Path, file.CanonicalPath, file)
 					}
 					cs := hostfs.VFSCaseSensitivity(s.FS())
 					groups := groupUnboundTargets(files, cwd, cs)
@@ -430,7 +432,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				demand = max(demand, directRoots)
 				poolFactory = lintprogram.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(demand, request.allowCheckerPoolShrink(), &memCache)
 			} else {
-				poolFactory = lintprogram.NewRightSizedCheckerPoolFactoryWithMemoryCache(demand, reclaimableTargetPaths(files), request.allowCheckerPoolShrink(), &memCache)
+				poolFactory = lintprogram.NewRightSizedCheckerPoolFactoryWithMemoryCache(0, nil, request.allowCheckerPoolShrink(), &memCache)
 			}
 			plannedCheckers = lintprogram.PlannedCheckerCountWithMemoryCache(
 				request.SingleThreaded,

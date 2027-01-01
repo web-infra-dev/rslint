@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1333,6 +1335,60 @@ func TestHandleLint_OverlappingCanonicalFilesPreserveEachTargetsBuffer(t *testin
 				if got := response.Output["b.ts"]; got != "let second = \"B\"; debugger;\n" {
 					t.Fatalf("Output[b.ts] = %q, want %q", got, "let second = \"B\"; debugger;\n")
 				}
+			}
+		})
+	}
+}
+
+func TestHandleLint_OverlappingCanonicalFilesMixedProjectAndUnbound(t *testing.T) {
+	root := t.TempDir()
+	zPath := filepath.Join(root, "z.ts")
+	aPath := filepath.Join(root, "a.ts")
+	cPath := filepath.Join(root, "c.ts")
+	writeProgramTestFiles(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["z.ts"]}`,
+		"z.ts":          "export const z = 0;\n",
+		"a.ts":          "export const a = 0;\n",
+		"c.ts":          "export const c = 0;\n",
+	})
+
+	config := json.RawMessage(`[{"files":["**/*.ts"],"languageOptions":{"parserOptions":{"project":["./tsconfig.json"]}}}]`)
+	for _, fixMode := range []bool{false, true} {
+		mode := "lint"
+		if fixMode {
+			mode = "fix"
+		}
+		t.Run(mode, func(t *testing.T) {
+			response, err := (&Handler{}).HandleLintWithContext(context.Background(), api.LintRequest{
+				Files:          []string{zPath, aPath},
+				CanonicalFiles: []string{aPath, cPath},
+				FileContents: map[string]string{
+					zPath: "export const z = 1;\n",
+					aPath: "export const a = ;\n",
+				},
+				WorkingDirectory:          root,
+				ConfigDirectory:           root,
+				Config:                    config,
+				Fix:                       fixMode,
+				IncludeEncodedSourceFiles: true,
+			}, nil)
+			if err != nil {
+				t.Fatalf("HandleLintWithContext(%s): %v", mode, err)
+			}
+			if !reflect.DeepEqual(response.LintedFiles, []string{"a.ts", "z.ts"}) {
+				t.Fatalf("LintedFiles = %v, want [\"a.ts\", \"z.ts\"]", response.LintedFiles)
+			}
+			if len(response.EncodedSourceFiles["a.ts"]) == 0 || len(response.EncodedSourceFiles["z.ts"]) == 0 {
+				t.Fatalf("EncodedSourceFiles keys = %v, want non-empty ASTs for a.ts and z.ts", slices.Collect(maps.Keys(response.EncodedSourceFiles)))
+			}
+			hasSyntaxOnA := false
+			for _, diag := range response.Diagnostics {
+				if diag.FilePath == "a.ts" {
+					hasSyntaxOnA = true
+				}
+			}
+			if !hasSyntaxOnA {
+				t.Fatalf("diagnostics = %+v, want syntax diagnostic on a.ts", response.Diagnostics)
 			}
 		})
 	}
@@ -3479,6 +3535,8 @@ func TestHandleLint_FixFalseMultiProjectLocalReconciliationPreservesSnapshotAndR
 			mu                sync.Mutex
 			programCounts     []int
 			rebuiltProg       *lintprogram.Program
+			reconcileBefore   *lintprogram.Program
+			reconcileAfter    *lintprogram.Program
 			hookCalls         atomic.Int32
 			reconcileRebuilds atomic.Int32
 		)
@@ -3490,8 +3548,11 @@ func TestHandleLint_FixFalseMultiProjectLocalReconciliationPreservesSnapshotAndR
 		// before p's beforeReconcileLoad runs. Mutating shared.ts and
 		// q/extra1.ts here verifies that:
 		//  (a) p's local alias rebuild actually runs and reads the frozen
-		//      pre-load shared.ts snapshot rather than post-save disk, and
-		//  (b) the rebuilt Program detaches the request-wide snapshot reader
+		//      pre-load shared.ts snapshot rather than post-save disk,
+		//  (b) unchanged ASTs (p/main.ts and shared.ts) are reused by pointer
+		//      identity read-through from the parent ParseCache even on the
+		//      final streamed load, and
+		//  (c) the rebuilt Program detaches the request-wide snapshot reader
 		//      after building, keeping its own dependency (shared.ts) frozen
 		//      while no longer pinning unrelated sibling q/extra1.ts.
 		handler := &Handler{
@@ -3520,6 +3581,12 @@ func TestHandleLint_FixFalseMultiProjectLocalReconciliationPreservesSnapshotAndR
 			onReconcileRebuild: func() {
 				reconcileRebuilds.Add(1)
 			},
+			onReconcileProgram: func(before, after *lintprogram.Program) {
+				mu.Lock()
+				reconcileBefore = before
+				reconcileAfter = after
+				mu.Unlock()
+			},
 		}
 
 		response, err := handler.HandleLintWithContext(t.Context(), api.LintRequest{
@@ -3545,9 +3612,26 @@ func TestHandleLint_FixFalseMultiProjectLocalReconciliationPreservesSnapshotAndR
 		mu.Lock()
 		gotCounts := append([]int(nil), programCounts...)
 		retainedRebuilt := rebuiltProg
+		gotBefore := reconcileBefore
+		gotAfter := reconcileAfter
 		mu.Unlock()
 		if len(gotCounts) != 2 || gotCounts[0] != 1 || gotCounts[1] != 1 {
 			t.Fatalf("onGenerationBinding program counts = %v, want [1 1] via provider.loads", gotCounts)
+		}
+		if gotBefore == nil || gotAfter == nil {
+			t.Fatal("expected before and after Programs from onReconcileProgram")
+		}
+		normPMain := tspath.NormalizePath(filepath.Join(pDir, "main.ts"))
+		normShared := tspath.NormalizePath(sharedPath)
+		beforeMain := gotBefore.GetSourceFile(normPMain)
+		afterMain := gotAfter.GetSourceFile(normPMain)
+		if beforeMain == nil || afterMain != beforeMain {
+			t.Fatalf("streamed final-load reconciliation did not reuse p/main.ts AST pointer: before=%p after=%p", beforeMain, afterMain)
+		}
+		beforeShared := gotBefore.GetSourceFile(normShared)
+		afterShared := gotAfter.GetSourceFile(normShared)
+		if beforeShared == nil || afterShared != beforeShared {
+			t.Fatalf("streamed final-load reconciliation did not reuse shared.ts AST pointer: before=%p after=%p", beforeShared, afterShared)
 		}
 		floatingFiles := map[string]bool{}
 		for _, diag := range response.Diagnostics {
@@ -3681,6 +3765,304 @@ func TestHandleLint_FixFalseMultiProjectLocalReconciliationPreservesSnapshotAndR
 		}
 		if errPinned.Load() != nil {
 			t.Fatal("errPinned was not cleared after all loads finished with an error")
+		}
+	})
+}
+
+func TestHandleLint_SingleProjectLocalReconciliationReusesUnchangedASTs(t *testing.T) {
+	for _, fixMode := range []bool{false, true} {
+		mode := "lint"
+		if fixMode {
+			mode = "fix"
+		}
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(root); err == nil {
+				root = resolved
+			}
+			pDir := filepath.Join(root, "p")
+			if err := os.MkdirAll(pDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeProgramTestFiles(t, root, map[string]string{
+				"shared.ts":            "export declare function read(): Promise<void>;\n",
+				"p/tsconfig.json":      `{"compilerOptions":{"target":"ES2022","strict":true,"module":"ESNext","moduleResolution":"Bundler","preserveSymlinks":true},"files":["main.ts","pkg_b/index.ts"]}`,
+				"p/main.ts":            "import './pkg_a/entry';\nimport './pkg_b/entry';\nimport { read } from '../shared';\nread();\n",
+				"p/pkg_a/package.json": `{"name":"same-pkg","version":"1.0.0","exports":{".":"./index.ts"}}`,
+				"p/pkg_a/entry.ts":     "import 'same-pkg';\n",
+				"p/pkg_a/index.ts":     "export const disk = 0;\n",
+				"p/pkg_b/package.json": `{"name":"same-pkg","version":"1.0.0","exports":{".":"./index.ts"}}`,
+				"p/pkg_b/entry.ts":     "import 'same-pkg';\n",
+			})
+			pRealPkgIndex := filepath.Join(pDir, "pkg_a", "index.ts")
+			pSubPkgIndex := filepath.Join(pDir, "pkg_b", "index.ts")
+			if err := os.Symlink(pRealPkgIndex, pSubPkgIndex); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+
+			config := json.RawMessage(`[{
+				"files":["**/*.ts"],
+				"plugins":["@typescript-eslint"],
+				"languageOptions":{"parserOptions":{"project":["./p/tsconfig.json"]}},
+				"rules":{
+					"@typescript-eslint/no-floating-promises":"error"
+				}
+			}]`)
+
+			var (
+				mu                sync.Mutex
+				reconcileBefore   *lintprogram.Program
+				reconcileAfter    *lintprogram.Program
+				reconcileRebuilds atomic.Int32
+			)
+			handler := &Handler{
+				onReconcileRebuild: func() {
+					reconcileRebuilds.Add(1)
+				},
+				onReconcileProgram: func(before, after *lintprogram.Program) {
+					mu.Lock()
+					if reconcileBefore == nil {
+						reconcileBefore = before
+						reconcileAfter = after
+					}
+					mu.Unlock()
+				},
+			}
+
+			response, err := handler.HandleLintWithContext(t.Context(), api.LintRequest{
+				Files:            []string{pSubPkgIndex, filepath.Join(pDir, "main.ts")},
+				WorkingDirectory: root,
+				ConfigDirectory:  root,
+				Config:           config,
+				FileContents: map[string]string{
+					pSubPkgIndex:  "import { read } from '../../shared';\nread();\n",
+					pRealPkgIndex: "export const sibling = 'B';\n",
+				},
+				Fix: fixMode,
+			}, nil)
+			if err != nil {
+				t.Fatalf("HandleLintWithContext(%s): %v", mode, err)
+			}
+			if got := reconcileRebuilds.Load(); got == 0 {
+				t.Fatalf("onReconcileRebuild calls = %d, want >= 1", got)
+			}
+			mu.Lock()
+			gotBefore := reconcileBefore
+			gotAfter := reconcileAfter
+			mu.Unlock()
+			if gotBefore == nil || gotAfter == nil {
+				t.Fatal("expected before and after Programs from onReconcileProgram")
+			}
+
+			normPMain := tspath.NormalizePath(filepath.Join(pDir, "main.ts"))
+			normShared := tspath.NormalizePath(filepath.Join(root, "shared.ts"))
+			beforeMain := gotBefore.GetSourceFile(normPMain)
+			afterMain := gotAfter.GetSourceFile(normPMain)
+			if beforeMain == nil || afterMain != beforeMain {
+				t.Fatalf("%s: reconciliation did not reuse p/main.ts AST pointer: before=%p after=%p", mode, beforeMain, afterMain)
+			}
+			beforeShared := gotBefore.GetSourceFile(normShared)
+			afterShared := gotAfter.GetSourceFile(normShared)
+			if beforeShared == nil || afterShared != beforeShared {
+				t.Fatalf("%s: reconciliation did not reuse shared.ts AST pointer: before=%p after=%p", mode, beforeShared, afterShared)
+			}
+			floatingFiles := map[string]bool{}
+			for _, diag := range response.Diagnostics {
+				if diag.RuleName == "@typescript-eslint/no-floating-promises" {
+					floatingFiles[diag.FilePath] = true
+				}
+			}
+			if !floatingFiles["p/pkg_b/index.ts"] || !floatingFiles["p/main.ts"] {
+				t.Fatalf("%s: floating-promises files = %v, want both p/pkg_b/index.ts and p/main.ts", mode, floatingFiles)
+			}
+		})
+	}
+}
+
+type nextSourceFSCountingVFS struct {
+	vfs.FS
+	renewals *atomic.Int32
+}
+
+var (
+	_ hostfs.SourceView               = (*nextSourceFSCountingVFS)(nil)
+	_ hostfs.SourceSnapshotFSProvider = (*nextSourceFSCountingVFS)(nil)
+	_ utils.BOMSource                 = (*nextSourceFSCountingVFS)(nil)
+)
+
+func (f *nextSourceFSCountingVFS) SourceSnapshotFS() vfs.FS { return f.FS }
+
+func (f *nextSourceFSCountingVFS) ReadSourceBOM(path string) (bool, error) {
+	return utils.ReadSourceBOM(f.FS, path)
+}
+
+func (f *nextSourceFSCountingVFS) InvalidateSourceFS(timestampsOnly bool) {
+	hostfs.InvalidateSourceFS(f.FS, timestampsOnly)
+}
+
+func (f *nextSourceFSCountingVFS) NextSourceFS() vfs.FS {
+	f.renewals.Add(1)
+	return &nextSourceFSCountingVFS{
+		FS:       hostfs.NextSourceFS(f.FS),
+		renewals: f.renewals,
+	}
+}
+
+func TestHandleLint_SingleSourceGenerationRenewalOnCleanup(t *testing.T) {
+	t.Run("lint_two_files_zero_rules", func(t *testing.T) {
+		root := t.TempDir()
+		aPath := filepath.Join(root, "a.ts")
+		bPath := filepath.Join(root, "b.ts")
+		writeProgramTestFiles(t, root, map[string]string{
+			"a.ts": "export const a = 1;\n",
+			"b.ts": "export const b = 2;\n",
+		})
+
+		var renewals atomic.Int32
+		handler := &Handler{
+			wrapSourceFS: func(fs vfs.FS) vfs.FS {
+				return &nextSourceFSCountingVFS{FS: fs, renewals: &renewals}
+			},
+		}
+		resp, err := handler.HandleLintWithContext(t.Context(), api.LintRequest{
+			Files:            []string{aPath, bPath},
+			WorkingDirectory: root,
+			ConfigDirectory:  root,
+			Config:           json.RawMessage(`[{"files":["**/*.ts"]}]`),
+			FileContents: map[string]string{
+				aPath: "export const a = 10;\n",
+				bPath: "export const b = 20;\n",
+			},
+			Fix: false,
+		}, nil)
+		if err != nil {
+			t.Fatalf("HandleLintWithContext: %v", err)
+		}
+		if len(resp.LintedFiles) != 2 || len(resp.Diagnostics) != 0 {
+			t.Fatalf("resp = (files=%v, diags=%d), want 2 files and 0 diagnostics", resp.LintedFiles, len(resp.Diagnostics))
+		}
+		if got := renewals.Load(); got != 1 {
+			t.Fatalf("NextSourceFS renewals = %d, want 1", got)
+		}
+	})
+
+	t.Run("fix_no_edits_two_files_zero_rules", func(t *testing.T) {
+		root := t.TempDir()
+		aPath := filepath.Join(root, "a.ts")
+		bPath := filepath.Join(root, "b.ts")
+		writeProgramTestFiles(t, root, map[string]string{
+			"a.ts": "export const a = 1;\n",
+			"b.ts": "export const b = 2;\n",
+		})
+
+		var renewals atomic.Int32
+		handler := &Handler{
+			wrapSourceFS: func(fs vfs.FS) vfs.FS {
+				return &nextSourceFSCountingVFS{FS: fs, renewals: &renewals}
+			},
+		}
+		resp, err := handler.HandleLintWithContext(t.Context(), api.LintRequest{
+			Files:            []string{aPath, bPath},
+			WorkingDirectory: root,
+			ConfigDirectory:  root,
+			Config:           json.RawMessage(`[{"files":["**/*.ts"]}]`),
+			FileContents: map[string]string{
+				aPath: "export const a = 10;\n",
+				bPath: "export const b = 20;\n",
+			},
+			Fix: true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("HandleLintWithContext: %v", err)
+		}
+		if len(resp.LintedFiles) != 2 || len(resp.Diagnostics) != 0 {
+			t.Fatalf("resp = (files=%v, diags=%d), want 2 files and 0 diagnostics", resp.LintedFiles, len(resp.Diagnostics))
+		}
+		if got := renewals.Load(); got != 1 {
+			t.Fatalf("NextSourceFS renewals = %d, want 1", got)
+		}
+	})
+
+	t.Run("streamed_multi_project_lint_zero_rules", func(t *testing.T) {
+		root := t.TempDir()
+		pFile := filepath.Join(root, "p", "a.ts")
+		qFile := filepath.Join(root, "q", "b.ts")
+		writeProgramTestFiles(t, root, map[string]string{
+			"p/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+			"p/a.ts":          "export const a = 1;\n",
+			"q/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+			"q/b.ts":          "export const b = 2;\n",
+		})
+
+		var renewals atomic.Int32
+		var generationBindings atomic.Int32
+		handler := &Handler{
+			wrapSourceFS: func(fs vfs.FS) vfs.FS {
+				return &nextSourceFSCountingVFS{FS: fs, renewals: &renewals}
+			},
+			onGenerationBinding: func(int) {
+				generationBindings.Add(1)
+			},
+		}
+		resp, err := handler.HandleLintWithContext(t.Context(), api.LintRequest{
+			Files:            []string{pFile, qFile},
+			WorkingDirectory: root,
+			ConfigDirectory:  root,
+			Config: json.RawMessage(`[{
+				"files":["**/*.ts"],
+				"languageOptions":{"parserOptions":{"project":["./p/tsconfig.json","./q/tsconfig.json"]}}
+			}]`),
+			FileContents: map[string]string{
+				pFile: "export const a = 10;\n",
+				qFile: "export const b = 20;\n",
+			},
+			Fix: false,
+		}, nil)
+		if err != nil {
+			t.Fatalf("HandleLintWithContext: %v", err)
+		}
+		if len(resp.LintedFiles) != 2 || len(resp.Diagnostics) != 0 {
+			t.Fatalf("resp = (files=%v, diags=%d), want 2 files and 0 diagnostics", resp.LintedFiles, len(resp.Diagnostics))
+		}
+		if got := generationBindings.Load(); got != 2 {
+			t.Fatalf("onGenerationBinding calls = %d, want 2 (streamed multi-project path)", got)
+		}
+		if got := renewals.Load(); got != 1 {
+			t.Fatalf("NextSourceFS renewals = %d, want 1", got)
+		}
+	})
+
+	t.Run("canceled_context_still_cleans_up_once", func(t *testing.T) {
+		root := t.TempDir()
+		aPath := filepath.Join(root, "a.ts")
+		writeProgramTestFiles(t, root, map[string]string{
+			"a.ts": "export const a = 1;\n",
+		})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		var renewals atomic.Int32
+		handler := &Handler{
+			wrapSourceFS: func(fs vfs.FS) vfs.FS {
+				return &nextSourceFSCountingVFS{FS: fs, renewals: &renewals}
+			},
+		}
+		_, err := handler.HandleLintWithContext(ctx, api.LintRequest{
+			Files:            []string{aPath},
+			WorkingDirectory: root,
+			ConfigDirectory:  root,
+			Config:           json.RawMessage(`[{"files":["**/*.ts"]}]`),
+			FileContents: map[string]string{
+				aPath: "export const a = 10;\n",
+			},
+			Fix: false,
+		}, nil)
+		if err == nil {
+			t.Fatal("expected error for canceled context")
+		}
+		if got := renewals.Load(); got != 1 {
+			t.Fatalf("NextSourceFS renewals on canceled context = %d, want 1", got)
 		}
 	})
 }

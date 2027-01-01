@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	api "github.com/web-infra-dev/rslint/internal/api"
 	"github.com/web-infra-dev/rslint/internal/api/plugin"
 	"github.com/web-infra-dev/rslint/internal/ipc"
@@ -29,6 +30,12 @@ type Handler struct {
 	// onReconcileRebuild is an optional test hook invoked whenever
 	// reconcileBinding rebuilds a Program locally to resolve target mismatches.
 	onReconcileRebuild func()
+	// onReconcileProgram is an optional test hook invoked with the original and
+	// locally reconciled Programs whenever reconcileBinding replaces a Program.
+	onReconcileProgram func(before, after *lintprogram.Program)
+	// wrapSourceFS is an optional test hook that wraps the request's source VFS
+	// immediately before constructing loader.Session.
+	wrapSourceFS func(vfs.FS) vfs.FS
 }
 
 func (h *Handler) HandlePluginTypeServices(ctx context.Context, msg *ipc.Message) (any, error) {

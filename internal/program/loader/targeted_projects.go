@@ -20,16 +20,42 @@ type projectTargetBinding struct {
 	owners  []int
 }
 
-func reclaimableTargetPaths(files []target.File) []string {
+func reclaimableTargetPaths(raw *compiler.Program, files []target.File) []string {
 	if len(files) == 0 {
 		return nil
 	}
+	var cwd string
+	cs := tspath.CaseSensitive
+	if raw != nil {
+		cwd = raw.GetCurrentDirectory().AsString()
+		if host := raw.Host(); host != nil && !hostfs.IsNilFS(host.FS()) {
+			cs = hostfs.VFSCaseSensitivity(host.FS())
+		}
+	}
+	resolveExact := func(p string) string {
+		if raw == nil || p == "" {
+			return ""
+		}
+		if sf := raw.GetSourceFileByPath(hostfs.PathKey(p, cwd, cs)); sf != nil {
+			return sf.FileName().AsString()
+		}
+		return ""
+	}
 	paths := make([]string, 0, len(files))
 	for _, f := range files {
-		if f.Path != "" {
-			paths = append(paths, f.Path)
+		if exact := resolveExact(f.Path); exact != "" {
+			paths = append(paths, exact)
+			continue
 		}
 		if f.CanonicalPath != "" && f.CanonicalPath != f.Path {
+			if exact := resolveExact(f.CanonicalPath); exact != "" {
+				paths = append(paths, exact)
+				continue
+			}
+		}
+		if f.Path != "" {
+			paths = append(paths, f.Path)
+		} else if f.CanonicalPath != "" {
 			paths = append(paths, f.CanonicalPath)
 		}
 	}
@@ -150,7 +176,7 @@ func (c *buildContext) createProjectProgramFromParsedConfigWithPool(
 		sourceReferences,
 		compiler.ProgramFactories{
 			CreateCheckerPool:    createCheckerPool,
-			CreateModuleResolver: newProgramModuleResolver,
+			CreateModuleResolver: hostfs.NewProgramModuleResolver,
 		},
 	)
 }
@@ -634,7 +660,7 @@ func (execution *targetedProjectExecution) configureReclaimablePools(
 		}
 		if setIndex < len(set.programs) && set.programs[setIndex] != nil {
 			matched := boundByProject[projectIndex]
-			set.programs[setIndex].ConfigureReclaimableTargets(len(matched), reclaimableTargetPaths(matched))
+			set.programs[setIndex].ConfigureReclaimableTargets(len(matched), reclaimableTargetPaths(execution.slots[projectIndex].program, matched))
 		}
 		setIndex++
 	}

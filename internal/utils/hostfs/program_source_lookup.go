@@ -26,8 +26,11 @@ func NewProgramSourceLookup(program *compiler.Program, fs vfs.FS) *ProgramSource
 // The caller must have received a reused graph from Program.UpdateProgram:
 // membership and resolution are unchanged, but source objects may be replaced.
 func (lookup *ProgramSourceLookup) UpdateProgramForReusedGraph(program *compiler.Program, fs vfs.FS) {
-	lookup.program = program
 	lookup.fs = fs
+	if lookup.program == program {
+		return
+	}
+	lookup.program = program
 	for canonicalID, sourceFile := range lookup.canonicalSources {
 		lookup.canonicalSources[canonicalID] = program.GetSourceFileByPath(sourceFile.PathKey())
 	}
