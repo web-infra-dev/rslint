@@ -76,11 +76,17 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			return collected
 		}
 		if len(indices) == 1 || req.SingleThreaded {
-			remainingByProg := make(map[*program.Program]int, len(indices))
-			for _, progIndex := range indices {
-				remainingByProg[req.Programs[progIndex]]++
+			remainingBySlot := make([]int, len(indices))
+			{
+				lastSlotByProg := make(map[*program.Program]int, len(indices))
+				for slot, progIndex := range indices {
+					lastSlotByProg[req.Programs[progIndex]] = slot
+				}
+				for _, lastSlot := range lastSlotByProg {
+					remainingBySlot[lastSlot] = 1
+				}
 			}
-			for _, progIndex := range indices {
+			for slot, progIndex := range indices {
 				if ctx.Err() != nil {
 					break
 				}
@@ -94,35 +100,39 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 					}
 				}
 				collected[progIndex] = runTypeCheckForProgramWithContext(ctx, prog, req.ProjectSources)
-				remainingByProg[prog]--
-				if !req.RetainsPrograms && remainingByProg[prog] == 0 {
+				if !req.RetainsPrograms && remainingBySlot[slot] == 1 {
 					req.Reservation.releaseProgramCheckerMemory(prog)
 				}
 			}
 			return collected
 		}
 		outer := req.Reservation
-		remainingByProg := make(map[*program.Program]*atomic.Int32, len(indices))
-		for _, progIndex := range indices {
-			prog := req.Programs[progIndex]
-			if counter := remainingByProg[prog]; counter != nil {
+		counters := make([]*atomic.Int32, len(indices))
+		{
+			remainingByProg := make(map[*program.Program]*atomic.Int32, len(indices))
+			for slot, progIndex := range indices {
+				prog := req.Programs[progIndex]
+				counter := remainingByProg[prog]
+				if counter == nil {
+					counter = &atomic.Int32{}
+					remainingByProg[prog] = counter
+				}
 				counter.Add(1)
-			} else {
-				c := &atomic.Int32{}
-				c.Store(1)
-				remainingByProg[prog] = c
+				counters[slot] = counter
 			}
 		}
 		outer.beginChildPrograms(len(indices))
 		defer outer.endChildProgramsReleasing(!req.RetainsPrograms)
 		var wg sync.WaitGroup
 		var panics workerPanic
-		for _, progIndex := range indices {
+		for slot, progIndex := range indices {
 			if ctx.Err() != nil || panics.aborted.Load() {
 				break
 			}
 			prog := req.Programs[progIndex]
 			req.Programs[progIndex] = nil
+			counter := counters[slot]
+			counters[slot] = nil
 			perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
 			cost := cappedMulUint64(count, perChecker, math.MaxUint64)
 			checkers := max(1, programCheckerHint(prog))
@@ -131,12 +141,11 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 				break
 			}
 			if panics.aborted.Load() {
-				child.finishChildReleasing(!req.RetainsPrograms && remainingByProg[prog].Add(-1) == 0)
+				child.finishChildReleasing(!req.RetainsPrograms && counter.Add(-1) == 0)
 				break
 			}
 			programIndex := progIndex
 			programRef := prog
-			counter := remainingByProg[prog]
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -145,6 +154,7 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 					child.finishChildReleasing(release)
 				}()
 				panics.run(func() {
+					defer func() { programRef = nil }()
 					if ctx.Err() != nil {
 						return
 					}

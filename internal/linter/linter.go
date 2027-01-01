@@ -696,6 +696,8 @@ func runLintRulesInProgramWithAutofix(
 			if opts.checkerFreeWorkers > 0 {
 				desired := min(workerCount, opts.checkerFreeWorkers)
 				workerCount = opts.reservation.claimShards(min(len(plainTasks), desired))
+			} else if opts.reservation != nil && opts.reservation.parent != nil {
+				workerCount = opts.reservation.claimShards(min(len(plainTasks), workerCount))
 			}
 			if workerCount < 2 {
 				shards = append(shards, lintShard{files: plainTasks})
