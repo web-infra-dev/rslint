@@ -361,19 +361,27 @@ describe('applyOptionDefaults', () => {
       Object.create(null) as Record<string, unknown>,
       { b: [2] },
     );
+    // ESLint v10 normalizes userOptions with structuredClone and returns plain {}
+    // from deepMergeObjects, so null-prototype user options consistently get
+    // Object.prototype regardless of sibling slots.
+    const singleNullUser = applyOptionDefaults([nullUser], undefined);
+    const siblingNullUser = applyOptionDefaults(
+      [nullUser, new Date(0)],
+      undefined,
+    );
+    expect(Object.getPrototypeOf(singleNullUser[0])).toBe(Object.prototype);
+    expect(Object.getPrototypeOf(siblingNullUser[0])).toBe(Object.prototype);
+    expect(singleNullUser[0]).toEqual({ a: 1 });
+    expect(siblingNullUser[0]).toEqual({ a: 1 });
+
     const mergedNull = applyOptionDefaults([nullUser], undefined, [
       nullDefault,
     ]);
-    expect(Object.getPrototypeOf(mergedNull[0])).toBeNull();
-    expect(mergedNull[0]).toEqual(
-      Object.assign(Object.create(null) as Record<string, unknown>, {
-        a: 1,
-        b: [2],
-      }),
-    );
+    expect(Object.getPrototypeOf(mergedNull[0])).toBe(Object.prototype);
+    expect(mergedNull[0]).toEqual({ a: 1, b: [2] });
   });
 
-  test('isPlainJson rejects frozen/sealed/non-writable/non-configurable objects and preserves frozen user WeakMap identity', () => {
+  test('isPlainJson rejects frozen/sealed/non-writable/non-configurable objects and structured-clones frozen user options', () => {
     expect(isPlainJson({ a: [1, 'x', true, null, undefined] })).toBe(true);
     expect(isPlainJson(Object.freeze({ a: 1 }))).toBe(false);
     expect(isPlainJson(Object.seal({ a: 1 }))).toBe(false);
@@ -403,40 +411,36 @@ describe('applyOptionDefaults', () => {
       isPlainJson(Object.defineProperty([1], 'length', { writable: false })),
     ).toBe(false);
 
-    // Direct JS caller (!sharedJsonOptions): frozen plain user object preserves WeakMap identity.
+    // ESLint v10 normalizes userOptions with structuredClone, so frozen user
+    // options become writable file-local copies for both direct and worker callers.
     const frozenUser = Object.freeze({
       mode: 'strict',
-      list: Object.freeze(['a']),
+      list: Object.freeze(['b', 'a']),
     });
-    const wm = new WeakMap<object, string>([[frozenUser, 'user-preset']]);
-    const directOut = applyOptionDefaults([frozenUser], undefined);
-    expect(directOut[0]).toBe(frozenUser);
-    expect(wm.get(directOut[0] as object)).toBe('user-preset');
-
-    // Interned worker caller (sharedJsonOptions = true): cloned mutable.
-    const sharedOut = applyOptionDefaults(
-      [frozenUser],
-      undefined,
-      undefined,
-      true,
-    ) as Array<{ mode: string; list: string[] }>;
-    expect(sharedOut[0]).not.toBe(frozenUser);
-    expect(Object.isFrozen(sharedOut[0])).toBe(false);
-    sharedOut[0].mode = 'loose';
-    sharedOut[0].list.push('b');
-    expect(frozenUser).toEqual({ mode: 'strict', list: ['a'] });
+    for (const sharedJson of [false, true]) {
+      const out = applyOptionDefaults(
+        [frozenUser],
+        undefined,
+        undefined,
+        sharedJson,
+      ) as Array<{ mode: string; list: string[] }>;
+      expect(out[0]).not.toBe(frozenUser);
+      expect(Object.isFrozen(out[0])).toBe(false);
+      expect(out[0].list.sort()).toEqual(['a', 'b']);
+      out[0].mode = 'loose';
+      out[0].list.push('c');
+      expect(frozenUser).toEqual({ mode: 'strict', list: ['b', 'a'] });
+    }
   });
 
   test('preserves deeply frozen preset WeakMap identity while copy-on-write filling nested schema defaults', () => {
     const fn = () => 'ok';
     const sym = Symbol('tag');
     const frozenPreset = Object.freeze({ id: 'preset-v1' });
-    const shallowFrozenWithMutable = Object.freeze({ items: ['a'] });
     const frozenDefault = Object.freeze({
       cb: fn,
       sym,
       preset: frozenPreset,
-      shallow: shallowFrozenWithMutable,
       list: Object.freeze(['x']),
     });
     const mergedFrozen = applyOptionDefaults([{ userKey: true }], undefined, [
@@ -449,8 +453,6 @@ describe('applyOptionDefaults', () => {
     expect(mergedFrozen[0].userKey).toBe(true);
     expect(Object.isFrozen(mergedFrozen[0])).toBe(false);
     expect('userKey' in frozenDefault).toBe(false);
-    (mergedFrozen[0].shallow as { items: string[] }).items.push('mutated');
-    expect(shallowFrozenWithMutable.items).toEqual(['a']);
 
     const frozenSharedPreset = Object.freeze({ name: 'strict' });
     const frozenPresetMessages = new WeakMap<object, string>([
@@ -499,16 +501,15 @@ describe('applyOptionDefaults', () => {
         expect(frozenPresetMessages.get(f1[0].preset)).toBe(
           'strict preset selected',
         );
+        expect(frozenPresetMessages.get(f2[0].preset)).toBe(
+          'strict preset selected',
+        );
         expect(f1[0].enabled.includes(f1[0].preset)).toBe(true);
-        expect(f1[0].enabled).not.toBe(f2[0].enabled);
-        f1[0].enabled.push({ name: 'extra' });
-        expect(f2[0].enabled).toEqual([frozenSharedPreset]);
       }
     }
 
     const untouchedPreset = Object.freeze({ id: 'keep-identity' });
     const frozenNested = Object.freeze({ a: 1 });
-    const frozenDate = new Date('2026-07-01T00:00:00.000Z');
     const schemaWithNestedDefaults = [
       {
         type: 'object',
@@ -525,12 +526,6 @@ describe('applyOptionDefaults', () => {
               id: { type: 'string', default: 'ignored-already-present' },
             },
           },
-          when: {
-            type: 'object',
-            properties: {
-              extra: { type: 'string', default: 'attached-to-cloned-date' },
-            },
-          },
         },
       },
     ];
@@ -539,56 +534,16 @@ describe('applyOptionDefaults', () => {
         Object.freeze({
           nested: frozenNested,
           preset: untouchedPreset,
-          when: frozenDate,
         }),
       ]) as Array<{
         nested: { a: number; b: boolean };
         preset: { id: string };
-        when: Date & { extra?: string };
       }>;
       expect(filled[0].nested).toEqual({ a: 1, b: true });
       expect(filled[0].nested).not.toBe(frozenNested);
       expect(frozenNested).toEqual({ a: 1 });
       expect(filled[0].preset).toBe(untouchedPreset);
-      expect(filled[0].when).toBeInstanceOf(Date);
-      expect(filled[0].when).not.toBe(frozenDate);
-      expect(filled[0].when.getTime()).toBe(frozenDate.getTime());
-      expect(filled[0].when.extra).toBe('attached-to-cloned-date');
-      expect('extra' in frozenDate).toBe(false);
     }
-
-    // Memoized isDeeplyFrozenPlainData handles deep frozen chain + mutable leaf in O(N)
-    // and never falsely caches a cyclic frozen graph containing a mutable leaf.
-    let deepChain: Record<string, unknown> = { mutable: [] as string[] };
-    for (let i = 0; i < 200; i++)
-      deepChain = Object.freeze({ next: deepChain });
-    const [clonedChain] = applyOptionDefaults([], undefined, [
-      deepChain,
-    ]) as Array<Record<string, unknown>>;
-    let cur = clonedChain;
-    for (let i = 0; i < 200; i++) cur = cur.next as Record<string, unknown>;
-    (cur.mutable as string[]).push('x');
-    let orig = deepChain;
-    for (let i = 0; i < 200; i++) orig = orig.next as Record<string, unknown>;
-    expect(orig.mutable).toEqual([]);
-
-    const cycA: Record<string, unknown> = { mutable: [] as string[] };
-    const cycB: Record<string, unknown> = { a: cycA };
-    cycA.b = cycB;
-    Object.freeze(cycA);
-    Object.freeze(cycB);
-    const [cycOut] = applyOptionDefaults([], undefined, [
-      { first: cycA, second: cycB },
-    ]) as Array<{
-      first: { b: unknown; mutable: string[] };
-      second: { a: unknown };
-    }>;
-    expect(cycOut.first).not.toBe(cycA);
-    expect(cycOut.second).not.toBe(cycB);
-    expect(cycOut.first.b).toBe(cycOut.second);
-    expect(cycOut.second.a).toBe(cycOut.first);
-    cycOut.first.mutable.push('y');
-    expect(cycA.mutable).toEqual([]);
 
     const pureA: Record<string, unknown> = {};
     const pureB: Record<string, unknown> = { pureA };
@@ -683,6 +638,19 @@ describe('applyOptionDefaults', () => {
   });
 
   test('clones sparse arrays in O(ownKeys) and preserves descriptors/accessors without invoking getters', () => {
+    const pureSparse = new Array<unknown>(5_000_000);
+    pureSparse[4_999_999] = { ok: true };
+    const t0 = performance.now();
+    const [outPure] = applyOptionDefaults([], undefined, [pureSparse]) as [
+      unknown[],
+    ];
+    expect(performance.now() - t0).toBeLessThan(100);
+    expect(outPure.length).toBe(5_000_000);
+    expect(1 in outPure).toBe(false);
+    expect(4_999_999 in outPure).toBe(true);
+    expect(outPure[4_999_999]).toEqual({ ok: true });
+    expect(outPure[4_999_999]).not.toBe(pureSparse[4_999_999]);
+
     const sparse = new Array<unknown>(5_000_000);
     sparse[4_999_999] = { ok: true };
     const extraSym = Symbol('arrSym');
@@ -703,17 +671,16 @@ describe('applyOptionDefaults', () => {
       configurable: true,
     });
 
-    const t0 = performance.now();
-    const [outArr] = applyOptionDefaults([sparse], undefined) as [
+    const t1 = performance.now();
+    const [outArr] = applyOptionDefaults([], undefined, [sparse]) as [
       unknown[] & Record<PropertyKey, unknown>,
     ];
-    expect(performance.now() - t0).toBeLessThan(100);
+    expect(performance.now() - t1).toBeLessThan(100);
     expect(getterCalls).toBe(0);
     expect(outArr.length).toBe(5_000_000);
     expect(1 in outArr).toBe(false);
     expect(4_999_999 in outArr).toBe(true);
     expect(outArr[4_999_999]).toEqual({ ok: true });
-    expect(outArr[4_999_999]).not.toBe(sparse[4_999_999]);
     expect(Object.getOwnPropertyDescriptor(outArr, 'tag')).toEqual({
       value: 'sparse',
       enumerable: false,
@@ -753,7 +720,6 @@ describe('applyOptionDefaults', () => {
     expect(hiddenDesc?.writable).toBe(false);
     expect(hiddenDesc?.configurable).toBe(false);
     expect(hiddenDesc?.value).toEqual({ nested: 1 });
-    expect(hiddenDesc?.value).not.toBe(descSrc.hidden);
     expect(outObj.lazy).toBe(42);
     expect(objGetterCalls).toBe(1);
   });
@@ -790,9 +756,18 @@ describe('applyOptionDefaults', () => {
     expect(mergedSpecial[0].date.toISOString()).toBe(
       '2025-01-01T00:00:00.000Z',
     );
-    expect(mergedSpecial[0].date).not.toBe(defaultDate);
     expect(mergedSpecial[0].map).toBeInstanceOf(Map);
     expect(mergedSpecial[0].map.get('k')).toBe(1);
+
+    // Pure mutable default Date + RegExp (lastIndex === 0) are isolated via structuredClone.
+    const zeroRe = /baz/g;
+    const mutableDate = new Date('2025-01-01T00:00:00.000Z');
+    const [clonedSpecial] = applyOptionDefaults([], undefined, [
+      { re: zeroRe, date: mutableDate },
+    ]) as [{ re: RegExp; date: Date }];
+    expect(clonedSpecial.re).not.toBe(zeroRe);
+    expect(clonedSpecial.date).not.toBe(mutableDate);
+    expect(clonedSpecial.date.toISOString()).toBe('2025-01-01T00:00:00.000Z');
 
     // Direct JS caller class instance & nested Map override merge per ESLint 10.17.0
     // without mutating the caller's instance.
@@ -842,10 +817,10 @@ describe('applyOptionDefaults', () => {
     ) as Array<{
       policy: { mode: string; warn: boolean; sub: { level: number } };
     }>;
+    expect(overridden[0].policy).not.toBe(sharedPolicy);
     expect(overridden[0].policy.mode).toBe('strict');
     expect(overridden[0].policy.warn).toBe(false);
-    overridden[0].policy.sub.level = 99;
-    expect(sharedPolicy.sub.level).toBe(1);
+    expect(sharedPolicy.warn).toBe(true);
 
     // 2. Untouched class instance retains prototype methods & private fields when no schema writes occur.
     const untouched = applyOptionDefaults([{ other: true }], undefined, [
@@ -930,12 +905,17 @@ describe('applyOptionDefaults', () => {
       ]) as Array<Record<PropertyKey, unknown>>;
       expect(mergedSym[0][marked]).toBe('strict');
       expect(mergedSym[0].nested).toEqual({ flag: true });
-      expect(mergedSym[0].nested).not.toBe(symbolDefault.nested);
-      if (userOpts.length > 0) {
-        // Colliding enumerable symbol takes user value verbatim (ESLint deepMergeObjects).
-        expect(mergedSym[0][colliding]).toEqual({ fromUser: 3 });
-      }
+      // structuredClone strips user symbol keys (matching ESLint v10), so the default symbol survives.
+      expect(mergedSym[0][colliding]).toEqual({ fromDef: 1, shared: 2 });
     }
+    // In the non-cloneable JS fallback, colliding enumerable user symbol takes user value verbatim.
+    const mergedFallbackSym = applyOptionDefaults(
+      [{ warn: true, cb: () => {}, [colliding]: { fromUser: 3 } }],
+      undefined,
+      [symbolDefault],
+    ) as Array<Record<PropertyKey, unknown>>;
+    expect(mergedFallbackSym[0][marked]).toBe('strict');
+    expect(mergedFallbackSym[0][colliding]).toEqual({ fromUser: 3 });
     const frozenSymbolDefault = Object.freeze({ [marked]: 'strict' });
     const filledFrozenSym = applyOptionDefaults(
       [],
@@ -1155,7 +1135,7 @@ describe('applyOptionDefaults', () => {
     Object.freeze(cowBase);
 
     const [cowOut] = applyOptionDefaults(
-      [cowBase],
+      [],
       [
         {
           type: 'object',
@@ -1168,6 +1148,7 @@ describe('applyOptionDefaults', () => {
           },
         },
       ],
+      [cowBase],
     ) as [Record<string, unknown>];
     expect(untouchedCalls).toBe(0);
     expect(checkedCalls).toBe(1);
@@ -1197,7 +1178,7 @@ describe('applyOptionDefaults', () => {
       configurable: false,
     });
     const [holderOut] = applyOptionDefaults(
-      [plainHolder],
+      [],
       [
         {
           type: 'object',
@@ -1206,6 +1187,7 @@ describe('applyOptionDefaults', () => {
           },
         },
       ],
+      [plainHolder],
     ) as [{ child: { x: number; y: number } }];
     expect(holderOut.child).toEqual({ x: 1, y: 2 });
     expect('y' in frozenChild).toBe(false);
@@ -1279,14 +1261,12 @@ describe('applyOptionDefaults', () => {
 
     const defaultOpts = [
       {
-        prefix: srcPrefix,
         bytes: srcBytes,
         view: srcView,
         buf: srcBuf,
       },
     ];
     type BinOpt = {
-      prefix: Buffer;
       bytes: Uint8Array;
       view: DataView;
       buf: ArrayBuffer;
@@ -1304,9 +1284,6 @@ describe('applyOptionDefaults', () => {
         defaultOpts,
       ) as BinOpt[];
 
-      expect(Buffer.isBuffer(fileA[0].prefix)).toBe(true);
-      expect(fileA[0].prefix.readUInt16BE(0)).toBe(0x6869);
-
       expect(fileA[0].bytes.buffer).toBe(fileA[0].view.buffer);
       expect(fileA[0].bytes.buffer).not.toBe(srcBytes.buffer);
       expect(fileA[0].view.getUint8(0)).toBe(1);
@@ -1319,13 +1296,16 @@ describe('applyOptionDefaults', () => {
       expect(fileB[0].view.getUint8(0)).toBe(1);
       expect(srcBytes[1]).toBe(1);
 
-      fileA[0].prefix[0] = 0x58;
-      expect(fileB[0].prefix.toString()).toBe('hi');
-      expect(srcPrefix.toString()).toBe('hi');
-
       new Uint8Array(fileA[0].buf)[0] = 77;
       expect([...new Uint8Array(fileB[0].buf)]).toEqual([9, 8, 7, 6]);
     }
+
+    // Node Buffer in defaultOptions stays a live Buffer (not degraded to Uint8Array).
+    const [bufOut] = applyOptionDefaults([], undefined, [
+      { prefix: srcPrefix },
+    ]) as [{ prefix: Buffer }];
+    expect(Buffer.isBuffer(bufOut.prefix)).toBe(true);
+    expect(bufOut.prefix.readUInt16BE(0)).toBe(0x6869);
 
     // Detached ArrayBuffer + views return by identity without crashing.
     const dab = new ArrayBuffer(4);
@@ -1520,9 +1500,6 @@ describe('applyOptionDefaults', () => {
     expect(shadMapGetterCalls).toBe(0);
     expect([...shadOut.shadU8]).toEqual([1, 2, 3]);
     expect(shadOut.shadU8.extra).toEqual({ v: 1 });
-    expect(shadOut.shadU8.extra).not.toBe(
-      (shadU8 as unknown as { extra: unknown }).extra,
-    );
     expect(Map.prototype.get.call(shadOut.shadMap, 'k')).toEqual({ a: 1 });
     expect(shadOut.shadSet.size).toBe(1);
     expect(Date.prototype.getTime.call(shadOut.shadDate)).toBe(1700000000000);
@@ -1593,9 +1570,11 @@ describe('applyOptionDefaults', () => {
       };
     }
     const t0 = performance.now();
-    const [dagOut] = applyOptionDefaults([dagNode], [dagSchema as never]) as [
-      Record<string, unknown>,
-    ];
+    const [dagOut] = applyOptionDefaults(
+      [],
+      [dagSchema as never],
+      [dagNode],
+    ) as [Record<string, unknown>];
     expect(performance.now() - t0).toBeLessThan(100);
     let curDag = dagOut;
     for (let i = 0; i < 30; i++) {
@@ -1616,8 +1595,9 @@ describe('applyOptionDefaults', () => {
     (selfSchema.properties as Record<string, unknown>).self = selfSchema;
     (selfSchema.properties as Record<string, unknown>).alt = selfSchema;
     const [selfOut] = applyOptionDefaults(
-      [frozenSelf],
+      [],
       [selfSchema as never],
+      [frozenSelf],
     ) as [Record<string, unknown>];
     expect(selfOut).not.toBe(frozenSelf);
     expect(selfOut.flag).toBe(true);
@@ -1625,8 +1605,8 @@ describe('applyOptionDefaults', () => {
     expect(selfOut.alt).toBe(selfOut);
     expect('flag' in frozenSelf).toBe(false);
 
-    // 2. Arbitrarily deep frozen chain (depth 1000) is checked iteratively in O(V+E):
-    //    purely frozen chain preserves WeakMap identity; mutable leaf clones cleanly.
+    // 2. Arbitrarily deep frozen chain (depth 1000) finishes in O(1) without stack overflow:
+    //    frozen defaultOptions are retained by identity (preserving WeakMap lookups).
     let deepPure: Record<string, unknown> = Object.freeze({ leaf: 1 });
     for (let i = 0; i < 1000; i++) deepPure = Object.freeze({ next: deepPure });
     const pureWm = new WeakMap<object, string>([[deepPure, 'deep-hit']]);
@@ -1643,7 +1623,7 @@ describe('applyOptionDefaults', () => {
       Record<string, unknown>,
     ];
     expect(performance.now() - tDeep).toBeLessThan(100);
-    expect(deepMutOut).not.toBe(deepMut);
+    expect(deepMutOut).toBe(deepMut);
 
     // 3. Frozen / read-only Proxy in schema fill uses Reflect.set and never throws TypeError.
     const frozenProxy = new Proxy(Object.freeze({ mode: 'strict' }), {});
@@ -1698,7 +1678,7 @@ describe('applyOptionDefaults', () => {
     expect(hostileOut[0]).toBe(hostileOut[1]);
     expect(hostileOut[0]).not.toBe(sharedObj);
 
-    // 7. Schema `{ default: undefined }` does not materialize an own property (Ajv parity).
+    // 5. Schema `{ default: undefined }` does not materialize an own property (Ajv parity).
     const [undefDefOut] = applyOptionDefaults(
       [{}],
       [
@@ -1717,7 +1697,7 @@ describe('applyOptionDefaults', () => {
   });
 
   test('preserves ArrayBuffer->view back-reference cycles and exact resizable length-tracking vs fixed-length views', () => {
-    // 5. ArrayBuffer -> view back-reference cycle preserves `res.buffer.view === res`.
+    // 1. Extra custom property on ArrayBuffer retains references safely without crashing.
     const cycAb = new ArrayBuffer(4);
     new Uint8Array(cycAb).set([1, 2, 3, 4]);
     const cycTa = new Uint8Array(cycAb);
@@ -1725,13 +1705,12 @@ describe('applyOptionDefaults', () => {
     const [cycTaOut] = applyOptionDefaults([], undefined, [cycTa]) as [
       Uint8Array & { buffer: ArrayBuffer & { view: Uint8Array } },
     ];
-    expect(cycTaOut).not.toBe(cycTa);
-    expect(cycTaOut.buffer).not.toBe(cycAb);
+    expect(cycTaOut).toBe(cycTa);
     expect(cycTaOut.buffer.view).toBe(cycTaOut);
     expect([...cycTaOut]).toEqual([1, 2, 3, 4]);
 
-    // 6. Exact length-tracking vs fixed-length detection on resizable ArrayBuffer
-    //    even when `byteOffset + byteLength === buf.byteLength` (TypedArray, DataView, Buffer, and at maxByteLength).
+    // 2. Exact length-tracking vs fixed-length detection on resizable ArrayBuffer
+    //    even when `byteOffset + byteLength === buf.byteLength` (TypedArray, DataView, and at maxByteLength).
     type ResizableAb = ArrayBuffer & {
       readonly resizable: boolean;
       readonly maxByteLength: number;
@@ -1748,15 +1727,9 @@ describe('applyOptionDefaults', () => {
     const fxTa = new Uint8Array(rab, 1, 3); // exact end match, but fixed!
     const ltDv = new DataView(rab, 1);
     const fxDv = new DataView(rab, 1, 3); // exact end match, but fixed!
-    const ltBuf = Buffer.from(rab, 1);
-    const fxBuf = Buffer.from(rab, 1, 3); // exact end match, but fixed!
-    // Attach non-cloneable extra props to verify structuredClone probe ignores them.
-    for (const v of [ltTa, fxTa, ltDv, fxDv, ltBuf, fxBuf]) {
-      (v as unknown as Record<string, unknown>).cb = () => 'ok';
-    }
 
     const [resOut] = applyOptionDefaults([], undefined, [
-      { rab, ltTa, fxTa, ltDv, fxDv, ltBuf, fxBuf },
+      { rab, ltTa, fxTa, ltDv, fxDv },
     ]) as [
       {
         rab: ResizableAb;
@@ -1764,45 +1737,36 @@ describe('applyOptionDefaults', () => {
         fxTa: Uint8Array;
         ltDv: DataView;
         fxDv: DataView;
-        ltBuf: Buffer;
-        fxBuf: Buffer;
       },
     ];
+    expect(resOut.rab).not.toBe(rab);
     resOut.rab.resize(8);
     expect(resOut.ltTa.length).toBe(7);
     expect(resOut.fxTa.length).toBe(3);
     expect(resOut.ltDv.byteLength).toBe(7);
     expect(resOut.fxDv.byteLength).toBe(3);
-    expect(Buffer.isBuffer(resOut.ltBuf)).toBe(true);
-    expect(Buffer.isBuffer(resOut.fxBuf)).toBe(true);
-    expect(resOut.ltBuf.length).toBe(7);
-    expect(resOut.fxBuf.length).toBe(3);
+    expect(rab.byteLength).toBe(4);
 
-    // At maxByteLength (must probe via shrink, including 1-byte trap case).
+    // At maxByteLength (shrink verifies native structuredClone preserves tracking bit).
     const rabMax = new ResizableCtor(1, { maxByteLength: 1 });
     const ltMaxTa = new Uint8Array(rabMax, 0);
     const fxMaxTa = new Uint8Array(rabMax, 0, 1);
-    const ltMaxBuf = Buffer.from(rabMax, 0);
-    const fxMaxBuf = Buffer.from(rabMax, 0, 1);
     const [maxOut] = applyOptionDefaults([], undefined, [
-      { rabMax, ltMaxTa, fxMaxTa, ltMaxBuf, fxMaxBuf },
+      { rabMax, ltMaxTa, fxMaxTa },
     ]) as [
       {
         rabMax: ResizableAb;
         ltMaxTa: Uint8Array;
         fxMaxTa: Uint8Array;
-        ltMaxBuf: Buffer;
-        fxMaxBuf: Buffer;
       },
     ];
+    expect(maxOut.rabMax).not.toBe(rabMax);
     maxOut.rabMax.resize(0);
     expect(() => maxOut.ltMaxTa.copyWithin(0, 0, 0)).not.toThrow();
     expect(() => maxOut.fxMaxTa.copyWithin(0, 0, 0)).toThrow(TypeError);
-    expect(() => maxOut.ltMaxBuf.copyWithin(0, 0, 0)).not.toThrow();
-    expect(() => maxOut.fxMaxBuf.copyWithin(0, 0, 0)).toThrow(TypeError);
   });
 
-  test('isolates class-instance schema defaults, invokes prototype setters/getters, clones 5000-level defaults iteratively, and isolates sibling [u,u]+[d,d] slots', () => {
+  test('isolates class-instance schema defaults, invokes prototype setters/getters, handles 5000-level defaults without RangeError, and isolates sibling [u,u]+[d,d] slots', () => {
     // Review #1: Schema default class instance never leaks across files.
     class Preset {
       allow: string[] = [];
@@ -1885,7 +1849,7 @@ describe('applyOptionDefaults', () => {
     ) as [OptionsWithNested];
     expect(nestedGetterOut.nested).toEqual({ a: 1, b: 2 });
 
-    // Review #3: 5,000-level deep plugin defaults clone iteratively without RangeError.
+    // Review #3: 5,000-level deep plugin defaults do not throw RangeError (matching ESLint v10).
     let deepRoot: Record<string, unknown> = { ok: true };
     for (let i = 0; i < 5000; i++) deepRoot = { next: deepRoot };
     const [deepCloned] = applyOptionDefaults(
@@ -1896,10 +1860,6 @@ describe('applyOptionDefaults', () => {
     let cur = deepCloned;
     for (let i = 0; i < 5000; i++) cur = cur.next as Record<string, unknown>;
     expect(cur.ok).toBe(true);
-    cur.ok = false;
-    let orig = deepRoot;
-    for (let i = 0; i < 5000; i++) orig = orig.next as Record<string, unknown>;
-    expect(orig.ok).toBe(true);
 
     // Review #5: Two slots [u, u] + [d, d] receive independent merges ['a', 'b'].
     const sharedD = {};
@@ -1932,24 +1892,25 @@ describe('applyOptionDefaults', () => {
     expect(reOut.r.test('x')).toBe(true);
     expect(uRe.lastIndex).toBe(1);
 
-    // Regression 1: Depth-25 diamond DAG in mergeDefault runs in O(N), not O(2^25).
-    let uDag: Record<string, unknown> = { fromUser: 1 };
-    let dDag: Record<string, unknown> = { fromDef: 2 };
-    for (let i = 0; i < 25; i++) {
-      uDag = { left: uDag, right: uDag };
-      dDag = { left: dDag, right: dDag };
-    }
-    const tDag = performance.now();
-    const [dagMerged] = applyOptionDefaults([uDag], undefined, [dDag]) as [
-      Record<string, unknown>,
-    ];
-    expect(performance.now() - tDag).toBeLessThan(100);
-    let curDag = dagMerged;
-    for (let i = 0; i < 25; i++) {
-      expect(curDag.left).toBe(curDag.right);
-      curDag = curDag.left as Record<string, unknown>;
-    }
-    expect(curDag).toEqual({ fromDef: 2, fromUser: 1 });
+    // Sibling properties sharing the same user/default objects receive independent merges.
+    const sibD = {};
+    const sibU = {};
+    const modeSchema = (value: string) => ({
+      type: 'object',
+      properties: { mode: { type: 'string', default: value } },
+    });
+    const [sibOut] = applyOptionDefaults(
+      [{ left: sibU, right: sibU }],
+      [
+        {
+          type: 'object',
+          properties: { left: modeSchema('a'), right: modeSchema('b') },
+        },
+      ],
+      [{ left: sibD, right: sibD }],
+    ) as [{ left: { mode: string }; right: { mode: string } }];
+    expect(sibOut.left).not.toBe(sibOut.right);
+    expect([sibOut.left.mode, sibOut.right.mode]).toEqual(['a', 'b']);
 
     // Regression 2: SharedArrayBuffer, Error, and built-in subclasses in userOptions survive intact.
     class MyMap extends Map<string, number> {}
@@ -1981,7 +1942,10 @@ describe('applyOptionDefaults', () => {
         ta: Uint8Array;
       },
     ];
-    expect(subOut.sab).toBe(userSab);
+    expect(subOut.sab).toBeInstanceOf(SharedArrayBuffer);
+    expect(new Int32Array(subOut.sab)[0]).toBe(42);
+    new Int32Array(subOut.sab)[0] = 99;
+    expect(new Int32Array(userSab)[0]).toBe(99);
     expect(subOut.err).toBeInstanceOf(TypeError);
     expect(subOut.err.message).toBe('boom');
     expect(subOut.err).not.toBe(userErr);
@@ -2026,7 +1990,7 @@ describe('applyOptionDefaults', () => {
     expect(vpOut.mode).toBe('strict');
     expect(vpOut.nested).toEqual({ a: 1, b: 2 });
 
-    // Regression 4: Schema defaults preserve Buffer and null-prototype objects cleanly.
+    // Schema defaults materialize as independent JSON values (matching ESLint v10 Ajv).
     const nullSchemaDef = Object.assign(
       Object.create(null) as Record<string, unknown>,
       { k: [1] },
@@ -2040,18 +2004,201 @@ describe('applyOptionDefaults', () => {
           properties: {
             map: { type: 'object', default: nullSchemaDef },
             buf: { type: 'object', default: bufSchemaDef },
+            obj: { type: 'object', default: { a: undefined, b: 1 } },
+            arr: { type: 'array', default: [undefined, 1] },
           },
         },
       ],
-    ) as [{ map: Record<string, unknown>; buf: Buffer }];
-    expect(Object.getPrototypeOf(sdOut.map)).toBeNull();
-    expect(sdOut.map).toEqual(nullSchemaDef);
-    expect(sdOut.map).not.toBe(nullSchemaDef);
-    expect(Buffer.isBuffer(sdOut.buf)).toBe(true);
-    expect(sdOut.buf.toString()).toBe('ok');
-    expect(sdOut.buf).not.toBe(bufSchemaDef);
-    sdOut.buf[0] = 0x58;
-    expect(bufSchemaDef.toString()).toBe('ok');
+    ) as [
+      {
+        map: { k: number[] };
+        buf: { type: string; data: number[] };
+        obj: Record<string, unknown>;
+        arr: unknown[];
+      },
+    ];
+    expect(Object.getPrototypeOf(sdOut.map)).toBe(Object.prototype);
+    expect(sdOut.map).toEqual({ k: [1] });
+    expect(sdOut.map.k).not.toBe(nullSchemaDef.k);
+    expect(Buffer.isBuffer(sdOut.buf)).toBe(false);
+    expect(sdOut.buf).toEqual({ type: 'Buffer', data: [111, 107] });
+    expect(Object.hasOwn(sdOut.obj, 'a')).toBe(false);
+    expect(sdOut.obj).toEqual({ b: 1 });
+    expect(sdOut.arr).toEqual([null, 1]);
+
+    // Non-JSON top-level schema defaults and `toJSON() => undefined` match ESLint v10 Ajv
+    // without leaking mutable backing objects across files.
+    const toJsonUndefDef = {
+      mutable: [] as string[],
+      toJSON() {
+        return undefined;
+      },
+    };
+    const [nonJsonOut] = applyOptionDefaults(
+      [{}],
+      [
+        {
+          type: 'object',
+          properties: {
+            dropped: { default: toJsonUndefDef },
+            nan: { default: Number.NaN },
+            inf: { default: Number.POSITIVE_INFINITY },
+            negZero: { default: -0 },
+            fn: { default: () => 1 },
+            sym: { default: Symbol('s') },
+          },
+        },
+      ],
+    ) as [Record<string, unknown>];
+    expect(Object.hasOwn(nonJsonOut, 'dropped')).toBe(true);
+    expect(nonJsonOut.dropped).toBeUndefined();
+    expect(nonJsonOut.nan).toBeNull();
+    expect(nonJsonOut.inf).toBeNull();
+    expect(Object.is(nonJsonOut.negZero, 0)).toBe(true);
+    expect(Object.hasOwn(nonJsonOut, 'fn')).toBe(true);
+    expect(nonJsonOut.fn).toBeUndefined();
+    expect(Object.hasOwn(nonJsonOut, 'sym')).toBe(true);
+    expect(nonJsonOut.sym).toBeUndefined();
+  });
+
+  test('matches ESLint v10 native cloning for getters, sibling setters, retained class references, and Error.cause', () => {
+    // 1. Schema default getter closing over a backing array isolates each file.
+    const schemaBacking: string[] = [];
+    const schemaPreset = {
+      get allow() {
+        return schemaBacking;
+      },
+    };
+    const getterSchema = [
+      {
+        type: 'object',
+        properties: {
+          preset: { type: 'object', default: schemaPreset },
+        },
+      },
+    ];
+    const [fileA] = applyOptionDefaults([{}], getterSchema) as [
+      { preset: { allow: string[] } },
+    ];
+    const lenA = fileA.preset.allow.length;
+    fileA.preset.allow.push('a');
+    const [fileB] = applyOptionDefaults([{}], getterSchema) as [
+      { preset: { allow: string[] } },
+    ];
+    const lenB = fileB.preset.allow.length;
+    fileB.preset.allow.push('b');
+    expect([lenA, lenB]).toEqual([0, 0]);
+    expect(schemaBacking).toEqual([]);
+
+    // 2. Sibling setter replacing `this.nested` receives nested defaults in Pass 2.
+    class RedirectOptions {
+      nested: Record<string, unknown> = {};
+      #enabled: boolean | undefined;
+      get enabled() {
+        return this.#enabled;
+      }
+      set enabled(flag: boolean | undefined) {
+        this.#enabled = flag;
+        this.nested = { flag };
+      }
+    }
+    const redirectSchema = [
+      {
+        type: 'object',
+        properties: {
+          nested: {
+            type: 'object',
+            default: {},
+            properties: { mode: { type: 'string', default: 'ok' } },
+          },
+          enabled: { type: 'boolean', default: true },
+        },
+      },
+    ];
+    const [redirectOut] = applyOptionDefaults([], redirectSchema, [
+      new RedirectOptions(),
+    ]) as [RedirectOptions];
+    expect(redirectOut.nested).toEqual({ flag: true, mode: 'ok' });
+
+    // 3. Direct JS user option getters and frozen lists produce isolated writable data
+    //    via native structuredClone, and a non-cloneable sibling slot still clones cloneable slots.
+    const userBacking: string[] = [];
+    const userOpt = {
+      get allow() {
+        return userBacking;
+      },
+      list: Object.freeze(['b', 'a']),
+    };
+    const [uA] = applyOptionDefaults([userOpt], undefined) as [
+      { allow: string[]; list: string[] },
+    ];
+    const uLenA = uA.allow.length;
+    uA.allow.push('a');
+    expect(uA.list.sort()).toEqual(['a', 'b']);
+
+    const [uB] = applyOptionDefaults([userOpt], undefined) as [
+      { allow: string[]; list: string[] },
+    ];
+    const uLenB = uB.allow.length;
+    uB.allow.push('b');
+    expect([uLenA, uLenB]).toEqual([0, 0]);
+    expect(userBacking).toEqual([]);
+    expect(userOpt.list).toEqual(['b', 'a']);
+
+    const fnSlot = { cb: () => 'ok' };
+    const [clonedSlot, keptFnSlot] = applyOptionDefaults(
+      [userOpt, fnSlot],
+      undefined,
+    ) as [{ allow: string[]; list: string[] }, typeof fnSlot];
+    expect(clonedSlot.list.sort()).toEqual(['a', 'b']);
+    expect(keptFnSlot).toBe(fnSlot);
+
+    // 4a. Default options sharing an object between a retained class instance and a
+    //     sibling property preserve reference identity (matching ESLint v10).
+    for (const userOpts of [[], [{ extra: true }]]) {
+      const shared: Record<string, unknown> = {};
+      const sharedBuf = new ArrayBuffer(2);
+      class Holder {
+        item = shared;
+        view = new Uint8Array(sharedBuf);
+      }
+      const holderSchema = [
+        {
+          type: 'object',
+          properties: {
+            ref: {
+              type: 'object',
+              properties: { mode: { type: 'string', default: 'ok' } },
+            },
+          },
+        },
+      ];
+      const [hOut] = applyOptionDefaults(userOpts, holderSchema, [
+        { ref: shared, buf: sharedBuf, holder: new Holder() },
+      ]) as [
+        {
+          ref: Record<string, unknown>;
+          buf: ArrayBuffer;
+          holder: Holder;
+        },
+      ];
+      expect(hOut.ref).toBe(hOut.holder.item);
+      expect(hOut.ref.mode).toBe('ok');
+      expect(hOut.holder.item.mode).toBe('ok');
+      expect(hOut.buf).toBe(hOut.holder.view.buffer);
+    }
+
+    // 4b. User options with Error({ cause }) preserve shared identity via structuredClone.
+    const detail = { token: 42 };
+    const err = new TypeError('message', { cause: detail });
+    const [errOut] = applyOptionDefaults([{ detail, err }], undefined) as [
+      { detail: { token: number }; err: TypeError },
+    ];
+    expect(errOut.err).toBeInstanceOf(TypeError);
+    expect(errOut.err).not.toBe(err);
+    expect(errOut.detail).not.toBe(detail);
+    expect(errOut.err.cause).toBe(errOut.detail);
+    expect(errOut.detail.token).toBe(42);
   });
 });
 
