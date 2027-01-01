@@ -4385,7 +4385,7 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 							Ctx:                context.Background(),
 							Programs:           []*program.Program{p0, p1, p2},
 							CheckCheckerBudget: true,
-							RetainsPrograms:    retainsPrograms,
+							RetainsAllPrograms: retainsPrograms,
 						})
 					}()
 
@@ -7266,8 +7266,10 @@ func TestCheckerMemoryHoldAndWaitDeadlockFreedom(t *testing.T) {
 		)
 		done1 := make(chan error, 1)
 		done2 := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(2)
 		go func() {
-			defer res1.close()
+			defer wg.Done()
 			err := res1.ensureProgramCheckerAnchors(ctx, []programCheckerAnchor{
 				{program: progA, anchorBytes: 150 * mib},
 				{program: progB, anchorBytes: 200 * mib},
@@ -7293,10 +7295,11 @@ func TestCheckerMemoryHoldAndWaitDeadlockFreedom(t *testing.T) {
 				time.Sleep(15 * time.Millisecond)
 				inFlight.Add(-1)
 			}
+			res1.close()
 			done1 <- err
 		}()
 		go func() {
-			defer res2.close()
+			defer wg.Done()
 			err := res2.ensureProgramCheckerAnchors(ctx, []programCheckerAnchor{
 				{program: progC, anchorBytes: 150 * mib},
 				{program: progD, anchorBytes: 200 * mib},
@@ -7322,6 +7325,7 @@ func TestCheckerMemoryHoldAndWaitDeadlockFreedom(t *testing.T) {
 				time.Sleep(15 * time.Millisecond)
 				inFlight.Add(-1)
 			}
+			res2.close()
 			done2 <- err
 		}()
 
@@ -7335,6 +7339,7 @@ func TestCheckerMemoryHoldAndWaitDeadlockFreedom(t *testing.T) {
 				t.Fatal("deadlock in concurrent ensureProgramCheckerAnchors")
 			}
 		}
+		wg.Wait()
 
 		if gotPeak := peakInFlight.Load(); gotPeak != 1 {
 			t.Fatalf("peak concurrent atomic anchor holders = %d, want 1 (350 MiB each > 300 MiB budget)", gotPeak)
@@ -7386,29 +7391,29 @@ func TestCheckerMemoryHoldAndWaitDeadlockFreedom(t *testing.T) {
 		// Now both loads concurrently need +200 MiB for their second Program while retaining 150 MiB.
 		done1 := make(chan error, 1)
 		done2 := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(2)
 		go func() {
-			defer res1.close()
-			defer res1.endChildProgramsReleasing(false)
+			defer wg.Done()
 			child, err := res1.acquireChildProgram(ctx, progB, 1, 200*mib, 200*mib)
-			if err != nil {
-				done1 <- err
-				return
+			if err == nil {
+				time.Sleep(10 * time.Millisecond)
+				child.finishChildReleasing(false)
 			}
-			time.Sleep(10 * time.Millisecond)
-			child.finishChildReleasing(false)
-			done1 <- nil
+			res1.endChildProgramsReleasing(false)
+			res1.close()
+			done1 <- err
 		}()
 		go func() {
-			defer res2.close()
-			defer res2.endChildProgramsReleasing(false)
+			defer wg.Done()
 			child, err := res2.acquireChildProgram(ctx, progD, 1, 200*mib, 200*mib)
-			if err != nil {
-				done2 <- err
-				return
+			if err == nil {
+				time.Sleep(10 * time.Millisecond)
+				child.finishChildReleasing(false)
 			}
-			time.Sleep(10 * time.Millisecond)
-			child.finishChildReleasing(false)
-			done2 <- nil
+			res2.endChildProgramsReleasing(false)
+			res2.close()
+			done2 <- err
 		}()
 
 		for _, ch := range []chan error{done1, done2} {
@@ -7421,6 +7426,7 @@ func TestCheckerMemoryHoldAndWaitDeadlockFreedom(t *testing.T) {
 				t.Fatal("AB-BA hold-and-wait deadlock across concurrent retained loads")
 			}
 		}
+		wg.Wait()
 
 		admission.mu.Lock()
 		gotUsed := admission.checkerMemUsed
@@ -7455,22 +7461,26 @@ func TestCheckerMemoryHoldAndWaitDeadlockFreedom(t *testing.T) {
 
 		done1 := make(chan error, 1)
 		done2 := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(2)
 		go func() {
-			defer res1.close()
+			defer wg.Done()
 			err := res1.ensureProgramCheckerAnchors(ctx, []programCheckerAnchor{
 				{program: progA, anchorBytes: 150 * mib},
 				{program: progB, anchorBytes: 200 * mib},
 			})
 			time.Sleep(10 * time.Millisecond)
+			res1.close()
 			done1 <- err
 		}()
 		go func() {
-			defer res2.close()
+			defer wg.Done()
 			err := res2.ensureProgramCheckerAnchors(ctx, []programCheckerAnchor{
 				{program: progC, anchorBytes: 150 * mib},
 				{program: progD, anchorBytes: 200 * mib},
 			})
 			time.Sleep(10 * time.Millisecond)
+			res2.close()
 			done2 <- err
 		}()
 
@@ -7484,6 +7494,7 @@ func TestCheckerMemoryHoldAndWaitDeadlockFreedom(t *testing.T) {
 				t.Fatal("AB-BA hold-and-wait deadlock in ensureProgramCheckerAnchors")
 			}
 		}
+		wg.Wait()
 
 		admission.mu.Lock()
 		gotUsed := admission.checkerMemUsed
@@ -7563,13 +7574,19 @@ func TestCheckerMemoryHoldAndWaitDeadlockFreedom(t *testing.T) {
 
 		done1 := make(chan error, 1)
 		done2 := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(2)
 		go func() {
-			defer res1.close()
-			done1 <- res1.acquireProgramCheckerMemory(ctx1, p1b, 100*mib, 100*mib)
+			defer wg.Done()
+			err := res1.acquireProgramCheckerMemory(ctx1, p1b, 100*mib, 100*mib)
+			res1.close()
+			done1 <- err
 		}()
 		go func() {
-			defer res2.close()
-			done2 <- res2.acquireProgramCheckerMemory(ctx2, p2b, 100*mib, 100*mib)
+			defer wg.Done()
+			err := res2.acquireProgramCheckerMemory(ctx2, p2b, 100*mib, 100*mib)
+			res2.close()
+			done2 <- err
 		}()
 
 		deadline := time.Now().Add(5 * time.Second)
@@ -7594,6 +7611,7 @@ func TestCheckerMemoryHoldAndWaitDeadlockFreedom(t *testing.T) {
 		c2 := ctx2.errCalls.Load()
 		if c1 > 6 || c2 > 6 {
 			res3.close()
+			wg.Wait()
 			t.Fatalf("blocked holding waiters spin-woke while res3 worked: errCalls = (%d, %d), want <= 6 each", c1, c2)
 		}
 
@@ -7609,6 +7627,7 @@ func TestCheckerMemoryHoldAndWaitDeadlockFreedom(t *testing.T) {
 				t.Fatal("waiter did not complete after res3 closed")
 			}
 		}
+		wg.Wait()
 
 		admission.mu.Lock()
 		gotHolders := admission.checkerHolders
@@ -7844,6 +7863,598 @@ func TestAcquireCheckerMemoryMultiPhasePerCheckerBytes(t *testing.T) {
 		if gotBytes != 250*mib || gotPer != 0 {
 			t.Fatalf("after blocking upgrade: (checkerMemBytes, perCheckerBytes) = (%d, %d), want (%d, 0)",
 				gotBytes, gotPer, 250*mib)
+		}
+	})
+}
+
+func makeColdReclaimableTypedProgram(
+	t *testing.T,
+	root string,
+	checkerCount int,
+	fileCount int,
+) (*program.Program, []string, interface{ HasInitializedView() bool }) {
+	t.Helper()
+	files := make(map[string]string, fileCount)
+	paths := make([]string, 0, fileCount)
+	for i := range fileCount {
+		path := tspath.ResolvePath(root, fmt.Sprintf("file%d.ts", i))
+		files[path] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+		paths = append(paths, path)
+	}
+	host := hostfs.CreateCompilerHost(root, hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files))
+	cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+		Module:   core.ModuleKindESNext,
+		NoLib:    core.TSTrue,
+		Checkers: &checkerCount,
+	}, paths, host)
+	raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false,
+		cfg,
+		host,
+		false,
+		program.NewReclaimableCheckerPoolFactory(checkerCount, paths),
+	)
+	if err != nil {
+		t.Fatalf("CreateProgram(%s): %v", root, err)
+	}
+	prog := program.NewFromCompiler(raw)
+	if got := prog.ConfiguredCheckerCount(); got != checkerCount {
+		t.Fatalf("ConfiguredCheckerCount(%s) = %d, want %d", root, got, checkerCount)
+	}
+	view, ok := raw.GetCheckerPool().(interface{ HasInitializedView() bool })
+	if !ok {
+		t.Fatalf("expected reclaimable checker pool with HasInitializedView on %s", root)
+	}
+	return prog, paths, view
+}
+
+func TestMultiProgramChildSchedulerInvariants(t *testing.T) {
+	t.Run("typed child workers do not exceed granted shard capacity", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+		oldMem := hostMemoryLimit
+		hostMemoryLimit = func() sysmem.MemoryLimit { return sysmem.MemoryLimit{Bytes: 4 << 30, Known: true} }
+		defer func() { hostMemoryLimit = oldMem }()
+
+		small, first, _ := makeColdReclaimableTypedProgram(t, "/child-grant-first", 1, 1)
+		big, last, _ := makeColdReclaimableTypedProgram(t, "/child-grant-second", 2, 2)
+
+		var active, peak, completed atomic.Int32
+		busy := make(chan struct{})
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+
+		run := func(ctx rule.RuleContext) rule.RuleListeners {
+			n := active.Add(1)
+			defer active.Add(-1)
+			defer completed.Add(1)
+			updateProgramAdmissionPeak(&peak, n)
+			name := ctx.SourceFile.FileName().AsString()
+			if name == first[0] {
+				select {
+				case <-busy:
+				case <-time.After(2 * time.Second):
+					t.Error("other load did not start")
+				}
+				return nil
+			}
+			if name == "/child-grant-other/other.ts" {
+				close(busy)
+			} else if ctx.TypeChecker == nil {
+				t.Error("expected non-nil TypeChecker on typed shard")
+			}
+			if n >= 3 {
+				unblock()
+			}
+			select {
+			case <-release:
+			case <-time.After(250 * time.Millisecond):
+				unblock()
+			}
+			return nil
+		}
+
+		other := pipelineTestGeneration(
+			t,
+			"/child-grant-other",
+			"/child-grant-other/other.ts",
+			"export const o = 0;",
+			[]rule.ConfiguredRule{{Name: "test/other", Run: run}},
+			nil,
+		)
+		loads := []GenerationLoad{
+			{
+				TargetCount:   3,
+				RootFileCount: 3,
+				CheckerCount:  3,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					return Generation{Native: NativeGeneration{
+						Programs:         []*program.Program{small, big},
+						TargetsByProgram: [][]string{first, last},
+						TypeCheck:        true,
+						RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{{Name: "test/typed", RequiresTypeInfo: true, Run: run}}
+						},
+					}}, nil, nil
+				},
+			},
+			{
+				TargetCount:   1,
+				RootFileCount: 1,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					return other, nil, nil
+				},
+			},
+		}
+		if _, err := RunPipeline(
+			t.Context(),
+			NewLintRequest(pipelinePlanProvider{plan: GenerationPlan{Loads: loads}}, ObservationPolicy{ProgramExecution: ProgramComplete}, nil),
+		); err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+		if gotCompleted, gotPeak := completed.Load(), peak.Load(); gotCompleted != 4 || gotPeak > 2 {
+			t.Fatalf("typed child exceeded granted worker capacity: completed=%d (want 4), peak=%d (want <= 2)", gotCompleted, gotPeak)
+		}
+	})
+
+	t.Run("phased type checking releases zero-target Program before Phase-2 native lint", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+		const budget = 80 << 20
+		a := newProgramAdmissionWithCheckerBudget(2, 2, defaultProgramMemoryBudget, budget)
+		a.mu.Lock()
+		outer := a.reserveLocked(2, 10, false, false)
+		a.mu.Unlock()
+		defer outer.close()
+
+		var zero weak.Pointer[program.Program]
+		var price uint64
+		var callbacks atomic.Int32
+		run := func(ctx rule.RuleContext) rule.RuleListeners {
+			callbacks.Add(1)
+			if ctx.TypeChecker == nil {
+				t.Error("expected TypeChecker during Phase-2 native lint")
+			}
+			for range 6 {
+				runtime.GC()
+			}
+			a.mu.Lock()
+			used := a.checkerMemUsed
+			zeroProg := zero.Value()
+			zeroCharged := uint64(0)
+			if zeroProg != nil {
+				zeroCharged = outer.programCheckerBytes[zeroProg]
+			}
+			other := &programReservation{admission: a}
+			fits := other.canAcquireAdditionalCheckerBytesLocked(price)
+			a.mu.Unlock()
+			if zeroProg != nil || zeroCharged != 0 || used != price || !fits {
+				t.Errorf("zero-target Program retained during Phase-2 native lint: alive=%v, charged=%d, used=%d (want %d), peerFits=%t",
+					zeroProg != nil, zeroCharged, used, price, fits)
+			}
+			return nil
+		}
+
+		exec := func() *lintExecution {
+			p, _, _ := makeColdReclaimableTypedProgram(t, "/phased-type-only", 1, 1)
+			zero = weak.Make(p)
+			q, names, _ := makeColdReclaimableTypedProgram(t, "/phased-with-targets", 1, 1)
+			price, _ = program.EstimatedCheckerMemoryBytes(q)
+			plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+				Programs:         []*program.Program{p, q},
+				TargetsByProgram: [][]string{nil, names},
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{Name: "test/zero-target", RequiresTypeInfo: true, Run: run}}
+				},
+			})
+			exec, err := prepareLintExecution(RunLinterOptions{LintPlan: plan, TypeCheck: true}, ProgramPhases, true)
+			if err != nil {
+				t.Fatalf("prepareLintExecution: %v", err)
+			}
+			return exec
+		}()
+		exec.ctx = t.Context()
+		exec.options.reservation = outer
+		if len(exec.programs) != 1 || len(exec.typeCheckPrograms) != 2 {
+			t.Fatalf("unexpected execution plan: %d native, %d type-check", len(exec.programs), len(exec.typeCheckPrograms))
+		}
+		_, results := exec.run(rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}})
+		if len(results) != 2 || callbacks.Load() != 1 {
+			t.Fatalf("phased run = (typeResults=%d, callbacks=%d), want (2, 1)", len(results), callbacks.Load())
+		}
+	})
+
+	t.Run("queued multi-Program children defer checker pool partitioning until admitted", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var views []interface{ HasInitializedView() bool }
+		var native NativeGeneration
+		for i := range 4 {
+			p, files, view := makeColdReclaimableTypedProgram(t, fmt.Sprintf("/queue-partition-%d", i), 2, 2)
+			if view.HasInitializedView() {
+				t.Fatalf("expected cold checker pool before run for program %d", i)
+			}
+			views = append(views, view)
+			native.Programs = append(native.Programs, p)
+			native.TargetsByProgram = append(native.TargetsByProgram, files)
+		}
+
+		var once sync.Once
+		var ran, initialized atomic.Int32
+		native.RulesForFile = func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             "test/partition",
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					ran.Add(1)
+					once.Do(func() {
+						for _, v := range views {
+							if v.HasInitializedView() {
+								initialized.Add(1)
+							}
+						}
+						cancel()
+					})
+					return nil
+				},
+			}}
+		}
+
+		loads := []GenerationLoad{
+			{
+				TargetCount:   8,
+				RootFileCount: 8,
+				CheckerCount:  8,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					return Generation{Native: native}, nil, nil
+				},
+			},
+			{
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					return Generation{}, nil, nil
+				},
+			},
+		}
+		_, err := RunPipeline(
+			ctx,
+			NewLintRequest(pipelinePlanProvider{plan: GenerationPlan{Loads: loads}}, ObservationPolicy{ProgramExecution: ProgramComplete}, nil),
+		)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunPipeline err = %v, want context.Canceled", err)
+		}
+		if got := initialized.Load(); got != 1 {
+			t.Fatalf("initialized checker pool views at first callback = %d of %d, want 1 (ran=%d)", got, len(views), ran.Load())
+		}
+	})
+
+	t.Run("post-admission slot tightening releases excess upper-bound bytes without erasing prior reservation", func(t *testing.T) {
+		const mib = uint64(1) << 20
+		// Create a 4-checker program with 8 files so at least two files share a slot.
+		probeProg, probeNames, _ := makeColdReclaimableTypedProgram(t, "/tighten-probe", 4, 8)
+		slotSeen := make(map[int]string)
+		var sameSlotFiles []string
+		for _, p := range probeNames {
+			sf := probeProg.GetSourceFile(p)
+			slotIdx, ok := probeProg.CheckerSlotForFile(sf)
+			if !ok {
+				t.Fatalf("missing slot for %s", p)
+			}
+			if first, exists := slotSeen[slotIdx]; exists {
+				sameSlotFiles = []string{first, p}
+				break
+			}
+			slotSeen[slotIdx] = p
+		}
+		if len(sameSlotFiles) != 2 {
+			t.Fatal("failed to find two files sharing a checker slot")
+		}
+
+		// Build a fresh cold program with identical file layout so its pool starts uninitialized.
+		coldProg, _, coldView := makeColdReclaimableTypedProgram(t, "/tighten-probe", 4, 8)
+		if coldView.HasInitializedView() {
+			t.Fatal("expected cold pool")
+		}
+		otherProg, otherNames, _ := makeColdReclaimableTypedProgram(t, "/tighten-other", 1, 1)
+		perCold, _ := program.EstimatedCheckerMemoryBytes(coldProg)
+
+		a := newProgramAdmissionWithCheckerBudget(4, 2, defaultProgramMemoryBudget, 1024*mib)
+		a.mu.Lock()
+		outer := a.reserveLocked(2, 10, false, false)
+		a.mu.Unlock()
+		defer outer.close()
+
+		var observedDuringCallback uint64
+		plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+			Programs:         []*program.Program{coldProg, otherProg},
+			TargetsByProgram: [][]string{sameSlotFiles, otherNames},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:             "test/tighten",
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						if ctx.SourceFile.FileName().AsString() == sameSlotFiles[0] {
+							a.mu.Lock()
+							observedDuringCallback = outer.programCheckerBytes[coldProg]
+							a.mu.Unlock()
+						}
+						return nil
+					},
+				}}
+			},
+		})
+		exec, err := prepareLintExecution(RunLinterOptions{LintPlan: plan, SingleThreaded: true}, ProgramComplete, false)
+		if err != nil {
+			t.Fatalf("prepareLintExecution: %v", err)
+		}
+		exec.ctx = t.Context()
+		exec.options.reservation = outer
+		exec.retainProgramsUntilClose = true
+		exec.run(rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}})
+
+		if observedDuringCallback != perCold {
+			t.Fatalf("coldProg reserved bytes during callback = %d, want tightened 1*perCold (%d)", observedDuringCallback, perCold)
+		}
+
+		// Verify tightening never drops below a pre-existing Phase-1 / anchor reservation.
+		a2 := newProgramAdmissionWithCheckerBudget(4, 2, defaultProgramMemoryBudget, 1024*mib)
+		a2.mu.Lock()
+		outer2 := a2.reserveLocked(2, 10, false, false)
+		a2.mu.Unlock()
+		defer outer2.close()
+		pDummy := &program.Program{}
+		if err := outer2.acquireProgramCheckerMemory(t.Context(), pDummy, 200*mib, 50*mib); err != nil {
+			t.Fatalf("initial reserve: %v", err)
+		}
+		outer2.beginChildPrograms(1)
+		child, err := outer2.acquireChildProgram(t.Context(), pDummy, 1, 300*mib, 50*mib)
+		if err != nil {
+			t.Fatalf("acquireChildProgram: %v", err)
+		}
+		child.tightenProgramCheckerMemory(50 * mib)
+		a2.mu.Lock()
+		gotAfterTighten := outer2.programCheckerBytes[pDummy]
+		gotTotal := outer2.checkerMemBytes
+		a2.mu.Unlock()
+		child.finishChildReleasing(false)
+		outer2.endChildProgramsReleasing(false)
+		if gotAfterTighten != 200*mib || gotTotal != 200*mib {
+			t.Fatalf("tighten dropped below prior reservation: (prog=%d, total=%d), want (%d, %d)",
+				gotAfterTighten, gotTotal, 200*mib, 200*mib)
+		}
+	})
+
+	t.Run("typed child workers stay within available shards after ProgramComplete TypeCheck ensureAtLeast", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+		oldMem := hostMemoryLimit
+		hostMemoryLimit = func() sysmem.MemoryLimit { return sysmem.MemoryLimit{Bytes: 4 << 30, Known: true} }
+		defer func() { hostMemoryLimit = oldMem }()
+
+		small, first, _ := makeColdReclaimableTypedProgram(t, "/child-tc-first", 1, 1)
+		big, last, _ := makeColdReclaimableTypedProgram(t, "/child-tc-second", 2, 2)
+
+		var active, peak, completed atomic.Int32
+		busy := make(chan struct{})
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+
+		run := func(ctx rule.RuleContext) rule.RuleListeners {
+			n := active.Add(1)
+			defer active.Add(-1)
+			defer completed.Add(1)
+			updateProgramAdmissionPeak(&peak, n)
+			name := ctx.SourceFile.FileName().AsString()
+			if name == first[0] {
+				select {
+				case <-busy:
+				case <-time.After(2 * time.Second):
+					t.Error("other load did not start")
+				}
+				return nil
+			}
+			if name == "/child-tc-other/other.ts" {
+				close(busy)
+			} else if ctx.TypeChecker == nil {
+				t.Error("expected non-nil TypeChecker on typed shard")
+			}
+			if n >= 3 {
+				unblock()
+			}
+			select {
+			case <-release:
+			case <-time.After(250 * time.Millisecond):
+				unblock()
+			}
+			return nil
+		}
+
+		other := pipelineTestGeneration(
+			t,
+			"/child-tc-other",
+			"/child-tc-other/other.ts",
+			"export const o = 0;",
+			[]rule.ConfiguredRule{{Name: "test/other", Run: run}},
+			nil,
+		)
+		loads := []GenerationLoad{
+			{
+				TargetCount:   3,
+				RootFileCount: 3,
+				CheckerCount:  3,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					return Generation{Native: NativeGeneration{
+						Programs:         []*program.Program{small, big},
+						TargetsByProgram: [][]string{first, last},
+						TypeCheck:        true,
+						RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{{Name: "test/typed", RequiresTypeInfo: true, Run: run}}
+						},
+					}}, nil, nil
+				},
+			},
+			{
+				TargetCount:   1,
+				RootFileCount: 1,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					return other, nil, nil
+				},
+			},
+		}
+		if _, err := RunPipeline(
+			t.Context(),
+			NewLintRequest(
+				pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+				ObservationPolicy{ProgramExecution: ProgramComplete},
+				nil,
+			),
+		); err != nil {
+			t.Fatalf("RunPipeline(ProgramComplete, TypeCheck=true): %v", err)
+		}
+		if gotCompleted, gotPeak := completed.Load(), peak.Load(); gotCompleted != 4 || gotPeak > 2 {
+			t.Fatalf("typed child after TypeCheck ensureAtLeast exceeded available shards: completed=%d (want 4), peak=%d (want <= 2)",
+				gotCompleted, gotPeak)
+		}
+	})
+
+	t.Run("phased single-target lint restores perCheckerBytes and reclaims native shards after zero-target release", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+		const budget = 256 << 20
+		a := newProgramAdmissionWithCheckerBudget(2, 2, defaultProgramMemoryBudget, budget)
+		a.mu.Lock()
+		outer := a.reserveLocked(2, 10, false, false)
+		a.mu.Unlock()
+		defer outer.close()
+
+		zeroProg, _, _ := makeColdReclaimableTypedProgram(t, "/phased-reclaim-zero", 1, 1)
+		lintProg, lintNames, _ := makeColdReclaimableTypedProgram(t, "/phased-reclaim-lint", 2, 2)
+		lintProg.EnableNativeShardReclamation()
+		perLint, lintCount := program.EstimatedCheckerMemoryBytes(lintProg)
+		if lintCount != 2 || perLint == 0 {
+			t.Fatalf("unexpected lintProg checker estimate: (per=%d, count=%d)", perLint, lintCount)
+		}
+
+		var observedPer uint64
+		var callbacks atomic.Int32
+		plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+			Programs:         []*program.Program{zeroProg, lintProg},
+			TargetsByProgram: [][]string{nil, lintNames},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:             "test/phased-reclaim",
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						if callbacks.Add(1) == 1 {
+							a.mu.Lock()
+							observedPer = outer.perCheckerBytes
+							a.mu.Unlock()
+						}
+						return nil
+					},
+				}}
+			},
+		})
+		exec, err := prepareLintExecution(RunLinterOptions{LintPlan: plan, TypeCheck: true}, ProgramPhases, true)
+		if err != nil {
+			t.Fatalf("prepareLintExecution: %v", err)
+		}
+		exec.ctx = t.Context()
+		exec.options.reservation = outer
+		_, typeResults := exec.run(rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}})
+		if len(typeResults) != 2 || callbacks.Load() != 2 {
+			t.Fatalf("phased reclaim run = (typeResults=%d, callbacks=%d), want (2, 2)", len(typeResults), callbacks.Load())
+		}
+		if observedPer != perLint {
+			t.Fatalf("outer.perCheckerBytes during Phase-2 native lint = %d, want restored %d", observedPer, perLint)
+		}
+		a.mu.Lock()
+		gotRemaining := outer.checkerMemBytes
+		gotProgBytes := outer.programCheckerBytes[lintProg]
+		gotUsed := a.checkerMemUsed
+		a.mu.Unlock()
+		if gotRemaining != 0 || gotProgBytes != 0 || gotUsed != 0 {
+			t.Fatalf("after Phase-2 native shard reclamation: (outer=%d, prog=%d, used=%d), want (0, 0, 0)",
+				gotRemaining, gotProgBytes, gotUsed)
+		}
+	})
+
+	t.Run("SingleThreaded type-check releases duplicate non-retained Program on early cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		progA, _, _ := makeColdReclaimableTypedProgram(t, "/st-dup-cancel-a", 1, 1)
+		progB, _, _ := makeColdReclaimableTypedProgram(t, "/st-dup-cancel-b", 1, 1)
+		perA, _ := program.EstimatedCheckerMemoryBytes(progA)
+		perB, _ := program.EstimatedCheckerMemoryBytes(progB)
+		if perA == 0 || perB == 0 {
+			t.Fatalf("unexpected zero checker estimate: (%d, %d)", perA, perB)
+		}
+
+		// Budget fits holder (perB) + progA (perA), so slot 0 (progA) runs and
+		// retains its reservation (remainingBySlot[0]==0 because progA repeats
+		// at slot 2), then slot 1 (progB) blocks on checker memory where we
+		// cancel ctx and verify the post-loop drain releases progA cleanly.
+		budget := perA + perB
+		a := newProgramAdmissionWithCheckerBudget(2, 2, defaultProgramMemoryBudget, budget)
+		a.mu.Lock()
+		holder := a.reserveLocked(1, 10, false, false)
+		outer := a.reserveLocked(1, 10, false, false)
+		a.mu.Unlock()
+		defer holder.close()
+		defer outer.close()
+
+		if err := holder.acquireCheckerMemory(t.Context(), perB, perB); err != nil {
+			t.Fatalf("holder acquire: %v", err)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runTypeCheckAcrossPrograms(typeCheckRequest{
+				Ctx:            ctx,
+				Programs:       []*program.Program{progA, progB, progA},
+				SingleThreaded: true,
+				Reservation:    outer,
+			})
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			a.mu.Lock()
+			waiters := a.checkerWaiters
+			progABytes := outer.programCheckerBytes[progA]
+			a.mu.Unlock()
+			if waiters == 1 && progABytes == perA {
+				break
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				<-done
+				t.Fatalf("timed out waiting for slot 1 (progB) to block with progA charged: waiters=%d, progABytes=%d", waiters, progABytes)
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("SingleThreaded runTypeCheckAcrossPrograms did not unblock on cancel")
+		}
+
+		a.mu.Lock()
+		gotProgABytes := outer.programCheckerBytes[progA]
+		gotOuterBytes := outer.checkerMemBytes
+		gotUsed := a.checkerMemUsed
+		a.mu.Unlock()
+		if gotProgABytes != 0 || gotOuterBytes != 0 || gotUsed != perB {
+			t.Fatalf("SingleThreaded duplicate non-retained Program leaked after early cancel: (progA=%d, outer=%d, used=%d), want (0, 0, %d)",
+				gotProgABytes, gotOuterBytes, gotUsed, perB)
 		}
 	})
 }

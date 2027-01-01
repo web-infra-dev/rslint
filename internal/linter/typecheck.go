@@ -25,12 +25,16 @@ type typeCheckRequest struct {
 	ProjectSources     bool
 	CheckCheckerBudget bool
 	Reservation        *programReservation
-	// RetainsPrograms indicates that prepared Programs and their warmed
-	// checkers remain retained for a subsequent phase (such as Phase-2 native
-	// lint under ProgramPhases / --fix --type-check), so closing a Phase-1
-	// reservation does not release checker memory and must not trigger
-	// pipelined background GC.
-	RetainsPrograms bool
+	// RetainsAllPrograms indicates that every prepared Program and its warmed
+	// checkers remain retained past the type-check phase (for example, for
+	// downstream typed plugins or an owner lease).
+	RetainsAllPrograms bool
+	// RetainedPrograms, when non-empty, marks individual Programs slice
+	// indices that have a downstream consumer (such as Phase-2 native lint
+	// under ProgramPhases / --fix --type-check). Programs whose entry is false
+	// (such as zero-target projects) release their checker reservation as soon
+	// as their type-check finishes.
+	RetainedPrograms []bool
 }
 
 // runTypeCheckAcrossPrograms runs program-scoped semantic diagnostics
@@ -71,6 +75,18 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			req.Programs[i] = nil
 		}
 	}
+	shouldRetain := func(progIndex int) bool {
+		return req.RetainsAllPrograms || (progIndex >= 0 && progIndex < len(req.RetainedPrograms) && req.RetainedPrograms[progIndex])
+	}
+	anyRetained := req.RetainsAllPrograms
+	if !anyRetained {
+		for _, progIndex := range indices {
+			if shouldRetain(progIndex) {
+				anyRetained = true
+				break
+			}
+		}
+	}
 	if req.Reservation != nil {
 		if len(indices) == 0 {
 			return collected
@@ -86,21 +102,35 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 					remainingBySlot[lastSlot] = 1
 				}
 			}
-			for slot, progIndex := range indices {
+			slot := 0
+			for ; slot < len(indices); slot++ {
 				if ctx.Err() != nil {
 					break
 				}
+				progIndex := indices[slot]
 				prog := req.Programs[progIndex]
 				req.Programs[progIndex] = nil
 				perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
 				cost := cappedMulUint64(count, perChecker, math.MaxUint64)
 				if cost > 0 {
 					if err := req.Reservation.acquireProgramCheckerMemory(ctx, prog, cost, perChecker); err != nil {
+						if !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
+							req.Reservation.releaseProgramCheckerMemory(prog)
+						}
+						slot++
 						break
 					}
 				}
 				collected[progIndex] = runTypeCheckForProgramWithContext(ctx, prog, req.ProjectSources)
-				if !req.RetainsPrograms && remainingBySlot[slot] == 1 {
+				if !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
+					req.Reservation.releaseProgramCheckerMemory(prog)
+				}
+			}
+			for ; slot < len(indices); slot++ {
+				progIndex := indices[slot]
+				prog := req.Programs[progIndex]
+				req.Programs[progIndex] = nil
+				if prog != nil && !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
 					req.Reservation.releaseProgramCheckerMemory(prog)
 				}
 			}
@@ -122,9 +152,10 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			}
 		}
 		outer.beginChildPrograms(len(indices))
-		defer outer.endChildProgramsReleasing(!req.RetainsPrograms)
+		defer outer.endChildProgramsReleasing(!anyRetained)
 		var wg sync.WaitGroup
 		var panics workerPanic
+		dispatched := 0
 		for slot, progIndex := range indices {
 			if ctx.Err() != nil || panics.aborted.Load() {
 				break
@@ -133,15 +164,19 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			req.Programs[progIndex] = nil
 			counter := counters[slot]
 			counters[slot] = nil
+			dispatched = slot + 1
 			perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
 			cost := cappedMulUint64(count, perChecker, math.MaxUint64)
 			checkers := max(1, programCheckerHint(prog))
 			child, err := outer.acquireChildProgram(ctx, prog, checkers, cost, perChecker)
 			if err != nil {
+				if !shouldRetain(progIndex) && counter.Add(-1) == 0 {
+					outer.releaseProgramCheckerMemory(prog)
+				}
 				break
 			}
 			if panics.aborted.Load() {
-				child.finishChildReleasing(!req.RetainsPrograms && counter.Add(-1) == 0)
+				child.finishChildReleasing(!shouldRetain(progIndex) && counter.Add(-1) == 0)
 				break
 			}
 			programIndex := progIndex
@@ -150,7 +185,7 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			go func() {
 				defer wg.Done()
 				defer func() {
-					release := !req.RetainsPrograms && counter.Add(-1) == 0
+					release := !shouldRetain(programIndex) && counter.Add(-1) == 0
 					child.finishChildReleasing(release)
 				}()
 				panics.run(func() {
@@ -163,6 +198,16 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			}()
 		}
 		wg.Wait()
+		for slot := dispatched; slot < len(indices); slot++ {
+			progIndex := indices[slot]
+			prog := req.Programs[progIndex]
+			req.Programs[progIndex] = nil
+			counter := counters[slot]
+			counters[slot] = nil
+			if prog != nil && counter != nil && !shouldRetain(progIndex) && counter.Add(-1) == 0 {
+				outer.releaseProgramCheckerMemory(prog)
+			}
+		}
 		panics.rethrow()
 		return collected
 	}
@@ -215,7 +260,7 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 				memBudget,
 				checkerBudget,
 			)
-			if req.RetainsPrograms {
+			if anyRetained {
 				admission.disablePipelinedGC()
 			}
 			admission.run(

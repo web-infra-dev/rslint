@@ -733,67 +733,96 @@ func runLintRulesInProgramWithAutofix(
 		shards = append(shards, lintShard{hasChecker: chk != nil, files: tasks})
 	}
 	clear(checkerGroups)
-	opts.reservation.ready(len(shards))
+	if len(shards) == 0 {
+		opts.reservation.ready(0)
+		return result
+	}
+	workerCount := len(shards)
+	if !opts.SingleThreaded && opts.reservation != nil && opts.reservation.parent != nil {
+		workerCount = opts.reservation.claimShards(len(shards))
+	} else {
+		opts.reservation.ready(len(shards))
+	}
 	wg := newLintWorkGroup(opts.SingleThreaded)
-	for i := range shards {
-		shard := shards[i]
-		hasChecker := shard.hasChecker
-		shards[i] = lintShard{}
-		wg.Queue(func() {
-			defer opts.reservation.done()
-			registeredListeners := newListenerRegistry()
-			if pool := shard.stealPool; pool != nil {
-				shardConsumer := consumer
-				var shardBuf shardDiagnosticBuffer
-				if pool.collect {
-					shardBuf.collector = opts.diagnosticCollector
-					shardConsumer = shardBuf.consumer(consumer.Demand)
-				}
-				for !wg.panics.aborted.Load() {
-					idx := int(pool.next.Add(1) - 1)
-					if idx >= len(pool.ordered) {
-						break
-					}
-					item := pool.ordered[idx]
-					if pool.collect {
-						start := len(shardBuf.batch)
-						lintFile(item.fileIndex, nil, nil, registeredListeners, shardConsumer)
-						if end := len(shardBuf.batch); end > start {
-							pool.perTask[item.origPos] = shardBuf.batch[start:end:end]
-						}
-					} else {
-						lintFile(item.fileIndex, nil, nil, registeredListeners, shardConsumer)
-					}
-				}
-				return
-			}
+	runShard := func(shard lintShard, registeredListeners *listenerRegistry) {
+		if pool := shard.stealPool; pool != nil {
 			shardConsumer := consumer
 			var shardBuf shardDiagnosticBuffer
-			if opts.diagnosticCollector != nil {
+			if pool.collect {
 				shardBuf.collector = opts.diagnosticCollector
 				shardConsumer = shardBuf.consumer(consumer.Demand)
-				defer shardBuf.flush()
 			}
-			var chk *checker.Checker
-			var checkerCache *rule.CheckerCache
-			if hasChecker {
-				shardFile := filesToLint[shard.files[0]].file
-				var done func()
-				chk, done = sourceProgram.TypeCheckerForFileExclusive(ctx, shardFile)
-				checkerCache = rule.NewCheckerCache(chk)
-				defer func() {
-					checkerCache = nil
-					chk = nil
-					done()
-					if sourceProgram.ReclaimNativeShardChecker(shardFile) {
-						opts.reservation.releaseReclaimedChecker()
+			for !wg.panics.aborted.Load() {
+				idx := int(pool.next.Add(1) - 1)
+				if idx >= len(pool.ordered) {
+					break
+				}
+				item := pool.ordered[idx]
+				if pool.collect {
+					start := len(shardBuf.batch)
+					lintFile(item.fileIndex, nil, nil, registeredListeners, shardConsumer)
+					if end := len(shardBuf.batch); end > start {
+						pool.perTask[item.origPos] = shardBuf.batch[start:end:end]
 					}
-				}()
+				} else {
+					lintFile(item.fileIndex, nil, nil, registeredListeners, shardConsumer)
+				}
 			}
-			for _, fileIndex := range shard.files {
-				lintFile(fileIndex, chk, checkerCache, registeredListeners, shardConsumer)
-			}
-		})
+			return
+		}
+		shardConsumer := consumer
+		var shardBuf shardDiagnosticBuffer
+		if opts.diagnosticCollector != nil {
+			shardBuf.collector = opts.diagnosticCollector
+			shardConsumer = shardBuf.consumer(consumer.Demand)
+			defer shardBuf.flush()
+		}
+		var chk *checker.Checker
+		var checkerCache *rule.CheckerCache
+		if shard.hasChecker {
+			shardFile := filesToLint[shard.files[0]].file
+			var done func()
+			chk, done = sourceProgram.TypeCheckerForFileExclusive(ctx, shardFile)
+			checkerCache = rule.NewCheckerCache(chk)
+			defer func() {
+				checkerCache = nil
+				chk = nil
+				done()
+				if sourceProgram.ReclaimNativeShardChecker(shardFile) {
+					opts.reservation.releaseReclaimedChecker()
+				}
+			}()
+		}
+		for _, fileIndex := range shard.files {
+			lintFile(fileIndex, chk, checkerCache, registeredListeners, shardConsumer)
+		}
+	}
+	if workerCount < len(shards) {
+		var nextShard atomic.Int32
+		for range workerCount {
+			wg.Queue(func() {
+				defer opts.reservation.done()
+				registeredListeners := newListenerRegistry()
+				for !wg.panics.aborted.Load() {
+					idx := int(nextShard.Add(1) - 1)
+					if idx >= len(shards) {
+						break
+					}
+					shard := shards[idx]
+					shards[idx] = lintShard{}
+					runShard(shard, registeredListeners)
+				}
+			})
+		}
+	} else {
+		for i := range shards {
+			shard := shards[i]
+			shards[i] = lintShard{}
+			wg.Queue(func() {
+				defer opts.reservation.done()
+				runShard(shard, newListenerRegistry())
+			})
+		}
 	}
 	wg.RunAndWait()
 	for _, pool := range stealPools {
