@@ -24,7 +24,11 @@ import {
   type NativeEslintPluginLintRequest,
 } from './plugin/plugin-lint-protocol.js';
 import type { ConfigDescriptor } from './types.js';
-import type { ByteInput, RpcHostChannel } from '../native/types.js';
+import type { ByteInput } from '../native/types.js';
+import type {
+  CreatePluginLintHostOptions,
+  RpcChannelProvider,
+} from '../internal/plugin-host-lifecycle.js';
 import { PluginTypeServices } from './type-service-host.js';
 import { decodeBinaryOriginsToTables } from '../languages/js/type-service-origins-binary.js';
 import type {
@@ -87,16 +91,9 @@ export async function createPluginLintHost(
   return createHost('public', configs, { onLog, singleThreaded });
 }
 
-export type RpcChannelProvider =
-  RpcHostChannel | (() => Promise<RpcHostChannel | undefined>);
+export type { RpcChannelProvider };
 
-export interface CreatePluginLintHostWithRpcOptions {
-  onLog?: WorkerPoolOptions['onLog'];
-  singleThreaded?: boolean;
-  rpcChannel?: RpcChannelProvider;
-  onPrewarmReady?: (prewarm: (expectedFiles: number) => void) => void;
-  signal?: AbortSignal;
-}
+export type CreatePluginLintHostWithRpcOptions = CreatePluginLintHostOptions;
 
 /**
  * Internal host factory used by CLI and native API hosts to attach the optional

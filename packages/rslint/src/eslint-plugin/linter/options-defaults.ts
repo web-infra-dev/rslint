@@ -194,8 +194,8 @@ function schemaForSlot(
  * which only fills missing properties of an object that is present).
  */
 function setOwnDataProperty(
-  target: Record<string, unknown>,
-  key: string,
+  target: Record<PropertyKey, unknown>,
+  key: PropertyKey,
   value: unknown,
 ): void {
   if (key === '__proto__') {
@@ -210,61 +210,56 @@ function setOwnDataProperty(
   }
 }
 
-function shallowCloneRecordLikeObject(
-  obj: Record<string, unknown>,
-): Record<string, unknown> {
-  const proto: unknown = Object.getPrototypeOf(obj);
-  const copy = (
-    proto === null
-      ? Object.create(null)
-      : proto === Object.prototype
-        ? {}
-        : Object.create(proto as object)
-  ) as Record<string, unknown>;
-  if (proto === null || proto === Object.prototype) {
-    for (const key of Object.keys(obj)) {
-      setOwnDataProperty(copy, key, obj[key]);
-    }
-    return copy;
+function forEachOwnEnumerableKey(
+  obj: object,
+  visit: (key: string | symbol) => void,
+): void {
+  for (const key of Object.keys(obj)) {
+    visit(key);
   }
-  for (const key of Reflect.ownKeys(obj)) {
-    const desc = Object.getOwnPropertyDescriptor(obj, key);
-    if (desc === undefined) continue;
-    if ('value' in desc) {
-      Object.defineProperty(copy, key, {
-        value: desc.value,
-        writable: true,
-        enumerable: desc.enumerable,
-        configurable: true,
-      });
-    } else {
-      Object.defineProperty(copy, key, { ...desc, configurable: true });
+  const symbols = Object.getOwnPropertySymbols(obj);
+  for (let i = 0; i < symbols.length; i++) {
+    const sym = symbols[i];
+    if (Object.prototype.propertyIsEnumerable.call(obj, sym)) {
+      visit(sym);
     }
   }
+}
+
+function shallowClonePlainObject(
+  obj: Record<PropertyKey, unknown>,
+): Record<PropertyKey, unknown> {
+  const copy: Record<PropertyKey, unknown> =
+    Object.getPrototypeOf(obj) === null
+      ? (Object.create(null) as Record<PropertyKey, unknown>)
+      : {};
+  forEachOwnEnumerableKey(obj, (key) => {
+    setOwnDataProperty(copy, key, obj[key]);
+  });
   return copy;
 }
 
 function fillSchemaPropertyDefaults(
-  target: unknown,
+  target: Record<PropertyKey, unknown>,
   schemaEntry: RuleSchemaEntry,
-  mustCloneOnWrite = false,
-): unknown {
-  if (!isRecordLikeObject(target)) return target;
+): Record<PropertyKey, unknown> {
   const props = schemaEntry.properties;
   if (props == null || typeof props !== 'object') return target;
-  const isPlain = isPlainObject(target);
-  const childMustCloneOnWrite = mustCloneOnWrite || !isPlain;
-  let out: Record<string, unknown> = target;
+  const plain = isPlainObject(target);
+  let out = target;
   let cloned = false;
-  const ensureWritable = (key: string): Record<string, unknown> => {
-    if (cloned) return out;
+  const ensureWritable = (key: string): Record<PropertyKey, unknown> => {
+    // Copy-on-write only for plain objects (e.g. frozen presets). Opaque class
+    // instances keep their real receiver so methods reading `#private` fields
+    // continue to work — matching ESLint's in-place ajv `useDefaults` behavior
+    // at the trade-off of sharing that instance when a schema default writes.
+    if (cloned || !plain) return out;
     const desc = Object.getOwnPropertyDescriptor(out, key);
     if (
-      childMustCloneOnWrite ||
       (desc === undefined && !Object.isExtensible(out)) ||
       (desc !== undefined && desc.writable === false)
     ) {
-      out = shallowCloneRecordLikeObject(out);
+      out = shallowClonePlainObject(out);
       cloned = true;
     }
     return out;
@@ -281,16 +276,10 @@ function fillSchemaPropertyDefaults(
     }
     // Recurse into a nested object schema regardless of whether the key was
     // just defaulted or supplied by the user — v10's ajv fills nested property
-    // defaults at every depth. Copy-on-write preserves frozen presets and
-    // untouched class instances (along with prototype methods) when no write
-    // occurs, while isolating shared defaults whenever a default is inserted.
+    // defaults at every depth.
     const current = out[key];
     if (isRecordLikeObject(current)) {
-      const next = fillSchemaPropertyDefaults(
-        current,
-        propSchema,
-        childMustCloneOnWrite,
-      );
+      const next = fillSchemaPropertyDefaults(current, propSchema);
       if (next !== current) {
         setOwnDataProperty(ensureWritable(key), key, next);
       }
@@ -299,7 +288,7 @@ function fillSchemaPropertyDefaults(
   return out;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+function isPlainObject(value: unknown): value is Record<PropertyKey, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
   }
@@ -319,7 +308,9 @@ function isBuiltInExoticObject(value: object): boolean {
   );
 }
 
-function isRecordLikeObject(value: unknown): value is Record<string, unknown> {
+function isRecordLikeObject(
+  value: unknown,
+): value is Record<PropertyKey, unknown> {
   return (
     typeof value === 'object' &&
     value !== null &&
@@ -388,21 +379,23 @@ function mergeDefault(
   if (isPlainObject(userValue) && isRecordLikeObject(defaultValue)) {
     const userRecord = userValue;
     const defaultRecord = defaultValue;
-    const result: Record<string, unknown> =
+    const result: Record<PropertyKey, unknown> =
       Object.getPrototypeOf(userRecord) === null &&
       Object.getPrototypeOf(defaultRecord) === null
-        ? (Object.create(null) as Record<string, unknown>)
+        ? (Object.create(null) as Record<PropertyKey, unknown>)
         : {};
-    for (const k of Object.keys(defaultRecord)) {
+    forEachOwnEnumerableKey(defaultRecord, (k) => {
       const defaultProp = defaultRecord[k];
-      const userProp = Object.hasOwn(userRecord, k) ? userRecord[k] : undefined;
+      const userProp = Object.prototype.propertyIsEnumerable.call(userRecord, k)
+        ? userRecord[k]
+        : undefined;
       setOwnDataProperty(result, k, mergeDefault(userProp, defaultProp, seen));
-    }
-    for (const k of Object.keys(userRecord)) {
-      if (!Object.hasOwn(defaultRecord, k)) {
+    });
+    forEachOwnEnumerableKey(userRecord, (k) => {
+      if (!Object.hasOwn(result, k)) {
         setOwnDataProperty(result, k, userRecord[k]);
       }
-    }
+    });
     return result;
   }
   return userValue;
@@ -442,18 +435,18 @@ function cloneDefaultPreservingInstances(
     return copy;
   }
   if (isPlainObject(value)) {
-    const copy: Record<string, unknown> =
+    const copy: Record<PropertyKey, unknown> =
       Object.getPrototypeOf(value) === null
-        ? (Object.create(null) as Record<string, unknown>)
+        ? (Object.create(null) as Record<PropertyKey, unknown>)
         : {};
     seen.set(value, copy);
-    for (const k of Object.keys(value)) {
+    forEachOwnEnumerableKey(value, (k) => {
       setOwnDataProperty(
         copy,
         k,
         cloneDefaultPreservingInstances(value[k], seen, preserveFrozen),
       );
-    }
+    });
     return copy;
   }
   if (value instanceof Map && Object.getPrototypeOf(value) === Map.prototype) {

@@ -1071,8 +1071,15 @@ type RootUniverse struct {
 }
 
 func newProgramResolver(opts module.ResolverOptions) hostfs.ProgramModuleResolver {
-	r, _ := hostfs.NewProgramModuleResolver(opts).(hostfs.ProgramModuleResolver)
-	return r
+	if isNilInterface(opts.Host) || hostfs.IsNilFS(opts.Host.FS()) {
+		return nil
+	}
+	return hostfs.WrapProgramModuleResolver(
+		module.NewResolver(opts),
+		opts.Host.FS(),
+		opts.CompilerOptions,
+		opts.TypingsLocation,
+	)
 }
 
 // NewRootUniverse validates, normalizes, and captures one immutable raw UTF-8

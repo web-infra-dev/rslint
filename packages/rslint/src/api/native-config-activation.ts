@@ -8,6 +8,7 @@ import {
 } from '../config/config-loader.js';
 import type { IpcAttachment, RpcHostChannel } from '../ipc/index.js';
 import type {
+  CreatePluginLintHostOptions,
   ManagedPluginHost,
   PluginHostLifecycle,
 } from '../internal/plugin-host-lifecycle.js';
@@ -23,13 +24,7 @@ export interface PluginLintHost extends ManagedPluginHost {
   prewarm?(expectedFiles: number): void;
 }
 
-export interface CreatePluginLintHostOptions {
-  onLog?: (record: { level: string; source: string; text: string }) => void;
-  singleThreaded?: boolean;
-  rpcChannel?: RpcHostChannel | (() => Promise<RpcHostChannel | undefined>);
-  onPrewarmReady?: (prewarm: (expectedFiles: number) => void) => void;
-  signal?: AbortSignal;
-}
+export type { CreatePluginLintHostOptions };
 
 export type CreatePluginLintHost = (
   configs: PluginConfigDescriptor[],

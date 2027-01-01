@@ -504,6 +504,17 @@ func planActiveCheckerSlotCount(plan *programLintPlan, slot *autofixProgramSlot,
 	return slots.active
 }
 
+func cappedMulUint64(count int, unit, limit uint64) uint64 {
+	if count <= 0 || unit == 0 || limit == 0 {
+		return 0
+	}
+	n := uint64(count)
+	if unit > limit/n {
+		return limit
+	}
+	return unit * n
+}
+
 type checkerMemoryEstimate struct {
 	total            uint64
 	singlePerChecker uint64
@@ -511,15 +522,9 @@ type checkerMemoryEstimate struct {
 }
 
 func (e *checkerMemoryEstimate) add(perChecker uint64, count int) {
-	if perChecker == 0 || count <= 0 {
+	cost := cappedMulUint64(count, perChecker, math.MaxUint64)
+	if cost == 0 {
 		return
-	}
-	n := uint64(count)
-	var cost uint64
-	if perChecker > math.MaxUint64/n {
-		cost = math.MaxUint64
-	} else {
-		cost = perChecker * n
 	}
 	if e.total <= math.MaxUint64-cost {
 		e.total += cost
@@ -2169,14 +2174,7 @@ func (r *programReservation) releaseCheckerMemoryBytesLocked(bytes uint64) {
 }
 
 func materializedCheckerReleaseBytes(releasedBytes uint64, materializedDropped int, perChecker uint64) uint64 {
-	if releasedBytes == 0 || materializedDropped <= 0 || perChecker == 0 {
-		return 0
-	}
-	count := uint64(materializedDropped)
-	if perChecker > math.MaxUint64/count {
-		return releasedBytes
-	}
-	return min(releasedBytes, count*perChecker)
+	return cappedMulUint64(materializedDropped, perChecker, releasedBytes)
 }
 
 func (r *programReservation) releaseReclaimedChecker() {
@@ -2223,13 +2221,7 @@ func (r *programReservation) releaseReclaimedCheckersDeltaWithPerCheckerLocked(
 ) uint64 {
 	if count > 0 && perChecker > 0 && r.checkerMemBytes > minRetainedCheckerBytes {
 		avail := r.checkerMemBytes - minRetainedCheckerBytes
-		var want uint64
-		if c := uint64(count); perChecker > math.MaxUint64/c {
-			want = avail
-		} else {
-			want = c * perChecker
-		}
-		return r.releaseCheckerMemoryBytesDeltaLocked(min(want, avail))
+		return r.releaseCheckerMemoryBytesDeltaLocked(cappedMulUint64(count, perChecker, avail))
 	}
 	return 0
 }

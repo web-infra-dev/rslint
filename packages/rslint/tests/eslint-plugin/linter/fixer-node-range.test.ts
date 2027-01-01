@@ -568,11 +568,12 @@ describe('applyOptionDefaults', () => {
     expect(mergedSpecial[0].inst.pattern).toBe('hello');
 
     class Policy {
+      #mode = 'strict';
       mode = 'strict';
       warn = true;
       sub = { level: 1 };
       isStrict(): boolean {
-        return this.mode === 'strict';
+        return this.#mode === 'strict';
       }
     }
 
@@ -590,7 +591,7 @@ describe('applyOptionDefaults', () => {
     overridden[0].policy.sub.level = 99;
     expect(sharedPolicy.sub.level).toBe(1);
 
-    // 2. Untouched class instance retains prototype methods when no schema writes occur.
+    // 2. Untouched class instance retains prototype methods & private fields when no schema writes occur.
     const untouched = applyOptionDefaults([{ other: true }], undefined, [
       { policy: sharedPolicy, tags: ['a'], other: false },
     ]) as Array<{ policy: Policy; tags: string[]; other: boolean }>;
@@ -599,8 +600,8 @@ describe('applyOptionDefaults', () => {
     untouched[0].tags.push('mutated');
     expect(untouched[0].other).toBe(true);
 
-    // 3. Schema defaults inside a class instance (direct and nested) fill via
-    //    copy-on-write, preserving prototype methods without mutating the preset.
+    // 3. Schema defaults inside an untouched class instance preserve the real
+    //    receiver so methods reading `#private` fields keep working (matching ESLint).
     const policySchema = [
       {
         type: 'object',
@@ -621,25 +622,59 @@ describe('applyOptionDefaults', () => {
       },
     ];
     for (const userOpts of [[], [{ other: true }]]) {
+      const policy = new Policy();
       const filled = applyOptionDefaults(userOpts, policySchema, [
-        { policy: sharedPolicy },
+        { policy },
       ]) as Array<{
         policy: Policy & {
           extra?: boolean;
           sub: { level: number; nestedFlag?: string };
         };
       }>;
-      expect(filled[0].policy).toBeInstanceOf(Policy);
+      expect(filled[0].policy).toBe(policy);
       expect(filled[0].policy.isStrict()).toBe(true);
       expect(filled[0].policy.extra).toBe(true);
       expect(filled[0].policy.sub).toEqual({
         level: 1,
         nestedFlag: 'filled',
       });
-      expect(filled[0].policy).not.toBe(sharedPolicy);
-      expect('extra' in sharedPolicy).toBe(false);
-      expect('nestedFlag' in sharedPolicy.sub).toBe(false);
     }
+
+    // 4. Non-enumerable default properties never shadow explicit user overrides,
+    //    and enumerable symbol keys on defaults survive both merge and cloning.
+    const hiddenDefault = Object.defineProperty({}, 'warn', {
+      value: false,
+      enumerable: false,
+    });
+    const mergedHidden = applyOptionDefaults([{ warn: true }], undefined, [
+      hiddenDefault,
+    ]) as Array<{ warn?: boolean }>;
+    expect(mergedHidden[0].warn).toBe(true);
+
+    const marked = Symbol('marked');
+    const symbolDefault = { [marked]: 'strict', nested: { flag: true } };
+    for (const userOpts of [[], [{ warn: true }]]) {
+      const mergedSym = applyOptionDefaults(userOpts, undefined, [
+        symbolDefault,
+      ]) as Array<Record<PropertyKey, unknown>>;
+      expect(mergedSym[0][marked]).toBe('strict');
+      expect(mergedSym[0].nested).toEqual({ flag: true });
+      expect(mergedSym[0].nested).not.toBe(symbolDefault.nested);
+    }
+    const frozenSymbolDefault = Object.freeze({ [marked]: 'strict' });
+    const filledFrozenSym = applyOptionDefaults(
+      [],
+      [
+        {
+          type: 'object',
+          properties: { added: { type: 'boolean', default: true } },
+        },
+      ],
+      [frozenSymbolDefault],
+    ) as Array<Record<PropertyKey, unknown>>;
+    expect(filledFrozenSym[0][marked]).toBe('strict');
+    expect(filledFrozenSym[0].added).toBe(true);
+    expect('added' in frozenSymbolDefault).toBe(false);
   });
 
   test('clones Node Buffers and sibling binary views over one shared per-file ArrayBuffer', () => {
