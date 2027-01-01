@@ -128,9 +128,7 @@ func checkFindCall(ctx rule.RuleContext, node *ast.Node) {
 		// case. Checked inside the builder so lint-only runs never materialize
 		// the comment list — returning no suggestions reports exactly what
 		// ReportNode would.
-		if comparison != nil && utils.HasCommentInSpan(
-			ctx.Comments.All(),
-			parenthesizedEnd(ctx, node),
+		if comparison != nil && ctx.Comments.HasInRange(parenthesizedEnd(ctx, node),
 			comparison.End(),
 		) {
 			return nil
@@ -317,7 +315,7 @@ func checkFindIndexComparison(ctx rule.RuleContext, node *ast.Node) bool {
 		operatorStart := utils.TrimNodeTextRange(ctx.SourceFile, bin.OperatorToken).Pos()
 		end := node.End()
 		// Removing the comparison would drop comments in the removed range.
-		if utils.HasCommentInSpan(ctx.Comments.All(), operatorStart, end) {
+		if ctx.Comments.HasInRange(operatorStart, end) {
 			return nil
 		}
 
@@ -427,7 +425,7 @@ func checkFilterLength(ctx rule.RuleContext, node *ast.Node) {
 		lengthObjectEnd := parenthesizedEnd(ctx, filterCall.Call)
 		end := node.End()
 		// Removing `.length > 0` would drop comments in the removed range.
-		if utils.HasCommentInSpan(ctx.Comments.All(), lengthObjectEnd, end) {
+		if ctx.Comments.HasInRange(lengthObjectEnd, end) {
 			return nil
 		}
 

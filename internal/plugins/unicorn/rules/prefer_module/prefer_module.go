@@ -267,7 +267,7 @@ func exportFixes(ctx rule.RuleContext, node *ast.Node) []rule.RuleFix {
 
 func commentsInside(ctx rule.RuleContext, node *ast.Node) bool {
 	span := utils.TrimNodeTextRange(ctx.SourceFile, node)
-	return utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End())
+	return ctx.Comments.HasInRange(span.Pos(), span.End())
 }
 
 func dotMember(node, object *ast.Node) bool {

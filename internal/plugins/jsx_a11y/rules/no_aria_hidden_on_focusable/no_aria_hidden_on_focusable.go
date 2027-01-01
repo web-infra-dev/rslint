@@ -38,6 +38,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // errorMessage mirrors upstream's `message` field verbatim.
@@ -47,7 +48,7 @@ var NoAriaHiddenOnFocusableRule = rule.Rule{
 	Name:   "jsx-a11y/no-aria-hidden-on-focusable",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
+		if !utils.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx

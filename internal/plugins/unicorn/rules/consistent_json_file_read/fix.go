@@ -27,7 +27,7 @@ func insertEncoding(source *ast.SourceFile, read *ast.Node) []rule.RuleFix {
 
 func replaceEncoding(ctx *rule.RuleContext, encoding *ast.Node) []rule.RuleFix {
 	span := utils.TrimNodeTextRange(ctx.SourceFile, encoding)
-	if utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
+	if ctx.Comments.HasInRange(span.Pos(), span.End()) {
 		return nil
 	}
 	return []rule.RuleFix{rule.RuleFixReplaceRange(span, utf8Literal)}
@@ -39,7 +39,7 @@ func removeEncoding(ctx *rule.RuleContext, args []*ast.Node) []rule.RuleFix {
 		return nil
 	}
 	span := core.NewTextRange(comma.Start, args[1].End())
-	comments := utils.CommentsInSpan(ctx.Comments.All(), span.Pos(), span.End())
+	comments := ctx.Comments.InRange(span.Pos(), span.End())
 	if len(comments) == 0 {
 		return []rule.RuleFix{rule.RuleFixRemoveRange(span)}
 	}

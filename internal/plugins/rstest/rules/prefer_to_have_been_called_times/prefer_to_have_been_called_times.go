@@ -70,7 +70,7 @@ var PreferToHaveBeenCalledTimesRule = rule.Rule{
 						}
 						fixes := []rule.RuleFix{rule.RuleFixReplaceRange(nameRange, name)}
 						for _, key := range mockCalls {
-							ranges, ok := testFramework.RemoveAccessorEntryRanges(ruleCtx.SourceFile, ruleCtx.Comments.All(), &testFramework.MemberEntry{Node: key})
+							ranges, ok := testFramework.RemoveAccessorEntryRanges(ruleCtx.SourceFile, ruleCtx.Comments, &testFramework.MemberEntry{Node: key})
 							if !ok {
 								return nil
 							}
@@ -86,7 +86,7 @@ var PreferToHaveBeenCalledTimesRule = rule.Rule{
 								continue
 							}
 							typeRange, ok := testFramework.CallTypeArgumentListRange(ruleCtx.SourceFile, call)
-							if !ok || utils.HasCommentInSpan(ruleCtx.Comments.All(), typeRange.Pos(), typeRange.End()) {
+							if !ok || ruleCtx.Comments.HasInRange(typeRange.Pos(), typeRange.End()) {
 								return nil
 							}
 							fixes = append(fixes, rule.RuleFixRemoveRange(typeRange))

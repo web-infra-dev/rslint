@@ -1538,7 +1538,7 @@ func fixFunctionOrClassDeclaration(ctx rule.RuleContext, declaration *ast.Node, 
 }
 
 func removeParameterAndComma(ctx rule.RuleContext, parameterRange core.TextRange, comma utils.SourceToken) []rule.RuleFix {
-	if utils.HasCommentInSpan(ctx.Comments.All(), parameterRange.End(), comma.Start) {
+	if ctx.Comments.HasInRange(parameterRange.End(), comma.Start) {
 		return []rule.RuleFix{
 			rule.RuleFixRemoveRange(parameterRange),
 			rule.RuleFixRemoveRange(core.NewTextRange(comma.Start, comma.End)),

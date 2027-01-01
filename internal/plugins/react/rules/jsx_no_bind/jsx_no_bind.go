@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed jsx_no_bind.schema.json
@@ -82,7 +83,7 @@ var JsxNoBindRule = rule.Rule{
 	Name:   "react/jsx-no-bind",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
+		if !utils.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx

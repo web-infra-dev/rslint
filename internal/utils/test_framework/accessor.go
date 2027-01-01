@@ -3,6 +3,7 @@ package test_framework
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -157,11 +158,11 @@ func AccessorQuestionDotToken(accessor *ast.Node) *ast.Node {
 
 func removeAccessorSyntaxRanges(
 	sourceFile *ast.SourceFile,
-	comments []*ast.CommentRange,
+	comments *rule.CommentStore,
 	accessor *ast.Node,
 	start int,
 ) []core.TextRange {
-	if !utils.HasCommentInSpan(comments, start, accessor.End()) {
+	if !comments.HasInRange(start, accessor.End()) {
 		return []core.TextRange{core.NewTextRange(start, accessor.End())}
 	}
 
@@ -180,7 +181,7 @@ func removeAccessorSyntaxRanges(
 // an alias initializer rather than the final call site's Members.
 func RemoveAccessorEntryRanges(
 	sourceFile *ast.SourceFile,
-	comments []*ast.CommentRange,
+	comments *rule.CommentStore,
 	entry *MemberEntry,
 ) ([]core.TextRange, bool) {
 	if sourceFile == nil || entry == nil {
@@ -220,7 +221,7 @@ func RemoveAccessorEntryRanges(
 			return nil, false
 		}
 		nextNameStart := utils.TrimNodeTextRange(sourceFile, property.Name()).Pos()
-		if utils.HasCommentInSpan(comments, accessor.End(), nextNameStart) {
+		if comments.HasInRange(accessor.End(), nextNameStart) {
 			ranges = append(ranges, connector.Range())
 		} else {
 			ranges = append(ranges, core.NewTextRange(accessor.End(), nextNameStart))
@@ -232,7 +233,7 @@ func RemoveAccessorEntryRanges(
 		}
 		if nextQuestionDot := AccessorQuestionDotToken(next); nextQuestionDot != nil {
 			nextQuestionDotRange := utils.TrimNodeTextRange(sourceFile, nextQuestionDot)
-			if utils.HasCommentInSpan(comments, accessor.End(), nextQuestionDotRange.End()) {
+			if comments.HasInRange(accessor.End(), nextQuestionDotRange.End()) {
 				ranges = append(ranges, nextQuestionDotRange)
 			} else {
 				ranges = append(ranges, core.NewTextRange(accessor.End(), nextQuestionDotRange.End()))
@@ -245,7 +246,7 @@ func RemoveAccessorEntryRanges(
 		}
 		if call.QuestionDotToken != nil {
 			callQuestionDotRange := utils.TrimNodeTextRange(sourceFile, call.QuestionDotToken)
-			if utils.HasCommentInSpan(comments, accessor.End(), callQuestionDotRange.End()) {
+			if comments.HasInRange(accessor.End(), callQuestionDotRange.End()) {
 				ranges = append(ranges, callQuestionDotRange)
 			} else {
 				ranges = append(ranges, core.NewTextRange(accessor.End(), callQuestionDotRange.End()))

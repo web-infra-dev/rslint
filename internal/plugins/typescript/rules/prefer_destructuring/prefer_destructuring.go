@@ -384,13 +384,12 @@ func buildObjectDestructuringFix(
 	// 1. Between the identifier and the object expression (covers `id /* c */ = ...`)
 	// 2. Between the object expression end and the member-expr end (covers `obj /* c */ .prop`)
 	text := ctx.SourceFile.Text()
-	comments := ctx.Comments.All()
 	idRange := utils.TrimNodeTextRange(ctx.SourceFile, leftNode)
 	objRange := utils.TrimNodeTextRange(ctx.SourceFile, objectExpr)
 	nodeRange := utils.TrimNodeTextRange(ctx.SourceFile, reportNode)
 
-	if utils.HasCommentInSpan(comments, idRange.End(), objRange.Pos()) ||
-		utils.HasCommentInSpan(comments, objRange.End(), nodeRange.End()) {
+	if ctx.Comments.HasInRange(idRange.End(), objRange.Pos()) ||
+		ctx.Comments.HasInRange(objRange.End(), nodeRange.End()) {
 		return nil
 	}
 
@@ -402,8 +401,8 @@ func buildObjectDestructuringFix(
 	innerRange := utils.TrimNodeTextRange(ctx.SourceFile, innerObj)
 
 	// If stripping parens would lose a comment (e.g., `(/* c */ obj)`), suppress fix.
-	if utils.HasCommentInSpan(comments, objRange.Pos(), innerRange.Pos()) ||
-		utils.HasCommentInSpan(comments, innerRange.End(), objRange.End()) {
+	if ctx.Comments.HasInRange(objRange.Pos(), innerRange.Pos()) ||
+		ctx.Comments.HasInRange(innerRange.End(), objRange.End()) {
 		return nil
 	}
 

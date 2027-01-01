@@ -139,10 +139,9 @@ func isRuntimeBoolean(ctx rule.RuleContext, node *ast.Node, trustGlobals bool) b
 func fixReturn(ctx rule.RuleContext, node, test *ast.Node, alternateEnd int, replacement core.TextRange, negate bool) []rule.RuleFix {
 	sf := ctx.SourceFile
 	condition := utils.TrimNodeTextRange(sf, node.AsIfStatement().Expression)
-	comments := ctx.Comments.All()
-	if utils.HasCommentInSpan(comments, replacement.Pos(), condition.Pos()) ||
-		utils.HasCommentInSpan(comments, condition.End(), replacement.End()) ||
-		hasTrailingComment(sf, comments, alternateEnd) {
+	if ctx.Comments.HasInRange(replacement.Pos(), condition.Pos()) ||
+		ctx.Comments.HasInRange(condition.End(), replacement.End()) ||
+		hasTrailingComment(sf, ctx.Comments, alternateEnd) {
 		return nil
 	}
 
@@ -155,8 +154,8 @@ func fixReturn(ctx rule.RuleContext, node, test *ast.Node, alternateEnd int, rep
 			return nil
 		}
 		inner := utils.TrimNodeTextRange(sf, test)
-		if !utils.HasCommentInSpan(comments, condition.Pos(), inner.Pos()) &&
-			!utils.HasCommentInSpan(comments, inner.End(), condition.End()) {
+		if !ctx.Comments.HasInRange(condition.Pos(), inner.Pos()) &&
+			!ctx.Comments.HasInRange(inner.End(), condition.End()) {
 			text = sf.Text()[inner.Pos():inner.End()]
 			if (negate && negationNeedsParens(test)) || (!negate && utils.IsCommaOperator(test)) {
 				text = "(" + text + ")"
@@ -171,8 +170,8 @@ func fixReturn(ctx rule.RuleContext, node, test *ast.Node, alternateEnd int, rep
 	return []rule.RuleFix{rule.RuleFixReplaceRange(replacement, "return "+text+";")}
 }
 
-func hasTrailingComment(sf *ast.SourceFile, comments []*ast.CommentRange, end int) bool {
-	after := utils.CommentsInSpan(comments, end, len(sf.Text()))
+func hasTrailingComment(sf *ast.SourceFile, comments *rule.CommentStore, end int) bool {
+	after := comments.InRange(end, len(sf.Text()))
 	if len(after) == 0 || !utils.IsSameLine(sf, end, after[0].Pos()) {
 		return false
 	}

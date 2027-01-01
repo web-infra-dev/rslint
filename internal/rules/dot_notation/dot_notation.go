@@ -235,7 +235,7 @@ func ReportEligibleComputedKey(
 ) {
 	sourceFile := ctx.SourceFile
 	ctx.ReportNodeWithDeferredFixes(key.KeyNode, buildUseDotMessage(key.FormattedKey), func() []rule.RuleFix {
-		return buildUseDotFix(sourceFile, ctx.Comments.All(), node, elem, key.Value)
+		return buildUseDotFix(sourceFile, ctx.Comments, node, elem, key.Value)
 	})
 }
 
@@ -268,7 +268,7 @@ func NewPropertyAccessListener(ctx rule.RuleContext) func(*ast.Node) {
 		}
 
 		ctx.ReportNodeWithDeferredFixes(pae.Name(), buildUseBracketsMessage(name), func() []rule.RuleFix {
-			return buildUseBracketsFix(sourceFile, ctx.Comments.All(), pae, name, isOptional)
+			return buildUseBracketsFix(sourceFile, ctx.Comments, pae, name, isOptional)
 		})
 	}
 }
@@ -278,7 +278,7 @@ func NewPropertyAccessListener(ctx rule.RuleContext) func(*ast.Node) {
 // diagnostics-only consumers skip every fix-specific source operation.
 func buildUseDotFix(
 	sourceFile *ast.SourceFile,
-	sourceComments []*ast.CommentRange,
+	comments *rule.CommentStore,
 	node *ast.Node,
 	elem *ast.ElementAccessExpression,
 	value string,
@@ -306,7 +306,7 @@ func buildUseDotFix(
 		bracketEnd--
 	}
 
-	if utils.HasCommentInSpan(sourceComments, bracketStart+1, bracketEnd) {
+	if comments.HasInRange(bracketStart+1, bracketEnd) {
 		// A comment lives inside the brackets (anywhere, including inside
 		// nested parens around the key), so replacing the bracket span would
 		// drop it.
@@ -349,7 +349,7 @@ func buildUseDotFix(
 // reporting path independent of token and comment materialization.
 func buildUseBracketsFix(
 	sourceFile *ast.SourceFile,
-	sourceComments []*ast.CommentRange,
+	comments *rule.CommentStore,
 	pae *ast.PropertyAccessExpression,
 	name string,
 	isOptional bool,
@@ -374,7 +374,7 @@ func buildUseBracketsFix(
 	if gapStart > nameRange.Pos() {
 		gapStart = nameRange.Pos()
 	}
-	if utils.HasCommentInSpan(sourceComments, gapStart, nameRange.Pos()) {
+	if comments.HasInRange(gapStart, nameRange.Pos()) {
 		// A comment lives between the operator and property name, so replacing
 		// that span would drop it.
 		return nil

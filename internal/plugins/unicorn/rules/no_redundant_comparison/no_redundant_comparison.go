@@ -61,7 +61,7 @@ var NoRedundantComparisonRule = rule.Rule{
 				if isLeft {
 					start, end = left.Pos(), right.Pos()
 				}
-				if utils.HasCommentInSpan(ctx.Comments.All(), start, end) {
+				if ctx.Comments.HasInRange(start, end) {
 					return nil
 				}
 				replacement := ""

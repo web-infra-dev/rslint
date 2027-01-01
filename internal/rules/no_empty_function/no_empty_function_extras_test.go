@@ -209,7 +209,7 @@ func TestNoEmptyFunctionOptionsCacheAndAllowBeforeComments(t *testing.T) {
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/empty-function.ts",
 		PathKey:  "/empty-function.ts",
-	}, "class C { method() {} }\nfunction disallowed() {}\n", core.ScriptKindTS)
+	}, "class C { method() { } }\nfunction disallowedTight() {}\nfunction disallowedSpaced() { }\n", core.ScriptKindTS)
 	binder.BindSourceFile(sourceFile)
 
 	commentSpy := &countingCommentStore{backend: ruleruntime.NewCommentStore(sourceFile)}
@@ -232,21 +232,26 @@ func TestNoEmptyFunctionOptionsCacheAndAllowBeforeComments(t *testing.T) {
 		t.Fatal("expected KindFunctionDeclaration listener to remain registered")
 	}
 
-	var methodNode, funcNode *ast.Node
+	var methodNode, tightFuncNode, spacedFuncNode *ast.Node
 	var findNodes func(*ast.Node) bool
 	findNodes = func(node *ast.Node) bool {
 		switch node.Kind {
 		case ast.KindMethodDeclaration:
 			methodNode = node
 		case ast.KindFunctionDeclaration:
-			funcNode = node
+			switch node.AsFunctionDeclaration().Name().Text() {
+			case "disallowedTight":
+				tightFuncNode = node
+			case "disallowedSpaced":
+				spacedFuncNode = node
+			}
 		}
 		node.ForEachChild(findNodes)
 		return false
 	}
 	findNodes(sourceFile.AsNode())
-	if methodNode == nil || funcNode == nil {
-		t.Fatalf("failed to locate test nodes: method=%v func=%v", methodNode != nil, funcNode != nil)
+	if methodNode == nil || tightFuncNode == nil || spacedFuncNode == nil {
+		t.Fatalf("failed to locate test nodes: method=%v tight=%v spaced=%v", methodNode != nil, tightFuncNode != nil, spacedFuncNode != nil)
 	}
 
 	listeners[ast.KindMethodDeclaration](methodNode)
@@ -257,12 +262,20 @@ func TestNoEmptyFunctionOptionsCacheAndAllowBeforeComments(t *testing.T) {
 		t.Fatalf("allowed empty method reported %d diagnostics, want 0", len(diagnostics))
 	}
 
-	listeners[ast.KindFunctionDeclaration](funcNode)
-	if commentSpy.reads != 1 {
-		t.Fatalf("disallowed empty function triggered %d comment reads, want 1", commentSpy.reads)
+	listeners[ast.KindFunctionDeclaration](tightFuncNode)
+	if commentSpy.reads != 0 {
+		t.Fatalf("tight empty function `{}` triggered %d comment reads, want 0", commentSpy.reads)
 	}
 	if len(diagnostics) != 1 {
-		t.Fatalf("disallowed empty function reported %d diagnostics, want 1", len(diagnostics))
+		t.Fatalf("tight empty function reported %d diagnostics, want 1", len(diagnostics))
+	}
+
+	listeners[ast.KindFunctionDeclaration](spacedFuncNode)
+	if commentSpy.reads != 1 {
+		t.Fatalf("spaced empty function `{ }` triggered %d comment reads, want 1", commentSpy.reads)
+	}
+	if len(diagnostics) != 2 {
+		t.Fatalf("spaced empty function reported %d diagnostics, want 2", len(diagnostics))
 	}
 }
 

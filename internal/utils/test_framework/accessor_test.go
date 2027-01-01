@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
 // lastAccessor parses code, takes the first call expression's member chain and
@@ -226,15 +226,7 @@ func TestRemoveAccessorEntryRanges(t *testing.T) {
 			if index < 0 {
 				t.Fatalf("no only entry in %q", test.code)
 			}
-			var comments []*ast.CommentRange
-			utils.ForEachComment(sourceFile.AsNode(), func(comment *ast.CommentRange) {
-				comments = append(comments, comment)
-			}, sourceFile)
-			slices.SortFunc(comments, func(a, b *ast.CommentRange) int {
-				return cmp.Compare(a.Pos(), b.Pos())
-			})
-
-			ranges, ok := RemoveAccessorEntryRanges(sourceFile, comments, &entries[index])
+			ranges, ok := RemoveAccessorEntryRanges(sourceFile, ruleruntime.NewCommentStore(sourceFile), &entries[index])
 			if !ok {
 				t.Fatalf("RemoveAccessorEntryRanges returned false for %q", test.code)
 			}

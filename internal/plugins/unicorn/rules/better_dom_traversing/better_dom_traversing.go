@@ -274,5 +274,5 @@ func hasComments(ctx *rule.RuleContext, node *ast.Node) bool {
 	text := ctx.SourceFile.Text()[span.Pos():span.End()]
 	// Build the file's comment index only when this expression can contain a comment.
 	return (strings.Contains(text, "//") || strings.Contains(text, "/*")) &&
-		utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End())
+		ctx.Comments.HasInRange(span.Pos(), span.End())
 }

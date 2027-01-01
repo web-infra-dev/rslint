@@ -68,8 +68,7 @@ func buildFixes(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 			ctx.SourceFile,
 			match.Expect.MatcherCall,
 		); hasTypeArguments {
-			if internalUtils.HasCommentInSpan(
-				ctx.Comments.All(),
+			if ctx.Comments.HasInRange(
 				typeArgumentsRange.Pos(),
 				typeArgumentsRange.End(),
 			) {
@@ -84,8 +83,7 @@ func buildFixes(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 			ctx.SourceFile,
 			match.Expect.MatcherCall,
 		)
-		if !ok || internalUtils.HasCommentInSpan(
-			ctx.Comments.All(),
+		if !ok || ctx.Comments.HasInRange(
 			argumentsRange.Pos(),
 			argumentsRange.End(),
 		) {
@@ -103,7 +101,7 @@ func buildFixes(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 		}
 		ranges, ok := testFramework.RemoveAccessorEntryRanges(
 			ctx.SourceFile,
-			ctx.Comments.All(),
+			ctx.Comments,
 			match.NotEntry,
 		)
 		if !ok {

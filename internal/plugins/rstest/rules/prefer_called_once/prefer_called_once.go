@@ -75,7 +75,7 @@ var PreferCalledOnceRule = rule.Rule{
 					// between the parentheses would go with it, so the rename
 					// is withheld too and the diagnostic stands alone rather
 					// than the fix silently dropping what the author wrote.
-					if utils.HasCommentInSpan(ruleCtx.Comments.All(), argumentsRange.Pos(), argumentsRange.End()) {
+					if ruleCtx.Comments.HasInRange(argumentsRange.Pos(), argumentsRange.End()) {
 						return nil
 					}
 

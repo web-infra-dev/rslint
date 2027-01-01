@@ -391,7 +391,7 @@ func hasCommentsInside(ctx rule.RuleContext, node *ast.Node) bool {
 		return false
 	}
 	r := utils.TrimNodeTextRange(ctx.SourceFile, node)
-	return utils.HasCommentInSpan(ctx.Comments.All(), r.Pos(), r.End())
+	return ctx.Comments.HasInRange(r.Pos(), r.End())
 }
 
 // ---- `let x = a; if (test) { x = b; }` branch ----
@@ -796,7 +796,7 @@ func getPreviousNode(node *ast.Node) *ast.Node {
 func hasCommentsBetween(ctx rule.RuleContext, a, b *ast.Node) bool {
 	rA := utils.TrimNodeTextRange(ctx.SourceFile, a)
 	rB := utils.TrimNodeTextRange(ctx.SourceFile, b)
-	return utils.HasCommentInSpan(ctx.Comments.All(), rA.End(), rB.Pos())
+	return ctx.Comments.HasInRange(rA.End(), rB.Pos())
 }
 
 // ---- Conditional child parenthesization ----

@@ -19,7 +19,7 @@ func spliceFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall, replaceme
 	}
 	source := ctx.SourceFile
 	span := utils.TrimNodeTextRange(source, call.Call)
-	if utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
+	if ctx.Comments.HasInRange(span.Pos(), span.End()) {
 		return nil
 	}
 	if replacement == "push" && slices.ContainsFunc(call.Call.Arguments()[2:], func(arg *ast.Node) bool {
@@ -69,7 +69,7 @@ func removeNoOp(ctx rule.RuleContext, call unicornutil.DotMethodCall, effects *s
 	}
 	source := ctx.SourceFile
 	span := utils.TrimNodeTextRange(source, statement)
-	comments := utils.CommentsInSpan(ctx.Comments.All(), span.Pos(), len(source.Text()))
+	comments := ctx.Comments.InRange(span.Pos(), len(source.Text()))
 	if len(comments) > 0 && (comments[0].Pos() < span.End() || utils.IsSameLine(source, span.End(), comments[0].Pos())) {
 		return nil
 	}

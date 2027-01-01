@@ -20,7 +20,7 @@ func mathCallFixes(ctx *rule.RuleContext, node *ast.Node, span core.TextRange, l
 
 	leftSpan := utils.TrimNodeTextRange(ctx.SourceFile, left)
 	rightSpan := utils.TrimNodeTextRange(ctx.SourceFile, right)
-	for _, comment := range utils.CommentsInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
+	for _, comment := range ctx.Comments.InRange(span.Pos(), span.End()) {
 		inLeft := leftSpan.Pos() <= comment.Pos() && comment.End() <= leftSpan.End()
 		inRight := rightSpan.Pos() <= comment.Pos() && comment.End() <= rightSpan.End()
 		if !inLeft && !inRight {

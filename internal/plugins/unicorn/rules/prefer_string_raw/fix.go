@@ -28,7 +28,7 @@ func removeRawTagFixes(ctx rule.RuleContext, node, tag *ast.Node) []rule.RuleFix
 	source := ctx.SourceFile
 	tagged := node.AsTaggedTemplateExpression()
 	tagRange := utils.TrimNodeTextRange(source, tag)
-	if tagged.TypeArguments != nil || utils.HasCommentInSpan(ctx.Comments.All(), tagRange.Pos(), tagRange.End()) {
+	if tagged.TypeArguments != nil || ctx.Comments.HasInRange(tagRange.Pos(), tagRange.End()) {
 		return nil
 	}
 

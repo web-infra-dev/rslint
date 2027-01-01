@@ -30,8 +30,7 @@ func buildFix(ctx *rule.RuleContext, node *ast.Node) []rule.RuleFix {
 	if afterLine+1 < len(lineStarts) {
 		afterLineEnd = utils.LineContentEnd(text, int(lineStarts[afterLine+1]))
 	}
-	comments := ctx.Comments.All()
-	if utils.HasCommentInSpan(comments, thenRange.End(), elseRange.Pos()) ||
+	if ctx.Comments.HasInRange(thenRange.End(), elseRange.Pos()) ||
 		!ecmascript.IsBlank(text[elseRange.End():afterLineEnd]) {
 		return nil
 	}
@@ -45,7 +44,7 @@ func buildFix(ctx *rule.RuleContext, node *ast.Node) []rule.RuleFix {
 		bodyRange = utils.BracedNodeInnerRange(sf, alternate)
 		// Directive comments can acquire a new target after the closing brace
 		// disappears. Keep their original placement.
-		for _, comment := range utils.CommentsInSpan(comments, bodyRange.Pos(), bodyRange.End()) {
+		for _, comment := range ctx.Comments.InRange(bodyRange.Pos(), bodyRange.End()) {
 			if utils.IsDirectiveComment(comment.Kind, ecmascript.StringTrim(utils.CommentValue(text, comment))) {
 				return nil
 			}

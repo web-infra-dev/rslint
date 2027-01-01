@@ -535,7 +535,7 @@ func reportReexport(
 func hasAttachedJSDoc(ctx rule.RuleContext, node *ast.Node) bool {
 	sourceFile := ctx.SourceFile
 	start := utils.TrimNodeTextRange(sourceFile, node).Pos()
-	comments := utils.CommentsInSpan(ctx.Comments.All(), node.Pos(), start)
+	comments := ctx.Comments.InRange(node.Pos(), start)
 	if len(comments) == 0 {
 		return false
 	}

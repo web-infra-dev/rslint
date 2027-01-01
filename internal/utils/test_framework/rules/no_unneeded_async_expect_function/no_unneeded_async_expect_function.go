@@ -219,9 +219,8 @@ func awaitsInWrapper(node *ast.Node) bool {
 func keepsComments(ctx rule.RuleContext, wrapper *ast.Node, awaited *ast.Node) bool {
 	wrapperRange := utils.TrimNodeTextRange(ctx.SourceFile, wrapper)
 	awaitedRange := utils.TrimNodeTextRange(ctx.SourceFile, awaited)
-	comments := ctx.Comments.All()
-	return !utils.HasCommentInSpan(comments, wrapperRange.Pos(), awaitedRange.Pos()) &&
-		!utils.HasCommentInSpan(comments, awaitedRange.End(), wrapperRange.End())
+	return !ctx.Comments.HasInRange(wrapperRange.Pos(), awaitedRange.Pos()) &&
+		!ctx.Comments.HasInRange(awaitedRange.End(), wrapperRange.End())
 }
 
 // UnwrapFix returns the edit that replaces the wrapper with the awaited call,

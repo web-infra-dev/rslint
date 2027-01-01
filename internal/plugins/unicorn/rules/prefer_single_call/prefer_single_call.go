@@ -97,7 +97,7 @@ var PreferSingleCallRule = rule.Rule{
 					return
 				}
 				checked = true
-				blocked = utils.HasCommentInSpan(ruleCtx.Comments.All(), removal.Pos(), removal.End())
+				blocked = ruleCtx.Comments.HasInRange(removal.Pos(), removal.End())
 				if blocked {
 					return
 				}

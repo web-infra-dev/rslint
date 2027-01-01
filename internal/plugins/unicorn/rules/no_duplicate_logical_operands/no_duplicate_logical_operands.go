@@ -118,7 +118,7 @@ var NoDuplicateLogicalOperandsRule = rule.Rule{
 					// value, while the retained operand would be a reference.
 					if unicornutil.IsReferenceContext(node) ||
 						exposesIdentifierToTypeof(node, expression.Left) ||
-						utils.HasCommentInSpan(ctx.Comments.All(), leftRange.End(), nodeRange.End()) {
+						ctx.Comments.HasInRange(leftRange.End(), nodeRange.End()) {
 						return nil
 					}
 					replacement := ctx.SourceFile.Text()[leftRange.Pos():leftRange.End()]

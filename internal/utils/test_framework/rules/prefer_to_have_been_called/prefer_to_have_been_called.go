@@ -54,19 +54,19 @@ func NewRule(config Config) rule.Rule {
 								return nil
 							}
 							argumentsRange, ok := testFramework.CallArgumentListRange(ruleCtx.SourceFile, call)
-							if !ok || utils.HasCommentInSpan(ruleCtx.Comments.All(), argumentsRange.Pos(), argumentsRange.End()) {
+							if !ok || ruleCtx.Comments.HasInRange(argumentsRange.Pos(), argumentsRange.End()) {
 								return nil
 							}
 							fixes := []rule.RuleFix{rule.RuleFixReplaceRange(nameRange, name), rule.RuleFixRemoveRange(argumentsRange)}
 							if call.AsCallExpression().TypeArguments != nil {
 								typeRange, ok := testFramework.CallTypeArgumentListRange(ruleCtx.SourceFile, call)
-								if !ok || utils.HasCommentInSpan(ruleCtx.Comments.All(), typeRange.Pos(), typeRange.End()) {
+								if !ok || ruleCtx.Comments.HasInRange(typeRange.Pos(), typeRange.End()) {
 									return nil
 								}
 								fixes = append(fixes, rule.RuleFixRemoveRange(typeRange))
 							}
 							if assertion.Not != nil {
-								ranges, ok := testFramework.RemoveAccessorEntryRanges(ruleCtx.SourceFile, ruleCtx.Comments.All(), assertion.Not)
+								ranges, ok := testFramework.RemoveAccessorEntryRanges(ruleCtx.SourceFile, ruleCtx.Comments, assertion.Not)
 								if !ok {
 									return nil
 								}

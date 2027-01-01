@@ -154,9 +154,8 @@ func objectDestructuringFix(
 	objectNode = skipParentheses(objectNode)
 	reportRange := utils.TrimNodeTextRange(ctx.SourceFile, reportNode)
 	objectRange := utils.TrimNodeTextRange(ctx.SourceFile, objectNode)
-	comments := ctx.Comments.All()
-	if utils.HasCommentInSpan(comments, reportRange.Pos(), objectRange.Pos()) ||
-		utils.HasCommentInSpan(comments, objectRange.End(), reportRange.End()) {
+	if ctx.Comments.HasInRange(reportRange.Pos(), objectRange.Pos()) ||
+		ctx.Comments.HasInRange(objectRange.End(), reportRange.End()) {
 		return rule.RuleFix{}, false
 	}
 

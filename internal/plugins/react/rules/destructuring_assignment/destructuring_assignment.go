@@ -411,11 +411,17 @@ func isOnlyPropsRef(
 	return !foundOther
 }
 
-func commentsForContext(ctx rule.RuleContext) []*ast.CommentRange {
+func hasCommentAroundRange(ctx rule.RuleContext, outer, inner core.TextRange) bool {
 	if ctx.Comments != nil {
-		return ctx.Comments.All()
+		return ctx.Comments.HasInRange(outer.Pos(), inner.Pos()) ||
+			ctx.Comments.HasInRange(inner.End(), outer.End())
 	}
-	return utils.CollectSourceFileComments(ctx.SourceFile)
+	if outer.Pos() >= inner.Pos() && inner.End() >= outer.End() {
+		return false
+	}
+	comments := utils.CollectSourceFileComments(ctx.SourceFile)
+	return utils.HasCommentInSpan(comments, outer.Pos(), inner.Pos()) ||
+		utils.HasCommentInSpan(comments, inner.End(), outer.End())
 }
 
 // canSafelyHoistBindingPattern reports whether moving `pattern` from the
@@ -758,7 +764,6 @@ func buildDestructureInSignatureFixes(
 		return nil
 	}
 
-	comments := commentsForContext(ctx)
 	replaceRange := utils.TrimNodeTextRange(sf, paramName)
 	patternText := utils.TrimmedNodeText(sf, pattern)
 	if utils.IsParenlessArrowFunction(sfcComp) {
@@ -770,8 +775,7 @@ func buildDestructureInSignatureFixes(
 	var removeFix rule.RuleFix
 	if len(decls) == 1 {
 		removeRange := utils.TrimNodeTextRange(sf, stmt)
-		if utils.HasCommentInSpan(comments, removeRange.Pos(), patternRange.Pos()) ||
-			utils.HasCommentInSpan(comments, patternRange.End(), removeRange.End()) {
+		if hasCommentAroundRange(ctx, removeRange, patternRange) {
 			return nil
 		}
 		removeFix = rule.RuleFixRemoveRange(removeRange)
@@ -779,8 +783,7 @@ func buildDestructureInSignatureFixes(
 		nodeStart := utils.TrimNodeTextRange(sf, varDecl).Pos()
 		nextStart := utils.TrimNodeTextRange(sf, decls[1]).Pos()
 		removeRange := core.NewTextRange(nodeStart, nextStart)
-		if utils.HasCommentInSpan(comments, removeRange.Pos(), patternRange.Pos()) ||
-			utils.HasCommentInSpan(comments, patternRange.End(), removeRange.End()) {
+		if hasCommentAroundRange(ctx, removeRange, patternRange) {
 			return nil
 		}
 		replacement := ""

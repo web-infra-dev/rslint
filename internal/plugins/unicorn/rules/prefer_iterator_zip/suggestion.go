@@ -27,14 +27,13 @@ func buildSuggestion(ctx rule.RuleContext, header core.TextRange, loop *ast.Node
 		ast.FindAncestorKind(loop, ast.KindWithStatement) != nil {
 		return nil
 	}
-	comments := ctx.Comments.All()
-	if utils.HasCommentInSpan(comments, header.Pos(), header.End()) || hasEvalWithLoopBindings(ctx, loop, bounds.cachedStatement) {
+	if ctx.Comments.HasInRange(header.Pos(), header.End()) || hasEvalWithLoopBindings(ctx, loop, bounds.cachedStatement) {
 		return nil
 	}
 	var fixes []rule.RuleFix
 	if bounds.cachedStatement != nil {
 		start := utils.TrimNodeTextRange(ctx.SourceFile, bounds.cachedStatement).Pos()
-		if utils.HasCommentInSpan(comments, start, header.Pos()) {
+		if ctx.Comments.HasInRange(start, header.Pos()) {
 			return nil
 		}
 		fixes = append(fixes, rule.RuleFixRemoveRange(core.NewTextRange(start, header.Pos())))
@@ -42,7 +41,7 @@ func buildSuggestion(ctx rule.RuleContext, header core.TextRange, loop *ast.Node
 	for _, input := range reads {
 		for _, member := range input.members {
 			span := utils.TrimNodeTextRange(ctx.SourceFile, member)
-			if utils.HasCommentInSpan(comments, span.Pos(), span.End()) || ast.FindAncestorKind(member, ast.KindWithStatement) != nil {
+			if ctx.Comments.HasInRange(span.Pos(), span.End()) || ast.FindAncestorKind(member, ast.KindWithStatement) != nil {
 				return nil
 			}
 		}

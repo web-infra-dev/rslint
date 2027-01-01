@@ -82,7 +82,7 @@ func checkCall(ctx *rule.RuleContext, node *ast.Node) {
 		text = utils.SafeReplacementText(ctx.SourceFile, node, text)
 		return []rule.RuleFix{rule.RuleFixReplaceRange(span, text)}
 	}
-	if suggest || utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
+	if suggest || ctx.Comments.HasInRange(span.Pos(), span.End()) {
 		ctx.ReportRangeWithDeferredSuggestions(span, preferLiteral, func() []rule.RuleSuggestion {
 			replacement := "a bigint literal"
 			if len(literal) < 20 {

@@ -349,10 +349,7 @@ func paddingInsertion(ctx rule.RuleContext, previous, next *ast.Node) (int, stri
 }
 
 func commentsBetween(ctx rule.RuleContext, start, end int) []*ast.CommentRange {
-	if ctx.Comments == nil {
-		return nil
-	}
-	return utils.CommentsInSpan(ctx.Comments.All(), start, end)
+	return ctx.Comments.InRange(start, end)
 }
 
 func linesApart(sourceFile *ast.SourceFile, left, right int) int {

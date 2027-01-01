@@ -220,10 +220,10 @@ func buildFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall) []rule.Rul
 	// Preserve trivia outside the copied body while removing the callback,
 	// call, and expression-statement closing tokens.
 	bodyRange := utils.TrimNodeTextRange(ctx.SourceFile, body)
-	if utils.HasCommentInSpan(ctx.Comments.All(), replaceRange.Pos(), bodyRange.Pos()) {
+	if ctx.Comments.HasInRange(replaceRange.Pos(), bodyRange.Pos()) {
 		return nil
 	}
-	if utils.HasCommentInSpan(ctx.Comments.All(), bodyRange.End(), replaceRange.End()) {
+	if ctx.Comments.HasInRange(bodyRange.End(), replaceRange.End()) {
 		tail := ctx.SourceFile.Text()[bodyRange.End():replaceRange.End()]
 		tokens := utils.TokensOfNode(ctx.SourceFile, outerCall)
 		for index := len(tokens) - 1; index >= 0; index-- {
@@ -572,7 +572,7 @@ func rewriteCallbackReturns(ctx rule.RuleContext, body *ast.Node, bodyText strin
 				replacement = gap + "{ " + expressionText + "; continue; }"
 				completeBlockReplacement = true
 			}
-			if utils.HasCommentInSpan(ctx.Comments.All(), expressionRange.End(), returnRange.End()) {
+			if ctx.Comments.HasInRange(expressionRange.End(), returnRange.End()) {
 				tail := ctx.SourceFile.Text()[expressionRange.End():returnRange.End()]
 				if last, ok := utils.TokenBeforePosition(ctx.SourceFile, returnRange.End()); ok && last.Kind == ast.KindSemicolonToken {
 					tail = tail[:last.Start-expressionRange.End()] + tail[last.End-expressionRange.End():]

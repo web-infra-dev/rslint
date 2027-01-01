@@ -199,12 +199,12 @@ func reduceFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall, callback,
 	}
 	sf := ctx.SourceFile
 	callbackRange := utils.TrimNodeTextRange(sf, callback)
-	if utils.HasCommentInSpan(ctx.Comments.All(), callbackRange.Pos(), callbackRange.End()) {
+	if ctx.Comments.HasInRange(callbackRange.Pos(), callbackRange.End()) {
 		return nil
 	}
 	initialRange := utils.TrimNodeTextRange(sf, call.Call.Arguments()[1])
 	comma, ok := utils.TokenBeforePosition(sf, initialRange.Pos())
-	if !ok || comma.Kind != ast.KindCommaToken || utils.HasCommentInSpan(ctx.Comments.All(), comma.Start, initialRange.End()) {
+	if !ok || comma.Kind != ast.KindCommaToken || ctx.Comments.HasInRange(comma.Start, initialRange.End()) {
 		return nil
 	}
 	fixes := []rule.RuleFix{
@@ -332,7 +332,7 @@ func checkForOfLoop(ctx rule.RuleContext, loop *ast.Node) {
 		if next, ok := utils.TokenAtOrAfter(sf, loop.End()); ok {
 			end = next.Start
 		}
-		if utils.HasCommentInSpan(ctx.Comments.All(), utils.TrimNodeTextRange(sf, declaration).Pos(), end) {
+		if ctx.Comments.HasInRange(utils.TrimNodeTextRange(sf, declaration).Pos(), end) {
 			return nil
 		}
 		loopRange := utils.TrimNodeTextRange(sf, loop)

@@ -156,7 +156,7 @@ func reportSubstring(ctx rule.RuleContext, call unicornutil.DotMethodCall, index
 		args := call.Call.Arguments()
 		start := utils.TrimNodeTextRange(ctx.SourceFile, args[0]).Pos()
 		end := args[1].End()
-		if utils.HasCommentInSpan(ctx.Comments.All(), start, end) {
+		if ctx.Comments.HasInRange(start, end) {
 			return nil
 		}
 		return []rule.RuleSuggestion{{Message: useAt, FixesArr: []rule.RuleFix{

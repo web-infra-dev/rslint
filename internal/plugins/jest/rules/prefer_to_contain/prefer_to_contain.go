@@ -16,11 +16,6 @@ func buildFixes(ctx rule.RuleContext, matched shared.Match) []rule.RuleFix {
 		return nil
 	}
 
-	var comments []*ast.CommentRange
-	if ctx.Comments != nil {
-		comments = ctx.Comments.All()
-	}
-
 	fixes := []rule.RuleFix{
 		rule.RuleFixReplace(ctx.SourceFile, matched.IncludesCall, utils.TrimmedNodeText(ctx.SourceFile, matched.Receiver)),
 		rule.RuleFixReplace(ctx.SourceFile, matched.MatcherValue, utils.TrimmedNodeText(ctx.SourceFile, matched.Item)),
@@ -67,7 +62,7 @@ func buildFixes(ctx rule.RuleContext, matched shared.Match) []rule.RuleFix {
 		if !ok || openBracket.Kind != ast.KindOpenBracketToken || openBracket.Start >= matcherAccessor.End() {
 			return nil
 		}
-		if utils.HasCommentInSpan(comments, openBracket.Start, matcherAccessor.End()) {
+		if ctx.Comments.HasInRange(openBracket.Start, matcherAccessor.End()) {
 			matcherRange, matcherText, ok := testFramework.AccessorReplacement(
 				ctx.SourceFile,
 				matched.Expect.MatcherEntry.Node,

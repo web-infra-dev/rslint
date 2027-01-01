@@ -160,7 +160,7 @@ func (p *arrayConstructorEditPlan) classify() {
 	p.editable = true
 	p.shouldSuggest = ast.IsOptionalChainRoot(p.node) ||
 		(p.args != nil && len(p.args.Nodes) > 0 && countNonSpread(p.args) < 2) ||
-		utils.HasCommentInSpan(p.comments.All(), start, commentBound)
+		p.comments.HasInRange(start, commentBound)
 }
 
 func (p *arrayConstructorEditPlan) replacement() (text string, addSemicolon bool) {

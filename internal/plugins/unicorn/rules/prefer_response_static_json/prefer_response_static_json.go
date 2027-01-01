@@ -81,8 +81,7 @@ func responseFixes(ctx rule.RuleContext, node, ctor, call, data *ast.Node) []rul
 	sf := ctx.SourceFile
 	outer := utils.TrimNodeTextRange(sf, call)
 	inner := utils.TrimNodeTextRange(sf, data)
-	comments := ctx.Comments.All()
-	if utils.HasCommentInSpan(comments, outer.Pos(), inner.Pos()) || utils.HasCommentInSpan(comments, inner.End(), outer.End()) {
+	if ctx.Comments.HasInRange(outer.Pos(), inner.Pos()) || ctx.Comments.HasInRange(inner.End(), outer.End()) {
 		return nil
 	}
 	full := utils.TrimNodeTextRange(sf, node)

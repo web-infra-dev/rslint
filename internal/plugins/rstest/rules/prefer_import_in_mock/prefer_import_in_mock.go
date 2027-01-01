@@ -165,7 +165,6 @@ func mockPathArgument(node *ast.Node) (*ast.Node, *ast.Node) {
 // commentBetween reports whether a comment sits inside outer but outside
 // inner, which is exactly the text a whole-argument replacement would drop.
 func commentBetween(ctx rule.RuleContext, outer core.TextRange, inner core.TextRange) bool {
-	comments := ctx.Comments.All()
-	return utils.HasCommentInSpan(comments, outer.Pos(), inner.Pos()) ||
-		utils.HasCommentInSpan(comments, inner.End(), outer.End())
+	return ctx.Comments.HasInRange(outer.Pos(), inner.Pos()) ||
+		ctx.Comments.HasInRange(inner.End(), outer.End())
 }

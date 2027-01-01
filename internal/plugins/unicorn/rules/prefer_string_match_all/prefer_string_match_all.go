@@ -481,7 +481,7 @@ func buildFix(
 
 	replacementStart := utils.TrimNodeTextRange(ctx.SourceFile, previousLetStmt).Pos()
 	replacementEnd := closeParen.End
-	if utils.HasCommentInSpan(ctx.Comments.All(), replacementStart, replacementEnd) {
+	if ctx.Comments.HasInRange(replacementStart, replacementEnd) {
 		return nil
 	}
 

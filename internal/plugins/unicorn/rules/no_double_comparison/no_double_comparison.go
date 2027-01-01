@@ -60,10 +60,9 @@ var NoDoubleComparisonRule = rule.Rule{
 			}, func() []rule.RuleSuggestion {
 				span := utils.TrimNodeTextRange(ctx.SourceFile, node)
 				// Only the two first-comparison operands survive the replacement.
-				comments := ctx.Comments.All()
-				if utils.HasCommentInSpan(comments, span.Pos(), leftRange.Pos()) ||
-					utils.HasCommentInSpan(comments, leftRange.End(), rightRange.Pos()) ||
-					utils.HasCommentInSpan(comments, rightRange.End(), span.End()) {
+				if ctx.Comments.HasInRange(span.Pos(), leftRange.Pos()) ||
+					ctx.Comments.HasInRange(leftRange.End(), rightRange.Pos()) ||
+					ctx.Comments.HasInRange(rightRange.End(), span.End()) {
 					return nil
 				}
 				text := replacement

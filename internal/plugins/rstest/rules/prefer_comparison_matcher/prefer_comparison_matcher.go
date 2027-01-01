@@ -78,7 +78,7 @@ func buildSuggestion(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 	}
 	for _, node := range []*ast.Node{match.Comparison, match.MatcherArgument} {
 		span := utils.TrimNodeTextRange(ctx.SourceFile, node)
-		if utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
+		if ctx.Comments.HasInRange(span.Pos(), span.End()) {
 			return nil
 		}
 	}
@@ -102,7 +102,7 @@ func buildSuggestion(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 		}
 		fixes = append(fixes, rule.RuleFixReplaceRange(span, text))
 	case !match.Negated && not != nil:
-		ranges, ok := testFramework.RemoveAccessorEntryRanges(ctx.SourceFile, ctx.Comments.All(), not)
+		ranges, ok := testFramework.RemoveAccessorEntryRanges(ctx.SourceFile, ctx.Comments, not)
 		if !ok {
 			return nil
 		}

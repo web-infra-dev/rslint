@@ -50,9 +50,8 @@ var NoMisrefactoredAssignmentRule = rule.Rule{
 			}, func() []rule.RuleSuggestion {
 				rightRange := utils.TrimNodeTextRange(ctx.SourceFile, right)
 				keptRange := utils.TrimNodeTextRange(ctx.SourceFile, operandToCopy(kept))
-				comments := ctx.Comments.All()
-				if utils.HasCommentInSpan(comments, rightRange.Pos(), keptRange.Pos()) ||
-					utils.HasCommentInSpan(comments, keptRange.End(), rightRange.End()) {
+				if ctx.Comments.HasInRange(rightRange.Pos(), keptRange.Pos()) ||
+					ctx.Comments.HasInRange(keptRange.End(), rightRange.End()) {
 					return nil
 				}
 				return []rule.RuleSuggestion{{

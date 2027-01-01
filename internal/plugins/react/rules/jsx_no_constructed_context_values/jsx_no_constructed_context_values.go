@@ -172,7 +172,7 @@ var JsxNoConstructedContextValuesRule = rule.Rule{
 	Name:   "react/jsx-no-constructed-context-values",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
+		if !utils.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx

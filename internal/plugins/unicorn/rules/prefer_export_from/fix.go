@@ -21,10 +21,9 @@ func reexportFixes(ctx rule.RuleContext, match reexport, requests *moduleRequest
 		importDecl.ImportClause.AsImportClause().PhaseModifier == ast.KindDeferKeyword {
 		return nil
 	}
-	comments := ctx.Comments.All()
 	for _, node := range []*ast.Node{importDecl.AsNode(), exportStmt} {
 		span := utils.TrimNodeTextRange(file, node)
-		if utils.HasCommentInSpan(comments, span.Pos(), span.End()) {
+		if ctx.Comments.HasInRange(span.Pos(), span.End()) {
 			return nil
 		}
 	}

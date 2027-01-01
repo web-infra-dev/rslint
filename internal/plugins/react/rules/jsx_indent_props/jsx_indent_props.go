@@ -46,7 +46,7 @@ func BuildRule(name string) rule.Rule {
 		Name:   name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-			if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
+			if !utils.SourceFileMayHaveJSXInContext(ctx) {
 				return nil
 			}
 			ruleCtx := ctx

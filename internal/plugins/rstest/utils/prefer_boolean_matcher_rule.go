@@ -3,7 +3,6 @@ package utils
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -79,7 +78,7 @@ func MakePreferBooleanMatcherRule(cfg PreferBooleanMatcherConfig) rule.Rule {
 						// the rename is withheld too and the diagnostic stands
 						// alone rather than the fix silently dropping what the
 						// author wrote.
-						if utils.HasCommentInSpan(ctx.Comments.All(), argumentsRange.Pos(), argumentsRange.End()) {
+						if ctx.Comments.HasInRange(argumentsRange.Pos(), argumentsRange.End()) {
 							return nil
 						}
 
@@ -89,7 +88,7 @@ func MakePreferBooleanMatcherRule(cfg PreferBooleanMatcherConfig) rule.Rule {
 						}
 						if matcherCall.AsCallExpression().TypeArguments != nil {
 							typeRange, ok := testFramework.CallTypeArgumentListRange(ctx.SourceFile, matcherCall)
-							if !ok || utils.HasCommentInSpan(ctx.Comments.All(), typeRange.Pos(), typeRange.End()) {
+							if !ok || ctx.Comments.HasInRange(typeRange.Pos(), typeRange.End()) {
 								return nil
 							}
 							fixes = append(fixes, rule.RuleFixRemoveRange(typeRange))

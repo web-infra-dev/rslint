@@ -202,7 +202,7 @@ func removeLengthCheck(ctx rule.RuleContext, check *ast.Node) []rule.RuleFix {
 	if leading {
 		removed = core.NewTextRange(left.Pos(), right.Pos())
 	}
-	if utils.HasCommentInSpan(ctx.Comments.All(), removed.Pos(), removed.End()) {
+	if ctx.Comments.HasInRange(removed.Pos(), removed.End()) {
 		return nil
 	}
 	replacement := ""
@@ -296,8 +296,8 @@ func unwrapLoop(ctx rule.RuleContext, node, loop *ast.Node) []rule.RuleFix {
 	if !canUnindent {
 		return nil
 	}
-	if utils.HasCommentInSpan(ctx.Comments.All(), outerRange.Pos(), loopRange.Pos()) ||
-		utils.HasCommentInSpan(ctx.Comments.All(), loopRange.End(), outerRange.End()) {
+	if ctx.Comments.HasInRange(outerRange.Pos(), loopRange.Pos()) ||
+		ctx.Comments.HasInRange(loopRange.End(), outerRange.End()) {
 		return nil
 	}
 	hasMultilineToken := false

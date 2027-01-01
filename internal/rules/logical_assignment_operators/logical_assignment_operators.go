@@ -593,7 +593,7 @@ func (s *ruleState) accessesSingleProperty(node *ast.Node) bool {
 // Every fixer in this rule bails out when one does: each of them deletes a
 // span of source, and a comment inside it would go with it.
 func (s *ruleState) hasCommentsInside(textRange core.TextRange) bool {
-	return utils.HasCommentInSpan(s.ctx.Comments.All(), textRange.Pos(), textRange.End())
+	return s.ctx.Comments.HasInRange(textRange.Pos(), textRange.End())
 }
 
 // report emits one diagnostic that carries either an autofix or a suggestion,
