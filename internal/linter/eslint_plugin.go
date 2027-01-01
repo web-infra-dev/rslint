@@ -349,16 +349,31 @@ type EslintPluginDispatcher interface {
 	OpenBatch(ctx context.Context) (*EslintPluginBatch, error)
 }
 
-// EslintPluginBatch owns the output borrow for one projection window. A nil
-// Allocate uses the scheduler's owned output cache (for inline/LSP transport).
-// Discard rolls back a failed encoding's last allocation. Release runs exactly
-// once on every path; a provider may end producer access earlier at publication.
-// Storage providers know bytes and requests, never native AST or ESTree schema.
+// EslintPluginBatch owns the output borrow for one projection window. When both
+// TryAllocate and Allocate are nil, the scheduler uses its owned output cache
+// (for inline/LSP transport). TryAllocate is preferred over Allocate so
+// channel-close or cancellation errors abort the batch cleanly as transport
+// errors instead of panicking. Discard rolls back a failed encoding's last
+// allocation. Release runs exactly once on every path; a provider may end
+// producer access earlier at publication. Storage providers know bytes and
+// requests, never native AST or ESTree schema.
 type EslintPluginBatch struct {
-	Allocate func(int) []byte
-	Discard  func([]byte)
-	Dispatch EslintPluginDispatchFunc
-	Release  func()
+	Allocate    func(int) []byte
+	TryAllocate func(int) ([]byte, error)
+	Discard     func([]byte)
+	Dispatch    EslintPluginDispatchFunc
+	Release     func()
+}
+
+func (b *EslintPluginBatch) hasAllocator() bool {
+	return b != nil && (b.TryAllocate != nil || b.Allocate != nil)
+}
+
+func (b *EslintPluginBatch) allocate(size int) ([]byte, error) {
+	if b.TryAllocate != nil {
+		return b.TryAllocate(size)
+	}
+	return b.Allocate(size), nil
 }
 
 // EslintPluginDispatchFunc is the owned-frame adapter used by inline/LSP hosts.
@@ -1300,6 +1315,8 @@ func dispatchOneBatchWithSlots(
 	onSourcesReleased func([]*ast.SourceFile),
 ) (err error) {
 	batch, slots := scheduled.files, scheduled.slots
+	offset := 0
+	var activeWindow []EslintPluginFileInput
 	var projected []*ast.SourceFile
 	flushProjected := func() {
 		if len(projected) > 0 {
@@ -1313,7 +1330,12 @@ func dispatchOneBatchWithSlots(
 		releasePluginInputSliceSources(batch, onSourcesReleased)
 		clear(batch)
 	}()
-	defer recoverPluginDispatchPanic(&err)
+	defer func() {
+		if r := recover(); r != nil {
+			markPluginFilesIncomplete(onFailure, activeWindow, batch[offset:])
+			setPluginDispatchPanicErr(&err, r)
+		}
+	}()
 	// Output buffers stay exclusive until dispatch returns, including errors
 	// and cancellation. No publication/reader lifetime enters the encoder.
 	var builder *pluginProjectionBuffers
@@ -1338,28 +1360,23 @@ func dispatchOneBatchWithSlots(
 	}
 	defer releaseOutput()
 	var windowCanceledErr error
-	for offset := 0; offset < len(batch); {
+	for offset < len(batch) {
 		if err := ctx.Err(); err != nil {
-			for _, f := range batch[offset:] {
-				onFailure.incomplete(f)
-			}
+			markPluginFilesIncomplete(onFailure, batch[offset:])
 			return err
 		}
 		var outputErr error
 		output, outputErr = dispatch.OpenBatch(ctx)
 		if outputErr != nil {
-			for _, f := range batch[offset:] {
-				onFailure.incomplete(f)
-			}
+			markPluginFilesIncomplete(onFailure, batch[offset:])
 			return outputErr
 		}
 		if output == nil || output.Dispatch == nil {
-			for _, f := range batch[offset:] {
-				onFailure.incomplete(f)
-			}
+			markPluginFilesIncomplete(onFailure, batch[offset:])
 			return errors.New("plugin dispatcher returned an invalid batch")
 		}
 		window := make([]EslintPluginFileInput, 0, min(pluginWindowFiles, len(batch)-offset))
+		activeWindow = window
 		var windowSlots []int
 		if slots != nil {
 			windowSlots = make([]int, 0, min(pluginWindowFiles, len(batch)-offset))
@@ -1370,8 +1387,16 @@ func dispatchOneBatchWithSlots(
 			if input.Frame != nil && len(window) > 0 && bytes+len(input.Frame) > pluginWindowBytes {
 				break
 			}
-			if input.Frame != nil && output.Allocate != nil {
-				data := output.Allocate(len(input.Frame))
+			if input.Frame != nil && output.hasAllocator() {
+				data, allocErr := output.allocate(len(input.Frame))
+				if allocErr != nil {
+					markPluginFilesIncomplete(onFailure, window, batch[offset:])
+					activeWindow = nil
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return ctxErr
+					}
+					return allocErr
+				}
 				copy(data, input.Frame)
 				input.Frame = data
 			}
@@ -1387,15 +1412,21 @@ func dispatchOneBatchWithSlots(
 					}
 				}
 				var allocated []byte
-				frame, projectErr := projectPluginFrame(ctx, &builder.syntax, &input, func(size int) []byte {
+				var allocErr error
+				frame, projectErr := projectPluginFrame(ctx, &builder.syntax, &input, func(size int) ([]byte, error) {
 					if len(window) > 0 && bytes+size > pluginWindowBytes {
-						panic(errPluginWindowFull)
+						return nil, errPluginWindowFull
 					}
-					if output.Allocate != nil {
-						allocated = output.Allocate(size)
-						return allocated
+					if output.hasAllocator() {
+						data, err := output.allocate(size)
+						if err != nil {
+							allocErr = err
+							return nil, err
+						}
+						allocated = data
+						return allocated, nil
 					}
-					return builder.allocate(size)
+					return builder.allocate(size), nil
 				})
 				if projectErr != nil {
 					if allocated != nil && output.Discard != nil {
@@ -1406,13 +1437,17 @@ func dispatchOneBatchWithSlots(
 					if errors.Is(projectErr, errPluginWindowFull) {
 						break
 					}
+					if allocErr != nil {
+						markPluginFilesIncomplete(onFailure, window, batch[offset:])
+						activeWindow = nil
+						if ctxErr := ctx.Err(); ctxErr != nil {
+							return ctxErr
+						}
+						return allocErr
+					}
 					if ctx.Err() != nil {
-						for _, f := range window {
-							onFailure.incomplete(f)
-						}
-						for _, f := range batch[offset:] {
-							onFailure.incomplete(f)
-						}
+						markPluginFilesIncomplete(onFailure, window, batch[offset:])
+						activeWindow = nil
 						return ctx.Err()
 					}
 					input.FrameError = projectErr.Error()
@@ -1429,21 +1464,20 @@ func dispatchOneBatchWithSlots(
 				projected = append(projected, input.SourceFile)
 			}
 			input.SourceFile = nil
-			batch[offset] = EslintPluginFileInput{}
 			if slots != nil {
 				windowSlots = append(windowSlots, slots[offset])
 			}
-			if input.FrameError != "" {
-				window = append(window, input)
-				offset++
-				continue
-			}
 			window = append(window, input)
-			bytes += len(input.Frame)
+			activeWindow = window
+			batch[offset] = EslintPluginFileInput{}
 			offset++
+			if input.FrameError == "" {
+				bytes += len(input.Frame)
+			}
 		}
 		flushProjected()
 		if len(window) == 0 {
+			activeWindow = nil
 			releaseOutput()
 			continue
 		}
@@ -1465,11 +1499,11 @@ func dispatchOneBatchWithSlots(
 		if len(ready) == 0 {
 			releaseOutput()
 			if err := applyEslintPluginResultsWithSlots(window, windowSlots, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
-				for _, rem := range batch[offset:] {
-					onFailure.incomplete(rem)
-				}
+				markPluginFilesIncomplete(onFailure, batch[offset:])
+				activeWindow = nil
 				return err
 			}
+			activeWindow = nil
 			continue
 		}
 		req := buildEslintPluginRequest(ready, collectFixes, suggestionsMode, timing != nil)
@@ -1495,20 +1529,12 @@ func dispatchOneBatchWithSlots(
 		releaseBuilder()
 		if dispatchErr != nil {
 			if err := applyEslintPluginResultsWithSlots(failed, failedSlots, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
-				for _, f := range ready {
-					onFailure.incomplete(f)
-				}
-				for _, f := range batch[offset:] {
-					onFailure.incomplete(f)
-				}
+				markPluginFilesIncomplete(onFailure, ready, batch[offset:])
+				activeWindow = nil
 				return err
 			}
-			for _, f := range ready {
-				onFailure.incomplete(f)
-			}
-			for _, f := range batch[offset:] {
-				onFailure.incomplete(f)
-			}
+			markPluginFilesIncomplete(onFailure, ready, batch[offset:])
+			activeWindow = nil
 			return dispatchErr
 		}
 		if res != nil {
@@ -1517,24 +1543,40 @@ func dispatchOneBatchWithSlots(
 		if err := applyEslintPluginResultsWithSlots(window, windowSlots, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
 			if errors.Is(err, context.Canceled) && ctx.Err() == nil {
 				windowCanceledErr = err
+				activeWindow = nil
 				continue
 			}
-			for _, rem := range batch[offset:] {
-				onFailure.incomplete(rem)
-			}
+			markPluginFilesIncomplete(onFailure, batch[offset:])
+			activeWindow = nil
 			return err
 		}
+		activeWindow = nil
 	}
 	return windowCanceledErr
 }
 
+func markPluginFilesIncomplete(onFailure pluginFileFailureHandler, groups ...[]EslintPluginFileInput) {
+	if onFailure == nil {
+		return
+	}
+	for _, files := range groups {
+		for _, f := range files {
+			onFailure.incomplete(f)
+		}
+	}
+}
+
+func setPluginDispatchPanicErr(err *error, r any) {
+	if cause, ok := r.(error); ok {
+		*err = fmt.Errorf("eslint-plugin dispatch panicked: %w", cause)
+	} else {
+		*err = fmt.Errorf("eslint-plugin dispatch panicked: %v", r)
+	}
+}
+
 func recoverPluginDispatchPanic(err *error) {
 	if r := recover(); r != nil {
-		if cause, ok := r.(error); ok {
-			*err = fmt.Errorf("eslint-plugin dispatch panicked: %w", cause)
-		} else {
-			*err = fmt.Errorf("eslint-plugin dispatch panicked: %v", r)
-		}
+		setPluginDispatchPanicErr(err, r)
 	}
 }
 
@@ -1841,7 +1883,8 @@ func applyEslintPluginResultsWithSlots(
 		// The worker computes every offset against the BOM-stripped source (it
 		// slices a leading BOM before parsing), which is the one coordinate
 		// space rslint uses as well — see eslintPluginSourceFile. So worker
-		// offsets land in this frame as they stand.
+		// offsets land in this frame as they stand (with rebuildEslintPluginFix
+		// preserving ESLint's [-1, end] BOM-removal sentinel).
 		clamp := func(p int) int {
 			if p < 0 {
 				return 0
@@ -1992,8 +2035,16 @@ func rebuildEslintPluginFixes(fixes []EslintPluginFix, source string, clamp func
 }
 
 func rebuildEslintPluginFix(fix EslintPluginFix, source string, clamp func(int) int) (rule.RuleFix, error) {
-	start := clamp(fix.Range[0])
-	end := max(start, clamp(fix.Range[1]))
+	var start, end int
+	if fix.Range[0] == -1 && fix.Range[1] >= 0 {
+		// Preserve ESLint's [-1, end] BOM-removal autofix sentinel (e.g.
+		// [-1, 0] to strip a leading BOM without touching source bytes).
+		start = -1
+		end = clamp(fix.Range[1])
+	} else {
+		start = clamp(fix.Range[0])
+		end = max(start, clamp(fix.Range[1]))
+	}
 	var text string
 	if len(fix.Parts) > 0 {
 		// A merged fix remains atomic, but its untouched gaps must come from
@@ -2051,7 +2102,7 @@ func (input *EslintPluginFileInput) usesTSESTree() bool {
 	return input.TypeServices != nil && !input.TypeServices.SyntaxOnly
 }
 
-func projectPluginFrame(ctx context.Context, builder *estree.Builder, input *EslintPluginFileInput, allocate func(int) []byte) ([]byte, error) {
+func projectPluginFrame(ctx context.Context, builder *estree.Builder, input *EslintPluginFileInput, allocate func(int) ([]byte, error)) ([]byte, error) {
 	if input.SourceFile == nil {
 		return nil, errors.New("plugin ESTree projection requires the Program SourceFile")
 	}

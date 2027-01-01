@@ -1683,4 +1683,47 @@ describe('createLineCursor and decodeFrame bulk token copy', () => {
     expect(retainedNodes.length).toBe(2);
     expect(retainedNodes[1]).toBe(decodedA.ast);
   });
+
+  test('token-builder decodes leading-zero \\u{...} escapes and parses regex literals without pinning RegExp.input', () => {
+    // Espree identifier (code 0) with >6 hex digits (leading zeros) per ECMAScript §12.9.4.
+    const identSrc = '\\u{00000061}b\\u{0000000000000063}';
+    const identTok = buildToken(0, 0, identSrc.length, identSrc, [0]);
+    expect(identTok.type).toBe('Identifier');
+    expect(identTok.value).toBe('abc');
+
+    // Astral codepoint with leading zeros (U+10FFFF is max valid code point).
+    const maxCpSrc = '\\u{000010ffff}';
+    const maxCpTok = buildToken(0, 0, maxCpSrc.length, maxCpSrc, [0]);
+    expect(maxCpTok.value).toBe(String.fromCodePoint(0x10ffff));
+
+    // Out-of-range (>0x10FFFF) and empty braces fall back verbatim without overflow.
+    const overflowSrc = '\\u{110000}_\\u{10000000000000000}_\\u{}';
+    const overflowTok = buildToken(0, 0, overflowSrc.length, overflowSrc, [0]);
+    expect(overflowTok.value).toBe(overflowSrc);
+
+    // Espree private identifier (code 9) strips '#' and decodes leading-zero escapes.
+    const privSrc = '#f\\u{0000006f}o';
+    const privTok = buildToken(9, 0, privSrc.length, privSrc, [0]);
+    expect(privTok.type).toBe('PrivateIdentifier');
+    expect(privTok.value).toBe('foo');
+
+    // Regex literal (code 5) parses pattern and flags without calling RegExp.exec
+    // (preserving V8 RegExp.input so large source strings are never globally pinned).
+    /sentinel/.exec('sentinel-input');
+    const regexCases: Array<[string, { pattern: string; flags: string }]> = [
+      ['/foo/gi', { pattern: 'foo', flags: 'gi' }],
+      ['/a\\/b/u', { pattern: 'a\\/b', flags: 'u' }],
+      ['/[a/b]/ms', { pattern: '[a/b]', flags: 'ms' }],
+      ['/no-flags/', { pattern: 'no-flags', flags: '' }],
+      ['/bad-flag/G', { pattern: '', flags: '' }],
+      ['/unterminated', { pattern: '', flags: '' }],
+    ];
+    for (const [src, expectedRegex] of regexCases) {
+      const tok = buildToken(5, 0, src.length, src, [0]);
+      expect(tok.type).toBe('RegularExpression');
+      expect(tok.value).toBe(src);
+      expect(tok.regex).toEqual(expectedRegex);
+    }
+    expect(RegExp.input).toBe('sentinel-input');
+  });
 });

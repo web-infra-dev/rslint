@@ -51,6 +51,9 @@ func (b *compilerBackend) ConfigSourceFile() *ast.SourceFile {
 	return nil
 }
 func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, file *ast.SourceFile) []*ast.Diagnostic {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	switch kind {
 	case ConfigFileParsingDiagnostics:
 		return b.raw.GetConfigFileParsingDiagnostics()
@@ -63,9 +66,6 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 	case GlobalDiagnostics:
 		if len(b.raw.SourceFiles()) == 0 {
 			return nil
-		}
-		if ctx == nil {
-			ctx = context.Background()
 		}
 		if unlock := b.isolatedDeclReadLock(); unlock != nil {
 			defer unlock()

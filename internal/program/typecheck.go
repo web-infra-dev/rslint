@@ -24,6 +24,9 @@ import (
 // short-circuit, filters semantic diagnostics under an explicit NoEmit clone,
 // and retains declaration diagnostics under the same policy.
 func collectNoEmitDiagnostics(ctx context.Context, b *compilerBackend) []*ast.Diagnostic {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	raw := b.raw
 	noEmitOptions := raw.Options().Clone()
 	noEmitOptions.NoEmit = core.TSTrue

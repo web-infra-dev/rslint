@@ -3950,3 +3950,276 @@ func TestDispatchEslintPlugin_GiantBatchConcurrencyThrottle(t *testing.T) {
 		}
 	})
 }
+
+func TestDispatchEslintPlugin_TryAllocateErrorsAbortAsTransportAndMarkIncomplete(t *testing.T) {
+	rules := []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityError)}
+
+	t.Run("projected frame closed channel error does not become fake FrameError", func(t *testing.T) {
+		allocErr := errors.New("ipc: channel output is closed")
+		textA := "const a = 1;"
+		textB := "const b = 2;"
+		textC := "const c = 3;"
+		inputs := []EslintPluginFileInput{
+			{Path: "/repo/a.ts", Text: &textA, SourceFile: pluginSyntax("/repo/a.ts", textA), Rules: rules},
+			{Path: "/repo/b.ts", Text: &textB, SourceFile: pluginSyntax("/repo/b.ts", textB), Rules: rules},
+			{Path: "/repo/c.ts", Text: &textC, SourceFile: pluginSyntax("/repo/c.ts", textC), Rules: rules},
+		}
+		allocCalls := 0
+		released := 0
+		provider := testPluginBatchProvider(func(context.Context) (*EslintPluginBatch, error) {
+			return &EslintPluginBatch{
+				TryAllocate: func(size int) ([]byte, error) {
+					allocCalls++
+					if allocCalls == 2 {
+						return nil, allocErr
+					}
+					return make([]byte, size), nil
+				},
+				Dispatch: func(context.Context, EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+					t.Fatal("dispatched batch after TryAllocate error")
+					return &EslintPluginLintResult{}, nil
+				},
+				Release: func() { released++ },
+			}, nil
+		})
+		task := pluginTask{collectFailures: true, inputs: inputs}
+		outcome := task.runRaw(context.Background(), provider)
+		if !errors.Is(outcome.DispatchError, allocErr) {
+			t.Fatalf("DispatchError = %v, want %v", outcome.DispatchError, allocErr)
+		}
+		if len(outcome.Diagnostics) != 0 {
+			t.Fatalf("expected 0 fake FrameError diagnostics, got %+v", outcome.Diagnostics)
+		}
+		if released != 1 {
+			t.Fatalf("released = %d, want 1", released)
+		}
+		failures, _ := (ObservationResult{pluginOutcome: outcome}).PluginFailures()
+		for _, p := range []string{"/repo/a.ts", "/repo/b.ts", "/repo/c.ts"} {
+			if !failures[p].FileIncomplete {
+				t.Fatalf("file %s missing FileIncomplete after TryAllocate failure: %+v", p, failures)
+			}
+		}
+	})
+
+	t.Run("canceled context prefers ctx.Err over TryAllocate error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		text := "const x = 1;"
+		inputs := []EslintPluginFileInput{
+			{Path: "/repo/cancel.ts", Text: &text, SourceFile: pluginSyntax("/repo/cancel.ts", text), Rules: rules},
+		}
+		provider := testPluginBatchProvider(func(context.Context) (*EslintPluginBatch, error) {
+			return &EslintPluginBatch{
+				TryAllocate: func(int) ([]byte, error) {
+					cancel()
+					return nil, errors.New("ipc: channel output is closed")
+				},
+				Dispatch: func(context.Context, EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+					t.Fatal("dispatched batch after cancellation")
+					return &EslintPluginLintResult{}, nil
+				},
+			}, nil
+		})
+		task := pluginTask{collectFailures: true, inputs: inputs}
+		outcome := task.runRaw(ctx, provider)
+		if !errors.Is(outcome.DispatchError, context.Canceled) {
+			t.Fatalf("DispatchError = %v, want context.Canceled", outcome.DispatchError)
+		}
+		if len(outcome.Diagnostics) != 0 {
+			t.Fatalf("expected 0 diagnostics on canceled TryAllocate, got %+v", outcome.Diagnostics)
+		}
+		failures, _ := (ObservationResult{pluginOutcome: outcome}).PluginFailures()
+		if !failures["/repo/cancel.ts"].FileIncomplete {
+			t.Fatalf("canceled file missing FileIncomplete: %+v", failures)
+		}
+	})
+
+	t.Run("pre-frozen frame TryAllocate error aborts and marks remaining files incomplete", func(t *testing.T) {
+		allocErr := errors.New("ipc: channel output is closed")
+		text := "const x = 1;"
+		inputs := pluginTestFrames([]EslintPluginFileInput{
+			{Path: "/repo/f1.ts", Text: &text, Rules: rules},
+			{Path: "/repo/f2.ts", Text: &text, Rules: rules},
+		})
+		calls := 0
+		provider := testPluginBatchProvider(func(context.Context) (*EslintPluginBatch, error) {
+			return &EslintPluginBatch{
+				TryAllocate: func(size int) ([]byte, error) {
+					calls++
+					if calls == 2 {
+						return nil, allocErr
+					}
+					return make([]byte, size), nil
+				},
+				Dispatch: func(context.Context, EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+					t.Fatal("dispatched batch after frozen-frame TryAllocate error")
+					return &EslintPluginLintResult{}, nil
+				},
+			}, nil
+		})
+		task := pluginTask{collectFailures: true, inputs: inputs}
+		outcome := task.runRaw(context.Background(), provider)
+		if !errors.Is(outcome.DispatchError, allocErr) {
+			t.Fatalf("DispatchError = %v, want %v", outcome.DispatchError, allocErr)
+		}
+		failures, _ := (ObservationResult{pluginOutcome: outcome}).PluginFailures()
+		for _, p := range []string{"/repo/f1.ts", "/repo/f2.ts"} {
+			if !failures[p].FileIncomplete {
+				t.Fatalf("frozen file %s missing FileIncomplete: %+v", p, failures)
+			}
+		}
+	})
+}
+
+func TestDispatchEslintPlugin_PanicRecoveryMarksRemainingWindowAndBatchIncomplete(t *testing.T) {
+	rules := []rule.ConfiguredRule{pluginRule("plugin/check", nil, rule.SeverityError)}
+	total := pluginWindowFiles + 4
+	inputs := make([]EslintPluginFileInput, total)
+	for i := range total {
+		path := fmt.Sprintf("/panic/file_%02d.ts", i)
+		text := fmt.Sprintf("const v%d = %d;", i, i)
+		inputs[i] = EslintPluginFileInput{
+			Path:       path,
+			Text:       &text,
+			SourceFile: pluginSyntax(path, text),
+			Rules:      rules,
+		}
+	}
+
+	// Succeed on window 0 (files 0..pluginWindowFiles-1), then panic during
+	// allocation inside window 1 after 2 files have already moved into window 1.
+	windowIdx := 0
+	allocInWindow1 := 0
+	provider := testPluginBatchProvider(func(context.Context) (*EslintPluginBatch, error) {
+		currentWindow := windowIdx
+		windowIdx++
+		return &EslintPluginBatch{
+			Allocate: func(size int) []byte {
+				if currentWindow == 1 {
+					allocInWindow1++
+					if allocInWindow1 == 3 {
+						panic("boom mid-window allocate")
+					}
+				}
+				return make([]byte, size)
+			},
+			Dispatch: func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+				results := make([]EslintPluginFileResult, len(req.Files))
+				for i, f := range req.Files {
+					results[i] = EslintPluginFileResult{FilePath: f.Path}
+				}
+				return &EslintPluginLintResult{Results: results}, nil
+			},
+		}, nil
+	})
+
+	var failMu sync.Mutex
+	var failures pluginFileFailures
+	err := dispatchOneBatch(
+		context.Background(),
+		provider,
+		inputs,
+		make(chan *pluginProjectionBuffers, 1),
+		false,
+		SuggestionsModeOff,
+		nil,
+		func(rule.RuleDiagnostic) {},
+		nil,
+		func(path string, failure PluginFileFailure) {
+			failMu.Lock()
+			failures.add(path, failure)
+			failMu.Unlock()
+		},
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "boom mid-window allocate") {
+		t.Fatalf("dispatch error = %v, want recovered panic", err)
+	}
+	// Completed window 0 files must NOT be marked incomplete.
+	for i := range pluginWindowFiles {
+		path := fmt.Sprintf("/panic/file_%02d.ts", i)
+		if _, ok := failures[path]; ok {
+			t.Fatalf("completed window-0 file %s was falsely marked incomplete: %+v", path, failures[path])
+		}
+	}
+	// Every remaining file in window 1 (already moved into activeWindow AND still in batch[offset:])
+	// must be marked FileIncomplete.
+	for i := pluginWindowFiles; i < total; i++ {
+		path := fmt.Sprintf("/panic/file_%02d.ts", i)
+		if !failures[path].FileIncomplete {
+			t.Fatalf("uncompleted file %s missing FileIncomplete after panic: %+v", path, failures)
+		}
+	}
+}
+
+func TestRebuildEslintPluginFixPreservesBOMRemovalSentinel(t *testing.T) {
+	code := "const x = 1;\n"
+	withBOM := "\ufeff" + code
+	rules := []rule.ConfiguredRule{pluginRule("unicode-bom", nil, rule.SeverityError)}
+
+	dispatch := EslintPluginDispatchFunc(func(_ context.Context, _ EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+		return &EslintPluginLintResult{Results: []EslintPluginFileResult{{
+			FilePath: "/repo/bom.ts",
+			Diagnostics: []EslintPluginDiagnostic{
+				{
+					RuleName: "unicode-bom",
+					Message:  "Expected no Unicode BOM.",
+					StartPos: 0,
+					EndPos:   0,
+					Fixes:    []EslintPluginFix{{Range: [2]int{-1, 0}, Text: ""}},
+					Suggestions: []EslintPluginSuggestion{{
+						Desc:  "Remove BOM and prefix",
+						Fixes: []EslintPluginFix{{Range: [2]int{-1, 5}, Text: "let"}},
+					}},
+				},
+				{
+					RuleName: "unicode-bom",
+					Message:  "Negative end must not become BOM sentinel",
+					StartPos: 0,
+					EndPos:   0,
+					Fixes:    []EslintPluginFix{{Range: [2]int{-1, -1}, Text: ""}},
+				},
+			},
+		}}}, nil
+	})
+
+	outcome := DispatchEslintPluginRulesWithOutcome(
+		context.Background(),
+		dispatch,
+		pluginTestFrames([]EslintPluginFileInput{{
+			Path:  "/repo/bom.ts",
+			Text:  &withBOM,
+			Rules: rules,
+		}}),
+		true,
+		SuggestionsModeEager,
+		nil,
+	)
+	if outcome.DispatchError != nil || len(outcome.Diagnostics) != 2 {
+		t.Fatalf("outcome = %+v, want 2 diagnostics without dispatch error", outcome)
+	}
+
+	bomDiag := outcome.Diagnostics[0]
+	if got := bomDiag.Fixes(); len(got) != 1 || got[0].Range != core.NewTextRange(-1, 0) || got[0].Text != "" {
+		t.Fatalf("BOM removal fix = %+v, want Range[-1,0] Text=\"\"", got)
+	}
+	if bomDiag.Suggestions == nil || len(*bomDiag.Suggestions) != 1 {
+		t.Fatalf("suggestions = %+v, want 1", bomDiag.Suggestions)
+	}
+	suggFixes := (*bomDiag.Suggestions)[0].Fixes()
+	if len(suggFixes) != 1 || suggFixes[0].Range != core.NewTextRange(-1, 5) || suggFixes[0].Text != "let" {
+		t.Fatalf("BOM removal suggestion fix = %+v, want Range[-1,5] Text=\"let\"", suggFixes)
+	}
+
+	// [-1, -1] must clamp to [0, 0] rather than triggering BOM removal.
+	negEndFixes := outcome.Diagnostics[1].Fixes()
+	if len(negEndFixes) != 1 || negEndFixes[0].Range != core.NewTextRange(0, 0) {
+		t.Fatalf("[-1, -1] fix = %+v, want clamped Range[0,0]", negEndFixes)
+	}
+
+	// End-to-end: applying the BOM-removal fix strips the leading BOM cleanly.
+	fixed, _, applied := ApplyRuleFixes(withBOM, []rule.RuleDiagnostic{bomDiag})
+	if !applied || fixed != code {
+		t.Fatalf("ApplyRuleFixes on BOM file = (%q, applied=%v), want (%q, true)", fixed, applied, code)
+	}
+}

@@ -194,3 +194,53 @@ func TestSkipLeadingWhitespace(t *testing.T) {
 		})
 	}
 }
+
+func TestSkipWhitespace_BoundsAndStraddlingUTF8(t *testing.T) {
+	// Empty, inverted, and out-of-bounds [low, high) ranges never panic or return out of bounds.
+	text := "abc"
+	if got := SkipLeadingWhitespace(text, 2, 1); got != 1 {
+		t.Errorf("SkipLeadingWhitespace inverted = %d, want 1", got)
+	}
+	if got := SkipLeadingWhitespace(text, 10, 20); got != len(text) {
+		t.Errorf("SkipLeadingWhitespace past end = %d, want %d", got, len(text))
+	}
+	if got := SkipLeadingWhitespace(text, -5, -2); got != 0 {
+		t.Errorf("SkipLeadingWhitespace negative = %d, want 0", got)
+	}
+	if got := SkipTrailingWhitespace(text, 2, 1); got != 2 {
+		t.Errorf("SkipTrailingWhitespace inverted = %d, want 2", got)
+	}
+	if got := SkipTrailingWhitespace(text, 10, 20); got != len(text) {
+		t.Errorf("SkipTrailingWhitespace past end = %d, want %d", got, len(text))
+	}
+	if got := SkipTrailingWhitespace(text, -5, -2); got != 0 {
+		t.Errorf("SkipTrailingWhitespace negative = %d, want 0", got)
+	}
+
+	// Sub-slices must not decode multi-byte whitespace runes straddling low or high.
+	// U+00A0 NBSP is 2 bytes (0xC2 0xA0); U+3000 IDEO is 3 bytes (0xE3 0x80 0x80).
+	nbsp := "\u00A0"
+	if got := SkipLeadingWhitespace(nbsp, 0, 1); got != 0 {
+		t.Errorf("SkipLeadingWhitespace straddling NBSP high = %d, want 0", got)
+	}
+	if got := SkipTrailingWhitespace(nbsp, 1, 2); got != 2 {
+		t.Errorf("SkipTrailingWhitespace straddling NBSP low = %d, want 2", got)
+	}
+
+	ideo := "a\u3000b"
+	// [1, 3) contains only the first 2 bytes of the 3-byte U+3000 sequence.
+	if got := SkipLeadingWhitespace(ideo, 1, 3); got != 1 {
+		t.Errorf("SkipLeadingWhitespace straddling U+3000 high = %d, want 1", got)
+	}
+	// [2, 4) contains only the last 2 bytes of the 3-byte U+3000 sequence.
+	if got := SkipTrailingWhitespace(ideo, 2, 4); got != 4 {
+		t.Errorf("SkipTrailingWhitespace straddling U+3000 low = %d, want 4", got)
+	}
+	// Full rune inside [1, 4) is still skipped in both directions.
+	if got := SkipLeadingWhitespace(ideo, 1, 4); got != 4 {
+		t.Errorf("SkipLeadingWhitespace full U+3000 = %d, want 4", got)
+	}
+	if got := SkipTrailingWhitespace(ideo, 1, 4); got != 1 {
+		t.Errorf("SkipTrailingWhitespace full U+3000 = %d, want 1", got)
+	}
+}

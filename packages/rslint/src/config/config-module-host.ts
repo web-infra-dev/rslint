@@ -255,61 +255,81 @@ export class ConfigModuleHost {
     signal?: AbortSignal,
   ): Promise<LoadConfigsResponse> {
     this.#validateRequest(request);
-    // Reject malformed paths before allocating transaction state. Protocol
-    // errors must not leave an unreachable empty session behind.
+    // Reject malformed paths and pre-aborted calls before allocating
+    // transaction state. Protocol errors and aborts must not leave an
+    // unreachable empty session behind.
     const candidates = request.candidates.map(normalizeCandidate);
+    assertNotAborted(signal);
+    const createdSession = !this.#sessions.has(request.transactionId);
     const session = this.#getOrCreateSession(
       request.transactionId,
       request.loadMode,
       request.singleThreaded === true,
     );
+    const cleanupEmptyCreatedSession = (): void => {
+      if (
+        createdSession &&
+        session.candidatesById.size === 0 &&
+        this.#sessions.get(request.transactionId) === session
+      ) {
+        this.#sessions.delete(request.transactionId);
+      }
+    };
     return this.#enqueue(session, async () => {
-      assertNotAborted(signal);
-      this.#validateCandidateBatch(session, candidates);
+      try {
+        assertNotAborted(signal);
+        this.#assertSessionActive(request.transactionId, session);
+        this.#validateCandidateBatch(session, candidates);
 
-      const newCandidates = candidates.filter(
-        ({ id }) => !session.candidatesById.has(id),
-      );
-      let loaded: StoredLoadResult[];
-      if (request.singleThreaded) {
-        loaded = [];
-        for (const candidate of newCandidates) {
-          loaded.push(await this.#loadCandidate(candidate, session.loadMode));
-        }
-      } else {
-        loaded = await Promise.all(
-          newCandidates.map(async (candidate) => {
-            const result = await this.#loadCandidate(
-              candidate,
-              session.loadMode,
-            );
-            return result;
-          }),
+        const newCandidates = candidates.filter(
+          ({ id }) => !session.candidatesById.has(id),
         );
-      }
-      // Module evaluation itself cannot always be interrupted. Do not publish
-      // any of its results into session state after a superseding transaction.
-      assertNotAborted(signal);
-
-      for (let index = 0; index < newCandidates.length; index++) {
-        const candidate = newCandidates[index];
-        const result = loaded[index];
-        session.candidatesById.set(candidate.id, { candidate, result });
-        session.idByCandidateKey.set(candidateKey(candidate), candidate.id);
-      }
-
-      return {
-        transactionId: request.transactionId,
-        results: candidates.map(({ id }) => {
-          const stored = session.candidatesById.get(id);
-          if (!stored) {
-            throw protocolError(
-              `candidate ${JSON.stringify(id)} was not loaded`,
-            );
+        let loaded: StoredLoadResult[];
+        if (request.singleThreaded) {
+          loaded = [];
+          for (const candidate of newCandidates) {
+            loaded.push(await this.#loadCandidate(candidate, session.loadMode));
           }
-          return cloneStoredResult(stored.result);
-        }),
-      };
+        } else {
+          loaded = await Promise.all(
+            newCandidates.map(async (candidate) => {
+              const result = await this.#loadCandidate(
+                candidate,
+                session.loadMode,
+              );
+              return result;
+            }),
+          );
+        }
+        // Module evaluation itself cannot always be interrupted. Do not publish
+        // any of its results into session state after a superseding transaction
+        // or after the session has been deleted/replaced.
+        assertNotAborted(signal);
+        this.#assertSessionActive(request.transactionId, session);
+
+        for (let index = 0; index < newCandidates.length; index++) {
+          const candidate = newCandidates[index];
+          const result = loaded[index];
+          session.candidatesById.set(candidate.id, { candidate, result });
+          session.idByCandidateKey.set(candidateKey(candidate), candidate.id);
+        }
+
+        return {
+          transactionId: request.transactionId,
+          results: candidates.map(({ id }) => {
+            const stored = session.candidatesById.get(id);
+            if (!stored) {
+              throw protocolError(
+                `candidate ${JSON.stringify(id)} was not loaded`,
+              );
+            }
+            return cloneStoredResult(stored.result);
+          }),
+        };
+      } catch (error) {
+        cleanupEmptyCreatedSession();
+        throw error;
+      }
     });
   }
 

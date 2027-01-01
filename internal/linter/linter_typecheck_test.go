@@ -1970,3 +1970,50 @@ func TestTypeCheckPathCacheDeduplicatesRealpathCalls(t *testing.T) {
 		t.Fatalf("VFS.Realpath called %d times across %d diagnostics in one file, want 1", calls, len(collected))
 	}
 }
+
+func TestRunTypeCheckAcrossPrograms_RespectsContextCancellationAndNilCtx(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	filePath := tspath.ResolvePath(dir, "err.ts")
+	if err := os.WriteFile(filePath, []byte("export const x: number = 'bad';\n"), 0o644); err != nil {
+		t.Fatalf("write err.ts: %v", err)
+	}
+
+	makeProgram := func() *lintprogram.Program {
+		t.Helper()
+		fs := bundled.WrapFS(osvfs.FS())
+		host := hostfs.CreateCompilerHost(dir, fs)
+		raw, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{SkipLibCheck: core.TSTrue}, []string{filePath}, host)
+		if err != nil {
+			t.Fatalf("CreateProgramFromOptionsLenient: %v", err)
+		}
+		return lintprogram.NewFromCompiler(raw)
+	}
+
+	// Pre-canceled context skips type checking in both single-threaded and parallel modes.
+	for _, singleThreaded := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		collected := runTypeCheckAcrossPrograms(typeCheckRequest{
+			Ctx:            ctx,
+			Programs:       []*lintprogram.Program{makeProgram(), makeProgram()},
+			SingleThreaded: singleThreaded,
+			ProjectSources: true,
+		})
+		for i, diags := range collected {
+			if len(diags) != 0 {
+				t.Fatalf("singleThreaded=%v program[%d] returned %d diagnostics under canceled ctx, want 0", singleThreaded, i, len(diags))
+			}
+		}
+	}
+
+	// Nil context defaults cleanly to context.Background() and reports the type error.
+	collected := runTypeCheckAcrossPrograms(typeCheckRequest{
+		Ctx:            nil,
+		Programs:       []*lintprogram.Program{makeProgram()},
+		SingleThreaded: true,
+		ProjectSources: true,
+	})
+	if len(collected) != 1 || len(collected[0]) == 0 {
+		t.Fatalf("nil ctx runTypeCheckAcrossPrograms returned %v, want type error diagnostics", collected)
+	}
+}

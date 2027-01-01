@@ -229,9 +229,15 @@ type fileMatchProgramInfo struct {
 type fileMatchProgramInfoKey struct{}
 
 func getFileMatchProgramInfo(p *program.Program) *fileMatchProgramInfo {
+	if !p.IsValid() {
+		return nil
+	}
 	return program.Cached(p, fileMatchProgramInfoKey{}, func() *fileMatchProgramInfo {
 		cwd := p.CurrentDirectory()
-		caseSensitivity := p.FS().CaseSensitivity()
+		caseSensitivity := tspath.CaseSensitive
+		if fsys := p.FS(); fsys != nil {
+			caseSensitivity = fsys.CaseSensitivity()
+		}
 		var rootedCwd tspath.RootedDirectoryPath
 		if dir, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
 			rootedCwd = tspath.RootedDirectoryPathFromPath(dir)
@@ -262,7 +268,11 @@ func (info *fileMatchProgramInfo) resolvedAbsolutePath(relativePath string) stri
 
 func (info *fileMatchProgramInfo) getCanonicalTypeRoots(p *program.Program) []string {
 	info.typeRootsOnce.Do(func() {
-		typeRoots, _ := p.Options().GetEffectiveTypeRoots(info.rootedCwd)
+		opts := p.Options()
+		if opts == nil {
+			return
+		}
+		typeRoots, _ := opts.GetEffectiveTypeRoots(info.rootedCwd)
 		roots := make([]string, len(typeRoots))
 		for i, root := range typeRoots {
 			roots[i] = info.caseSensitivity.Canonicalize(tspath.NormalizePath(root.AsString()))
@@ -334,10 +344,13 @@ func typeDeclaredInFile(
 	declarations []*ast.Node,
 	program *program.Program,
 ) bool {
-	if len(declarations) == 0 {
+	if len(declarations) == 0 || !program.IsValid() {
 		return false
 	}
 	info := getFileMatchProgramInfo(program)
+	if info == nil {
+		return false
+	}
 	if !pathProvided {
 		var lastFile *ast.SourceFile
 		for _, d := range declarations {
@@ -600,10 +613,13 @@ func TypeMatchesDeclarationSpecifier(t *checker.Type, specifier TypeOrValueSpeci
 	if specifier.From == TypeOrValueSpecifierFromPackage {
 		return isPackage
 	}
-	if specifier.From != TypeOrValueSpecifierFromFile || isPackage {
+	if specifier.From != TypeOrValueSpecifierFromFile || isPackage || !program.IsValid() {
 		return false
 	}
 	info := getFileMatchProgramInfo(program)
+	if info == nil {
+		return false
+	}
 	canonicalTypeRoots := info.getCanonicalTypeRoots(program)
 	var globMatcher *minimatch3.Matcher
 	var lastFile *ast.SourceFile

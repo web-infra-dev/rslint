@@ -390,8 +390,8 @@ func (f *defaultFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, r
 			colors.dimText.writeBytes(w, lastLineNumber)
 		} else {
 			number := strconv.AppendInt(f.numBuf[:0], int64(line+1), 10)
-			if len(number) < len(lastLineNumber) {
-				_ = w.WriteByte(' ')
+			if pad := len(lastLineNumber) - len(number); pad > 0 {
+				writeRepeated(w, spaceChunk, pad)
 			}
 			colors.dimText.writeBytes(w, number)
 		}

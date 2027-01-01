@@ -854,3 +854,43 @@ func TestPackageMatcher(t *testing.T) {
 		assert.Equal(t, m.TestOrTimeout(name), true)
 	}
 }
+
+func TestTypeMatchesSpecifierHandlesInvalidOrNilProgram(t *testing.T) {
+	rootDir, resolve, baseFS := fixtureRoot()
+	filePath := resolve("file.ts")
+	fs := hostfs.NewOverlayVFS(baseFS, map[string]string{
+		filePath: "interface Demo { value: string }\ntype Test = Demo;\n",
+	})
+	raw, err := hostfs.CreateProgram(true, fs, rootDir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir, fs))
+	assert.NilError(t, err)
+	c, done := raw.GetTypeChecker(t.Context())
+	defer done()
+	demo := typeOfTestAlias(t, raw, c, filePath)
+	decls := checker.Type_symbol(demo).Declarations()
+
+	fileSpec, ok := ParseTypeOrValueSpecifier(map[string]any{"from": "file", "name": "Demo", "path": "./file.ts"})
+	assert.Assert(t, ok)
+	omittedPathSpec, ok := ParseTypeOrValueSpecifier(map[string]any{"from": "file", "name": "Demo"})
+	assert.Assert(t, ok)
+
+	for _, tc := range []struct {
+		name string
+		prog *lintprogram.Program
+	}{
+		{name: "nil program", prog: nil},
+		{name: "zero-value invalid program", prog: &lintprogram.Program{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Assert(t, getFileMatchProgramInfo(tc.prog) == nil)
+			assert.Equal(t, typeDeclaredInFile("./file.ts", true, decls, tc.prog), false)
+			assert.Equal(t, typeDeclaredInFile("", false, decls, tc.prog), false)
+			assert.Equal(t, TypeMatchesSomeSpecifier(demo, []TypeOrValueSpecifier{fileSpec, omittedPathSpec}, nil, tc.prog), false)
+			assert.Equal(t, TypeMatchesDeclarationSpecifier(demo, fileSpec, tc.prog), false)
+			assert.Equal(t, TypeMatchesDeclarationSpecifier(demo, omittedPathSpec, tc.prog), false)
+		})
+	}
+
+	// getCanonicalTypeRoots tolerates nil Options() on a zero-value Program.
+	info := &fileMatchProgramInfo{caseSensitivity: tspath.CaseSensitive}
+	assert.Assert(t, info.getCanonicalTypeRoots(&lintprogram.Program{}) == nil)
+}

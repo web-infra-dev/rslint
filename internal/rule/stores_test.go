@@ -109,4 +109,27 @@ func TestCommentStoreInRangeAndHasInRange(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("InRange caps returned subslice so caller append cannot overwrite shared backing store", func(t *testing.T) {
+		t.Parallel()
+		c1 := makeComment(2, 6, ast.KindMultiLineCommentTrivia)
+		c2 := makeComment(10, 14, ast.KindMultiLineCommentTrivia)
+		c3 := makeComment(20, 24, ast.KindMultiLineCommentTrivia)
+		store := rule.WrapCommentStore(&countingCommentBackend{
+			comments: []*ast.CommentRange{c1, c2, c3},
+		})
+		got := store.InRange(0, 8)
+		if len(got) != 1 || got[0] != c1 {
+			t.Fatalf("InRange(0, 8) = %v, want [%v]", got, c1)
+		}
+		if cap(got) != len(got) {
+			t.Fatalf("cap(InRange(0, 8)) = %d, want %d (3-index subslice)", cap(got), len(got))
+		}
+		extra := makeComment(99, 100, ast.KindSingleLineCommentTrivia)
+		_ = append(got, extra)
+		all := store.All()
+		if len(all) != 3 || all[0] != c1 || all[1] != c2 || all[2] != c3 {
+			t.Fatalf("append to InRange result corrupted shared CommentStore: %v", all)
+		}
+	})
 }

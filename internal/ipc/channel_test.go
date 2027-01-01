@@ -2051,6 +2051,46 @@ func TestChannelRequestOutputRollbackAndClose(t *testing.T) {
 			t.Fatal("full mapping did not preserve owned output")
 		}
 	})
+	t.Run("TryAllocate returns errors without panicking", func(t *testing.T) {
+		// Nil context on NewRequestOutput(nil) stays safe.
+		//nolint:staticcheck // Deliberately testing nil context tolerance.
+		nilCtxOut := NewRequestOutput(nil)
+		if data, err := nilCtxOut.TryAllocate(4); err != nil || len(data) != 4 {
+			t.Fatalf("TryAllocate(nil ctx) = (%d, %v), want (4, nil)", len(data), err)
+		}
+		if _, err := nilCtxOut.TryAllocate(-1); err == nil {
+			t.Fatal("TryAllocate(-1) succeeded, want error")
+		}
+		_ = nilCtxOut.Close()
+		if _, err := nilCtxOut.TryAllocate(4); err == nil {
+			t.Fatal("TryAllocate after Close succeeded, want error")
+		}
+
+		// Canceled context returns ctx.Err() without panicking.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelOut := NewRequestOutput(ctx)
+		cancel()
+		if _, err := cancelOut.TryAllocate(4); !errors.Is(err, context.Canceled) {
+			t.Fatalf("TryAllocate(canceled) = %v, want context.Canceled", err)
+		}
+		_ = cancelOut.Close()
+
+		// Closing channel pool returns a channel-closed error without panicking.
+		client, _ := newChannelPair(t)
+		pool := &memoryPool{mapping: memoryMapping{data: make([]byte, MemoryHeaderSize+MemorySlotSize)}}
+		client.memory = pool
+		out, err := client.NewRequestOutput(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer out.Close()
+		if err := client.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := out.TryAllocate(8); err == nil || !strings.Contains(err.Error(), "closed") {
+			t.Fatalf("TryAllocate(closed pool) = %v, want closed error", err)
+		}
+	})
 }
 
 func TestEncodeFramedMessage_InlineBinaryAttachmentsParityAndAllocs(t *testing.T) {

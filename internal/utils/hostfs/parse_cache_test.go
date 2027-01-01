@@ -1956,3 +1956,159 @@ func TestParseCacheRetainOnlySourceSnapshotsAndReadOnlyHost(t *testing.T) {
 	}()
 	raceWG.Wait()
 }
+
+func TestParseCacheNestedOverlaySourcesChain(t *testing.T) {
+	const (
+		baseOnly = "/nested/base.ts"
+		coldBase = "/nested/cold.ts"
+		ov1File  = "/nested/ov1.ts"
+		ov2File  = "/nested/ov2.ts"
+		ov3File  = "/nested/ov3.ts"
+	)
+
+	disk := newMemoryReadFS(map[string]string{
+		baseOnly: "export const base = 1;\n",
+		coldBase: "export const cold = 1;\n",
+		ov1File:  "export const ov1 = 'disk';\n",
+		ov2File:  "export const ov2 = 'disk';\n",
+		ov3File:  "export const ov3 = 'disk';\n",
+	})
+	baseCache := NewParseCache()
+	if text, ok := baseCache.ReadSourceText(disk, baseOnly); !ok || text != "export const base = 1;\n" {
+		t.Fatalf("seed baseOnly = (%q, %v)", text, ok)
+	}
+
+	// Build a 3-level overlay chain: disk -> ov1 -> ov2 -> ov3.
+	ov1 := NewTypedOverlayVFS(disk, map[string]string{
+		ov1File: "export const ov1 = 'v1';\n",
+		ov2File: "export const ov2 = 'v1';\n",
+	})
+	ov1Cache := baseCache.OverlaySources(ov1)
+	if text, ok := ov1Cache.ReadSourceText(ov1, ov1File); !ok || text != "export const ov1 = 'v1';\n" {
+		t.Fatalf("seed ov1File = (%q, %v)", text, ok)
+	}
+
+	ov2 := NewTypedOverlayVFS(ov1, map[string]string{
+		ov2File: "export const ov2 = 'v2';\n",
+	})
+	ov2Cache := ov1Cache.OverlaySources(ov2)
+	if text, ok := ov2Cache.ReadSourceText(ov2, ov2File); !ok || text != "export const ov2 = 'v2';\n" {
+		t.Fatalf("seed ov2File = (%q, %v)", text, ok)
+	}
+
+	ov3 := NewTypedOverlayVFS(ov2, map[string]string{
+		ov3File: "export const ov3 = 'v3';\n",
+	})
+	ov3Cache := ov2Cache.OverlaySources(ov3)
+	if text, ok := ov3Cache.ReadSourceText(ov3, ov3File); !ok || text != "export const ov3 = 'v3';\n" {
+		t.Fatalf("seed ov3File = (%q, %v)", text, ok)
+	}
+
+	// Mutate underlying disk bytes after baseOnly was captured.
+	disk.mu.Lock()
+	disk.contents[baseOnly] = "export const base = 2;\n"
+	disk.mu.Unlock()
+
+	// Both 2-level (ov2Cache) and 3-level (ov3Cache) views must resolve unchanged
+	// base files from baseCache without re-reading disk.
+	for name, tc := range map[string]struct {
+		fs    *OverlayVFS
+		cache *ParseCache
+	}{
+		"2-level": {fs: ov2, cache: ov2Cache},
+		"3-level": {fs: ov3, cache: ov3Cache},
+	} {
+		t.Run(name+" unchanged base and mid-layer reads", func(t *testing.T) {
+			if text, ok := tc.cache.ReadSourceText(tc.fs, baseOnly); !ok || text != "export const base = 1;\n" {
+				t.Fatalf("ReadSourceText(baseOnly) = (%q, %v), want cached base v1", text, ok)
+			}
+			if text, ok := tc.cache.ReadSourceText(tc.fs, ov1File); !ok || text != "export const ov1 = 'v1';\n" {
+				t.Fatalf("ReadSourceText(ov1File) = (%q, %v), want ov1 snapshot", text, ok)
+			}
+			if text, ok := tc.cache.ReadSourceText(tc.fs, ov2File); !ok || text != "export const ov2 = 'v2';\n" {
+				t.Fatalf("ReadSourceText(ov2File) = (%q, %v), want ov2 snapshot", text, ok)
+			}
+		})
+	}
+	disk.mu.Lock()
+	baseReads := disk.reads[baseOnly]
+	disk.mu.Unlock()
+	if baseReads != 1 {
+		t.Fatalf("disk reads for baseOnly = %d, want 1 (shared across nested overlays)", baseReads)
+	}
+
+	// A cold unchanged base read through ov3Cache publishes into baseCache's generation
+	// so ov2Cache, ov1Cache, and baseCache all reuse it without another disk read.
+	if text, ok := ov3Cache.ReadSourceText(ov3, coldBase); !ok || text != "export const cold = 1;\n" {
+		t.Fatalf("ov3 ReadSourceText(coldBase) = (%q, %v)", text, ok)
+	}
+	disk.mu.Lock()
+	disk.contents[coldBase] = "export const cold = 2;\n"
+	disk.mu.Unlock()
+	for label, got := range map[string]string{
+		"base": func() string { s, _ := baseCache.ReadSourceText(disk, coldBase); return s }(),
+		"ov1":  func() string { s, _ := ov1Cache.ReadSourceText(ov1, coldBase); return s }(),
+		"ov2":  func() string { s, _ := ov2Cache.ReadSourceText(ov2, coldBase); return s }(),
+	} {
+		if got != "export const cold = 1;\n" {
+			t.Fatalf("%s did not share coldBase snapshot published via ov3: got %q", label, got)
+		}
+	}
+	disk.mu.Lock()
+	coldReads := disk.reads[coldBase]
+	disk.mu.Unlock()
+	if coldReads != 1 {
+		t.Fatalf("disk reads for coldBase = %d, want 1", coldReads)
+	}
+
+	// WithReadOnlySourceSnapshots on 2-level and 3-level overlays must hit base
+	// and intermediate overlay snapshots via generation.lookup without reading disk.
+	roHost2 := WithReadOnlySourceSnapshots(CreateCompilerHost("/nested", ov2), ov2Cache)
+	roHost3 := WithReadOnlySourceSnapshots(CreateCompilerHost("/nested", ov3), ov3Cache)
+	for _, host := range []compiler.CompilerHost{roHost2, roHost3} {
+		if sf := host.GetSourceFile(testParseOpts(baseOnly, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const base = 1;\n" {
+			t.Fatalf("read-only nested overlay GetSourceFile(baseOnly) = %v, want cached v1", sf)
+		}
+		if sf := host.GetSourceFile(testParseOpts(ov1File, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const ov1 = 'v1';\n" {
+			t.Fatalf("read-only nested overlay GetSourceFile(ov1File) = %v, want ov1 v1", sf)
+		}
+		if sf := host.GetSourceFile(testParseOpts(ov2File, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const ov2 = 'v2';\n" {
+			t.Fatalf("read-only nested overlay GetSourceFile(ov2File) = %v, want ov2 v2", sf)
+		}
+	}
+	if sf := roHost3.GetSourceFile(testParseOpts(ov3File, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const ov3 = 'v3';\n" {
+		t.Fatalf("read-only ov3 GetSourceFile(ov3File) = %v, want ov3 v3", sf)
+	}
+	disk.mu.Lock()
+	baseReadsAfterRO := disk.reads[baseOnly]
+	disk.mu.Unlock()
+	if baseReadsAfterRO != 1 {
+		t.Fatalf("WithReadOnlySourceSnapshots re-read baseOnly from disk (%d reads)", baseReadsAfterRO)
+	}
+
+	// RetainOnlySourceSnapshots on 3-level overlay retains snapshots across all
+	// chain levels without mutating parent caches.
+	retained := ov3Cache.RetainOnlySourceSnapshots(map[string]struct{}{
+		baseOnly: {},
+		ov1File:  {},
+		ov2File:  {},
+		ov3File:  {},
+	})
+	if len(retained) != 4 {
+		t.Fatalf("ov3 RetainOnlySourceSnapshots retained %v, want all 4 files across chain", retained)
+	}
+	roAfterRetain := WithReadOnlySourceSnapshots(CreateCompilerHost("/nested", ov3), ov3Cache)
+	if sf := roAfterRetain.GetSourceFile(testParseOpts(baseOnly, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const base = 1;\n" {
+		t.Fatalf("retained baseOnly = %v, want v1", sf)
+	}
+	if sf := roAfterRetain.GetSourceFile(testParseOpts(coldBase, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const cold = 2;\n" {
+		t.Fatalf("dropped coldBase should fall through to disk v2, got %v", sf)
+	}
+	// Parent baseCache and ov1Cache still retain coldBase v1 untouched.
+	if text, ok := baseCache.ReadSourceText(disk, coldBase); !ok || text != "export const cold = 1;\n" {
+		t.Fatalf("ov3 RetainOnlySourceSnapshots mutated baseCache coldBase: (%q, %v)", text, ok)
+	}
+	if text, ok := ov1Cache.ReadSourceText(ov1, coldBase); !ok || text != "export const cold = 1;\n" {
+		t.Fatalf("ov3 RetainOnlySourceSnapshots mutated ov1Cache coldBase: (%q, %v)", text, ok)
+	}
+}

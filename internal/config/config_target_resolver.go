@@ -829,33 +829,6 @@ func dirSharesCachedParentBase(dir, parent string, base configTargetBase) bool {
 	return false
 }
 
-func (resolver *configTargetResolver) isTargetAncestorOfScopedConfigArrayBase(
-	target configTargetIdentity,
-	matches []configTargetMatch,
-) bool {
-	for _, entryIndex := range resolver.globalEntryIndexes {
-		entry := resolver.entries[entryIndex]
-		if entry.configArrayBaseIndex < 0 {
-			continue
-		}
-		match := &matches[entry.baseIndex]
-		withinBase, atBase := resolver.configTargetMatchWithinBase(match)
-		if !withinBase || atBase {
-			continue
-		}
-		configArrayMatch := &matches[entry.configArrayBaseIndex]
-		withinConfigArray, atConfigArrayBase := resolver.configTargetMatchWithinBase(configArrayMatch)
-		if !withinConfigArray && !atConfigArrayBase && resolver.targetContainsBase(
-			configArrayMatch,
-			entry.configArrayBaseIndex,
-			target,
-		) {
-			return true
-		}
-	}
-	return false
-}
-
 func (resolver *configTargetResolver) hasAbsoluteDirectoryBlockWithCache(
 	target configTargetIdentity,
 	matches []configTargetMatch,
@@ -949,8 +922,10 @@ func (resolver *configTargetResolver) hasAbsoluteDirectoryBlockForDirectory(
 			configArrayMatch = matches[entry.configArrayBaseIndex]
 			if fileTarget {
 				configArrayMatch.path = tspath.GetDirectoryPath(configArrayMatch.path)
-			}
-			if !resolver.entryMatchesScope(directoryMatch, &configArrayMatch, true) {
+				if !resolver.entryMatchesScope(directoryMatch, &configArrayMatch, true) {
+					continue
+				}
+			} else if resolver.entryDirectoryRelation(entry, matches, dirKey.identity) != scopedDirectoryInside {
 				continue
 			}
 		}
@@ -1002,17 +977,11 @@ func (resolver *configTargetResolver) canPruneDirectoryWithEntry(path string, ca
 		return fileLevelCovered && !negationCanReach
 	}
 
-	// Share resolver.directoryBlocks whenever no basePath-scoped entry treats
-	// this directory as an ancestor of configArrayBase (scopedDirectoryDescendantsOnly).
-	shareDirBlockCache := !resolver.hasScopedGlobalIgnores ||
-		!resolver.isTargetAncestorOfScopedConfigArrayBase(target, matches)
-	if shareDirBlockCache {
-		if resolver.hasAbsoluteDirectoryBlock(target, matches, false) {
-			return true
-		}
-		if negationCanReach {
-			return false
-		}
+	if resolver.hasAbsoluteDirectoryBlock(target, matches, false) {
+		return true
+	}
+	if negationCanReach {
+		return false
 	}
 
 	for _, entryIndex := range resolver.globalEntryIndexes {
@@ -1026,26 +995,20 @@ func (resolver *configTargetResolver) canPruneDirectoryWithEntry(path string, ca
 			if relation == scopedDirectoryDescendantsOnly {
 				for _, group := range entry.ignorePatternGroups {
 					if len(group.negationReach.prefixes) > 0 {
-						if shareDirBlockCache {
-							return false
-						}
-						negationCanReach = true
-						break
+						return false
 					}
 				}
 				continue
 			}
 		}
-		_, atBase := resolver.configTargetMatchWithinBase(match)
+		withinBase, atBase := resolver.configTargetMatchWithinBase(match)
+		containsBase := atBase || (!withinBase && resolver.targetContainsBase(match, entry.baseIndex, target))
 		for i := range entry.ignorePatternGroups {
 			group := &entry.ignorePatternGroups[i]
-			if atBase && len(group.negationReach.prefixes) > 0 {
-				if shareDirBlockCache {
-					return false
-				}
-				negationCanReach = true
+			if containsBase && len(group.negationReach.prefixes) > 0 {
+				return false
 			}
-			if shareDirBlockCache && group.hasDirBlockIndex &&
+			if group.hasDirBlockIndex &&
 				len(group.negationReach.prefixes) == 0 && len(group.fileLevelCovers) == 0 {
 				continue
 			}
@@ -1056,31 +1019,15 @@ func (resolver *configTargetResolver) canPruneDirectoryWithEntry(path string, ca
 			if !ok {
 				continue
 			}
-			if !shareDirBlockCache {
-				minimumDirectoryDepth := 0
-				if entry.configArrayBaseIndex >= 0 {
-					minimumDirectoryDepth = resolver.entryDirectoryCandidateDepthFloor(
-						relative,
-						match,
-						&matches[entry.configArrayBaseIndex],
-					)
-				}
-				if group.matchesDirBlock(relative, minimumDirectoryDepth, false) {
-					return true
-				}
-			}
-			if !negationCanReach && group.negationReach.overlaps(relative) {
-				if shareDirBlockCache {
-					return false
-				}
-				negationCanReach = true
+			if group.negationReach.overlaps(relative) {
+				return false
 			}
 			if !fileLevelCovered {
 				fileLevelCovered = group.hasFileLevelCover(relative)
 			}
 		}
 	}
-	return fileLevelCovered && !negationCanReach
+	return fileLevelCovered
 }
 
 func targetPathForPatternGroup(
