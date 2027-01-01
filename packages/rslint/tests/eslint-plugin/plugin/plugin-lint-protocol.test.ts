@@ -1,4 +1,11 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { describe, test, expect } from 'rstack/test';
+import { createPluginLintHost } from '../../../src/eslint-plugin/host.js';
+import { setWorkerEntryForTests } from '../../../src/eslint-plugin/worker-pool.js';
 import {
   buildPluginLintTasks,
   buildPluginLintResult,
@@ -13,6 +20,14 @@ import {
 } from '../../../src/eslint-plugin/plugin/attachments.js';
 import { receiveAttachments } from '../../../src/ipc/memory-transport.js';
 import type { NativeEslintPluginLintRequest } from '../../../src/eslint-plugin/plugin/plugin-lint-protocol.js';
+import { makeMinimalProgramFrame } from '../program-frame.js';
+import { cleanupTempDir } from '../../cleanup-temp-dir.js';
+
+setWorkerEntryForTests(
+  fileURLToPath(
+    new URL('../../../dist/eslint-plugin/lint-worker.js', import.meta.url),
+  ),
+);
 
 describe('binary plugin frame boundary', () => {
   test('resolves owned bytes and capabilities without decoding either', () => {
@@ -379,6 +394,119 @@ describe('binary plugin frame boundary', () => {
     } finally {
       globalThis.Uint32Array = OriginalUint32Array;
       globalThis.Map = OriginalMap;
+    }
+  });
+
+  test('accepts cross-realm Uint8Array frames in resolvePluginAttachments and host.lint with identical diagnostics', async () => {
+    const src = 'const x = 1;';
+    const localFrame = makeMinimalProgramFrame(
+      Buffer.from(src, 'utf8'),
+      src.length,
+    );
+    const crossRealmFrame = vm.runInNewContext('new Uint8Array(bytes)', {
+      bytes: localFrame,
+    }) as Uint8Array;
+    expect(crossRealmFrame instanceof Uint8Array).toBe(false);
+
+    // 1. resolvePluginAttachments accepts cross-realm Uint8Array and preserves
+    //    caller ownership + cross-realm aliasing checks against owned buffers.
+    const resolvedCross = resolvePluginAttachments(
+      {
+        collectFixes: false,
+        files: [{ path: 'vm.ts', frameAttachment: 0 }],
+      },
+      [crossRealmFrame],
+      { transferOwnedAttachments: true },
+    );
+    expect(resolvedCross.files[0].frame).toBe(crossRealmFrame);
+    expect(
+      takeTransferableFrameBuffer(resolvedCross.files[0].frame),
+    ).toBeUndefined();
+
+    const standaloneRaw = Buffer.alloc(Buffer.poolSize, 0x41);
+    const receivedOwned = receiveAttachments(
+      [{ bytes: standaloneRaw.toString('base64') }],
+      undefined,
+    );
+    const ownedBuf = receivedOwned.values![0] as Uint8Array;
+    const crossRealmAlias = vm.runInNewContext('new Uint8Array(buf, 0, 16)', {
+      buf: ownedBuf.buffer,
+    }) as Uint8Array;
+    expect(crossRealmAlias instanceof Uint8Array).toBe(false);
+    const resolvedAliased = resolvePluginAttachments(
+      {
+        collectFixes: false,
+        files: [
+          { path: 'owned.ts', frameAttachment: 0 },
+          { path: 'vm-alias.ts', frameAttachment: 1 },
+        ],
+      },
+      [ownedBuf, crossRealmAlias],
+      { transferOwnedAttachments: true },
+    );
+    expect(
+      takeTransferableFrameBuffer(resolvedAliased.files[0].frame),
+    ).toBeUndefined();
+
+    // 2. End-to-end host.lint with a cross-realm Uint8Array attachment yields
+    //    identical diagnostics to a same-realm Uint8Array attachment.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rslint-vm-frame-'));
+    const configPath = path.join(dir, 'rslint.config.mjs');
+    fs.writeFileSync(
+      configPath,
+      [
+        'export default [{',
+        '  plugins: {',
+        '    plug: {',
+        '      rules: {',
+        '        flag: {',
+        '          create(ctx) {',
+        '            return {',
+        '              Program(node) {',
+        "                ctx.report({ node, message: 'flagged-program' });",
+        '              },',
+        '            };',
+        '          },',
+        '        },',
+        '      },',
+        '    },',
+        '  },',
+        '}];',
+      ].join('\n'),
+    );
+    const host = await createPluginLintHost(
+      [{ configPath, configDirectory: dir }],
+      undefined,
+      true,
+    );
+    try {
+      const req = {
+        cwd: dir,
+        collectFixes: false,
+        rules: { 'plug/flag': { options: [] } },
+        files: [
+          {
+            path: path.join(dir, 'sample.ts'),
+            frameAttachment: 0,
+            configKey: dir,
+          },
+        ],
+      };
+      const localResult = await host.lint(req, undefined, [localFrame]);
+      const crossResult = await host.lint(req, undefined, [crossRealmFrame]);
+      expect(localResult.results[0].parseError).toBeUndefined();
+      expect(crossResult.results[0].parseError).toBeUndefined();
+      expect(crossResult.results[0].diagnostics).toEqual(
+        localResult.results[0].diagnostics,
+      );
+      expect(crossResult.results[0].diagnostics[0]?.message).toBe(
+        'flagged-program',
+      );
+      // Caller-supplied cross-realm buffer must remain intact (not detached).
+      expect(crossRealmFrame.byteLength).toBe(localFrame.byteLength);
+    } finally {
+      await host.shutdown();
+      await cleanupTempDir(dir);
     }
   });
 });

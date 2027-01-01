@@ -1,5 +1,6 @@
 /* rslint-disable @typescript-eslint/no-unsafe-type-assertion */
 /** Resolve the matching Go producer's frame attachments, inline bytes, and batch option tables. */
+import { isUint8Array } from 'node:util/types';
 import type { ByteInput, SharedBytes } from '../../native/types.js';
 import {
   consumeOwnedIpcAttachmentBuffer,
@@ -44,7 +45,7 @@ export function hasMarkedOwnedFrameBuffers(): boolean {
 export function takeTransferableFrameBuffer(
   frame: unknown,
 ): ArrayBuffer | undefined {
-  if (!hasMarkedOwnedFrames || !(frame instanceof Uint8Array)) return undefined;
+  if (!hasMarkedOwnedFrames || !isUint8Array(frame)) return undefined;
   if (!ownedFrameBuffers.delete(frame)) return undefined;
   if (!isTransferableStandaloneBuffer(frame)) {
     return undefined;
@@ -125,7 +126,7 @@ function resolveFrameAttachment(
     throw new Error(`invalid plugin frame attachment index: ${String(index)}`);
   }
   const value: unknown = attachments[index];
-  if (value instanceof Uint8Array || isSharedBytes(value)) {
+  if (isUint8Array(value) || isSharedBytes(value)) {
     return value;
   }
   throw new Error(
@@ -185,7 +186,7 @@ export function resolvePluginAttachments(
         const candidate = attachments[idx];
         // Defer allocating the count map until a Uint8Array is seen so SHM-only
         // batches avoid it even after a prior non-SHM `{ bytes }` fallback.
-        if (candidate instanceof Uint8Array) {
+        if (isUint8Array(candidate)) {
           attachmentBufferCounts ??= new Map();
           attachmentBufferCounts.set(
             candidate.buffer,
@@ -227,7 +228,7 @@ export function resolvePluginAttachments(
           resolvedFrame = resolveFrameAttachment(attachments, frameAttachment);
           if (
             allowTransferOwned &&
-            resolvedFrame instanceof Uint8Array &&
+            isUint8Array(resolvedFrame) &&
             consumeOwnedIpcAttachmentBuffer(resolvedFrame) &&
             attachmentBufferCounts?.get(resolvedFrame.buffer) === 1
           ) {

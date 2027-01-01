@@ -93,30 +93,31 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
       // Capture the actual Worker when spawnWorker installs its init-phase
       // error listener. After init-error rejection that listener must remain:
       // otherwise a later Worker error is re-thrown by Node in the host.
-      const originalOnce = Worker.prototype.once;
+      const originalOn = Worker.prototype.on;
       let failedWorker: Worker | undefined;
       let errorListenerCount = 0;
       let lateErrorHandled = false;
+      let secondLateErrorHandled = false;
       let lateErrorThrown: unknown;
       let markWorkerExited!: () => void;
       const workerExited = new Promise<void>((resolve) => {
         markWorkerExited = resolve;
       });
-      Worker.prototype.once = function (
+      Worker.prototype.on = function (
         this: Worker,
-        event: Parameters<Worker['once']>[0],
-        listener: Parameters<Worker['once']>[1],
+        event: Parameters<Worker['on']>[0],
+        listener: Parameters<Worker['on']>[1],
       ) {
         if (event === 'error' && !failedWorker) {
           failedWorker = this;
-          originalOnce.call(this, 'exit', () => {
+          this.once('exit', () => {
             markWorkerExited();
           });
-          // The pool's message handler is already registered. Inject the
-          // late error after it rejects the spawn, while the thread is
-          // still exiting. init() now waits for the actual exit, after
-          // which Node removes the Worker's listeners.
-          this.on('message', (message: { kind: string }) => {
+          // The pool's message handler is already registered. Inject late
+          // errors after it rejects the spawn, while the thread is still
+          // exiting. init() now waits for the actual exit, after which Node
+          // removes the Worker's listeners.
+          originalOn.call(this, 'message', (message: { kind: string }) => {
             if (message.kind !== 'init-error') return;
             errorListenerCount = this.listenerCount('error');
             try {
@@ -124,13 +125,17 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
                 'error',
                 new Error('synthetic late init fault'),
               );
+              secondLateErrorHandled = this.emit(
+                'error',
+                new Error('synthetic second late init fault'),
+              );
             } catch (error) {
               lateErrorThrown = error;
             }
           });
         }
-        return originalOnce.call(this, event, listener);
-      } as typeof Worker.prototype.once;
+        return originalOn.call(this, event, listener);
+      } as typeof Worker.prototype.on;
       let initPromise: Promise<void>;
       try {
         const cfgPath = path.resolve(
@@ -150,7 +155,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
         // pollute later tests after Rstest's outer timeout.
         initPromise = pool.init();
       } finally {
-        Worker.prototype.once = originalOnce;
+        Worker.prototype.on = originalOn;
       }
       await expect(initPromise!).rejects.toThrow(
         /eslint-plugin-this-does-not-exist/,
@@ -159,6 +164,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
       expect(errorListenerCount).toBeGreaterThan(0);
       expect(lateErrorThrown).toBeUndefined();
       expect(lateErrorHandled).toBe(true);
+      expect(secondLateErrorHandled).toBe(true);
       await workerExited;
     });
 

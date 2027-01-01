@@ -24,6 +24,7 @@
  * as the result field for invalid frame input or abnormal worker failure.
  */
 
+import { isUint8Array } from 'node:util/types';
 import { getNativeBinding } from '../../native/binding.js';
 import type { PluginFileTypeServices } from '../plugin/type-service-protocol.js';
 import type { PluginFileScope } from '../plugin/plugin-lint-protocol.js';
@@ -337,7 +338,7 @@ function readSharedFrame(
 // existing ownership.
 function readFrame(req: CompactFileLintInput): ReturnType<typeof decodeFrame> {
   checkFrameCancellation(req.cancelFlag);
-  return req.frame instanceof Uint8Array
+  return isUint8Array(req.frame)
     ? decodeFrame(req.frame, req.cancelFlag)
     : readSharedFrame(req.frame, req.cancelFlag);
 }
@@ -690,7 +691,8 @@ function lintFileBody(
     const { rule: ruleAny, config } = slot;
     let ctx: RuleContext;
     let returnedListeners: Record<string, ListenerFn | ListenerFn[]>;
-    const createStart = ruleTimes ? performance.now() : 0;
+    let createStart = 0;
+    let createStarted = false;
     try {
       ctx = createRuleContext({
         ruleName,
@@ -718,6 +720,10 @@ function lintFileBody(
         collectFixes: fileInput.collectFixes,
         suggestionsMode: fileInput.suggestionsMode,
       });
+      if (ruleTimes) {
+        createStart = performance.now();
+        createStarted = true;
+      }
       returnedListeners = ruleAny.create?.(ctx) ?? {};
     } catch (err) {
       if (err instanceof FrameCancelled) throw err;
@@ -735,7 +741,7 @@ function lintFileBody(
       });
       continue;
     } finally {
-      if (ruleTimes) {
+      if (ruleTimes && createStarted) {
         ruleTimes[ruleName] =
           (ruleTimes[ruleName] ?? 0) + (performance.now() - createStart);
       }

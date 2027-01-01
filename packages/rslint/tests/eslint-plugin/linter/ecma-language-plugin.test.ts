@@ -2997,4 +2997,95 @@ describe('SHM scratch buffer, readBytesInto fallback, lazy token parity, and fra
     ]);
     expect(res.diagnostics.map((d) => d.message)).toEqual(['healthy-rule-ran']);
   });
+
+  test('excludes rule meta/context setup time from ruleTimes and only measures create() and listeners', () => {
+    let fakeNow = 1_000;
+    const nowSpy = rs
+      .spyOn(performance, 'now')
+      .mockImplementation(() => fakeNow);
+    try {
+      const timedRule = {
+        meta: {
+          get schema() {
+            fakeNow += 500;
+            return [];
+          },
+          get defaultOptions() {
+            fakeNow += 300;
+            return [];
+          },
+          get messages() {
+            fakeNow += 200;
+            return { hit: 'hit' };
+          },
+        },
+        create(ctx: {
+          report: (d: {
+            loc: { line: number; column: number };
+            messageId: string;
+          }) => void;
+        }) {
+          fakeNow += 12;
+          return {
+            Program() {
+              fakeNow += 7;
+              ctx.report({
+                loc: { line: 1, column: 0 },
+                messageId: 'hit',
+              });
+            },
+          };
+        },
+      };
+      const throwingMetaRule = {
+        get meta() {
+          fakeNow += 400;
+          throw new Error('meta failed before create');
+        },
+        create() {
+          return {};
+        },
+      };
+      const src = 'const x = 1;';
+      const frame = makeMinimalProgramFrame(
+        Buffer.from(src, 'utf8'),
+        src.length,
+      );
+      const res = lintFile(
+        {
+          filePath: 'timing.ts',
+          frame,
+          rules: {
+            'test/timed': { options: [] },
+            'test/throwing-meta': { options: [] },
+          },
+          collectFixes: false,
+          suggestionsMode: 'off',
+          collectTiming: true,
+        },
+        {
+          plugins: [],
+          rules: new Map<string, unknown>([
+            ['test/timed', timedRule],
+            ['test/throwing-meta', throwingMetaRule],
+          ]),
+        },
+      );
+      expect(res.parseError).toBeUndefined();
+      expect(res.diagnostics.map((d) => d.message)).toEqual(['hit']);
+      expect(res.ruleErrors).toEqual([
+        {
+          rule: 'test/throwing-meta',
+          message: 'create: meta failed before create',
+        },
+      ]);
+      // Only create() (12ms) + Program listener (7ms) are charged; the 1000ms
+      // spent reading meta getters and creating RuleContext is excluded.
+      expect(res.ruleTimes?.['test/timed']).toBe(19);
+      // Throwing before create() starts must not record any timing entry.
+      expect(res.ruleTimes?.['test/throwing-meta']).toBeUndefined();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

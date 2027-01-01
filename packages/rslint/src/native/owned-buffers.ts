@@ -8,6 +8,8 @@
  * observe the exact same WeakSet without mutating Buffer instances.
  */
 
+import { isArrayBuffer } from 'node:util/types';
+
 const OWNED_IPC_ATTACHMENTS_KEY = Symbol.for(
   '@rslint/core:ownedIpcAttachmentBuffers',
 );
@@ -56,7 +58,7 @@ export function isTransferableStandaloneBuffer(
   return (
     buf.byteOffset === 0 &&
     buf.byteLength > 0 &&
-    buf.buffer instanceof ArrayBuffer &&
+    isArrayBuffer(buf.buffer) &&
     !isResizableArrayBuffer(buf.buffer) &&
     buf.byteLength === buf.buffer.byteLength
   );
