@@ -99,7 +99,7 @@ func (f *parallelProgramFS) GetAccessibleEntriesWithCompleteness(path tspath.Roo
 			return cached
 		}
 		result := hostfs.GetAccessibleEntriesWithCompleteness(f.programMetadataFS, path)
-		actual, _ := cache.entries.LoadOrStore(path, result)
+		actual, _ := cache.entries.LoadOrStore(hostfs.CloneRootedDirectoryPath(path), result)
 		return actual
 	}
 	return hostfs.GetAccessibleEntriesWithCompleteness(f.programMetadataFS, path)
@@ -113,37 +113,5 @@ func (f *parallelProgramFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 	if f.metadata.Load() == nil {
 		return f.programMetadataFS.Realpath(path)
 	}
-	return cachedPathQuery(&f.realpathCache, path, f.programMetadataFS.Realpath)
-}
-
-// cachedPathQuery coalesces concurrent reads of an exact path. Only a plain
-// result survives the query. On panic, waiters retry instead of inheriting
-// the failure or remaining blocked on the failed owner.
-func cachedPathQuery[K comparable, V any](cache *sync.Map, path K, query func(K) V) V {
-	for {
-		if entry, ok := cache.Load(path); ok {
-			if pending, ok := entry.(*sync.WaitGroup); ok {
-				pending.Wait()
-				continue
-			}
-			return entry.(V) //nolint:forcetypeassert // Each private map holds only pending reads and its query result type.
-		}
-		pending := new(sync.WaitGroup)
-		pending.Add(1)
-		if _, loaded := cache.LoadOrStore(path, pending); loaded {
-			continue
-		}
-		completed := false
-		defer func() {
-			if !completed {
-				cache.CompareAndDelete(path, pending)
-			}
-			pending.Done()
-		}()
-		value := query(path)
-		// A write may have retired this lookup while the query was running.
-		cache.CompareAndSwap(path, pending, value)
-		completed = true
-		return value
-	}
+	return hostfs.SingleFlightQuery(&f.realpathCache, path, hostfs.CloneRootedPath, f.programMetadataFS.Realpath)
 }

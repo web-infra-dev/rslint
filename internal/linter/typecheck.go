@@ -84,7 +84,7 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			prog := req.Programs[progIndex]
 			checkers := programCheckerHint(prog)
 			estimates[slot] = checkers
-			weights[slot] = estimateProgramMemoryWeight(true, loadedProgramWeightFiles(prog), 0, checkers)
+			weights[slot] = estimateProgramMemoryWeight(true, program.WeightedSourceFileUnits(prog), 0, checkers)
 			totalShards += estimates[slot]
 			totalWeight += weights[slot]
 			if checkerBudget > 0 {

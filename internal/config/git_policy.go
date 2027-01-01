@@ -77,6 +77,16 @@ func NewGitPolicy(snapshot gitignore.Snapshot) *GitPolicy {
 	return policy
 }
 
+// ClearDirectoryPlans discards cached per-directory gitignore evaluation
+// plans while retaining the immutable Git roots and compiled rules. Safe for
+// concurrent use with matching calls.
+func (policy *GitPolicy) ClearDirectoryPlans() {
+	if policy == nil {
+		return
+	}
+	policy.dirPlans.Clear()
+}
+
 // blocksDirectoryEntry retains the outer walk's admission decision even when
 // another input independently establishes this directory as a Git root.
 func (policy *GitPolicy) blocksDirectoryEntry(physicalDir string) bool {

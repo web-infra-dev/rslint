@@ -2756,3 +2756,13 @@ func TestCachedBOMSourceFSRealpathNeverEnumeratesColdDirectories(t *testing.T) {
 		t.Fatalf("total GetAccessibleEntries calls = %d, want 1", got)
 	}
 }
+
+func TestBundledFSShortCircuitsDoubleWrap(t *testing.T) {
+	t.Parallel()
+
+	first := BundledFS(CachedFS(NewDiskFSWithBOM()))
+	second := BundledFS(first)
+	if second != first {
+		t.Fatalf("BundledFS double-wrapped an existing *bundledBOMSourceFS: %p != %p", second, first)
+	}
+}

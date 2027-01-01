@@ -16,6 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -237,6 +238,7 @@ type linkedSessionCtx struct {
 type pluginTypeSession struct {
 	syntaxOnly  bool
 	mu          sync.RWMutex
+	program     *program.Program
 	session     *typeservice.Session
 	generation  uint32
 	descriptor  func() (typeservice.Descriptor, error)
@@ -408,6 +410,7 @@ func (l *pluginTypeLease) close() {
 					if entry.session != nil {
 						entry.session.Close()
 					}
+					entry.program = nil
 					entry.targets = nil
 				}()
 			}
@@ -415,11 +418,10 @@ func (l *pluginTypeLease) close() {
 	})
 }
 
-func (l *pluginTypeLease) shrinkCheckersAfterNative() int {
+func (l *pluginTypeLease) shrinkCheckersAfterNative() (slotsDropped int, materializedDropped int) {
 	if l == nil || len(l.ids) == 0 {
-		return 0
+		return 0, 0
 	}
-	reclaimed := 0
 	for _, id := range l.ids {
 		pluginTypeSessions.RLock()
 		entry := pluginTypeSessions.byID[id]
@@ -433,10 +435,12 @@ func (l *pluginTypeLease) shrinkCheckersAfterNative() int {
 		session := entry.session
 		entry.mu.RUnlock()
 		if session != nil {
-			reclaimed += session.ShrinkProgramCheckers()
+			slots, materialized := session.ShrinkProgramCheckers()
+			slotsDropped += slots
+			materializedDropped += materialized
 		}
 	}
-	return reclaimed
+	return slotsDropped, materializedDropped
 }
 
 //nolint:nilnil // No eligible plugin targets require no semantic lease.
@@ -505,8 +509,13 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 				scopeLibs = scopeanalysis.ResolveScopeLibs(options)
 			}
 			id := fmt.Sprintf("%016x%016x", rand.Uint64(), rand.Uint64())
+			var sessionProgram *program.Program
+			if !syntaxOnly {
+				sessionProgram = p.program
+			}
 			entry := &pluginTypeSession{
 				syntaxOnly: syntaxOnly,
+				program:    sessionProgram,
 				session:    session,
 				descriptor: sync.OnceValues(session.Descriptor),
 				targets:    make(map[string]pluginTypeTarget, len(items)),

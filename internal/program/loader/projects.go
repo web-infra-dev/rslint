@@ -507,7 +507,7 @@ func (s *Session) resolveProjectSetFSCache(
 		return nil, nil, batchResolverVersion{}
 	}
 	targetFS := afterGen.compilerFS()
-	if isNilFS(targetFS) || !isComparableFS(targetFS) {
+	if hostfs.IsNilFS(targetFS) || !hostfs.IsComparableFS(targetFS) {
 		return nil, nil, batchResolverVersion{}
 	}
 	for _, cp := range compilerPrograms {
@@ -515,7 +515,7 @@ func (s *Session) resolveProjectSetFSCache(
 			continue
 		}
 		host := cp.Host()
-		if host == nil || !sameComparableFS(host.FS(), targetFS) {
+		if host == nil || !hostfs.SameComparableFS(host.FS(), targetFS) {
 			return nil, nil, batchResolverVersion{}
 		}
 	}

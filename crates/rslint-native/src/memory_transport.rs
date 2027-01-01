@@ -430,49 +430,6 @@ fn copy_shared_bytes_into(bytes: &SharedBytes, destination: &mut [u8]) -> Result
     Ok(required as i64)
 }
 
-/// Extract raw writable pointer and byte length from a `Uint8Array` backed by
-/// a non-shared `ArrayBuffer`. Rejecting `SharedArrayBuffer` guarantees
-/// exclusive single-isolate access for the duration of the synchronous N-API
-/// call so `&mut [u8]` is sound.
-unsafe fn uint8_array_mut_raw(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-) -> Result<(*mut u8, usize)> {
-    let mut ty = napi::sys::TypedarrayType::uint8_array;
-    let mut len: usize = 0;
-    let mut data = std::ptr::null_mut();
-    let mut ab = std::ptr::null_mut();
-    let mut byte_offset: usize = 0;
-    napi::check_status!(
-        napi::sys::napi_get_typedarray_info(
-            env,
-            value,
-            &mut ty,
-            &mut len,
-            &mut data,
-            &mut ab,
-            &mut byte_offset,
-        ),
-        "expected Uint8Array destination buffer"
-    )?;
-    if ty != napi::sys::TypedarrayType::uint8_array {
-        return Err(Error::from_reason(
-            "destination buffer must be a Uint8Array",
-        ));
-    }
-    let mut is_ab = false;
-    napi::check_status!(
-        napi::sys::napi_is_arraybuffer(env, ab, &mut is_ab),
-        "failed to inspect destination buffer backing storage"
-    )?;
-    if !is_ab {
-        return Err(Error::from_reason(
-            "destination buffer must be backed by an ArrayBuffer",
-        ));
-    }
-    Ok((data.cast::<u8>(), len))
-}
-
 /// Copy shared bytes directly into a caller-provided `Uint8Array` scratch
 /// buffer backed by a non-shared `ArrayBuffer`.
 ///
@@ -488,14 +445,22 @@ pub fn read_bytes_into<'a>(
     target: Unknown<'a>,
 ) -> NativeResult<i64> {
     NativeResult((|| {
-        let (dst_ptr, dst_len) = unsafe { uint8_array_mut_raw(env.raw(), target.raw()) }?;
+        let (dst_ptr, dst_len) = unsafe {
+            crate::typed_array_raw(
+                env.raw(),
+                target.raw(),
+                napi::sys::TypedarrayType::uint8_array,
+                true,
+                "destination buffer",
+            )
+        }?;
         let destination = if dst_len == 0 {
             &mut []
         } else {
             if dst_ptr.is_null() {
                 return Err(Error::from_reason("missing destination byte buffer"));
             }
-            // SAFETY: `uint8_array_mut_raw` validated `target` is a `Uint8Array`
+            // SAFETY: `typed_array_raw` validated `target` is a `Uint8Array`
             // backed by a non-shared `ArrayBuffer` rooted by V8 for this
             // synchronous N-API call, with `dst_len` writable bytes at `dst_ptr`.
             unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_len) }

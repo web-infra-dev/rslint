@@ -363,7 +363,7 @@ func (d *TypeScriptProjectDiscovery) NewConfigProber(probeFS vfs.FS) *ConfigProb
 }
 
 func supportsCachedDirectoryEntries(fsys vfs.FS) bool {
-	for depth := 0; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
+	for depth := 0; !IsNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
 		switch current := fsys.(type) {
 		case *bundledBOMSourceFS:
 			if current == nil {
@@ -382,7 +382,7 @@ func supportsCachedDirectoryEntries(fsys vfs.FS) bool {
 			return true
 		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
-			if next := provider.SourceSnapshotFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
+			if next := provider.SourceSnapshotFS(); !IsNilFS(next) && !SameComparableFS(next, fsys) {
 				fsys = next
 				continue
 			}

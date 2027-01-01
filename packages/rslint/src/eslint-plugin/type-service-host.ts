@@ -20,6 +20,7 @@ import type {
   InternalTypeServiceHostResponse,
   InternalTypeServiceHostTransport,
 } from '../service/plugin-type-service-protocol.js';
+import { isTransferableStandaloneBuffer } from '../native/owned-buffers.js';
 import { recordReplyTransfers } from './type-service-bridge.js';
 
 const MAX_SESSION_CACHE_BYTES = 8 << 20;
@@ -68,12 +69,7 @@ function treeBytes(
       transferable: true,
     };
   }
-  if (
-    value.byteOffset === 0 &&
-    value.byteLength === value.buffer.byteLength &&
-    value.buffer instanceof ArrayBuffer &&
-    !('resizable' in value.buffer && value.buffer.resizable === true)
-  ) {
+  if (isTransferableStandaloneBuffer(value)) {
     return {
       bytes: value,
       transferable: assumeTransportOwned,

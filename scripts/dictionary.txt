@@ -603,6 +603,7 @@ shadcn
 shadowable
 shouldnt
 SIGSEGV
+singleflight
 slashless
 smajobber
 somethingelse

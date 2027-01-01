@@ -6199,8 +6199,8 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 			t.Fatalf("NonDefaultLibrarySourceFiles = %d, want %d", got, extCount+1)
 		}
 		// 1 first-party .ts (8 eighths) + 1,400 tiny .d.ts stubs (1 eighth each) = 1,408 eighths = 176 units.
-		if got := loadedProgramWeightFiles(extProg); got != 176 {
-			t.Fatalf("loadedProgramWeightFiles = %d, want 176", got)
+		if got := program.WeightedSourceFileUnits(extProg); got != 176 {
+			t.Fatalf("WeightedSourceFileUnits = %d, want 176", got)
 		}
 
 		sibCP, sibPaths := createInMemoryCompilerProgram(t, map[string]string{"sib.ts": "export const s = 1;\n"})

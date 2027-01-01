@@ -16,6 +16,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/collections"
+	"github.com/microsoft/TypeScript/tsc/shim/nativepath"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
@@ -102,6 +103,9 @@ func isOSBackedStatFS(base vfs.FS) bool {
 // BundledFS wraps base with [bundled.WrapFS] while preserving [BOMSource].
 // Embedded bundled library paths report no BOM without consulting disk or base.
 func BundledFS(base vfs.FS) vfs.FS {
+	if existing, ok := base.(*bundledBOMSourceFS); ok && existing != nil {
+		return existing
+	}
 	return &bundledBOMSourceFS{
 		FS:   bundled.WrapFS(base),
 		base: base,
@@ -408,7 +412,12 @@ func decodeUTF16(b []byte, order binary.ByteOrder) string {
 	return string(utf16.Decode(ints))
 }
 
-func singleFlightQuery[K comparable, V any](cache *sync.Map, key K, cloneKey func(K) K, query func(K) V) V {
+// SingleFlightQuery coalesces concurrent lookups for the same key in cache.
+// In-flight entries are stored as *sync.WaitGroup so concurrent callers wait
+// until the owner publishes the final value, and a panicking query cleans up
+// its flight so waiting callers retry instead of hanging. When cloneKey is
+// non-nil, keys are cloned before storing to avoid pinning caller buffers.
+func SingleFlightQuery[K comparable, V any](cache *sync.Map, key K, cloneKey func(K) K, query func(K) V) V {
 	for {
 		if entry, ok := cache.Load(key); ok {
 			if pending, ok := entry.(*sync.WaitGroup); ok {
@@ -417,7 +426,10 @@ func singleFlightQuery[K comparable, V any](cache *sync.Map, key K, cloneKey fun
 			}
 			return entry.(V) //nolint:forcetypeassert // Each private map holds only pending flights and its query result type.
 		}
-		clonedKey := cloneKey(key)
+		clonedKey := key
+		if cloneKey != nil {
+			clonedKey = cloneKey(key)
+		}
 		pending := new(sync.WaitGroup)
 		pending.Add(1)
 		if _, loaded := cache.LoadOrStore(clonedKey, pending); loaded {
@@ -437,11 +449,15 @@ func singleFlightQuery[K comparable, V any](cache *sync.Map, key K, cloneKey fun
 	}
 }
 
-func cloneRootedPath(p tspath.RootedPath) tspath.RootedPath {
+// CloneRootedPath returns an independently allocated copy of p so map keys
+// never pin larger caller string buffers.
+func CloneRootedPath(p tspath.RootedPath) tspath.RootedPath {
 	return tspath.RootedPath(strings.Clone(p.AsString()))
 }
 
-func cloneRootedDirectoryPath(p tspath.RootedDirectoryPath) tspath.RootedDirectoryPath {
+// CloneRootedDirectoryPath returns an independently allocated copy of p so map
+// keys never pin larger caller string buffers.
+func CloneRootedDirectoryPath(p tspath.RootedDirectoryPath) tspath.RootedDirectoryPath {
 	return tspath.RootedDirectoryPath(strings.Clone(p.AsString()))
 }
 
@@ -459,7 +475,7 @@ func (g *cachedPathGeneration) loadCompleted(path tspath.RootedPath) (tspath.Roo
 }
 
 func (g *cachedPathGeneration) query(path tspath.RootedPath, fn func(tspath.RootedPath) tspath.RootedPath) tspath.RootedPath {
-	return singleFlightQuery(&g.cache, path, cloneRootedPath, fn)
+	return SingleFlightQuery(&g.cache, path, CloneRootedPath, fn)
 }
 
 type cachedMetadataGeneration struct {
@@ -473,7 +489,7 @@ func (g *cachedMetadataGeneration) stat(base vfs.FS, path tspath.RootedPath) vfs
 		return info
 	}
 	info := base.Stat(path)
-	actual, _ := g.stats.LoadOrStore(path, info)
+	actual, _ := g.stats.LoadOrStore(CloneRootedPath(path), info)
 	return actual
 }
 
@@ -584,7 +600,7 @@ func (f *cachedBOMSourceFS) resolveHierarchicalRealpath(
 	// Lock-free in-memory fast path when dir's realpath is already cached.
 	if realDir, dirOK := paths.loadCompleted(dir); dirOK {
 		if realDir == dir {
-			cloned := cloneRootedPath(path)
+			cloned := CloneRootedPath(path)
 			paths.cache.LoadOrStore(cloned, cloned)
 			return cloned
 		}
@@ -618,7 +634,7 @@ func (f *cachedBOMSourceFS) resolveCanonicalDir(
 		if realParent == parent {
 			if parentEntries, hasParent := meta.loadCompletedEntries(tspath.RootedDirectoryPathFromPath(parent)); hasParent {
 				if parentEntries.Complete && isExactNonSymlinkEntry(base, parentEntries) {
-					cloned := cloneRootedPath(dir)
+					cloned := CloneRootedPath(dir)
 					paths.cache.LoadOrStore(cloned, cloned)
 					return cloned
 				}
@@ -637,16 +653,6 @@ func (f *cachedBOMSourceFS) resolveCanonicalDir(
 		}
 		return f.FS.Realpath(clonedDir)
 	})
-}
-
-func isNetworkPath(path string) bool {
-	if len(path) < 2 || (path[0] != '/' && path[0] != '\\') {
-		return false
-	}
-	if path[1] == '/' || path[1] == '\\' {
-		return true
-	}
-	return len(path) >= 3 && path[1] == '?' && path[2] == '?' && (len(path) == 3 || path[3] == '/' || path[3] == '\\')
 }
 
 func isHierarchicalBaseCandidate(base string) bool {
@@ -671,7 +677,7 @@ func isHierarchicalBaseCandidate(base string) bool {
 }
 
 func splitHierarchicalRealpath(raw string) (dir tspath.RootedPath, base string, ok bool) {
-	if len(raw) < 2 || isNetworkPath(raw) {
+	if len(raw) < 2 || nativepath.IsNetworkPath(raw) {
 		return "", "", false
 	}
 	if os.PathSeparator == '/' && strings.IndexByte(raw, '\\') >= 0 {
@@ -750,10 +756,10 @@ func (f *cachedBOMSourceFS) GetAccessibleEntries(path tspath.RootedDirectoryPath
 }
 
 func (f *cachedBOMSourceFS) getEntriesInGen(gen *cachedMetadataGeneration, path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
-	return singleFlightQuery(
+	return SingleFlightQuery(
 		&gen.entries,
 		path,
-		cloneRootedDirectoryPath,
+		CloneRootedDirectoryPath,
 		func(p tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
 			return getAccessibleEntriesComplete(f.FS, p)
 		},

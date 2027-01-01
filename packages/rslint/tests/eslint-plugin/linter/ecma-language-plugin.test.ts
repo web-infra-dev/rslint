@@ -1006,12 +1006,10 @@ describe('Global bindings and prepared rule isolation', () => {
   });
 
   test('preserves shared/repeated object references inside meta.defaultOptions via structuredClone fallback', () => {
-    const shared = Object.freeze({ value: 123 });
+    const shared = { value: 123 };
     const rule = Object.freeze({
       meta: Object.freeze({
-        defaultOptions: Object.freeze([
-          Object.freeze({ left: shared, right: shared }),
-        ]),
+        defaultOptions: [{ left: shared, right: shared }],
       }),
       create(ctx: {
         options: Array<{ left: { value: number }; right: { value: number } }>;
@@ -2938,5 +2936,63 @@ describe('SHM scratch buffer, readBytesInto fallback, lazy token parity, and fra
         fixes: [{ range: [-1, 2], text: 'e' }],
       },
     ]);
+  });
+
+  test('isolates throwing rule meta/options inside per-rule try/catch', () => {
+    const throwingMetaRule = {
+      get meta() {
+        throw new TypeError('broken rule meta getter');
+      },
+      create() {
+        return {};
+      },
+    };
+    const healthyRule = {
+      meta: {},
+      create(ctx: {
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+        }) => void;
+      }) {
+        return {
+          Program() {
+            ctx.report({
+              loc: { line: 1, column: 0 },
+              message: 'healthy-rule-ran',
+            });
+          },
+        };
+      },
+    };
+    const src = 'const x = 1;';
+    const frame = makeMinimalProgramFrame(Buffer.from(src, 'utf8'), src.length);
+    const res = lintFile(
+      {
+        filePath: 'meta-throw.ts',
+        frame,
+        rules: {
+          'test/throwing-meta': { options: [] },
+          'test/healthy': { options: [] },
+        },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      {
+        plugins: [],
+        rules: new Map<string, unknown>([
+          ['test/throwing-meta', throwingMetaRule],
+          ['test/healthy', healthyRule],
+        ]),
+      },
+    );
+    expect(res.parseError).toBeUndefined();
+    expect(res.ruleErrors).toEqual([
+      {
+        rule: 'test/throwing-meta',
+        message: 'create: broken rule meta getter',
+      },
+    ]);
+    expect(res.diagnostics.map((d) => d.message)).toEqual(['healthy-rule-ran']);
   });
 });

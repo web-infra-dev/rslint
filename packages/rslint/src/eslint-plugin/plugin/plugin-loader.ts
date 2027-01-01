@@ -20,11 +20,11 @@
  *
  * We pass through {@link unwrapPluginModule} so both shapes work.
  *
- * Node version requirement: ≥ 20, matching the package's
- * `engines.node` field. Enforced at install time by the package
- * manager and re-checked at startup by {@link ensureNodeVersion} so a
- * direct-binary invocation against a too-old Node fails fast with a
- * clear message instead of a cryptic syntax/feature error later.
+ * Node version requirement: ≥ 20 (required for growable
+ * `SharedArrayBuffer` and `Worker` APIs). Checked at startup by
+ * {@link ensureNodeVersion} so an invocation against a too-old Node
+ * fails fast with a clear message instead of a cryptic syntax/feature
+ * error later.
  */
 
 import { readFile } from 'node:fs/promises';
@@ -38,8 +38,8 @@ import {
 } from '../../config/plugin-source.js';
 
 /**
- * Minimum Node major. Mirrors `engines.node` in package.json — keep the
- * two in sync. Bump only when the codebase actually needs a newer API.
+ * Minimum supported Node major version (for growable `SharedArrayBuffer` and
+ * `Worker` APIs). Bump only when the codebase actually needs a newer API.
  */
 const MIN_NODE_MAJOR = 20;
 
@@ -88,7 +88,6 @@ export class PluginLoaderError extends Error {
 }
 
 /**
- * Load every plugin in `entries` and return them keyed by prefix, with a
  * Import the user's rslint config file directly and extract plugin
  * instances from its object-form `plugins` map(s). Each worker calls
  * this through {@link loadPluginsFromConfigs}
@@ -370,8 +369,7 @@ function ensureNodeVersion(): void {
   const major = parseInt(v.split('.')[0], 10);
   if (Number.isNaN(major) || major < MIN_NODE_MAJOR) {
     throw new Error(
-      `[plugin-loader] Node ≥ ${MIN_NODE_MAJOR} required, current is v${v}. ` +
-        `See engines.node in this package's package.json.`,
+      `[plugin-loader] Node ≥ ${MIN_NODE_MAJOR} required, current is v${v}.`,
     );
   }
 }

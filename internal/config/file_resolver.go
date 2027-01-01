@@ -2,6 +2,7 @@ package config
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -40,16 +41,19 @@ type configTargetCacheKey struct {
 // It interns files with the same exact matched-entry shape for the resolver's
 // lifetime and is safe for concurrent use by native and plugin lint workers.
 type FileConfigResolver struct {
-	config             RslintConfig
-	configDirectory    string
-	catalog            *ruleruntime.Catalog
-	fsys               vfs.FS
-	targetResolverOnce sync.Once
-	targetResolver     *configTargetResolver
-	matchSource        *targetMatchSource
+	config              RslintConfig
+	configDirectory     string
+	catalog             *ruleruntime.Catalog
+	fsys                vfs.FS
+	targetResolverOnce  sync.Once
+	targetResolverReady atomic.Bool
+	targetResolver      *configTargetResolver
+	matchSource         *targetMatchSource
 
-	filePlans  publishOnceCache[configTargetCacheKey, *configTargetResolution]
-	shapePlans publishOnceCache[configMatchKey, *effectiveConfigPlan]
+	targetCacheLimit atomic.Int64
+	filePlanCount    atomic.Int64
+	filePlans        publishOnceCache[configTargetCacheKey, *configTargetResolution]
+	shapePlans       publishOnceCache[configMatchKey, *effectiveConfigPlan]
 	// Compatibility is checked once per discovery matcher, never per file.
 	matchSources publishOnceCache[*targetMatchSource, bool]
 }
@@ -115,24 +119,24 @@ func NewFileConfigResolverWithPathSpaces(
 
 func (r *FileConfigResolver) getTargetResolver() *configTargetResolver {
 	r.targetResolverOnce.Do(func() {
-		if r.targetResolver != nil {
-			return
-		}
-		var frozenBases map[string]configTargetBase
-		var gitPolicy *GitPolicy
-		if r.matchSource != nil {
-			if r.matchSource.pathSpaces != nil {
-				frozenBases = r.matchSource.pathSpaces.bases
+		if r.targetResolver == nil {
+			var frozenBases map[string]configTargetBase
+			var gitPolicy *GitPolicy
+			if r.matchSource != nil {
+				if r.matchSource.pathSpaces != nil {
+					frozenBases = r.matchSource.pathSpaces.bases
+				}
+				gitPolicy = r.matchSource.gitPolicy
 			}
-			gitPolicy = r.matchSource.gitPolicy
+			r.targetResolver = newConfigTargetResolverWithBases(
+				r.config,
+				r.configDirectory,
+				r.fsys,
+				frozenBases,
+				gitPolicy,
+			)
 		}
-		r.targetResolver = newConfigTargetResolverWithBases(
-			r.config,
-			r.configDirectory,
-			r.fsys,
-			frozenBases,
-			gitPolicy,
-		)
+		r.targetResolverReady.Store(true)
 	})
 	return r.targetResolver
 }
@@ -146,11 +150,62 @@ func newFileConfigResolver(
 	if catalog == nil {
 		panic("rule catalog is required")
 	}
-	return &FileConfigResolver{
+	resolver := &FileConfigResolver{
 		config:          config,
 		configDirectory: configDirectory,
 		catalog:         catalog,
 		targetResolver:  targetResolver,
+	}
+	if targetResolver != nil {
+		resolver.targetResolverReady.Store(true)
+	}
+	return resolver
+}
+
+// SetTargetCacheLimit configures an opt-in soft cap on cached per-target
+// resolutions (filePlans, directoryBlocks, matchSources, and GitPolicy
+// directory plans) for long-lived hosts such as LSP. A non-positive limit
+// leaves the cache unbounded (the default for single-run CLI/API invocations).
+// Reaching the cap clears path-keyed caches while retaining compiled matchers
+// and matched-entry shape plans.
+func (r *FileConfigResolver) SetTargetCacheLimit(limit int) {
+	if r == nil {
+		return
+	}
+	if limit <= 0 {
+		r.targetCacheLimit.Store(0)
+		return
+	}
+	r.targetCacheLimit.Store(int64(limit))
+	if r.filePlanCount.Load() >= int64(limit) && r.filePlanCount.Swap(0) >= int64(limit) {
+		r.ClearTargetCaches()
+	}
+}
+
+// ClearTargetCaches discards cached per-target resolutions (filePlans),
+// directory-block decisions (directoryBlocks), discovery match-source
+// compatibility entries (matchSources), and GitPolicy directory plans while
+// retaining compiled matchers and matched-entry shape plans. Safe for
+// concurrent use with resolution calls.
+func (r *FileConfigResolver) ClearTargetCaches() {
+	if r == nil {
+		return
+	}
+	r.filePlans.entries.Clear()
+	r.filePlanCount.Store(0)
+	r.matchSources.entries.Clear()
+	var clearedPolicy *GitPolicy
+	if r.matchSource != nil && r.matchSource.gitPolicy != nil {
+		clearedPolicy = r.matchSource.gitPolicy
+		clearedPolicy.ClearDirectoryPlans()
+	}
+	if r.targetResolverReady.Load() {
+		if tr := r.targetResolver; tr != nil {
+			tr.directoryBlocks.entries.Clear()
+			if tr.gitPolicy != nil && tr.gitPolicy != clearedPolicy {
+				tr.gitPolicy.ClearDirectoryPlans()
+			}
+		}
 	}
 }
 
@@ -241,7 +296,12 @@ func (r *FileConfigResolver) resolutionForTarget(
 	if resolution, ok := r.filePlans.load(key); ok {
 		return resolution
 	}
+	limit := r.targetCacheLimit.Load()
+	if limit > 0 && r.filePlanCount.Load() >= limit && r.filePlanCount.Swap(0) >= limit {
+		r.ClearTargetCaches()
+	}
 	return r.filePlans.getOrInit(key, func() *configTargetResolution {
+		r.filePlanCount.Add(1)
 		identity := PathIdentity{
 			Path:                key.path,
 			CanonicalPath:       key.canonicalPath,

@@ -97,10 +97,38 @@ export function applyOptionDefaults(
   // materializes `context.options[0]` for rules that destructure it
   // eagerly.
   if (hasDefaultOptions) {
+    let defaultSeen: Map<object, unknown> | undefined;
+    const singleDefaultSlot = defaultOptions.length === 1;
     for (let i = 0; i < defaultOptions.length; i++) {
       const d = defaultOptions[i];
       if (d === undefined) continue;
-      const merged = mergeDefault(ua[i], d);
+      if (singleDefaultSlot && ua[i] === undefined) {
+        if (d !== null && typeof d === 'object') {
+          // Fast path for ordinary mutable plain-JSON defaultOptions (e.g.
+          // `unicorn/no-null` `[{ checkStrictEquality: false }]`): avoid
+          // allocating `Map` or running frozen-tree checks when no object in
+          // the tree is frozen, aliased, or non-plain.
+          const fast = walkPlainJson(
+            d,
+            'try-clone',
+            0,
+            new Set<object>(),
+            true,
+          );
+          if (fast !== NOT_PLAIN_JSON) {
+            hasObjectSlot = true;
+            ua[i] = fast;
+            continue;
+          }
+        } else {
+          ua[i] = d;
+          continue;
+        }
+      }
+      if (d !== null && typeof d === 'object' && defaultSeen === undefined) {
+        defaultSeen = new Map<object, unknown>();
+      }
+      const merged = mergeDefault(ua[i], d, defaultSeen);
       if (merged !== null && typeof merged === 'object') {
         hasObjectSlot = true;
       }
@@ -112,14 +140,16 @@ export function applyOptionDefaults(
   // Runs AFTER step 1 so a slot that step 1 (or the user) materialized
   // gets its missing schema-default properties filled — matching v10,
   // where the rule validator validates the already-merged options array
-  // in place. Only fills INTO an object value at a slot that already
+  // in place. Only fills INTO a plain object at a slot that already
   // exists; never creates a slot (so a severity-only config stays []).
   if (hasObjectSlot && schema != null) {
     for (let i = 0; i < ua.length; i++) {
       const slot = ua[i];
       if (isPlainObject(slot)) {
         const slotSchema = schemaForSlot(schema, i);
-        if (slotSchema) fillSchemaPropertyDefaults(slot, slotSchema);
+        if (slotSchema) {
+          ua[i] = fillSchemaPropertyDefaults(slot, slotSchema);
+        }
       }
     }
   }
@@ -177,81 +207,285 @@ function setOwnDataProperty(
   }
 }
 
+function shallowClonePlainObject(
+  obj: Record<string, unknown>,
+): Record<string, unknown> {
+  const copy: Record<string, unknown> =
+    Object.getPrototypeOf(obj) === null
+      ? (Object.create(null) as Record<string, unknown>)
+      : {};
+  for (const key of Object.keys(obj)) {
+    setOwnDataProperty(copy, key, obj[key]);
+  }
+  return copy;
+}
+
 function fillSchemaPropertyDefaults(
   target: unknown,
   schemaEntry: RuleSchemaEntry,
-): void {
-  if (!isPlainObject(target)) return;
+): unknown {
+  if (!isPlainObject(target)) return target;
   const props = schemaEntry.properties;
-  if (props == null || typeof props !== 'object') return;
+  if (props == null || typeof props !== 'object') return target;
+  let out: Record<string, unknown> = target;
+  let cloned = false;
+  const ensureWritable = (key: string): Record<string, unknown> => {
+    if (cloned) return out;
+    const desc = Object.getOwnPropertyDescriptor(out, key);
+    if (
+      (desc === undefined && !Object.isExtensible(out)) ||
+      (desc !== undefined && desc.writable === false)
+    ) {
+      out = shallowClonePlainObject(out);
+      cloned = true;
+    }
+    return out;
+  };
   for (const key of Object.keys(props)) {
     const propSchema = props[key];
     if (propSchema == null || typeof propSchema !== 'object') continue;
-    if (!(key in target) && 'default' in propSchema) {
-      setOwnDataProperty(target, key, cloneDefault(propSchema.default));
+    if (!(key in out) && 'default' in propSchema) {
+      setOwnDataProperty(
+        ensureWritable(key),
+        key,
+        cloneDefault(propSchema.default),
+      );
     }
-    // Recurse into a nested object schema regardless of whether the key
+    // Recurse into a nested plain object schema regardless of whether the key
     // was just defaulted or supplied by the user — v10's ajv fills
-    // nested property defaults at every depth.
-    if (isPlainObject(target[key])) {
-      fillSchemaPropertyDefaults(target[key], propSchema);
+    // nested property defaults at every depth. Copy-on-write preserves deeply
+    // frozen preset identity when no nested default needs to be inserted.
+    const current = out[key];
+    if (isPlainObject(current)) {
+      const next = fillSchemaPropertyDefaults(current, propSchema);
+      if (next !== current) {
+        setOwnDataProperty(ensureWritable(key), key, next);
+      }
     }
   }
+  return out;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isDeeplyFrozenPlainData(
+  value: unknown,
+  depth = 0,
+  seen?: Set<object>,
+): boolean {
+  if (value === null || typeof value !== 'object') return true;
+  if (
+    depth > MAX_PLAIN_JSON_DEPTH ||
+    !Object.isFrozen(value) ||
+    types.isProxy(value)
+  ) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (Array.isArray(value)) {
+    if (proto !== Array.prototype) return false;
+  } else if (proto !== Object.prototype && proto !== null) {
+    return false;
+  }
+  seen ??= new Set<object>();
+  if (seen.has(value)) return true;
+  seen.add(value);
+  for (const key of Reflect.ownKeys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (
+      desc === undefined ||
+      desc.get !== undefined ||
+      desc.set !== undefined ||
+      !isDeeplyFrozenPlainData(desc.value, depth + 1, seen)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
  * Deep merge `defaultValue` under `userValue`. User wins on conflicts.
- * Objects merge per-key; arrays / primitives use user's value verbatim
- * when present, else default.
+ * Plain objects merge per-key without sharing mutable nested defaults or
+ * mutating frozen/non-cloneable defaults; deeply frozen plain default objects
+ * retain object identity (for WeakMap-keyed frozen presets) since they cannot
+ * be mutated across files; arrays, primitives, and non-plain objects
+ * (`RegExp`, `Date`, class instances) use user's value verbatim when present,
+ * else a cloned default.
  */
-function mergeDefault(userValue: unknown, defaultValue: unknown): unknown {
+function mergeDefault(
+  userValue: unknown,
+  defaultValue: unknown,
+  seen?: Map<object, unknown>,
+): unknown {
   if (userValue === undefined) {
-    return cloneDefault(defaultValue);
+    if (defaultValue === null || typeof defaultValue !== 'object') {
+      return defaultValue;
+    }
+    return cloneDefaultPreservingInstances(
+      defaultValue,
+      seen ?? new Map<object, unknown>(),
+      true,
+    );
   }
-  if (
-    userValue &&
-    defaultValue &&
-    typeof userValue === 'object' &&
-    typeof defaultValue === 'object' &&
-    !Array.isArray(userValue) &&
-    !Array.isArray(defaultValue)
-  ) {
-    const result: Record<string, unknown> = {
-      ...(defaultValue as Record<string, unknown>),
-    };
-    for (const k of Object.keys(userValue)) {
+  if (isPlainObject(userValue) && isPlainObject(defaultValue)) {
+    const userRecord = userValue;
+    const defaultRecord = defaultValue;
+    const result: Record<string, unknown> =
+      Object.getPrototypeOf(userRecord) === null &&
+      Object.getPrototypeOf(defaultRecord) === null
+        ? (Object.create(null) as Record<string, unknown>)
+        : {};
+    for (const k of Object.keys(defaultRecord)) {
+      const defaultProp = defaultRecord[k];
+      const userProp = Object.hasOwn(userRecord, k) ? userRecord[k] : undefined;
       setOwnDataProperty(
         result,
         k,
         mergeDefault(
-          (userValue as Record<string, unknown>)[k],
-          (defaultValue as Record<string, unknown>)[k],
+          userProp,
+          defaultProp,
+          defaultProp !== null && typeof defaultProp === 'object'
+            ? (seen ??= new Map<object, unknown>())
+            : seen,
         ),
       );
+    }
+    for (const k of Object.keys(userRecord)) {
+      if (!Object.hasOwn(defaultRecord, k)) {
+        setOwnDataProperty(result, k, userRecord[k]);
+      }
     }
     return result;
   }
   return userValue;
 }
 
+function cloneDefaultPreservingInstances(
+  value: unknown,
+  seen: Map<object, unknown>,
+  preserveFrozen = false,
+): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  const cached = seen.get(value);
+  if (cached !== undefined) return cached;
+  if (types.isProxy(value)) {
+    return value;
+  }
+  if (preserveFrozen && isDeeplyFrozenPlainData(value)) {
+    seen.set(value, value);
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype) {
+      return value;
+    }
+    const len = value.length;
+    const copy = new Array<unknown>(len);
+    seen.set(value, copy);
+    for (let i = 0; i < len; i++) {
+      if (i in value) {
+        copy[i] = cloneDefaultPreservingInstances(
+          value[i],
+          seen,
+          preserveFrozen,
+        );
+      }
+    }
+    return copy;
+  }
+  if (isPlainObject(value)) {
+    const copy: Record<string, unknown> =
+      Object.getPrototypeOf(value) === null
+        ? (Object.create(null) as Record<string, unknown>)
+        : {};
+    seen.set(value, copy);
+    for (const k of Object.keys(value)) {
+      setOwnDataProperty(
+        copy,
+        k,
+        cloneDefaultPreservingInstances(value[k], seen, preserveFrozen),
+      );
+    }
+    return copy;
+  }
+  if (value instanceof Map && Object.getPrototypeOf(value) === Map.prototype) {
+    const copy = new Map<unknown, unknown>();
+    seen.set(value, copy);
+    for (const [k, v] of value.entries()) {
+      copy.set(
+        cloneDefaultPreservingInstances(k, seen, preserveFrozen),
+        cloneDefaultPreservingInstances(v, seen, preserveFrozen),
+      );
+    }
+    return copy;
+  }
+  if (value instanceof Set && Object.getPrototypeOf(value) === Set.prototype) {
+    const copy = new Set<unknown>();
+    seen.set(value, copy);
+    for (const v of value.values()) {
+      copy.add(cloneDefaultPreservingInstances(v, seen, preserveFrozen));
+    }
+    return copy;
+  }
+  if (
+    value instanceof Date &&
+    Object.getPrototypeOf(value) === Date.prototype
+  ) {
+    const copy = new Date(value.getTime());
+    seen.set(value, copy);
+    return copy;
+  }
+  if (
+    value instanceof RegExp &&
+    Object.getPrototypeOf(value) === RegExp.prototype
+  ) {
+    const copy = new RegExp(value.source, value.flags);
+    copy.lastIndex = value.lastIndex;
+    seen.set(value, copy);
+    return copy;
+  }
+  if (
+    value instanceof ArrayBuffer &&
+    Object.getPrototypeOf(value) === ArrayBuffer.prototype
+  ) {
+    const copy = value.slice(0);
+    seen.set(value, copy);
+    return copy;
+  }
+  if (ArrayBuffer.isView(value) && value.buffer instanceof ArrayBuffer) {
+    try {
+      const copy: unknown = structuredClone(value);
+      seen.set(value, copy);
+      return copy;
+    } catch {
+      return value;
+    }
+  }
+  // Preserve custom class instances, functions, and host objects by identity so
+  // prototype methods such as `matcher.test(...)` survive intact.
+  return value;
+}
+
 function cloneDefault(value: unknown, sharedJson = false): unknown {
   if (value == null || typeof value !== 'object') return value;
   const fast = walkPlainJson(value, 'try-clone', 0, new Set<object>());
   if (fast !== NOT_PLAIN_JSON) return fast;
+  if (!sharedJson) {
+    return cloneDefaultPreservingInstances(value, new Map<object, unknown>());
+  }
   try {
     return structuredClone(value);
   } catch {
     // A deep native JSON option can exhaust the structured clone stack even
     // after Worker delivery. Never hand the cached object to a rule.
-    if (sharedJson) return JSON.parse(JSON.stringify(value)) as unknown;
-
-    // JS callers and plugin defaults may contain functions or proxies.
-    // Preserve their identity when structured cloning is unsupported.
-    return value;
+    return JSON.parse(JSON.stringify(value)) as unknown;
   }
 }
 
@@ -278,6 +512,7 @@ function walkPlainJson(
   mode: PlainJsonWalkMode,
   depth: number,
   seen?: Set<object>,
+  bailOnFrozen = false,
 ): unknown {
   if (value === null || value === undefined) return value;
   const t = typeof value;
@@ -289,6 +524,7 @@ function walkPlainJson(
   if (validate) {
     if (
       depth > MAX_PLAIN_JSON_DEPTH ||
+      (bailOnFrozen && Object.isFrozen(value)) ||
       seen!.has(value) ||
       types.isProxy(value) ||
       Object.getOwnPropertySymbols(value).length !== 0
@@ -314,7 +550,7 @@ function walkPlainJson(
     for (let i = 0; i < len; i++) {
       const item = validate ? readOwnEnumerableDataValue(value, i) : value[i];
       if (item === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
-      const next = walkPlainJson(item, mode, depth + 1, seen);
+      const next = walkPlainJson(item, mode, depth + 1, seen, bailOnFrozen);
       if (next === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
       if (copy !== undefined) copy[i] = next;
     }
@@ -340,7 +576,7 @@ function walkPlainJson(
       ? readOwnEnumerableDataValue(value, key)
       : record[key];
     if (item === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
-    const next = walkPlainJson(item, mode, depth + 1, seen);
+    const next = walkPlainJson(item, mode, depth + 1, seen, bailOnFrozen);
     if (next === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
     if (copy !== undefined) setOwnDataProperty(copy, key, next);
   }

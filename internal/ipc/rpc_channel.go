@@ -10,7 +10,7 @@ import (
 	"unsafe"
 )
 
-// Wire response statuses shared with crates/rslint-native/src/rpc_transport.rs.
+// Wire response statuses shared with crates/rslint-native/src/rpc_transport/protocol.rs.
 const (
 	SyncStatusOK        uint32 = 0
 	SyncStatusClosed    uint32 = 1

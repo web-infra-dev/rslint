@@ -430,7 +430,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				demand = max(demand, directRoots)
 				poolFactory = lintprogram.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(demand, request.allowCheckerPoolShrink(), &memCache)
 			} else {
-				poolFactory = lintprogram.NewRightSizedCheckerPoolFactoryWithMemoryCache(demand, reclaimableTargetPaths(files), request.allowCheckerPoolShrink(), &memCache)
+				poolFactory = lintprogram.NewRightSizedCheckerPoolFactoryWithMemoryCache(0, nil, request.allowCheckerPoolShrink(), &memCache)
 			}
 			plannedCheckers = lintprogram.PlannedCheckerCountWithMemoryCache(
 				request.SingleThreaded,

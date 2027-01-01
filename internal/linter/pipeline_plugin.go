@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -81,18 +83,78 @@ func (t *pluginTask) usesTypeCheckers() bool {
 	return false
 }
 
+// typedPluginCheckerMemoryBytes returns the aggregate single-anchor checker
+// memory bytes (and per-checker bytes when exactly one distinct typed Program
+// is bound) over the distinct *program.Program instances actually bound to
+// typed plugin sessions in t.types.
+func (t *pluginTask) typedPluginCheckerMemoryBytes() (totalBytes uint64, singlePerChecker uint64) {
+	if !t.usesTypeCheckers() {
+		return 0, 0
+	}
+	var first *program.Program
+	var seen map[*program.Program]struct{}
+	uniqueTypedCount := 0
+	for _, lease := range t.types {
+		if lease == nil {
+			continue
+		}
+		for _, id := range lease.ids {
+			pluginTypeSessions.RLock()
+			entry := pluginTypeSessions.byID[id]
+			var prog *program.Program
+			if entry != nil {
+				entry.mu.RLock()
+				prog = entry.program
+				entry.mu.RUnlock()
+			}
+			pluginTypeSessions.RUnlock()
+			if prog == nil {
+				continue
+			}
+			if first == nil {
+				first = prog
+			} else if prog == first {
+				continue
+			} else {
+				if seen == nil {
+					seen = map[*program.Program]struct{}{first: {}}
+				}
+				if _, dup := seen[prog]; dup {
+					continue
+				}
+				seen[prog] = struct{}{}
+			}
+			if perChecker, _ := program.EstimatedCheckerMemoryBytes(prog); perChecker > 0 {
+				if totalBytes <= math.MaxUint64-perChecker {
+					totalBytes += perChecker
+				} else {
+					totalBytes = math.MaxUint64
+				}
+				uniqueTypedCount++
+				if uniqueTypedCount == 1 {
+					singlePerChecker = perChecker
+				} else {
+					singlePerChecker = 0
+				}
+			}
+		}
+	}
+	return totalBytes, singlePerChecker
+}
+
 func (t pluginTask) closeTypes() {
 	for _, lease := range t.types {
 		lease.close()
 	}
 }
 
-func (t pluginTask) shrinkCheckersAfterNative() int {
-	reclaimed := 0
+func (t pluginTask) shrinkCheckersAfterNative() (slotsDropped int, materializedDropped int) {
 	for _, lease := range t.types {
-		reclaimed += lease.shrinkCheckersAfterNative()
+		slots, materialized := lease.shrinkCheckersAfterNative()
+		slotsDropped += slots
+		materializedDropped += materialized
 	}
-	return reclaimed
+	return slotsDropped, materializedDropped
 }
 
 func newDeferredPluginRun(task pluginTask) (DeferredPluginRun, error) {

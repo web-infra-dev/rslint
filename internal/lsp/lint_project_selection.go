@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
@@ -75,10 +76,36 @@ func (metadata *lintProjectMetadata) Contains(
 		metadata.rootFiles.Contains(fileName, canonicalFileName)
 }
 
+// lintExtendedConfigCache shares parsed base tsconfig files across
+// parseStandaloneLintProject calls within one immutable LSP request.
+type lintExtendedConfigCache struct {
+	entries sync.Map
+}
+
+var _ tsoptions.ExtendedConfigCache = (*lintExtendedConfigCache)(nil)
+
+func (c *lintExtendedConfigCache) GetExtendedConfig(
+	fileName tspath.RootedFilePath,
+	path tspath.PathKey,
+	resolutionStack []tspath.PathKey,
+	fs vfs.FS,
+) *tsoptions.ExtendedConfigCacheEntry {
+	return hostfs.GetExtendedConfig(&c.entries, fileName, path, resolutionStack, fs, c)
+}
+
 func parseStandaloneLintProject(
 	tsConfigPath string,
 	parseFS vfs.FS,
 	identityFS vfs.FS,
+) (*lintProjectMetadata, error) {
+	return parseStandaloneLintProjectWithCache(tsConfigPath, parseFS, identityFS, &lintExtendedConfigCache{})
+}
+
+func parseStandaloneLintProjectWithCache(
+	tsConfigPath string,
+	parseFS vfs.FS,
+	identityFS vfs.FS,
+	extendedConfigCache tsoptions.ExtendedConfigCache,
 ) (*lintProjectMetadata, error) {
 	tsConfigPath = tspath.NormalizePath(tsConfigPath)
 	if parseFS == nil {
@@ -97,7 +124,7 @@ func parseStandaloneLintProject(
 		&core.CompilerOptions{},
 		nil,
 		tsoptions.NewDefaultParseConfigHost(parseFS),
-		nil,
+		extendedConfigCache,
 	)
 	if parsed == nil {
 		return nil, fmt.Errorf("no parsed config returned for %q", tsConfigPath)
@@ -221,6 +248,7 @@ type standaloneLintProjectRequest struct {
 	fs               vfs.FS
 	loadFS           func() vfs.FS
 	projects         map[string]*lintProjectMetadata
+	extendedConfigs  lintExtendedConfigCache
 	sharedParseCache *hostfs.ParseCache
 	localParseCache  *hostfs.ParseCache
 }
@@ -265,7 +293,7 @@ func (request *standaloneLintProjectRequest) metadata(
 		return metadata, nil
 	}
 	fs := request.filesystem()
-	metadata, err := parseStandaloneLintProject(tsConfigPath, fs, fs)
+	metadata, err := parseStandaloneLintProjectWithCache(tsConfigPath, fs, fs, &request.extendedConfigs)
 	if err != nil {
 		return nil, err
 	}
@@ -281,9 +309,12 @@ func (request *standaloneLintProjectRequest) program(
 		request.sharedParseCache,
 		request.localParseCache,
 	)
-	program, err := hostfs.CreateProgramFromParsedConfigLenientWithProjectReferences(
-		false, singleCheckerLintCommandLine(metadata.commandLine),
+	program, err := hostfs.CreateProgramFromParsedConfigLenientWithFactories(
+		false,
+		singleCheckerLintCommandLine(metadata.commandLine),
 		newLintProjectReferenceHost(host, request.projects),
+		true,
+		compiler.ProgramFactories{CreateModuleResolver: hostfs.NewProgramModuleResolver},
 	)
 	if err != nil {
 		return nil, nil, err
@@ -414,7 +445,13 @@ func createStandaloneFallbackProgramWithCache(
 		sharedParseCache,
 		localParseCache,
 	)
-	program, err := hostfs.CreateProgramFromOptionsLenient(true, lintprogram.SourceOnlyCompilerOptions(), []string{target.Path}, host)
+	program, err := hostfs.CreateProgramFromOptionsLenientWithFactories(
+		true,
+		lintprogram.SourceOnlyCompilerOptions(),
+		[]string{target.Path},
+		host,
+		compiler.ProgramFactories{CreateModuleResolver: hostfs.NewProgramModuleResolver},
+	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create fallback lint program: %w", err)
 	}

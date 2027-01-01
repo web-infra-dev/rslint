@@ -16,6 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Program is rslint's immutable facade over one complete source generation.
@@ -125,7 +126,7 @@ type sourceBackend interface {
 	resolvedModule(sourceFile ast.HasFileName, moduleName string, mode core.ResolutionMode) *module.ResolvedModule
 	resolveModuleName(moduleName string, containingFile string, mode core.ResolutionMode, redirect module.ResolvedProjectReference) *module.ResolvedModule
 	resolutionRedirect(file *ast.SourceFile) (module.ResolvedProjectReference, string)
-	projectReferenceDtsData() *projectReferenceDtsData
+	resolutionFS() vfs.FS
 	sourceFileForResolvedModule(fileName string) *ast.SourceFile
 	sourceFile(fileName string) *ast.SourceFile
 	sourceFileByPath(path tspath.PathKey) *ast.SourceFile
@@ -158,19 +159,18 @@ type typeBackend interface {
 	configuredCheckerCount() int
 	checkerSlotForFile(file *ast.SourceFile) (int, bool)
 	configureReclaimableTargets(targetCount int, targetPaths []string)
-	shrinkCheckersAfterNative(anchor *ast.SourceFile)
+	shrinkCheckersAfterNative(anchor *ast.SourceFile) (int, int)
 	enableNativeShardReclamation()
 	reclaimNativeShardChecker(file *ast.SourceFile) bool
 }
 
 type compilerBackend struct {
-	raw                     *compiler.Program
-	cache                   *derivedCache
-	resolverOnce            sync.Once
-	resolver                *module.DefaultResolver
-	contentMapperRefsOnce   sync.Once
-	contentMapperRefSources *collections.Set[tspath.PathKey]
-	contentMapperRefExts    []string
+	raw              *compiler.Program
+	cache            *derivedCache
+	resolutionFSOnce sync.Once
+	resFS            vfs.FS
+	resolverOnce     sync.Once
+	resolver         hostfs.ProgramModuleResolver
 }
 
 func tryToRootedPath(rawPath string, cwd tspath.RootedDirectoryPath) (tspath.RootedPath, bool) {
@@ -293,7 +293,7 @@ func NewOwnedFromProjectPlanWithSharedFSCache(
 			fsCache = &sharedFSCache.values
 		} else if fsCaches != nil {
 			if host := raw.Host(); !isNilInterface(host) {
-				if fsys := host.FS(); !isNilInterface(fsys) && isComparableValue(fsys) {
+				if fsys := host.FS(); !hostfs.IsNilFS(fsys) && hostfs.IsComparableFS(fsys) {
 					fsCache = fsCaches[fsys]
 					if fsCache == nil {
 						fsCache = &derivedValueCache{}
@@ -476,7 +476,7 @@ func (p *Program) GetSourceFileForResolvedModule(fileName string) *ast.SourceFil
 		return file
 	}
 	file := p.source.sourceFileForResolvedModule(fileName)
-	p.cache.resolvedModuleFiles.Store(fileName, file)
+	p.cache.resolvedModuleFiles.Store(strings.Clone(fileName), file)
 	return file
 }
 
@@ -578,11 +578,14 @@ func (p *Program) CheckerSlotForFile(file *ast.SourceFile) (int, bool) {
 
 // ShrinkCheckersAfterNative retains only anchor's checker when p uses a
 // reclaimable one-shot checker pool, releasing extra checker instances for GC
-// before single-anchor plugin type-service sessions execute.
-func (p *Program) ShrinkCheckersAfterNative(anchor *ast.SourceFile) {
+// before single-anchor plugin type-service sessions execute. It returns the
+// number of checker slots dropped and the number of materialized checker
+// instances actually released.
+func (p *Program) ShrinkCheckersAfterNative(anchor *ast.SourceFile) (slotsDropped int, materializedDropped int) {
 	if p.IsValid() && p.types != nil {
-		p.types.shrinkCheckersAfterNative(anchor)
+		return p.types.shrinkCheckersAfterNative(anchor)
 	}
+	return 0, 0
 }
 
 // EnableNativeShardReclamation opts a reclaimable one-shot checker pool into
@@ -897,9 +900,10 @@ func (p *Program) PackageNames() (map[tspath.PathKey][]string, []PackageNameEntr
 	return byFile, ordered
 }
 
-func (b *compilerBackend) getResolver() *module.DefaultResolver {
+func (b *compilerBackend) getResolver() hostfs.ProgramModuleResolver {
 	b.resolverOnce.Do(func() {
-		b.resolver = compiler.Program_newResolver(b.raw)
+		inner := compiler.Program_newResolver(b.raw)
+		b.resolver = hostfs.WrapProgramModuleResolver(inner, b.resolutionFS(), b.raw.Options(), "")
 	})
 	return b.resolver
 }
@@ -1072,14 +1076,14 @@ func (b *compilerBackend) contentMapperExtensions() []string {
 	return b.raw.CommandLine().ContentMapperExtensions()
 }
 func (b *compilerBackend) contentMapperResolution(redirect module.ResolvedProjectReference) *module.ContentMapperResolution {
-	b.contentMapperRefsOnce.Do(func() {
-		b.contentMapperRefSources, b.contentMapperRefExts = contentMappedProjectReferenceSources(b.raw)
+	b.cache.contentMapperRefsOnce.Do(func() {
+		b.cache.contentMapperRefSources, b.cache.contentMapperRefExts = contentMappedProjectReferenceSources(b.raw)
 	})
 	return composeContentMapperResolution(
 		b.raw.CommandLine(),
 		redirect,
-		b.contentMapperRefSources,
-		b.contentMapperRefExts,
+		b.cache.contentMapperRefSources,
+		b.cache.contentMapperRefExts,
 	)
 }
 
@@ -1260,10 +1264,11 @@ func (b *compilerBackend) checkerSlotForFile(file *ast.SourceFile) (int, bool) {
 	}
 	return 0, false
 }
-func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) {
+func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) (int, int) {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
-		pool.ShrinkToAnchor(anchor)
+		return pool.ShrinkToAnchor(anchor)
 	}
+	return 0, 0
 }
 func (b *compilerBackend) enableNativeShardReclamation() {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {

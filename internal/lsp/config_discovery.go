@@ -31,6 +31,11 @@ const (
 	methodAbortConfigs    = lsproto.Method("rslint/abortConfigs")
 
 	configTransactionControlTimeout = 5 * time.Second
+
+	// lspFileConfigTargetCacheLimit bounds per-target path resolution caches on
+	// long-lived LSP FileConfigResolvers across document churn while keeping
+	// matched-entry shape plans and compiled matchers resident.
+	lspFileConfigTargetCacheLimit = 1024
 )
 
 type configRefreshRequest struct {
@@ -413,10 +418,10 @@ func (s *Server) refreshConfig(ctx context.Context) (configRefreshResponse, erro
 		return configRefreshResponse{}, errors.New("config refresh source is not initialized")
 	}
 
-	// cachedvfs is intentionally scoped to one generation. A long-lived cache
-	// would make file creation/deletion and .gitignore edits invisible to later
-	// refreshes; retaining the committed resolver retains only the last-good
-	// generation's path identity snapshot.
+	// snapshotFS is strictly scoped to this discovery transaction; committed
+	// FileConfigResolvers receive the live uncached s.fs so the walk cache is
+	// immediately GC'd and mid-session ResolveTarget misses never observe frozen
+	// discovery-time stat/symlink state.
 	snapshotFS := newConfigSnapshotFS(hostfs.BundledFS(hostfs.CachedFS(s.fs)))
 	loader := &lspConfigModuleLoader{server: s}
 	cwd := tspath.NormalizePath(s.cwd)
@@ -489,10 +494,14 @@ func (s *Server) refreshConfig(ctx context.Context) (configRefreshResponse, erro
 	if err := loader.ensureActivated(ctx, configCatalog); err != nil {
 		return configRefreshResponse{}, s.abortFailedConfigRefresh(ctx, loader, configCatalog.TransactionID, err)
 	}
+	// Pass the live uncached filesystem (not discovery's snapshotFS) into the
+	// long-lived FileConfigResolvers so the discovery-time cachedBOMSourceFS
+	// workspace walk tree can be GC'd immediately and mid-session ResolveTarget
+	// misses never observe frozen discovery-time stat/symlink state.
 	snapshot, err := completeDiscoveredConfigSnapshot(
 		preparedSnapshot,
 		configCatalog.EslintPlugins,
-		snapshotFS,
+		s.fs,
 	)
 	if err != nil {
 		return configRefreshResponse{}, s.abortFailedConfigRefresh(
@@ -717,6 +726,7 @@ func completeDiscoveredConfigSnapshot(
 		if err != nil {
 			return nil, fmt.Errorf("prepare file config resolver for %q: %w", configDirectory, err)
 		}
+		resolver.SetTargetCacheLimit(lspFileConfigTargetCacheLimit)
 		fileConfigResolvers[configDirectory] = resolver
 	}
 
@@ -734,6 +744,7 @@ func completeDiscoveredConfigSnapshot(
 		if err != nil {
 			return nil, fmt.Errorf("prepare workspace fallback resolver for %q: %w", fallbackCWD, err)
 		}
+		resolver.SetTargetCacheLimit(lspFileConfigTargetCacheLimit)
 		fallbackFileConfigResolver = resolver
 	}
 

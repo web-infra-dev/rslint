@@ -16,7 +16,7 @@
     "tsgo": "./bin/tsgo.cjs"
   },
   "scripts": {
-    "build:bin": "go build -o ./bin/tsgo ../../cmd/tsgo",
+    "build:bin": "go build -o ./bin/ ../../cmd/tsgo",
     "build": "pnpm run build:bin"
   },
   "keywords": [

@@ -428,12 +428,6 @@ class PendingTaskDeque {
     this.items.length = 0;
   }
 
-  *[Symbol.iterator](): IterableIterator<QueuedTask> {
-    for (let i = this.head; i < this.tail; i++) {
-      yield this.items[i]!;
-    }
-  }
-
   private maybeCompact(): void {
     const len = this.tail - this.head;
     if (len === 0) {
@@ -1059,6 +1053,12 @@ function releaseSlotRpc(pool: WorkerPool, slot: WorkerSlot): void {
   getRpcChannel(pool)?.releaseSlot(rpc.slot);
 }
 
+function initAbortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  return new DOMException('WorkerPool: initialization aborted', 'AbortError');
+}
+
 const DEFAULT_MAX_WORKERS = 6;
 
 /**
@@ -1147,8 +1147,10 @@ export class WorkerPool {
   private readonly pendingQueue = new PendingTaskDeque();
   /** Total tasks currently tracked in `slot.inflight` across all workers. */
   private inflightCount = 0;
-  /** Single shared periodic timer sweeping `slot.inflight` deadlines while `inflightCount > 0`. */
+  /** Single shared earliest-deadline timer sweeping `slot.inflight` deadlines while `inflightCount > 0`. */
   private timeoutSweepTimer?: NodeJS.Timeout;
+  /** Monotonic `performance.now()` deadline currently armed on `timeoutSweepTimer`. */
+  private timeoutSweepDeadline = Infinity;
   /**
    * In-flight respawn promises. A crashed worker's `'exit'` handler
    * kicks off `spawnWorker(id)` asynchronously; `shutdown()` awaits
@@ -1270,34 +1272,53 @@ export class WorkerPool {
    * the CLI keep ONE code path regardless of whether plugins are
    * configured.
    */
-  async init(): Promise<void> {
+  async init(signal?: AbortSignal): Promise<void> {
     if (this.closed) throw new Error('WorkerPool: closed');
     if (this.initStarted) {
       throw new Error('WorkerPool: init called twice');
     }
+    if (signal?.aborted) {
+      this.closed = true;
+      throw initAbortError(signal);
+    }
     this.initStarted = true;
     if (this.opts.workerCount === 0) return;
-    // Adopt ready workers immediately so crash recovery can find their slots.
-    // Wait for all starts before cleaning up a failed warmup.
-    const settled = await Promise.allSettled(
-      Array.from(
-        { length: this.opts.warmupWorkerCount },
-        // rslint-disable-next-line @typescript-eslint/promise-function-async -- Preserve the tracked startup promise.
-        () => this.startWorker(),
-      ),
-    );
-    const failure = settled.find((result) => result.status === 'rejected');
-    if (failure) {
-      // Init failure and concurrent shutdown must await the same teardown.
+
+    const onAbort = (): void => {
       this.shutdownPromise ??= this.close(true);
-      await this.shutdownPromise;
-      throw failure.reason instanceof Error
-        ? failure.reason
-        : new Error(`worker spawn rejected: ${String(failure.reason)}`);
-    }
-    if (this.closed) {
-      await this.shutdownPromise;
-      throw new Error('WorkerPool: closed during initialization');
+      void this.shutdownPromise.catch(() => undefined);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      // Adopt ready workers immediately so crash recovery can find their slots.
+      // Wait for all starts before cleaning up a failed warmup.
+      const settled = await Promise.allSettled(
+        Array.from(
+          { length: this.opts.warmupWorkerCount },
+          // rslint-disable-next-line @typescript-eslint/promise-function-async -- Preserve the tracked startup promise.
+          () => this.startWorker(),
+        ),
+      );
+      if (signal?.aborted) {
+        this.shutdownPromise ??= this.close(true);
+        await this.shutdownPromise;
+        throw initAbortError(signal);
+      }
+      const failure = settled.find((result) => result.status === 'rejected');
+      if (failure) {
+        // Init failure and concurrent shutdown must await the same teardown.
+        this.shutdownPromise ??= this.close(true);
+        await this.shutdownPromise;
+        throw failure.reason instanceof Error
+          ? failure.reason
+          : new Error(`worker spawn rejected: ${String(failure.reason)}`);
+      }
+      if (this.closed) {
+        await this.shutdownPromise;
+        throw new Error('WorkerPool: closed during initialization');
+      }
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
     }
   }
 
@@ -2308,9 +2329,10 @@ export class WorkerPool {
       for (const [, p] of w.inflight) {
         // Each slot is released here or by its worker's exit listener before
         // inflight.clear() drops the task bookkeeping.
-        if (p.typeSession && !w.exited) {
-          // The synchronous query waiter must observe cancellation until its
-          // worker exits. No slot can be reused after this pool is closed.
+        if (!w.exited) {
+          // Signal cooperative cancellation to both typed and untyped inflight
+          // workers until exit so synchronous decode/visit loops unwind early
+          // instead of resetting the SAB cancel flag back to 0.
           this.cancelPool.cancel(p.cancelSlot);
           w.worker.once('exit', () => {
             this.cancelPool.release(p.cancelSlot);
@@ -2536,6 +2558,9 @@ export class WorkerPool {
       worker.stderr?.on('error', ignorePipeError);
 
       const initTimer = setTimeout(() => {
+        this.initializingWorkers.delete(worker);
+        worker.off('message', onMessage);
+        worker.off('exit', onExit);
         void terminateWorker(worker);
         reject(
           new Error(
@@ -2638,9 +2663,9 @@ export class WorkerPool {
         const p = slot.inflight.get(taskId);
         if (p) {
           const now = performance.now();
-          // Enforce an elapsed deadline even if the periodic sweep timer has
-          // not fired yet so a late `config-loaded` cannot reset an expired
-          // import deadline into a fresh task deadline.
+          // Enforce an elapsed deadline even if the earliest-deadline sweep
+          // timer has not fired yet so a late `config-loaded` cannot reset an
+          // expired import deadline into a fresh task deadline.
           if (now >= p.deadline) {
             this.handleTaskTimeout(slot, p);
             return;
@@ -2653,6 +2678,7 @@ export class WorkerPool {
             p.timeoutPhase = 'task';
             p.timeoutMs = this.opts.taskTimeoutMs;
             p.deadline = now + this.opts.taskTimeoutMs;
+            this.ensureTimeoutSweep(p.deadline);
           }
         } else if (typeof msg.configKey === 'string') {
           slot.loadedConfigKeys?.add(msg.configKey);
@@ -2674,9 +2700,14 @@ export class WorkerPool {
         // (still-pending) PendingTask or undefined — never some other
         // task that happens to share the id.
         if (!p) return;
+        const result = msg.result as LintFileResult;
         // Enforce an elapsed deadline before accepting a late result that
-        // arrived between periodic sweep ticks.
-        if (performance.now() >= p.deadline) {
+        // arrived between sweep ticks, unless the task was already
+        // cooperatively cancelled and the worker reported that cancellation.
+        if (
+          !(p.cancelled && result.cancelled) &&
+          performance.now() >= p.deadline
+        ) {
           this.handleTaskTimeout(slot, p);
           return;
         }
@@ -2684,7 +2715,6 @@ export class WorkerPool {
         this.onInflightRemoved();
         slot.typeBridge?.resetCancelledTask();
         this.cancelPool.release(p.cancelSlot);
-        const result = msg.result as LintFileResult;
         this.releaseWave(p, !p.cancelled && !result.cancelled);
         p.resolve(result);
         // Worker is now idle — pull the next queued task onto it.
@@ -2947,27 +2977,35 @@ export class WorkerPool {
     });
   }
 
-  private ensureTimeoutSweep(): void {
-    if (this.timeoutSweepTimer !== undefined || this.closed) return;
-    const minTimeoutMs = Math.min(
-      this.opts.taskTimeoutMs,
-      this.opts.workerInitTimeoutMs,
+  private ensureTimeoutSweep(deadline: number): void {
+    if (this.closed) return;
+    if (
+      this.timeoutSweepTimer !== undefined &&
+      deadline >= this.timeoutSweepDeadline
+    ) {
+      return;
+    }
+    if (this.timeoutSweepTimer !== undefined) {
+      clearTimeout(this.timeoutSweepTimer);
+      this.timeoutSweepTimer = undefined;
+    }
+    this.timeoutSweepDeadline = deadline;
+    const delayMs = Math.min(
+      0x7fff_ffff,
+      Math.max(1, Math.ceil(deadline - performance.now())),
     );
-    const intervalMs = Math.min(
-      250,
-      Math.max(10, Math.floor(minTimeoutMs / 4)),
-    );
-    this.timeoutSweepTimer = setInterval(() => {
+    this.timeoutSweepTimer = setTimeout(() => {
       this.sweepTimeouts();
-    }, intervalMs);
+    }, delayMs);
     this.timeoutSweepTimer.unref();
   }
 
   private stopTimeoutSweep(): void {
     if (this.timeoutSweepTimer !== undefined) {
-      clearInterval(this.timeoutSweepTimer);
+      clearTimeout(this.timeoutSweepTimer);
       this.timeoutSweepTimer = undefined;
     }
+    this.timeoutSweepDeadline = Infinity;
   }
 
   private onInflightRemoved(): void {
@@ -2975,37 +3013,53 @@ export class WorkerPool {
       this.inflightCount--;
     }
     // Keep the shared sweep timer armed across back-to-back dequeues so a
-    // single-worker pool doesn't clear and recreate setInterval on every file.
+    // single-worker pool doesn't clear and recreate setTimeout on every file.
     if (this.inflightCount === 0 && this.pendingQueue.length === 0) {
       this.stopTimeoutSweep();
     }
   }
 
-  private sweepTimeouts(): void {
-    if (this.closed) {
-      this.stopTimeoutSweep();
-      return;
-    }
-    const now = performance.now();
+  private scanInflightDeadlines(now?: number): {
+    activeCount: number;
+    minDeadline: number;
+    expired?: Array<{ slot: WorkerSlot; pending: PendingTask }>;
+  } {
     let activeCount = 0;
+    let minDeadline = Infinity;
     let expired: Array<{ slot: WorkerSlot; pending: PendingTask }> | undefined;
     for (const slot of this.workers) {
       if (slot.inflight.size === 0) continue;
       for (const pending of slot.inflight.values()) {
         activeCount++;
-        if (now >= pending.deadline) {
+        if (now !== undefined && now >= pending.deadline) {
           (expired ??= []).push({ slot, pending });
+        } else if (pending.deadline < minDeadline) {
+          minDeadline = pending.deadline;
         }
       }
     }
-    if (expired !== undefined) {
-      for (const { slot, pending } of expired) {
+    return { activeCount, minDeadline, expired };
+  }
+
+  private sweepTimeouts(): void {
+    this.timeoutSweepTimer = undefined;
+    this.timeoutSweepDeadline = Infinity;
+    if (this.closed) return;
+    let scan = this.scanInflightDeadlines(performance.now());
+    if (scan.expired !== undefined) {
+      for (const { slot, pending } of scan.expired) {
         if (this.closed) break;
         this.handleTaskTimeout(slot, pending);
       }
-    } else if (activeCount === 0) {
+      if (this.closed) return;
+      scan = this.scanInflightDeadlines();
+    }
+    if (scan.activeCount === 0) {
       this.inflightCount = 0;
-      this.stopTimeoutSweep();
+      return;
+    }
+    if (scan.minDeadline < Infinity) {
+      this.ensureTimeoutSweep(scan.minDeadline);
     }
   }
 
@@ -3078,8 +3132,8 @@ export class WorkerPool {
    *
    * The per-task deadline starts HERE — when the worker actually
    * takes the task off the queue — not at enqueue time. A single shared
-   * periodic sweep checks `slot.inflight` deadlines while tasks are active,
-   * avoiding per-file `setTimeout`/`clearTimeout` churn.
+   * earliest-deadline timer sweeps `slot.inflight` deadlines while tasks are
+   * active, avoiding per-file `setTimeout`/`clearTimeout` churn.
    *
    * Returns `true` when the message was posted to the worker, or `false`
    * when `postMessage` threw synchronously (so `kickQueue` does not reuse
@@ -3127,7 +3181,7 @@ export class WorkerPool {
     };
     slot.inflight.set(taskId, pending);
     this.inflightCount++;
-    this.ensureTimeoutSweep();
+    this.ensureTimeoutSweep(pending.deadline);
 
     // postMessage can throw before the message is dispatched:
     //   - structuredClone failure (unserializable field in `task`)

@@ -16,11 +16,10 @@
  *     by walking an esquery AST against the current node + ancestor stack.
  *     O(selectors × per-node).
  *
- * Per-node cancellation poll: the visitor checks `Atomics.load(cancelFlag, 0)`
- * on every node visit. The Atomics.load is cheap enough to do per-node
- * (single-digit ns over a baseline visit) so we don't bother batching;
- * when the flag flips, the walk bails immediately and the caller treats
- * the file as cancelled.
+ * Cooperative cancellation poll: the visitor checks `Atomics.load(cancelFlag, 0)`
+ * amortized every 256 visited nodes (plus entry and post-traversal checks so
+ * short files also observe cancellation promptly); when the flag flips, the
+ * walk bails and the caller treats the file as cancelled.
  */
 
 import { createRequire } from 'node:module';
@@ -1234,7 +1233,8 @@ function mergeByLinearMerge(
  * Cancellation: the runner allocates an Int32Array of length 1 in a
  * SharedArrayBuffer (one slot per task) and hands it to the worker. The
  * worker passes that view here as `cancelFlag`. Set to non-zero to
- * cancel; the next node visit observes it via Atomics.load and the
+ * cancel; the traversal observes it via amortized `Atomics.load` checks
+ * (every 256 visited nodes plus entry/exit) and bails out.
  * walker returns early.
  */
 export interface VisitOptions {

@@ -404,7 +404,7 @@ func (s *overlayProbeState) visit(fsys vfs.FS, depth int) bool {
 	if s.steps >= maxOverlayUnwrapSteps {
 		return false
 	}
-	if isComparableFS(fsys) {
+	if IsComparableFS(fsys) {
 		switch s.first {
 		case nil:
 			s.first = fsys
@@ -481,7 +481,7 @@ func HasVirtualOverlayEntries(fsys vfs.FS) bool {
 }
 
 func probeOverlay(fsys vfs.FS, depth int, state *overlayProbeState) bool {
-	for ; !isNilFS(fsys); depth++ {
+	for ; !IsNilFS(fsys); depth++ {
 		if depth >= maxOverlayUnwrapDepth {
 			if state != nil {
 				state.hitDepthLimit = true
@@ -498,13 +498,13 @@ func probeOverlay(fsys vfs.FS, depth int, state *overlayProbeState) bool {
 			return checker.probeOverlay(depth, state)
 		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
-			if next := provider.SourceSnapshotFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
+			if next := provider.SourceSnapshotFS(); !IsNilFS(next) && !SameComparableFS(next, fsys) {
 				fsys = next
 				continue
 			}
 		}
 		if baseProvider, ok := fsys.(interface{ BaseFS() vfs.FS }); ok {
-			if next := baseProvider.BaseFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
+			if next := baseProvider.BaseFS(); !IsNilFS(next) && !SameComparableFS(next, fsys) {
 				fsys = next
 				continue
 			}
@@ -563,11 +563,11 @@ func isCaseInsensitivePackageJSONPath(fileName string) bool {
 	return true
 }
 
-func isNilFS(fsys vfs.FS) bool {
-	if fsys == nil {
+func isNilInterface(v any) bool {
+	if v == nil {
 		return true
 	}
-	value := reflect.ValueOf(fsys)
+	value := reflect.ValueOf(v)
 	switch value.Kind() {
 	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
 		return value.IsNil()
@@ -576,14 +576,22 @@ func isNilFS(fsys vfs.FS) bool {
 	}
 }
 
-func isComparableFS(fsys vfs.FS) bool {
+// IsNilFS reports whether fsys is a nil interface or holds a typed-nil value.
+func IsNilFS(fsys vfs.FS) bool {
+	return isNilInterface(fsys)
+}
+
+// IsComparableFS reports whether fsys is non-nil and has a comparable dynamic type.
+func IsComparableFS(fsys vfs.FS) bool {
 	if fsys == nil {
 		return false
 	}
 	return reflect.ValueOf(fsys).Comparable()
 }
 
-func sameComparableFS(left, right vfs.FS) bool {
+// SameComparableFS reports whether left and right have the same comparable
+// dynamic type and compare equal without panicking on non-comparable FS values.
+func SameComparableFS(left, right vfs.FS) bool {
 	if left == nil || right == nil {
 		return left == right
 	}

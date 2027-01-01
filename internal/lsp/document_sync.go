@@ -204,6 +204,9 @@ func (s *Server) handleDidClose(ctx context.Context, params *lsproto.DidCloseTex
 	delete(s.coveredOpenURIs, uri)
 	delete(s.codeActionSuppressed, uri)
 	delete(s.lintSchedule.pending, uri)
+	if len(s.documents) == 0 {
+		s.clearFileConfigResolverTargetCaches()
+	}
 	// Bump (do NOT delete) the generation on close so any in-flight plugin
 	// result for this URI is stale. Keeping the counter monotonic — rather
 	// than resetting it to 0 on a later reopen — prevents a generation collision

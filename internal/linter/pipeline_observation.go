@@ -195,7 +195,7 @@ func prepareObservation(
 	actualCheckerCount := 0
 	allReclaimable := false
 	for _, prog := range generation.Native.Programs {
-		if prog == nil {
+		if prog == nil || !prog.CanProvideProgramDiagnostics() {
 			continue
 		}
 		if !prog.HasReclaimableCheckerPool() {
@@ -209,35 +209,8 @@ func prepareObservation(
 	if !allReclaimable {
 		actualCheckerCount = 0
 	}
-	var typedPluginCheckerBytes uint64
-	var typedPluginPerCheckerBytes uint64
-	if pluginWork.usesTypeCheckers() {
-		var seen map[*program.Program]struct{}
-		if len(generation.Native.Programs) > 1 {
-			seen = make(map[*program.Program]struct{}, len(generation.Native.Programs))
-		}
-		uniqueTypedCount := 0
-		for _, prog := range generation.Native.Programs {
-			if prog == nil {
-				continue
-			}
-			if seen != nil {
-				if _, dup := seen[prog]; dup {
-					continue
-				}
-				seen[prog] = struct{}{}
-			}
-			if perChecker, _ := program.EstimatedCheckerMemoryBytes(prog); perChecker > 0 {
-				typedPluginCheckerBytes += perChecker
-				uniqueTypedCount++
-				if uniqueTypedCount == 1 {
-					typedPluginPerCheckerBytes = perChecker
-				} else {
-					typedPluginPerCheckerBytes = 0
-				}
-			}
-		}
-	}
+	typedPluginCheckerBytes, typedPluginPerCheckerBytes := pluginWork.typedPluginCheckerMemoryBytes()
+	nativeWork.execution.minPluginCheckerBytes = typedPluginCheckerBytes
 	prepared := preparedObservation{
 		native:                     nativeWork,
 		plugin:                     pluginWork,
@@ -540,23 +513,24 @@ func executeConcurrentObservation(
 			// Native checker shards and program-wide diagnostics have joined;
 			// shrink reclaimable pools to the single typeservice anchor
 			// checker so non-anchor checkers are garbage-collected before Node IPC,
-			// deducting only the weight of checkers actually released while keeping
-			// shared Program ASTs and sibling syntax caches accurately accounted.
-			reclaimedCheckers := pluginTask.shrinkCheckersAfterNative()
+			// deducting only the weight of dropped slots and crediting GC
+			// release pressure only for checkers that were actually materialized.
+			slotsDropped, materializedDropped := pluginTask.shrinkCheckersAfterNative()
 			if reservation != nil {
 				minRetainedCheckerBytes := uint64(0)
-				if reclaimedCheckers > 0 {
+				if slotsDropped > 0 {
 					minRetainedCheckerBytes = typedPluginCheckerBytes
 				}
 				if canDowngradeAfterNative {
 					reservation.downgradeTypedAfterNativeWithReclaimed(
 						1,
-						reclaimedCheckers*perExtraCheckerWeight,
-						reclaimedCheckers,
+						slotsDropped*perExtraCheckerWeight,
+						slotsDropped,
+						materializedDropped,
 						minRetainedCheckerBytes,
 					)
-				} else if reclaimedCheckers > 0 {
-					reservation.releaseReclaimedCheckersRetaining(reclaimedCheckers, minRetainedCheckerBytes)
+				} else if slotsDropped > 0 {
+					reservation.releaseReclaimedCheckersRetaining(slotsDropped, materializedDropped, minRetainedCheckerBytes)
 				}
 			}
 		}

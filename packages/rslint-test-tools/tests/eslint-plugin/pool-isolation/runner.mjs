@@ -130,15 +130,16 @@ function observeWorkerTerminate() {
 }
 
 // Capture one production timeout callback without waiting for wall-clock time.
-// The WorkerPool schedules it synchronously while lintBatch dispatches. The
-// returned fake handle is only ever passed to clearTimeout.
+// When `delayMs` is omitted, captures every setTimeout scheduled during
+// `action` (such as the shared earliest-deadline sweep timer). The returned
+// fake handle supports unref() and clearTimeout().
 function captureTimeout(delayMs, action) {
   const original = globalThis.setTimeout;
   const callbacks = [];
   globalThis.setTimeout = function (callback, delayValue, ...args) {
-    if (delayValue === delayMs) {
+    if (delayMs === undefined || delayValue === delayMs) {
       callbacks.push(() => callback(...args));
-      return Object.create(null);
+      return { unref() {} };
     }
     return original(callback, delayValue, ...args);
   };
@@ -153,38 +154,10 @@ function captureTimeout(delayMs, action) {
     count: callbacks.length,
     fire() {
       if (callbacks.length !== 1) {
+        const label =
+          delayMs === undefined ? 'sweep timeout' : `${delayMs}ms timeout`;
         throw new Error(
-          `expected exactly one ${delayMs}ms timeout, got ${callbacks.length}`,
-        );
-      }
-      callbacks[0]();
-    },
-  };
-}
-
-// Capture the shared periodic sweep interval created on dispatch without
-// waiting for wall-clock time. The returned fake handle supports unref() and
-// clearInterval().
-function captureSweepInterval(action) {
-  const original = globalThis.setInterval;
-  const callbacks = [];
-  globalThis.setInterval = function (callback, _delayValue, ...args) {
-    callbacks.push(() => callback(...args));
-    return { unref() {} };
-  };
-  let value;
-  try {
-    value = action();
-  } finally {
-    globalThis.setInterval = original;
-  }
-  return {
-    value,
-    count: callbacks.length,
-    fire() {
-      if (callbacks.length !== 1) {
-        throw new Error(
-          `expected exactly one sweep interval, got ${callbacks.length}`,
+          `expected exactly one ${label}, got ${callbacks.length}`,
         );
       }
       callbacks[0]();
@@ -501,7 +474,7 @@ const scenarios = {
     await pool.init();
     milestone('init-done');
 
-    const captured = captureSweepInterval(() =>
+    const captured = captureTimeout(undefined, () =>
       pool.lintBatch([localTask('wedge.ts', 'const x = 1;\n', 'hang/hang')]),
     );
     check(

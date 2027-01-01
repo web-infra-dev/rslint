@@ -672,3 +672,29 @@ func TestGlobalIgnoreMatcher_UnscopedDescendantAuthoredBaseReopensAncestorSubtre
 		}
 	})
 }
+
+func TestDirMatchesBaseLexicallyForSharing_WindowsDriveLetterCase(t *testing.T) {
+	t.Parallel()
+
+	base := configTargetBase{
+		directory:         "C:/repo/link",
+		physicalDirectory: "C:/repo",
+	}
+	// A lowercase drive-letter ancestor of base.directory ("c:/repo") must NOT
+	// share directory block cache entries across directory/file targets because
+	// base.directory ("C:/repo/link") is a descendant of c:/repo on Windows.
+	if dirMatchesBaseLexicallyForSharing("c:/repo", base) {
+		t.Fatal("dirMatchesBaseLexicallyForSharing(\"c:/repo\") = true, want false when base.directory is C:/repo/link")
+	}
+	if dirMatchesBaseLexicallyForSharing("C:/repo", base) {
+		t.Fatal("dirMatchesBaseLexicallyForSharing(\"C:/repo\") = true, want false when base.directory is C:/repo/link")
+	}
+	// Sibling directory under physicalDirectory that is NOT an ancestor of
+	// base.directory may still share with either drive-letter case.
+	if !dirMatchesBaseLexicallyForSharing("c:/repo/other", base) {
+		t.Fatal("dirMatchesBaseLexicallyForSharing(\"c:/repo/other\") = false, want true")
+	}
+	if !dirMatchesBaseLexicallyForSharing("c:/repo/link/sub", base) {
+		t.Fatal("dirMatchesBaseLexicallyForSharing(\"c:/repo/link/sub\") = false, want true")
+	}
+}

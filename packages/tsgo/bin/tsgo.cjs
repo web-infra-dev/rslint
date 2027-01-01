@@ -3,17 +3,13 @@ const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
 function getBinPath() {
-  if (fs.existsSync(path.resolve(__dirname, './tsgo'))) {
-    return path.resolve(__dirname, './tsgo');
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const localBin = path.resolve(__dirname, `./tsgo${ext}`);
+  if (fs.existsSync(localBin)) {
+    return localBin;
   }
-  if (fs.existsSync(path.resolve(__dirname, './tsgo.exe'))) {
-    return path.resolve(__dirname, './tsgo.exe');
-  }
-  let platformKey = `${process.platform}-${os.arch()}`;
-
-  return require.resolve(
-    `@rslint/tsgo-server-${platformKey}/lib/tsgo${process.platform === 'win32' ? '.exe' : ''}`,
-  );
+  const platformKey = `${process.platform}-${os.arch()}`;
+  return require.resolve(`@rslint/tsgo-server-${platformKey}/lib/tsgo${ext}`);
 }
 function main() {
   const binPath = getBinPath();

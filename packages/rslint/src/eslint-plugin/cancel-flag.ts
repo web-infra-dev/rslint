@@ -2,11 +2,11 @@
 /**
  * Per-task cancel flag infrastructure.
  *
- * `Atomics.load(int32, 0)` is cheap enough to poll on every AST node
- * visit (single-digit nanoseconds over baseline), so we allocate one
- * Int32 per in-flight task in a single growable SharedArrayBuffer, set
- * it from the main thread when the parent requests cancel, and have
- * the Worker observe it via Atomics.load on each visit.
+ * `Atomics.load(int32, 0)` is cheap enough to poll cooperatively during
+ * AST traversal (amortized every 256 visited nodes plus entry/exit checks
+ * in `listener-merge`), so we allocate one Int32 per in-flight task in a
+ * single growable SharedArrayBuffer, set it from the main thread when the
+ * parent requests cancel, and have the Worker observe it via Atomics.load.
  *
  * Why one shared SAB rather than one SAB per task:
  *
@@ -31,7 +31,7 @@
  */
 
 /** Initial capacity. Doubles on demand. Small so single-file runs don't pay. */
-const INITIAL_SLOTS = 1024;
+export const INITIAL_SLOTS = 1024;
 
 /**
  * Hard upper bound on slot count. Each slot is 4 bytes, so the SAB's
@@ -133,8 +133,8 @@ export class CancelFlagPool {
     if (this.capacity >= MAX_CAPACITY) return false;
     const next = Math.min(MAX_CAPACITY, this.capacity * 2);
     // `SharedArrayBuffer.prototype.grow` is the standard growable-SAB
-    // API. Node 20+ exposes it; the runner package's `engines.node` is
-    // ≥ 20 (enforced at startup by plugin-loader.ensureNodeVersion).
+    // API. Node 20+ exposes it (enforced at startup by
+    // plugin-loader.ensureNodeVersion).
     (this.sab as SharedArrayBuffer & { grow(n: number): void }).grow(next * 4);
     // Rebuild the Int32 view over the now-longer SAB. Note: workers
     // hold THEIR OWN views; those are length-1 at fixed offsets and
@@ -176,8 +176,8 @@ export class CancelFlagPool {
 /**
  * Worker side: build an Int32Array view over the supplied SAB and slot
  * index. Length-1 view positioned at the slot's offset. The worker
- * passes this view to the visit() function, which polls Atomics.load(view, 0)
- * on every node.
+ * passes this view to the traversal, which polls `Atomics.load(view, 0)`
+ * periodically (every 256 visited nodes plus entry/exit).
  */
 export function viewForSlot(sab: SharedArrayBuffer, slot: number): Int32Array {
   return new Int32Array(sab, slot * 4, 1);

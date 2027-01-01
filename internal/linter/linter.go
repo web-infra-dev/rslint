@@ -276,14 +276,42 @@ func newListenerRegistry() *listenerRegistry {
 	return r
 }
 
+var (
+	eofEnterKind = ast.KindEndOfFile
+	eofEnterWord = uint8(uint(eofEnterKind) >> 6)
+	eofEnterBit  = uint64(1) << (uint(eofEnterKind) & 63)
+	eofExitKind  = rule.ListenerOnExit(ast.KindEndOfFile)
+	eofExitWord  = uint8(uint(eofExitKind) >> 6)
+	eofExitBit   = uint64(1) << (uint(eofExitKind) & 63)
+)
+
 func (r *listenerRegistry) isEmpty() bool {
 	return r.activeWordsLen == 0 && len(r.overflowKinds) == 0
+}
+
+func (r *listenerRegistry) isOnlyEOF() bool {
+	if r.activeWordsLen == 0 || r.activeWordsLen > 2 || len(r.overflowKinds) != 0 {
+		return false
+	}
+	for _, word := range r.activeWords[:r.activeWordsLen] {
+		var allowed uint64
+		if word == eofEnterWord {
+			allowed |= eofEnterBit
+		}
+		if word == eofExitWord {
+			allowed |= eofExitBit
+		}
+		if r.mask[word]&^allowed != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *listenerRegistry) add(kind ast.Kind, listener func(node *ast.Node)) {
 	idx := uint(kind)
 	if idx < listenerSlotCount {
-		if idx >= uint(rule.ListenerPhaseStride) && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+		if idx >= uint(rule.ListenerPhaseStride) && kind != eofExitKind {
 			r.hasExitListeners = true
 		}
 		pageIdx := idx >> listenerPageShift
@@ -522,15 +550,22 @@ func runLintRulesInProgramWithAutofix(
 		}
 
 		if !registeredListeners.isEmpty() {
-			isJSFile := ast.IsSourceFileJS(file)
-			hasExitListeners := registeredListeners.hasExitListeners
-			registeredListeners.walker.walk(file, isJSFile, hasExitListeners)
-			// Root-level EndOfFile exit listeners do not set hasExitListeners so
-			// enter-only AST traversal stays on the fast path; dispatch them once
-			// after ForEachChild (matching the exact order of full exit traversal,
-			// since EndOfFileToken is always the final leaf child of SourceFile).
-			if !hasExitListeners && file.EndOfFileToken != nil {
-				registeredListeners.run(rule.ListenerOnExit(ast.KindEndOfFile), file.EndOfFileToken)
+			if registeredListeners.isOnlyEOF() {
+				if file.EndOfFileToken != nil {
+					registeredListeners.run(eofEnterKind, file.EndOfFileToken)
+					registeredListeners.run(eofExitKind, file.EndOfFileToken)
+				}
+			} else {
+				isJSFile := ast.IsSourceFileJS(file)
+				hasExitListeners := registeredListeners.hasExitListeners
+				registeredListeners.walker.walk(file, isJSFile, hasExitListeners)
+				// Root-level EndOfFile exit listeners do not set hasExitListeners so
+				// enter-only AST traversal stays on the fast path; dispatch them once
+				// after ForEachChild (matching the exact order of full exit traversal,
+				// since EndOfFileToken is always the final leaf child of SourceFile).
+				if !hasExitListeners && file.EndOfFileToken != nil {
+					registeredListeners.run(eofExitKind, file.EndOfFileToken)
+				}
 			}
 		}
 		if tracker != nil {

@@ -84,11 +84,19 @@ export async function createPluginLintHost(
   onLog?: WorkerPoolOptions['onLog'],
   singleThreaded?: boolean,
 ): Promise<PluginLintHost> {
-  return createHost('public', configs, onLog, singleThreaded);
+  return createHost('public', configs, { onLog, singleThreaded });
 }
 
 export type RpcChannelProvider =
   RpcHostChannel | (() => Promise<RpcHostChannel | undefined>);
+
+export interface CreatePluginLintHostWithRpcOptions {
+  onLog?: WorkerPoolOptions['onLog'];
+  singleThreaded?: boolean;
+  rpcChannel?: RpcChannelProvider;
+  onPrewarmReady?: (prewarm: (expectedFiles: number) => void) => void;
+  signal?: AbortSignal;
+}
 
 /**
  * Internal host factory used by CLI and native API hosts to attach the optional
@@ -100,19 +108,9 @@ export type RpcChannelProvider =
  */
 export async function createPluginLintHostWithRpc(
   configs: ConfigDescriptor[],
-  onLog?: WorkerPoolOptions['onLog'],
-  singleThreaded?: boolean,
-  rpcChannel?: RpcChannelProvider,
-  onPrewarmReady?: (prewarm: (expectedFiles: number) => void) => void,
+  options: CreatePluginLintHostWithRpcOptions = {},
 ): Promise<CliPluginLintHost> {
-  return createHost(
-    'native',
-    configs,
-    onLog,
-    singleThreaded,
-    rpcChannel,
-    onPrewarmReady,
-  );
+  return createHost('native', configs, options);
 }
 
 function toPublicWorkerResponse(
@@ -143,11 +141,9 @@ type NativeLintRequest = NativeEslintPluginLintRequest;
 async function createHost(
   source: 'public' | 'native',
   configs: ConfigDescriptor[],
-  onLog?: WorkerPoolOptions['onLog'],
-  singleThreaded?: boolean,
-  rpcChannel?: RpcChannelProvider,
-  onPrewarmReady?: (prewarm: (expectedFiles: number) => void) => void,
+  options: CreatePluginLintHostWithRpcOptions = {},
 ): Promise<CliPluginLintHost> {
+  const { onLog, singleThreaded, rpcChannel, onPrewarmReady, signal } = options;
   // --singleThreaded caps both warmup and execution at one worker.
   const pool = new WorkerPool({
     configs,
@@ -183,9 +179,11 @@ async function createHost(
     if (closed) return;
     pool.prewarm(expectedFiles);
   };
-  const initPromise = pool.init();
+  const initPromise = pool.init(signal);
   try {
-    onPrewarmReady?.(prewarm);
+    if (!signal?.aborted) {
+      onPrewarmReady?.(prewarm);
+    }
     await initPromise;
   } catch (err) {
     closed = true;

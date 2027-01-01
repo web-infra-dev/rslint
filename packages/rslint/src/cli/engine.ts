@@ -15,7 +15,6 @@ import {
   type IpcProcessOptions,
   type IpcAttachment,
   type IpcMessage,
-  type RpcHostChannel,
 } from '../ipc/index.js';
 import {
   CONFIG_DISCOVERY_PROTOCOL_VERSION,
@@ -32,6 +31,7 @@ import {
   type NativeTypeServiceResponse,
 } from '../internal/plugin-type-service.js';
 import { PluginHostLifecycle } from '../internal/plugin-host-lifecycle.js';
+import { loadPluginHostFactory } from '../api/native-config-activation.js';
 
 interface CliPluginLintHost {
   lint(
@@ -50,23 +50,8 @@ type CreatePluginLintHost = (
   singleThreaded?: boolean,
 ) => Promise<CliPluginLintHost>;
 
-type CreatePluginLintHostWithRpc = (
-  configs: PluginConfigDescriptor[],
-  onLog?: (rec: { level: string; source: string; text: string }) => void,
-  singleThreaded?: boolean,
-  rpcChannel?: RpcHostChannel | (() => Promise<RpcHostChannel | undefined>),
-  onPrewarmReady?: (prewarm: (expectedFiles: number) => void) => void,
-) => Promise<CliPluginLintHost>;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isPluginHostFactoryModule(value: unknown): value is {
-  createPluginLintHost: CreatePluginLintHost;
-  createPluginLintHostWithRpc?: CreatePluginLintHostWithRpc;
-} {
-  return isRecord(value) && typeof value.createPluginLintHost === 'function';
 }
 
 function isConfigModuleCandidate(value: unknown): boolean {
@@ -436,38 +421,25 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
           singleThreaded,
         );
       } else {
-        // Resolve the standalone host beside the built CLI chunks. Importing
-        // the public index would also load the worker's lint runtime here.
-        const pluginEntry: string = './eslint-plugin/host.js';
-        const mod: unknown = await import(pluginEntry);
-        if (!isPluginHostFactoryModule(mod)) {
-          throw new Error(
-            'rslint ESLint-plugin entry does not export createPluginLintHost',
-          );
-        }
+        const createPluginLintHost = await loadPluginHostFactory();
         if (shuttingDown) return null;
         let registeredPrewarm: ((expectedFiles: number) => void) | undefined;
         try {
-          host = mod.createPluginLintHostWithRpc
-            ? await mod.createPluginLintHostWithRpc(
-                pluginConfigs,
-                onLog,
-                singleThreaded,
-                async () => (shuttingDown ? undefined : ipc.ensureRpcOpen()),
-                (prewarm) => {
-                  if (shuttingDown || singleThreaded) return;
-                  registeredPrewarm = prewarm;
-                  pendingPrewarms.add(prewarm);
-                  if (pendingPrewarmFiles > 0) {
-                    prewarm(pendingPrewarmFiles);
-                  }
-                },
-              )
-            : await mod.createPluginLintHost(
-                pluginConfigs,
-                onLog,
-                singleThreaded,
-              );
+          host = await createPluginLintHost(pluginConfigs, {
+            onLog,
+            singleThreaded,
+            rpcChannel: async () =>
+              shuttingDown ? undefined : ipc.ensureRpcOpen(),
+            onPrewarmReady: (prewarm) => {
+              if (shuttingDown || singleThreaded) return;
+              registeredPrewarm = prewarm;
+              pendingPrewarms.add(prewarm);
+              if (pendingPrewarmFiles > 0) {
+                prewarm(pendingPrewarmFiles);
+              }
+            },
+            signal: configAbort.signal,
+          });
         } finally {
           if (registeredPrewarm) pendingPrewarms.delete(registeredPrewarm);
         }
@@ -624,7 +596,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
           }
           return pluginHost.lint(
             msg.data,
-            undefined,
+            configAbort.signal,
             msg.attachments,
             queryTypeServices,
           );

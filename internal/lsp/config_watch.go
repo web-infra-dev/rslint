@@ -182,10 +182,20 @@ func fileURIFromPath(filePath string) lsproto.URI {
 	return lsproto.URI((&url.URL{Scheme: "file", Path: uriPath}).String())
 }
 
+func (s *Server) clearFileConfigResolverTargetCaches() {
+	for _, resolver := range s.jsFileConfigResolvers {
+		resolver.ClearTargetCaches()
+	}
+	if s.fallbackFileConfigResolver != nil {
+		s.fallbackFileConfigResolver.ClearTargetCaches()
+	}
+}
+
 func (s *Server) invalidateLintProjectCaches() {
 	if s.lintPrograms != nil {
 		s.lintPrograms.Invalidate()
 	}
+	s.clearFileConfigResolverTargetCaches()
 }
 
 func validateRuleOptionsForConfig(

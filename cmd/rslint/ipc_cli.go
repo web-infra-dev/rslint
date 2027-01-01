@@ -82,7 +82,7 @@ func sendPrewarmPlugins(ch *ipc.Channel, expectedFiles int) error {
 }
 
 // initPayload mirrors the IPC `init` message sent by engine.ts. Field shape
-// is the wire contract — keep in sync with packages/rslint/src/engine.ts.
+// is the wire contract — keep in sync with packages/rslint/src/cli/engine.ts.
 type initPayload struct {
 	// Runtime: out-of-band switches without a 1:1 user flag.
 	Runtime runtimePayload `json:"runtime,omitempty"`

@@ -275,6 +275,373 @@ describe('RuleFixer: guards against synthetic node without range', () => {
     nestedOut[0].nested.count = 99;
     expect(nestedInput[0].nested.count).toBe(1);
   });
+
+  test('applyOptionDefaults mergeDefault clones nested defaults, handles frozen/non-cloneable defaults, preserves RegExp/Date/class instances, and isolates own __proto__', () => {
+    // 1. Nested arrays & objects from defaultOptions are cloned (no cross-file mutation).
+    const defaultOpts = [
+      {
+        allow: ['foo'],
+        nested: { enabled: true, tags: ['a'] },
+      },
+    ];
+    const mergedA = applyOptionDefaults([{ extra: 1 }], undefined, defaultOpts);
+    const mergedB = applyOptionDefaults([{ extra: 2 }], undefined, defaultOpts);
+    (mergedA[0] as { allow: string[] }).allow.push('mutated');
+    (
+      mergedA[0] as { nested: { enabled: boolean; tags: string[] } }
+    ).nested.enabled = false;
+    (mergedA[0] as { nested: { tags: string[] } }).nested.tags.push('b');
+    expect(defaultOpts[0]).toEqual({
+      allow: ['foo'],
+      nested: { enabled: true, tags: ['a'] },
+    });
+    expect(mergedB[0]).toEqual({
+      allow: ['foo'],
+      nested: { enabled: true, tags: ['a'] },
+      extra: 2,
+    });
+
+    // 2. Frozen defaults with non-cloneable function/symbol values and deeply
+    //    frozen presets never throw or mutate, while shallowly frozen defaults
+    //    containing mutable arrays still clone the mutable subtree.
+    const fn = () => 'ok';
+    const sym = Symbol('tag');
+    const frozenPreset = Object.freeze({ id: 'preset-v1' });
+    const shallowFrozenWithMutable = Object.freeze({ items: ['a'] });
+    const frozenDefault = Object.freeze({
+      cb: fn,
+      sym,
+      preset: frozenPreset,
+      shallow: shallowFrozenWithMutable,
+      list: Object.freeze(['x']),
+    });
+    const mergedFrozen = applyOptionDefaults([{ userKey: true }], undefined, [
+      frozenDefault,
+    ]) as Array<Record<string, unknown>>;
+    expect(mergedFrozen[0].cb).toBe(fn);
+    expect(mergedFrozen[0].sym).toBe(sym);
+    expect(mergedFrozen[0].preset).toBe(frozenPreset);
+    expect(mergedFrozen[0].list).toEqual(['x']);
+    expect(mergedFrozen[0].userKey).toBe(true);
+    expect(Object.isFrozen(mergedFrozen[0])).toBe(false);
+    expect('userKey' in frozenDefault).toBe(false);
+    (mergedFrozen[0].shallow as { items: string[] }).items.push('mutated');
+    expect(shallowFrozenWithMutable.items).toEqual(['a']);
+
+    // 3. RegExp, Date, Map, and custom class instances are preserved untouched.
+    class CustomMatcher {
+      readonly match = () => true;
+      constructor(public readonly pattern: string) {}
+    }
+    const userRe = /bar/g;
+    const defaultRe = /foo/i;
+    const defaultDate = Object.freeze(new Date('2025-01-01T00:00:00.000Z'));
+    const userMap = new Map([['k', 1]]);
+    const userInst = new CustomMatcher('hello');
+    const mergedSpecial = applyOptionDefaults(
+      [{ re: userRe, map: userMap, inst: userInst }],
+      undefined,
+      [
+        {
+          re: defaultRe,
+          date: defaultDate,
+          map: { fallback: true },
+          inst: { fallback: true },
+        },
+      ],
+    ) as Array<{
+      re: RegExp;
+      date: Date;
+      map: Map<string, number>;
+      inst: CustomMatcher;
+    }>;
+    expect(mergedSpecial[0].re).toBeInstanceOf(RegExp);
+    expect(mergedSpecial[0].re.source).toBe('bar');
+    expect(mergedSpecial[0].re.flags).toBe('g');
+    expect(mergedSpecial[0].date).toBeInstanceOf(Date);
+    expect(mergedSpecial[0].date.toISOString()).toBe(
+      '2025-01-01T00:00:00.000Z',
+    );
+    expect(mergedSpecial[0].date).not.toBe(defaultDate);
+    expect(mergedSpecial[0].map).toBeInstanceOf(Map);
+    expect(mergedSpecial[0].map.get('k')).toBe(1);
+    expect(mergedSpecial[0].inst).toBeInstanceOf(CustomMatcher);
+    expect(mergedSpecial[0].inst.pattern).toBe('hello');
+
+    // 4. Own '__proto__' keys and inherited keys like 'toString' never pollute
+    //    or leak Object.prototype.
+    const userWithProto = JSON.parse(
+      '{"__proto__":{"polluted":true}}',
+    ) as Record<string, unknown>;
+    const defaultWithProto = JSON.parse(
+      '{"__proto__":{"fromDefault":1},"toString":"literal"}',
+    ) as Record<string, unknown>;
+    const mergedProto = applyOptionDefaults([userWithProto], undefined, [
+      defaultWithProto,
+    ]) as Array<Record<string, unknown>>;
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.getPrototypeOf(mergedProto[0])).toBe(Object.prototype);
+    expect(
+      Object.getOwnPropertyDescriptor(mergedProto[0], '__proto__')?.value,
+    ).toEqual({
+      fromDefault: 1,
+      polluted: true,
+    });
+    expect(mergedProto[0].toString).toBe('literal');
+
+    // 5. Null-prototype objects preserve null prototype when both are null-proto.
+    const nullUser = Object.assign(
+      Object.create(null) as Record<string, unknown>,
+      {
+        a: 1,
+      },
+    );
+    const nullDefault = Object.assign(
+      Object.create(null) as Record<string, unknown>,
+      { b: [2] },
+    );
+    const mergedNull = applyOptionDefaults([nullUser], undefined, [
+      nullDefault,
+    ]);
+    expect(Object.getPrototypeOf(mergedNull[0])).toBeNull();
+    expect(mergedNull[0]).toEqual(
+      Object.assign(Object.create(null) as Record<string, unknown>, {
+        a: 1,
+        b: [2],
+      }),
+    );
+
+    // 6. Default-side class instances with prototype methods survive both
+    //    partial overrides and omitted user options, while sibling mutable
+    //    plain arrays/objects remain isolated per file.
+    class ProtoMatcher {
+      readonly pattern: string;
+      constructor(pattern: string) {
+        this.pattern = pattern;
+      }
+      test(value: string): boolean {
+        return this.pattern === value;
+      }
+    }
+    const defaultWithProtoMatcher = [
+      { matcher: new ProtoMatcher('item'), tags: ['a'], other: false },
+    ];
+    const mergedPartial = applyOptionDefaults(
+      [{ other: true }],
+      undefined,
+      defaultWithProtoMatcher,
+    ) as Array<{ matcher: ProtoMatcher; tags: string[]; other: boolean }>;
+    expect(mergedPartial[0].matcher).toBeInstanceOf(ProtoMatcher);
+    expect(mergedPartial[0].matcher.test('item')).toBe(true);
+    expect(mergedPartial[0].matcher.test('nope')).toBe(false);
+    expect(mergedPartial[0].other).toBe(true);
+    expect(mergedPartial[0].tags).toEqual(['a']);
+    mergedPartial[0].tags.push('mutated');
+    expect(defaultWithProtoMatcher[0].tags).toEqual(['a']);
+
+    const mergedOmitted = applyOptionDefaults(
+      [],
+      undefined,
+      defaultWithProtoMatcher,
+    ) as Array<{ matcher: ProtoMatcher; tags: string[]; other: boolean }>;
+    expect(mergedOmitted[0].matcher).toBeInstanceOf(ProtoMatcher);
+    expect(mergedOmitted[0].matcher.test('item')).toBe(true);
+    expect(mergedOmitted[0].tags).toEqual(['a']);
+    mergedOmitted[0].tags.push('mutated2');
+    expect(defaultWithProtoMatcher[0].tags).toEqual(['a']);
+
+    // 7. Shared references across untouched default keys (including plain
+    //    presets, RegExps, and Dates used both in arrays and as Map keys)
+    //    preserve intra-file identity while giving separate files independent
+    //    mutable copies.
+    const sharedPreset = { name: 'strict' };
+    const sharedPattern = /^item$/u;
+    const sharedDate = new Date('2026-06-01T00:00:00.000Z');
+    const sharedDefaults = [
+      {
+        preset: sharedPreset,
+        enabled: [sharedPreset],
+        checks: {
+          patterns: [sharedPattern],
+          messages: new Map<RegExp, string>([[sharedPattern, 'matched item']]),
+          dates: [sharedDate],
+          dateLabels: new Map<Date, string>([[sharedDate, 'launch']]),
+        },
+        other: false,
+      },
+    ];
+    type SharedOpt = {
+      preset: { name: string };
+      enabled: Array<{ name: string }>;
+      checks: {
+        patterns: RegExp[];
+        messages: Map<RegExp, string>;
+        dates: Date[];
+        dateLabels: Map<Date, string>;
+      };
+      other: boolean;
+    };
+
+    for (const userOpts of [[{ other: true }], []]) {
+      const fileA = applyOptionDefaults(
+        userOpts,
+        undefined,
+        sharedDefaults,
+      ) as SharedOpt[];
+      const fileB = applyOptionDefaults(
+        userOpts,
+        undefined,
+        sharedDefaults,
+      ) as SharedOpt[];
+      expect(fileA[0].enabled.includes(fileA[0].preset)).toBe(true);
+      expect(fileA[0].checks.messages.get(fileA[0].checks.patterns[0])).toBe(
+        'matched item',
+      );
+      expect(fileA[0].checks.dateLabels.get(fileA[0].checks.dates[0])).toBe(
+        'launch',
+      );
+      // Independent mutable copies across files and from the source default.
+      expect(fileA[0].preset).not.toBe(sharedPreset);
+      expect(fileA[0].preset).not.toBe(fileB[0].preset);
+      expect(fileA[0].checks.patterns[0]).not.toBe(sharedPattern);
+      expect(fileA[0].checks.patterns[0]).not.toBe(fileB[0].checks.patterns[0]);
+      fileA[0].preset.name = 'mutated';
+      expect(fileB[0].preset.name).toBe('strict');
+      expect(sharedPreset.name).toBe('strict');
+    }
+
+    // 8. Frozen preset WeakMap identity holds for both severity-only `[]` and
+    //    partial overrides regardless of default property order, while mutable
+    //    wrapper arrays stay isolated across files.
+    const frozenSharedPreset = Object.freeze({ name: 'strict' });
+    const frozenPresetMessages = new WeakMap<object, string>([
+      [frozenSharedPreset, 'strict preset selected'],
+    ]);
+    for (const orderedDefaults of [
+      [
+        {
+          enabled: [frozenSharedPreset],
+          preset: frozenSharedPreset,
+          other: false,
+        },
+      ],
+      [
+        {
+          preset: frozenSharedPreset,
+          enabled: [frozenSharedPreset],
+          other: false,
+        },
+      ],
+    ]) {
+      for (const userOpts of [
+        [],
+        [{ other: true }],
+        [{ enabled: undefined, other: true }],
+        [{ preset: undefined, other: true }],
+      ]) {
+        const f1 = applyOptionDefaults(
+          userOpts,
+          undefined,
+          orderedDefaults,
+        ) as Array<{
+          preset: { name: string };
+          enabled: Array<{ name: string }>;
+          other: boolean;
+        }>;
+        const f2 = applyOptionDefaults(
+          userOpts,
+          undefined,
+          orderedDefaults,
+        ) as Array<{
+          preset: { name: string };
+          enabled: Array<{ name: string }>;
+          other: boolean;
+        }>;
+        expect(frozenPresetMessages.get(f1[0].preset)).toBe(
+          'strict preset selected',
+        );
+        expect(f1[0].enabled.includes(f1[0].preset)).toBe(true);
+        expect(f1[0].enabled).not.toBe(f2[0].enabled);
+        f1[0].enabled.push({ name: 'extra' });
+        expect(f2[0].enabled).toEqual([frozenSharedPreset]);
+      }
+    }
+
+    // 9. Frozen nested defaults combined with nested schema defaults use
+    //    copy-on-write without throwing TypeError, leave untouched frozen
+    //    sibling presets intact, and never mutate Date/RegExp/class instances.
+    const untouchedPreset = Object.freeze({ id: 'keep-identity' });
+    const frozenNested = Object.freeze({ a: 1 });
+    const frozenDate = new Date('2026-07-01T00:00:00.000Z');
+    const schemaWithNestedDefaults = [
+      {
+        type: 'object',
+        properties: {
+          nested: {
+            type: 'object',
+            properties: {
+              b: { type: 'boolean', default: true },
+            },
+          },
+          preset: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', default: 'ignored-already-present' },
+            },
+          },
+          when: {
+            type: 'object',
+            properties: {
+              extra: { type: 'string', default: 'must-not-attach-to-date' },
+            },
+          },
+        },
+      },
+    ];
+    for (const userOpts of [[], [{}]]) {
+      const filled = applyOptionDefaults(userOpts, schemaWithNestedDefaults, [
+        Object.freeze({
+          nested: frozenNested,
+          preset: untouchedPreset,
+          when: frozenDate,
+        }),
+      ]) as Array<{
+        nested: { a: number; b: boolean };
+        preset: { id: string };
+        when: Date & { extra?: string };
+      }>;
+      expect(filled[0].nested).toEqual({ a: 1, b: true });
+      expect(filled[0].nested).not.toBe(frozenNested);
+      expect(frozenNested).toEqual({ a: 1 });
+      expect(filled[0].preset).toBe(untouchedPreset);
+      expect(filled[0].when).toBeInstanceOf(Date);
+      expect(filled[0].when.getTime()).toBe(frozenDate.getTime());
+      expect('extra' in filled[0].when).toBe(false);
+    }
+
+    // 10. TypedArray and ArrayBuffer options are cloned per file when
+    //     sharedJsonOptions is false.
+    const srcBytes = new Uint8Array([1, 2, 3]);
+    const srcBuf = new ArrayBuffer(4);
+    new Uint8Array(srcBuf).set([9, 8, 7, 6]);
+    const binA = applyOptionDefaults(
+      [{ bytes: srcBytes, buf: srcBuf }],
+      undefined,
+      undefined,
+      false,
+    ) as Array<{ bytes: Uint8Array; buf: ArrayBuffer }>;
+    const binB = applyOptionDefaults(
+      [{ bytes: srcBytes, buf: srcBuf }],
+      undefined,
+      undefined,
+      false,
+    ) as Array<{ bytes: Uint8Array; buf: ArrayBuffer }>;
+    binA[0].bytes[0] = 99;
+    new Uint8Array(binA[0].buf)[0] = 77;
+    expect([...binB[0].bytes]).toEqual([1, 2, 3]);
+    expect([...new Uint8Array(binB[0].buf)]).toEqual([9, 8, 7, 6]);
+    expect([...srcBytes]).toEqual([1, 2, 3]);
+  });
 });
 
 describe('createUtf16ToByteMapper differential parity with buildUtf16ToByteMap', () => {

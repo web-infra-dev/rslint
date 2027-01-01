@@ -42,7 +42,7 @@ import {
   type PluginFileTypeServices,
 } from './plugin/type-service-protocol.js';
 
-// Status codes written by crates/rslint-native/src/rpc_transport.rs into statusOut[0].
+// Status codes defined in crates/rslint-native/src/rpc_transport/protocol.rs and written into statusOut[0].
 const RPC_STATUS_OK = 0;
 const RPC_STATUS_CLOSED = 1;
 const RPC_STATUS_CANCELLED = 2;

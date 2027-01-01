@@ -454,8 +454,10 @@ func EstimatedCheckerMemoryBytes(p *Program) (perCheckerBytes uint64, checkerCou
 	effectiveGraphUnits := int64(effectiveFiles)
 	hasGraphWeight := false
 	var graphWeight int64
+	var pool *reclaimableCheckerPool
 	if backend, ok := p.types.(*compilerBackend); ok && backend != nil {
-		if pool, ok := backend.raw.GetCheckerPool().(*reclaimableCheckerPool); ok && pool != nil {
+		if rp, ok := backend.raw.GetCheckerPool().(*reclaimableCheckerPool); ok && rp != nil {
+			pool = rp
 			pool.initMu.Lock()
 			hasGraphWeight = pool.hasGraphWeight
 			graphWeight = pool.graphWeight
@@ -464,6 +466,14 @@ func EstimatedCheckerMemoryBytes(p *Program) (perCheckerBytes uint64, checkerCou
 	}
 	if !hasGraphWeight {
 		graphWeight = sumFileSyntaxWeight(files)
+		if pool != nil {
+			pool.initMu.Lock()
+			if !pool.hasGraphWeight {
+				pool.graphWeight = graphWeight
+				pool.hasGraphWeight = true
+			}
+			pool.initMu.Unlock()
+		}
 	}
 	if graphWeight > 0 {
 		effectiveGraphUnits = max(effectiveGraphUnits, graphWeight/checkerSyntaxWeightPerFileUnit)
@@ -1092,9 +1102,11 @@ func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 // ShrinkToAnchor retains only anchor's checker slot when shrinking is enabled,
 // retiring global diagnostics from dropped checkers so non-anchor checkers and
 // fileAssociations become immediately GC-eligible before JS plugin execution.
-func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
+// It returns the number of checker slots dropped and the number of already-
+// materialized checker instances actually released.
+func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) (slotsDropped int, materializedDropped int) {
 	if !p.allowShrink {
-		return
+		return 0, 0
 	}
 	p.initMu.Lock()
 	defer p.initMu.Unlock()
@@ -1102,13 +1114,14 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 	v := p.view.Load()
 	if v == nil {
 		if p.configuredCount > 1 {
+			slotsDropped = p.configuredCount - 1
 			p.configuredCount = 1
 		}
 		p.targetPaths = nil
-		return
+		return slotsDropped, 0
 	}
 	if len(v.slots) <= 1 {
-		return
+		return 0, 0
 	}
 
 	for _, slot := range v.slots {
@@ -1122,6 +1135,7 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 	}
 	retired := slices.Clone(v.retiredGlobals)
 	hasGlobalBaseline := v.hasGlobalBaseline
+	slotsDropped = len(v.slots) - 1
 	for i, slot := range v.slots {
 		if i != anchorIdx {
 			if slot.retired || len(slot.retiredGlobals) > 0 {
@@ -1131,6 +1145,7 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 				retired = append(retired, slot.retiredGlobals...)
 			}
 			if slot.checker != nil {
+				materializedDropped++
 				hasGlobalBaseline = true
 				retired = append(retired, slot.checker.GetGlobalDiagnostics()...)
 			}
@@ -1149,6 +1164,7 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 	for i := len(v.slots) - 1; i >= 0; i-- {
 		v.slots[i].mu.Unlock()
 	}
+	return slotsDropped, materializedDropped
 }
 
 func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {

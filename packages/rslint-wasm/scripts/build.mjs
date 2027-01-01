@@ -16,7 +16,7 @@ async function buildWorker() {
     target: 'es2020',
     write: true,
     format: 'iife',
-    sourcemap: 'inline',
+    minify: true,
     conditions: ['@typescript/source'],
     plugins: [polyfillNode()],
   });
@@ -34,6 +34,7 @@ async function buildBrowser() {
     target: 'es2020',
     format: 'esm',
     splitting: false,
+    minify: true,
     conditions: ['@typescript/source'],
     define: {
       WEB_WORKER_SOURCE_CODE: JSON.stringify(WEB_WORKER_SOURCE_CODE),

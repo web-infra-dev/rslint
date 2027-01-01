@@ -153,49 +153,6 @@ pub fn rpc_abort_slot(channel_id: u32, slot: u32) {
     }
 }
 
-/// Extract raw pointer + element count from a TypedArray without constructing
-/// Rust slices over potentially shared (`SharedArrayBuffer`) backing memory.
-unsafe fn typed_array_raw(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-    expected_type: napi::sys::napi_typedarray_type,
-    require_array_buffer: bool,
-) -> Result<(*mut u8, usize)> {
-    let mut ty = expected_type;
-    let mut len: usize = 0;
-    let mut data = ptr::null_mut();
-    let mut ab = ptr::null_mut();
-    let mut byte_offset: usize = 0;
-    napi::check_status!(
-        napi::sys::napi_get_typedarray_info(
-            env,
-            value,
-            &mut ty,
-            &mut len,
-            &mut data,
-            &mut ab,
-            &mut byte_offset,
-        ),
-        "expected TypedArray argument"
-    )?;
-    if ty != expected_type {
-        return Err(Error::from_reason("unexpected TypedArray element type"));
-    }
-    if require_array_buffer {
-        let mut is_ab = false;
-        napi::check_status!(
-            napi::sys::napi_is_arraybuffer(env, ab, &mut is_ab),
-            "failed to inspect TypedArray backing buffer"
-        )?;
-        if !is_ab {
-            return Err(Error::from_reason(
-                "RPC request buffer must be backed by an ArrayBuffer",
-            ));
-        }
-    }
-    Ok((data.cast::<u8>(), len))
-}
-
 struct ValidatedCallArgs<'a> {
     req_ptr: *const u8,
     req_len: usize,
@@ -216,23 +173,26 @@ unsafe fn validate_call_args<'a>(
     cancel_flag: Unknown<'a>,
     status_out: Unknown<'a>,
 ) -> Result<ValidatedCallArgs<'a>> {
-    let (req_ptr, req_cap) = typed_array_raw(
+    let (req_ptr, req_cap) = crate::typed_array_raw(
         env.raw(),
         req_buf.raw(),
         napi::sys::TypedarrayType::uint8_array,
         true,
+        "RPC request buffer",
     )?;
-    let (cancel_ptr, cancel_len) = typed_array_raw(
+    let (cancel_ptr, cancel_len) = crate::typed_array_raw(
         env.raw(),
         cancel_flag.raw(),
         napi::sys::TypedarrayType::int32_array,
         false,
+        "RPC cancelFlag",
     )?;
-    let (status_ptr, status_len) = typed_array_raw(
+    let (status_ptr, status_len) = crate::typed_array_raw(
         env.raw(),
         status_out.raw(),
         napi::sys::TypedarrayType::int32_array,
         false,
+        "RPC statusOut",
     )?;
 
     let req_len = req_len as usize;

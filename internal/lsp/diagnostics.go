@@ -10,12 +10,12 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // documentProgressiveDiagnostics implements the presentation and asynchronous
@@ -337,7 +337,7 @@ func (s *Server) prepareDiagnostics(ctx context.Context, uri lsproto.DocumentUri
 		// Freeze dependency identities before returning to the message loop.
 		// Missing files and parents can later be opened from either side of an
 		// alias, and a moved alias must not reinterpret an earlier observation.
-		identities := cachedvfs.From(provider.sourceOnlyInputs.Inner)
+		identities := hostfs.CachedFS(provider.sourceOnlyInputs.Inner)
 		for _, path := range lookups.seenFiles {
 			identity := config.FreezeFileIdentity(path, identities)
 			physical := identity.CanonicalPath

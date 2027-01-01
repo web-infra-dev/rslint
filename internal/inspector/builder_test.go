@@ -2,6 +2,7 @@ package inspector
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1343,4 +1344,79 @@ export const ref = pair;
 			t.Fatalf("expected second globalThis symbol in tuple to have Truncated=true (entries=%d, firstExports=%d, secondExports=%d), got %+v", state.symbolEntries, len(firstSym.Exports), len(secondSym.Exports), secondSym)
 		}
 	})
+}
+
+func TestGetFlagNamesDeterministicAndZeroAllocOnEmpty(t *testing.T) {
+	if got := GetNodeFlagNames(0); got != nil {
+		t.Fatalf("GetNodeFlagNames(0) = %v, want nil", got)
+	}
+	if got := GetTypeFlagNames(0); got != nil {
+		t.Fatalf("GetTypeFlagNames(0) = %v, want nil", got)
+	}
+	if got := GetObjectFlagNames(0); got != nil {
+		t.Fatalf("GetObjectFlagNames(0) = %v, want nil", got)
+	}
+	if got := GetSymbolFlagNames(0); got != nil {
+		t.Fatalf("GetSymbolFlagNames(0) = %v, want nil", got)
+	}
+	if got := GetCheckFlagNames(0); got != nil {
+		t.Fatalf("GetCheckFlagNames(0) = %v, want nil", got)
+	}
+	if got := GetFlowFlagNames(0); got != nil {
+		t.Fatalf("GetFlowFlagNames(0) = %v, want nil", got)
+	}
+	if got := GetSignatureFlagNames(0); got != nil {
+		t.Fatalf("GetSignatureFlagNames(0) = %v, want nil", got)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = GetNodeFlagNames(0)
+		_ = GetTypeFlagNames(0)
+		_ = GetObjectFlagNames(0)
+		_ = GetSymbolFlagNames(0)
+		_ = GetCheckFlagNames(0)
+		_ = GetFlowFlagNames(0)
+		_ = GetSignatureFlagNames(0)
+	}); allocs != 0 {
+		t.Fatalf("empty flag lookups allocated %.1f times, want 0", allocs)
+	}
+
+	nodeFlags := ast.NodeFlagsConst | ast.NodeFlagsAmbient | ast.NodeFlagsExportContext
+	wantNode := []string{"ast.NodeFlagsConst", "ast.NodeFlagsExportContext", "ast.NodeFlagsAmbient"}
+	typeFlags := checker.TypeFlagsString | checker.TypeFlagsUnion | checker.TypeFlagsNumber
+	wantType := []string{"checker.TypeFlagsString", "checker.TypeFlagsNumber", "checker.TypeFlagsUnion"}
+	objectFlags := checker.ObjectFlagsInterface | checker.ObjectFlagsAnonymous | checker.ObjectFlagsClass
+	wantObject := []string{"checker.ObjectFlagsClass", "checker.ObjectFlagsInterface", "checker.ObjectFlagsAnonymous"}
+	symbolFlags := ast.SymbolFlagsClass | ast.SymbolFlagsProperty | ast.SymbolFlagsFunction
+	wantSymbol := []string{"ast.SymbolFlagsProperty", "ast.SymbolFlagsFunction", "ast.SymbolFlagsClass"}
+	checkFlags := ast.CheckFlagsReadonly | ast.CheckFlagsInstantiated | ast.CheckFlagsLate
+	wantCheck := []string{"ast.CheckFlagsInstantiated", "ast.CheckFlagsReadonly", "ast.CheckFlagsLate"}
+	flowFlags := ast.FlowFlagsAssignment | ast.FlowFlagsStart | ast.FlowFlagsReferenced | ast.FlowFlagsShared
+	wantFlow := []string{"ast.FlowFlagsStart", "ast.FlowFlagsAssignment"}
+	sigFlags := checker.SignatureFlagsAbstract | checker.SignatureFlagsConstruct
+	wantSig := []string{"checker.SignatureFlagsConstruct", "checker.SignatureFlagsAbstract"}
+
+	for range 16 {
+		if got := GetNodeFlagNames(nodeFlags); !slices.Equal(got, wantNode) {
+			t.Fatalf("GetNodeFlagNames = %v, want %v", got, wantNode)
+		}
+		if got := GetTypeFlagNames(typeFlags); !slices.Equal(got, wantType) {
+			t.Fatalf("GetTypeFlagNames = %v, want %v", got, wantType)
+		}
+		if got := GetObjectFlagNames(objectFlags); !slices.Equal(got, wantObject) {
+			t.Fatalf("GetObjectFlagNames = %v, want %v", got, wantObject)
+		}
+		if got := GetSymbolFlagNames(symbolFlags); !slices.Equal(got, wantSymbol) {
+			t.Fatalf("GetSymbolFlagNames = %v, want %v", got, wantSymbol)
+		}
+		if got := GetCheckFlagNames(checkFlags); !slices.Equal(got, wantCheck) {
+			t.Fatalf("GetCheckFlagNames = %v, want %v", got, wantCheck)
+		}
+		if got := GetFlowFlagNames(flowFlags); !slices.Equal(got, wantFlow) {
+			t.Fatalf("GetFlowFlagNames = %v, want %v", got, wantFlow)
+		}
+		if got := GetSignatureFlagNames(sigFlags); !slices.Equal(got, wantSig) {
+			t.Fatalf("GetSignatureFlagNames = %v, want %v", got, wantSig)
+		}
+	}
 }

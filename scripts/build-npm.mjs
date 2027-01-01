@@ -53,7 +53,7 @@ async function build_tsgo_server() {
     const outputDir = `npm/tsgo/${nodeOs}-${nodeArch}/lib`;
     const ext = platform.os === 'windows' ? '.exe' : '';
     fs.mkdirSync(outputDir, { recursive: true });
-    await $`GOOS=${platform.os} GOARCH=${platform.arch} go build -o ${outputDir}/tsgo${ext} ./cmd/tsgo`;
+    await $`GOOS=${platform.os} GOARCH=${platform.arch} go build -trimpath -gcflags=all=-dwarf=false -ldflags="-s -w" -o ${outputDir}/tsgo${ext} ./cmd/tsgo`;
   }
 }
 

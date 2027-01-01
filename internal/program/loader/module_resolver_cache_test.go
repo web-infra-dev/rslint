@@ -1,7 +1,6 @@
 package loader
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -180,7 +179,7 @@ func TestModuleResolverEffectiveDirBoundariesAndParity(t *testing.T) {
 		},
 		TypingsLocation: tspath.RootedDirectoryPathFromAbsolute(root + "/global-typings"),
 	}
-	accel := newProgramModuleResolver(opts)
+	accel := hostfs.NewProgramModuleResolver(opts)
 	plain := module.NewResolver(opts)
 
 	cases := []struct {
@@ -243,7 +242,7 @@ func TestModuleResolverDeepDirectoryDeduplication(t *testing.T) {
 	}
 
 	fs := newModuleResCountingFS(files)
-	resolver := newProgramModuleResolver(module.ResolverOptions{
+	resolver := hostfs.NewProgramModuleResolver(module.ResolverOptions{
 		Host:            &testResolutionHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 		CompilerOptions: &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindBundler},
 	})
@@ -283,14 +282,14 @@ func TestModuleResolverBypassTraceClassicRedirectAndDynamic(t *testing.T) {
 	t.Run("TraceResolution bypass preserves exact containingFile in traces", func(t *testing.T) {
 		t.Parallel()
 		fs := newModuleResCountingFS(files)
-		traceResolver := newProgramModuleResolver(module.ResolverOptions{
+		traceResolver := hostfs.NewProgramModuleResolver(module.ResolverOptions{
 			Host: &testResolutionHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 			CompilerOptions: &core.CompilerOptions{
 				ModuleResolution: core.ModuleResolutionKindBundler,
 				TraceResolution:  core.TSTrue,
 			},
 		})
-		if _, wrapped := traceResolver.(*acceleratingModuleResolver); wrapped {
+		if _, isDefault := traceResolver.(*module.DefaultResolver); !isDefault {
 			t.Fatal("TraceResolution=true must bypass acceleratingModuleResolver")
 		}
 		f1 := tspath.RootedFilePathFromAbsolute(root + "/src/a/f1.ts")
@@ -314,33 +313,43 @@ func TestModuleResolverBypassTraceClassicRedirectAndDynamic(t *testing.T) {
 	t.Run("ModuleResolutionKindClassic bypass", func(t *testing.T) {
 		t.Parallel()
 		fs := newModuleResCountingFS(files)
-		classicResolver := newProgramModuleResolver(module.ResolverOptions{
+		classicResolver := hostfs.NewProgramModuleResolver(module.ResolverOptions{
 			Host: &testResolutionHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 			CompilerOptions: &core.CompilerOptions{
 				ModuleResolution: core.ModuleResolutionKindClassic,
 			},
 		})
-		if _, wrapped := classicResolver.(*acceleratingModuleResolver); wrapped {
+		if _, isDefault := classicResolver.(*module.DefaultResolver); !isDefault {
 			t.Fatal("ModuleResolutionKindClassic must bypass acceleratingModuleResolver")
 		}
 	})
 
 	t.Run("typed-nil ParsedCommandLine does not disable canonicalization", func(t *testing.T) {
 		t.Parallel()
+		fs := newModuleResCountingFS(files)
+		resolver := hostfs.NewProgramModuleResolver(module.ResolverOptions{
+			Host:            &testResolutionHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
+			CompilerOptions: &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindBundler},
+		})
 		var nilPCL *tsoptions.ParsedCommandLine
 		var ref module.ResolvedProjectReference = nilPCL
-		if hasRedirectedReference(ref) {
-			t.Fatal("typed-nil *tsoptions.ParsedCommandLine should not count as an active redirect")
+		f1 := tspath.RootedFilePathFromAbsolute(root + "/src/a/f1.ts")
+		f2 := tspath.RootedFilePathFromAbsolute(root + "/src/b/f2.ts")
+		if _, _, err := resolver.ResolveModuleName("dep", f1, core.ResolutionModeESM, ref); err != nil {
+			t.Fatalf("ResolveModuleName(f1): %v", err)
 		}
-		if hasRedirectedReference(nil) {
-			t.Fatal("nil interface should not count as an active redirect")
+		if _, _, err := resolver.ResolveModuleName("dep", f2, core.ResolutionModeESM, ref); err != nil {
+			t.Fatalf("ResolveModuleName(f2): %v", err)
+		}
+		if probes := fs.fileExistsCount(root + "/node_modules/dep/index.d.ts"); probes != 1 {
+			t.Fatalf("typed-nil redirect broke canonicalization: probes=%d, want 1", probes)
 		}
 	})
 
 	t.Run("encoded dynamic file paths bypass canonicalization", func(t *testing.T) {
 		t.Parallel()
 		fs := newModuleResCountingFS(files)
-		resolver := newProgramModuleResolver(module.ResolverOptions{
+		resolver := hostfs.NewProgramModuleResolver(module.ResolverOptions{
 			Host:            &testResolutionHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 			CompilerOptions: &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindBundler},
 		})
@@ -370,7 +379,7 @@ func TestModuleResolverSingleFlightDeduplicationUnderConcurrency(t *testing.T) {
 	}
 
 	fs := newModuleResCountingFS(files)
-	resolver := newProgramModuleResolver(module.ResolverOptions{
+	resolver := hostfs.NewProgramModuleResolver(module.ResolverOptions{
 		Host:            &testResolutionHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 		CompilerOptions: &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindBundler},
 	})
@@ -402,68 +411,6 @@ func TestModuleResolverSingleFlightDeduplicationUnderConcurrency(t *testing.T) {
 	}
 	if probes := fs.fileExistsCount(root + "/node_modules/dep/index.d.ts"); probes != 1 {
 		t.Fatalf("dep/index.d.ts FileExists count under %d concurrent workers = %d, want 1", workers, probes)
-	}
-}
-
-func TestSingleFlightCachePropagatesErrorsAndRetriesAfterFailure(t *testing.T) {
-	t.Parallel()
-
-	var cache singleFlightCache[string, int]
-	boom := errors.New("transient resolution failure")
-
-	const workers = 8
-	leaderEntered := make(chan struct{})
-	releaseLeader := make(chan struct{})
-	var calls atomic.Int32
-	var wg sync.WaitGroup
-	errs := make([]error, workers)
-	wg.Go(func() {
-		_, err := cache.getOrCompute("k", nil, func() (int, error) {
-			if calls.Add(1) == 1 {
-				close(leaderEntered)
-				<-releaseLeader
-			}
-			return 0, boom
-		})
-		errs[0] = err
-	})
-	<-leaderEntered
-	followersStarted := make(chan struct{}, workers-1)
-	for i := 1; i < workers; i++ {
-		idx := i
-		wg.Go(func() {
-			followersStarted <- struct{}{}
-			_, err := cache.getOrCompute("k", nil, func() (int, error) {
-				calls.Add(1)
-				return 0, boom
-			})
-			errs[idx] = err
-		})
-	}
-	for range workers - 1 {
-		<-followersStarted
-	}
-	close(releaseLeader)
-	wg.Wait()
-
-	for i, err := range errs {
-		if !errors.Is(err, boom) {
-			t.Fatalf("worker %d err = %v, want %v", i, err, boom)
-		}
-	}
-
-	val, err := cache.getOrCompute("k", nil, func() (int, error) {
-		return 42, nil
-	})
-	if err != nil || val != 42 {
-		t.Fatalf("retry after failure = (%d, %v), want (42, nil)", val, err)
-	}
-	cachedVal, cachedErr := cache.getOrCompute("k", nil, func() (int, error) {
-		t.Fatal("cache hit unexpectedly re-ran compute")
-		return 0, nil
-	})
-	if cachedErr != nil || cachedVal != 42 {
-		t.Fatalf("cached lookup = (%d, %v), want (42, nil)", cachedVal, cachedErr)
 	}
 }
 
@@ -1181,7 +1128,7 @@ func BenchmarkProgramModuleResolverMultiSubdir(b *testing.B) {
 	b.Run("direct-resolve/accelerated", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			r := newProgramModuleResolver(module.ResolverOptions{
+			r := hostfs.NewProgramModuleResolver(module.ResolverOptions{
 				Host:            &testResolutionHost{fs: diskFS, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 				CompilerOptions: &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindBundler},
 			})

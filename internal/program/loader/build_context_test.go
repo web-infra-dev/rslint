@@ -4656,3 +4656,58 @@ func TestPlanLoadsProjectKeyClearedOnMidBuildSnapshotRotation(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionNewReadThroughASTSessionReusesWithoutMutatingParent(t *testing.T) {
+	t.Parallel()
+
+	root := "/read-through"
+	baseFS := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+		root + "/tsconfig.json": `{"compilerOptions":{"noLib":true},"include":["a.ts","shared.ts"]}`,
+		root + "/shared.ts":     `export const shared = 1;`,
+		root + "/a.ts":          `import { shared } from "./shared"; export const a = shared;`,
+	})
+	parent := NewSession(baseFS)
+	defer parent.ReleaseBuildCache()
+
+	parentProg, err := parent.context.createProjectProgram(true, root, "tsconfig.json")
+	if err != nil {
+		t.Fatalf("parent createProjectProgram: %v", err)
+	}
+	parentShared := parentProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(root + "/shared.ts"))
+	parentA := parentProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(root + "/a.ts"))
+	if parentShared == nil || parentA == nil {
+		t.Fatal("parent program missing expected source files")
+	}
+
+	localFS := hostfs.NewOverlayVFS(baseFS, map[string]string{
+		root + "/a.ts": `import { shared } from "./shared"; export const a = shared + 1;`,
+	})
+	local := parent.NewReadThroughASTSession(localFS)
+	localProg, err := local.context.createProjectProgram(true, root, "tsconfig.json")
+	if err != nil {
+		t.Fatalf("local createProjectProgram: %v", err)
+	}
+	localShared := localProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(root + "/shared.ts"))
+	localA := localProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(root + "/a.ts"))
+	if localShared != parentShared {
+		t.Fatal("read-through session did not reuse unchanged shared.ts AST from parent ParseCache")
+	}
+	if localA == nil || localA == parentA || !strings.Contains(localA.Text(), "shared + 1") {
+		t.Fatal("read-through session did not parse locally overridden a.ts")
+	}
+
+	// Releasing local's build cache must not evict or mutate parent's ParseCache.
+	local.ReleaseBuildCache()
+	local.InvalidateSourceSnapshots()
+
+	parentProg2, err := parent.context.createProjectProgram(true, root, "tsconfig.json")
+	if err != nil {
+		t.Fatalf("second parent createProjectProgram: %v", err)
+	}
+	if got := parentProg2.GetSourceFile(tspath.RootedFilePathFromAbsolute(root + "/shared.ts")); got != parentShared {
+		t.Fatal("local.ReleaseBuildCache() evicted parent ParseCache entry for shared.ts")
+	}
+	if got := parentProg2.GetSourceFile(tspath.RootedFilePathFromAbsolute(root + "/a.ts")); got != parentA {
+		t.Fatal("local.ReleaseBuildCache() evicted or mutated parent ParseCache entry for a.ts")
+	}
+}
