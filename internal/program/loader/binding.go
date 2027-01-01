@@ -29,6 +29,8 @@ type LoadResult struct {
 	// ProgramRootIdentities is the optional immutable projection requested by
 	// ProjectBuildRequest.IncludeProgramRootIdentities.
 	ProgramRootIdentities []string
+
+	exactSourceTargets map[string]struct{}
 }
 
 func rootedFilePathsToStrings(paths []tspath.RootedFilePath) []string {
@@ -79,18 +81,51 @@ func seedCanonicalTargetIdentityHints(
 	}
 }
 
-func storeSourceTargetMapping(
-	mapping map[string]target.File,
+func (b *LoadResult) storeSourceTargetMapping(
 	sourcePath string,
 	canonicalSourcePath string,
-	target target.File,
+	lintTarget target.File,
+) {
+	if b == nil {
+		return
+	}
+	if b.LintTargetBySourcePath == nil {
+		b.LintTargetBySourcePath = make(map[string]target.File)
+	}
+	if b.exactSourceTargets == nil {
+		b.exactSourceTargets = make(map[string]struct{})
+	}
+	storeSourceTargetMapping(
+		b.LintTargetBySourcePath,
+		b.exactSourceTargets,
+		sourcePath,
+		canonicalSourcePath,
+		lintTarget,
+	)
+}
+
+func storeSourceTargetMapping(
+	mapping map[string]target.File,
+	exactKeys map[string]struct{},
+	sourcePath string,
+	canonicalSourcePath string,
+	lintTarget target.File,
 ) {
 	if mapping == nil {
 		return
 	}
-	mapping[exactPathID(sourcePath)] = target
+	sourceID := exactPathID(sourcePath)
+	mapping[sourceID] = lintTarget
+	if exactKeys != nil {
+		exactKeys[sourceID] = struct{}{}
+	}
 	if canonicalSourcePath != "" {
-		mapping[exactPathID(canonicalSourcePath)] = target
+		canonicalID := exactPathID(canonicalSourcePath)
+		if canonicalID != sourceID {
+			if _, hasExact := exactKeys[canonicalID]; !hasExact {
+				mapping[canonicalID] = lintTarget
+			}
+		}
 	}
 }
 
@@ -567,7 +602,7 @@ func (s *Session) appendCompatibilityProgramsWithOptions(
 			}
 			sourcePath := sourceFile.FileName().AsString()
 			binding.TargetsByProgram[programIndex] = append(binding.TargetsByProgram[programIndex], sourcePath)
-			storeSourceTargetMapping(binding.LintTargetBySourcePath, sourcePath, target.CanonicalPath, target)
+			binding.storeSourceTargetMapping(sourcePath, target.CanonicalPath, target)
 		}
 	}
 	return nil
@@ -580,6 +615,7 @@ func finalizeResult(binding *LoadResult) {
 			binding.Programs[i].ConfigureReclaimableTargets(len(binding.TargetsByProgram[i]), binding.TargetsByProgram[i])
 		}
 	}
+	binding.exactSourceTargets = nil
 	if len(binding.LintTargetBySourcePath) == 0 {
 		binding.LintTargetBySourcePath = nil
 	}

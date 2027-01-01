@@ -5267,7 +5267,7 @@ func TestLazyModuleResolutionForTargetLoadCLIAndPlanLoads(t *testing.T) {
 			"package.json":                       `{"name":"loader-canon-eager","version":"1.0.0","type":"module"}`,
 			"node_modules/lazy-pkg/package.json": `{"name":"lazy-pkg","version":"1.0.0","main":"./index.js"}`,
 			"node_modules/lazy-pkg/index.js":     "export const v = 1;\n",
-			"tsconfig.json":                      `{"compilerOptions":{"noLib":true},"files":["link.ts"]}`,
+			"tsconfig.json":                      `{"compilerOptions":{"noLib":true},"files":["real.ts"]}`,
 			"real.ts":                            "import { v } from 'lazy-pkg';\nexport const x = v;\n",
 		})
 		if err := os.Symlink(filepath.Join(filepath.FromSlash(dir), "real.ts"), filepath.Join(filepath.FromSlash(dir), "link.ts")); err != nil {
@@ -5598,7 +5598,7 @@ func TestSkipSourceBindingLoadCLIAndPlanLoads(t *testing.T) {
 		}
 		dir := tspath.NormalizePath(rawDir)
 		writeProgramTestFiles(t, dir, map[string]string{
-			"tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["link.ts"]}`,
+			"tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["real.ts"]}`,
 			"real.ts":       "export const x = 1;\n",
 		})
 		if err := os.Symlink(filepath.Join(filepath.FromSlash(dir), "real.ts"), filepath.Join(filepath.FromSlash(dir), "link.ts")); err != nil {
@@ -5610,9 +5610,10 @@ func TestSkipSourceBindingLoadCLIAndPlanLoads(t *testing.T) {
 		realTarget := testLintTarget(base, dir, realPath)
 		linkTarget := testLintTarget(base, dir, linkPath)
 		decl := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"tsconfig.json"}}
-		// realTarget is unbound and skips binding, while linkTarget is bound to
-		// tsconfig.json and overwrites real.ts's canonical entry in
-		// LintTargetBySourcePath with a target that requires binding.
+		// realTarget is unbound and skips binding, while linkTarget binds to
+		// tsconfig.json's real.ts SourceFile via canonical lookup and overwrites
+		// real.ts's exact entry in LintTargetBySourcePath with a target that
+		// requires binding.
 		plan := target.Plan{Files: []target.File{realTarget, linkTarget}}
 		policies := map[target.File]rslintconfig.ProjectPolicy{
 			realTarget: {ProjectDisabled: true},

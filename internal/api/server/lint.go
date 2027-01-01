@@ -554,6 +554,10 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	} else {
 		programSession = loader.NewSession(sourceFS)
 	}
+	defer func() {
+		programSession.ReleaseBuildCache()
+		programSession.InvalidateSourceSnapshots()
+	}()
 	// A plain API lint only needs type information when at least one target is
 	// selected. The stable target/config plan is reused while each source
 	// snapshot gets a fresh request-local Program generation.
@@ -573,7 +577,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		return session.LoadCLI(projects, plan, configDirectory, false)
 	}
 	buildBinding := func(session *loader.Session) (loader.LoadResult, error) {
-		return buildBindingFor(session, projectRequest, targetPlan, req.Fix, false)
+		return buildBindingFor(session, projectRequest, targetPlan, true, false)
 	}
 
 	var resolvePluginCwd func() (string, error)
@@ -756,6 +760,10 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 				return loader.LoadResult{}, nil, reconcileErr
 			}
 			if len(reconciled.Programs) > 0 {
+				if h != nil && h.onReconcileProgram != nil {
+					h.onReconcileProgram(binding.Programs[programIndex], reconciled.Programs[0])
+				}
+				originalProgramCount := len(binding.Programs)
 				binding.Programs[programIndex] = reconciled.Programs[0]
 				binding.TargetsByProgram[programIndex] = reconciled.TargetsByProgram[0]
 				for extraIndex := 1; extraIndex < len(reconciled.Programs); extraIndex++ {
@@ -765,7 +773,29 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 				if binding.LintTargetBySourcePath == nil {
 					binding.LintTargetBySourcePath = make(map[string]target.File, len(reconciled.LintTargetBySourcePath))
 				}
-				maps.Copy(binding.LintTargetBySourcePath, reconciled.LintTargetBySourcePath)
+				exactReconciled := make(map[string]struct{}, len(reconciled.LintTargetBySourcePath))
+				for _, sourcePaths := range reconciled.TargetsByProgram {
+					for _, sourcePath := range sourcePaths {
+						exactReconciled[rslintconfig.ExactPathID(sourcePath)] = struct{}{}
+					}
+				}
+				exactOther := make(map[string]struct{})
+				for otherIdx, sourcePaths := range binding.TargetsByProgram {
+					if otherIdx == programIndex || otherIdx >= originalProgramCount {
+						continue
+					}
+					for _, sourcePath := range sourcePaths {
+						exactOther[rslintconfig.ExactPathID(sourcePath)] = struct{}{}
+					}
+				}
+				for key, lintTarget := range reconciled.LintTargetBySourcePath {
+					if _, isReconciledExact := exactReconciled[key]; !isReconciledExact {
+						if _, isOtherExact := exactOther[key]; isOtherExact {
+							continue
+						}
+					}
+					binding.LintTargetBySourcePath[key] = lintTarget
+				}
 			}
 			if reconciledTargets == nil {
 				reconciledTargets = make(map[string]struct{}, len(mismatches))
@@ -779,7 +809,10 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	provider := &apiGenerationProvider{
 		initial: func(context.Context) (linter.Generation, error) {
 			if !req.Fix {
-				defer programSession.InvalidateSourceSnapshots()
+				defer func() {
+					programSession.ReleaseBuildCache()
+					programSession.InvalidateSourceSnapshots()
+				}()
 			}
 			binding, err := buildBinding(programSession)
 			if err != nil {
@@ -851,7 +884,11 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	}
 	if !req.Fix {
 		provider.loads = func(ctx context.Context) ([]linter.GenerationLoad, error) {
-			loads, err := programSession.PlanLoads(projectRequest, configDirectory, false)
+			planReq := projectRequest
+			if len(directFileContents) > 0 {
+				planReq.RetainBuildCache = true
+			}
+			loads, err := programSession.PlanLoads(planReq, configDirectory, false)
 			if err != nil {
 				return nil, err
 			}
@@ -909,10 +946,8 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		pipelineRequest = linter.NewLintRequest(provider, policy, dispatch)
 	}
 	pipelineResult, err := linter.RunPipeline(ctx, pipelineRequest)
-	if req.Fix {
-		programSession.ReleaseBuildCache()
-		programSession.InvalidateSourceSnapshots()
-	}
+	programSession.ReleaseBuildCache()
+	programSession.InvalidateSourceSnapshots()
 	for _, pluginRecord := range pipelineResult.PluginOutcomes() {
 		reportEslintPluginDispatchOutcome(linter.EslintPluginDispatchOutcome{
 			Notices:       pluginRecord.Notices,
@@ -1085,6 +1120,9 @@ func wrapLoadsWithReconciliation(
 			defer func() {
 				if !finished.Swap(true) && remaining.Add(-1) == 0 {
 					pinned.Store(nil)
+					if session != nil {
+						session.ReleaseBuildCache()
+					}
 				}
 			}()
 			binding, loadErr := loadFn()

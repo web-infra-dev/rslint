@@ -29,6 +29,9 @@ type Handler struct {
 	// onReconcileRebuild is an optional test hook invoked whenever
 	// reconcileBinding rebuilds a Program locally to resolve target mismatches.
 	onReconcileRebuild func()
+	// onReconcileProgram is an optional test hook invoked with the original and
+	// locally reconciled Programs whenever reconcileBinding replaces a Program.
+	onReconcileProgram func(before, after *lintprogram.Program)
 }
 
 func (h *Handler) HandlePluginTypeServices(ctx context.Context, msg *ipc.Message) (any, error) {

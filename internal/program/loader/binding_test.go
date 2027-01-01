@@ -634,7 +634,7 @@ func TestProgramFileIndex_UsesTspathIdentityAcrossFilesystemRoots(t *testing.T) 
 func TestSourceTargetMappingWindowsDrive(t *testing.T) {
 	want := target.File{PathIdentity: rslintconfig.PathIdentity{Path: "c:/Repo/link.ts"}}
 	mapping := make(map[string]target.File)
-	storeSourceTargetMapping(mapping, "C:/Repo/link.ts", "C:/Physical/a.ts", want)
+	storeSourceTargetMapping(mapping, make(map[string]struct{}), "C:/Repo/link.ts", "C:/Physical/a.ts", want)
 	cfg := rslintconfig.RslintConfig{{
 		Files: []string{"link.ts"},
 		Rules: rslintconfig.Rules{"no-debugger": "error"},
@@ -657,6 +657,39 @@ func TestSourceTargetMappingWindowsDrive(t *testing.T) {
 		if got := resolver.EnabledRulesForSourcePath(path); len(got) != 1 || got[0].Name != "no-debugger" {
 			t.Errorf("source mapping %q lost the target's configured rule: %v", path, configuredRuleNameSet(got))
 		}
+	}
+}
+
+func TestSourceTargetMappingExactPrecedenceOverCanonical(t *testing.T) {
+	t.Parallel()
+
+	targetA := target.File{PathIdentity: rslintconfig.PathIdentity{Path: "/repo/a.ts", CanonicalPath: "/repo/c.ts"}}
+	targetZ := target.File{PathIdentity: rslintconfig.PathIdentity{Path: "/repo/z.ts", CanonicalPath: "/repo/a.ts"}}
+
+	for _, tc := range []struct {
+		name  string
+		order []target.File
+	}{
+		{name: "exact before canonical alias", order: []target.File{targetA, targetZ}},
+		{name: "canonical alias before exact", order: []target.File{targetZ, targetA}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var binding LoadResult
+			for _, file := range tc.order {
+				binding.storeSourceTargetMapping(file.Path, file.CanonicalPath, file)
+			}
+			finalizeResult(&binding)
+			if got := binding.LintTargetBySourcePath[exactPathID("/repo/a.ts")]; got != targetA {
+				t.Fatalf("a.ts mapped to %+v, want %+v", got, targetA)
+			}
+			if got := binding.LintTargetBySourcePath[exactPathID("/repo/z.ts")]; got != targetZ {
+				t.Fatalf("z.ts mapped to %+v, want %+v", got, targetZ)
+			}
+			if got := binding.LintTargetBySourcePath[exactPathID("/repo/c.ts")]; got != targetA {
+				t.Fatalf("c.ts mapped to %+v, want %+v", got, targetA)
+			}
+		})
 	}
 }
 
