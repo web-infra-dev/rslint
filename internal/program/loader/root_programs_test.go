@@ -2557,8 +2557,8 @@ func TestPlanLoadsStreamedNonUniverseSharedResolverAndGCReclamation(t *testing.T
 			if got := cache.get(wrappedHost, opts, batchResolverVersion{epoch: 1}); got != nil {
 				t.Fatalf("expected nil shared resolver for wrapped non-comparable FS, got %p", got)
 			}
-			if sameComparableFS(wrapped, wrapped) || sameComparableFS(baseFS, wrapped) || sameComparableFS(wrapped, baseFS) {
-				t.Fatal("sameComparableFS returned true for wrapped non-comparable FS")
+			if hostfs.SameComparableFS(wrapped, wrapped) || hostfs.SameComparableFS(baseFS, wrapped) || hostfs.SameComparableFS(wrapped, baseFS) {
+				t.Fatal("SameComparableFS returned true for wrapped non-comparable FS")
 			}
 			t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
 			wrapSession := NewSession(wrapped)

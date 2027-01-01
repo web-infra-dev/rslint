@@ -1,15 +1,29 @@
-package loader
+package hostfs
 
 import (
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/module"
+	"github.com/microsoft/TypeScript/tsc/shim/packagejson"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
+)
+
+// ProgramModuleResolver extends [module.Resolver] with package.json scope
+// lookup supported by both [*module.DefaultResolver] and resolvers returned by
+// [NewProgramModuleResolver] / [WrapProgramModuleResolver].
+type ProgramModuleResolver interface {
+	module.Resolver
+	GetPackageScopeForPath(directory tspath.RootedDirectoryPath) *packagejson.InfoCacheEntry
+}
+
+var (
+	_ ProgramModuleResolver = (*module.DefaultResolver)(nil)
+	_ ProgramModuleResolver = (*acceleratingModuleResolver)(nil)
 )
 
 type effectiveDirCache struct {
@@ -22,72 +36,56 @@ type localModuleResKey struct {
 	mode         core.ResolutionMode
 }
 
-type singleFlightEntry[V any] struct {
-	once sync.Once
-	done atomic.Bool
-	val  V
-	err  error
+type localModuleResResult struct {
+	resolved *module.ResolvedModule
+	err      error
 }
 
-type singleFlightCache[K comparable, V any] struct {
-	entries sync.Map // K -> *singleFlightEntry[V]
-}
-
-func (c *singleFlightCache[K, V]) getOrCompute(
-	key K,
-	cloneKey func(K) K,
-	compute func() (V, error),
-) (V, error) {
-	var entry *singleFlightEntry[V]
-	if cached, ok := c.entries.Load(key); ok {
-		entry = cached.(*singleFlightEntry[V]) //nolint:forcetypeassert // Private map stores only *singleFlightEntry[V].
-		if entry.done.Load() {
-			return entry.val, entry.err
-		}
-	} else {
-		if cloneKey != nil {
-			key = cloneKey(key)
-		}
-		actual, _ := c.entries.LoadOrStore(key, &singleFlightEntry[V]{})
-		entry = actual.(*singleFlightEntry[V]) //nolint:forcetypeassert // Private map stores only *singleFlightEntry[V].
-	}
-	entry.once.Do(func() {
-		defer func() {
-			if !entry.done.Load() {
-				c.entries.CompareAndDelete(key, entry)
-			}
-		}()
-		entry.val, entry.err = compute()
-		if entry.err != nil {
-			c.entries.CompareAndDelete(key, entry)
-		}
-		entry.done.Store(true)
-	})
-	if !entry.done.Load() {
-		return compute()
-	}
-	return entry.val, entry.err
-}
-
-// newProgramModuleResolver wraps TypeScript's per-Program DefaultResolver with
-// non-relative ancestor-directory canonicalization and single-flight
-// deduplication scoped strictly to one Program. Each Program retains its own
+// NewProgramModuleResolverWithScope wraps TypeScript's per-Program
+// DefaultResolver with non-relative ancestor-directory canonicalization and
+// single-flight deduplication scoped strictly to one Program, returning the
+// stronger [ProgramModuleResolver] interface. Each Program retains its own
 // private packagejson.InfoCache and resolution state, so sibling Programs never
 // share mutable caches or manifest entries.
-func newProgramModuleResolver(opts module.ResolverOptions) module.Resolver {
-	if opts.Host == nil || opts.Host.FS() == nil {
-		return module.NewResolver(opts)
+func NewProgramModuleResolverWithScope(opts module.ResolverOptions) ProgramModuleResolver {
+	if isNilInterface(opts.Host) || IsNilFS(opts.Host.FS()) {
+		return nil
 	}
-	if opts.CompilerOptions != nil && opts.CompilerOptions.TraceResolution.IsTrue() {
-		return module.NewResolver(opts)
+	inner := module.NewResolver(opts)
+	return WrapProgramModuleResolver(inner, opts.Host.FS(), opts.CompilerOptions, opts.TypingsLocation)
+}
+
+// NewProgramModuleResolver adapts [NewProgramModuleResolverWithScope] to the
+// exact [compiler.ProgramFactories.CreateModuleResolver] signature.
+func NewProgramModuleResolver(opts module.ResolverOptions) module.Resolver {
+	return NewProgramModuleResolverWithScope(opts)
+}
+
+// WrapProgramModuleResolver wraps an existing [*module.DefaultResolver] with
+// non-relative ancestor-directory canonicalization and single-flight
+// deduplication when node-like module resolution is active and tracing is off.
+func WrapProgramModuleResolver(
+	inner *module.DefaultResolver,
+	fs vfs.FS,
+	options *core.CompilerOptions,
+	typingsLocation tspath.RootedDirectoryPath,
+) ProgramModuleResolver {
+	if inner == nil {
+		return nil
 	}
-	if !isNodeLikeModuleResolution(opts.CompilerOptions) {
-		return module.NewResolver(opts)
+	if IsNilFS(fs) {
+		return inner
+	}
+	if options != nil && options.TraceResolution.IsTrue() {
+		return inner
+	}
+	if !isNodeLikeModuleResolution(options) {
+		return inner
 	}
 	return &acceleratingModuleResolver{
-		inner:           module.NewResolver(opts),
-		fs:              opts.Host.FS(),
-		typingsLocation: opts.TypingsLocation,
+		inner:           inner,
+		fs:              fs,
+		typingsLocation: typingsLocation,
 	}
 }
 
@@ -96,7 +94,7 @@ type acceleratingModuleResolver struct {
 	fs              vfs.FS
 	typingsLocation tspath.RootedDirectoryPath
 	effectiveDirs   effectiveDirCache
-	localCache      singleFlightCache[localModuleResKey, *module.ResolvedModule]
+	localCache      singleflight.Map[localModuleResKey, localModuleResResult]
 }
 
 var _ module.Resolver = (*acceleratingModuleResolver)(nil)
@@ -107,6 +105,10 @@ func (r *acceleratingModuleResolver) BaseDirectory() tspath.RootedDirectoryPath 
 
 func (r *acceleratingModuleResolver) GetResolutionData() *module.ResolutionData {
 	return r.inner.GetResolutionData()
+}
+
+func (r *acceleratingModuleResolver) GetPackageScopeForPath(directory tspath.RootedDirectoryPath) *packagejson.InfoCacheEntry {
+	return r.inner.GetPackageScopeForPath(directory)
 }
 
 func (r *acceleratingModuleResolver) ResolveTypeReferenceDirective(
@@ -156,18 +158,15 @@ func (r *acceleratingModuleResolver) resolveCanonicalNonRelative(
 		moduleName:   moduleName,
 		mode:         resolutionMode,
 	}
-	resolved, err := r.localCache.getOrCompute(
-		key,
-		func(k localModuleResKey) localModuleResKey {
-			k.moduleName = strings.Clone(k.moduleName)
-			return k
-		},
-		func() (*module.ResolvedModule, error) {
-			res, _, err := r.inner.ResolveModuleNameFromDirectory(moduleName, effDir, resolutionMode)
-			return res, err
-		},
-	)
-	return resolved, nil, err
+	if cached, ok := r.localCache.Load(key); ok {
+		return cached.resolved, nil, cached.err
+	}
+	key.moduleName = strings.Clone(key.moduleName)
+	res, _ := r.localCache.GetIf(key, func() (localModuleResResult, bool) {
+		resolved, _, err := r.inner.ResolveModuleNameFromDirectory(key.moduleName, key.effectiveDir, key.mode)
+		return localModuleResResult{resolved: resolved, err: err}, err == nil
+	})
+	return res.resolved, nil, res.err
 }
 
 func (c *effectiveDirCache) resolve(
@@ -179,18 +178,12 @@ func (c *effectiveDirCache) resolve(
 		return cached.(tspath.RootedDirectoryPath) //nolint:forcetypeassert // Private map stores only tspath.RootedDirectoryPath.
 	}
 	if isEffectiveDirBoundary(fs, dir, typingsLocation) {
-		cloned := tspath.RootedDirectoryPath(strings.Clone(dir.AsString()))
+		cloned := CloneRootedDirectoryPath(dir)
 		c.entries.Store(cloned, cloned)
 		return cloned
 	}
-	parent := dir.AsPath().Directory()
-	if parent == dir {
-		cloned := tspath.RootedDirectoryPath(strings.Clone(dir.AsString()))
-		c.entries.Store(cloned, cloned)
-		return cloned
-	}
-	result := c.resolve(fs, parent, typingsLocation)
-	clonedDir := tspath.RootedDirectoryPath(strings.Clone(dir.AsString()))
+	result := c.resolve(fs, dir.AsPath().Directory(), typingsLocation)
+	clonedDir := CloneRootedDirectoryPath(dir)
 	c.entries.Store(clonedDir, result)
 	return result
 }

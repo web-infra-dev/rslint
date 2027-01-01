@@ -9,11 +9,8 @@ import (
 	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	api "github.com/web-infra-dev/rslint/internal/api"
 	"github.com/web-infra-dev/rslint/internal/inspector"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -159,24 +156,26 @@ func getCachedProgram(sourceFileName, fileContent, compilerOptionsJSON string) (
 
 // createAndCacheProgram creates a new program and caches it
 func createAndCacheProgram(fileName, fileContent, compilerOptionsJSON string, compilerOptions map[string]any) (*compiler.Program, *ast.SourceFile, error) {
-	// Create a virtual filesystem with the provided file content
-	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-
-	fileContents := map[string]string{
-		fileName: fileContent,
-	}
-	fs = hostfs.NewOverlayVFS(fs, fileContents)
-
-	// Build tsconfig from request options or use defaults
+	// Build tsconfig from request options or use defaults and overlay both
+	// virtual files onto a single cached disk filesystem.
 	tsconfigContent := buildTsConfigContent(fileName, compilerOptions)
 	tsconfigPath := "/tsconfig.json"
-	fs = hostfs.NewOverlayVFS(fs, map[string]string{
+	fileContents := map[string]string{
+		fileName:     fileContent,
 		tsconfigPath: tsconfigContent,
-	})
+	}
+	fs := hostfs.NewOverlayVFS(hostfs.NewCachedDiskFS(), fileContents)
 
 	// Create compiler host and program
 	host := hostfs.CreateCompilerHost("/", fs)
-	program, err := hostfs.CreateProgram(false, fs, "/", tsconfigPath, host)
+	program, err := hostfs.CreateProgramWithFactories(
+		false,
+		fs,
+		"/",
+		tsconfigPath,
+		host,
+		compiler.ProgramFactories{CreateModuleResolver: hostfs.NewProgramModuleResolver},
+	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create program: %w", err)
 	}

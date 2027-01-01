@@ -282,10 +282,10 @@ func testParallelProgramFSPanicReleasesWaiterAndRetries(t *testing.T) {
 	if !loaded {
 		t.Fatal("owner flight is missing from the cache")
 	}
-	ownerFlight, ok := entry.(*sync.WaitGroup)
-	if !ok {
-		t.Fatalf("owner cache entry = %T, want *sync.WaitGroup", entry)
+	if _, completed := entry.(tspath.RootedPath); completed {
+		t.Fatalf("owner cache entry = %T (%q), want pending flight", entry, entry)
 	}
+	ownerFlight := entry
 
 	waiterResult := make(chan tspath.RootedPath, 1)
 	go func() { waiterResult <- cached.Realpath(path) }()

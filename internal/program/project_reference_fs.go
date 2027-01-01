@@ -2,15 +2,15 @@ package program
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/collections"
+	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/module"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
-
-type resolutionFSKey struct{}
 
 // projectReferenceDtsData snapshots the immutable project-reference output
 // declaration map in memory without performing filesystem I/O or retaining
@@ -40,27 +40,27 @@ type projectReferenceDtsFakingVfs struct {
 
 var _ vfs.FS = (*projectReferenceDtsFakingVfs)(nil)
 
-func (b *compilerBackend) projectReferenceDtsData() *projectReferenceDtsData {
-	if b.raw == nil || b.raw.Host() == nil || b.raw.Host().FS() == nil {
+func buildProjectReferenceDtsData(raw *compiler.Program) *projectReferenceDtsData {
+	if raw == nil || isNilInterface(raw.Host()) || hostfs.IsNilFS(raw.Host().FS()) {
 		return nil
 	}
-	if opts := b.raw.Options(); opts != nil && opts.DisableSourceOfProjectReferenceRedirect.IsTrue() {
+	if opts := raw.Options(); opts != nil && opts.DisableSourceOfProjectReferenceRedirect.IsTrue() {
 		return nil
 	}
-	caseSensitivity := b.raw.Host().FS().CaseSensitivity()
+	caseSensitivity := raw.Host().FS().CaseSensitivity()
 	var outputDtsToSource map[tspath.PathKey]tspath.RootedFilePath
 	var dtsDirectories []tspath.PathKey
 	var seenDirs map[tspath.PathKey]struct{}
 	activeChecked := false
 	active := false
-	b.raw.RangeResolvedProjectReference(func(_ tspath.PathKey, config *tsoptions.ParsedCommandLine, _ *tsoptions.ParsedCommandLine, _ int) bool {
+	raw.RangeResolvedProjectReference(func(_ tspath.PathKey, config *tsoptions.ParsedCommandLine, _ *tsoptions.ParsedCommandLine, _ int) bool {
 		if config == nil {
 			return true
 		}
 		if !activeChecked {
 			for sourcePath := range config.SourceToProjectReference() {
 				activeChecked = true
-				active = b.raw.IsSourceFromProjectReference(sourcePath)
+				active = raw.IsSourceFromProjectReference(sourcePath)
 				break
 			}
 			if activeChecked && !active {
@@ -104,7 +104,50 @@ func (b *compilerBackend) projectReferenceDtsData() *projectReferenceDtsData {
 	}
 }
 
-func (s *parsedBackend) projectReferenceDtsData() *projectReferenceDtsData { return nil }
+func (b *compilerBackend) projectReferenceDtsData() *projectReferenceDtsData {
+	b.cache.projectRefDtsOnce.Do(func() {
+		b.cache.projectRefDtsData = buildProjectReferenceDtsData(b.raw)
+	})
+	return b.cache.projectRefDtsData
+}
+
+func (b *compilerBackend) resolutionFS() vfs.FS {
+	b.resolutionFSOnce.Do(func() {
+		var baseFS vfs.FS
+		if host := b.raw.Host(); !isNilInterface(host) {
+			baseFS = host.FS()
+		}
+		if hostfs.IsNilFS(baseFS) {
+			return
+		}
+		if data := b.projectReferenceDtsData(); data != nil {
+			b.resFS = cachedvfs.From(&projectReferenceDtsFakingVfs{
+				FS:   baseFS,
+				data: data,
+			})
+			return
+		}
+		b.resFS = baseFS
+	})
+	return b.resFS
+}
+
+func (s *parsedBackend) resolutionFS() vfs.FS {
+	s.resolutionFSOnce.Do(func() {
+		if hostfs.IsNilFS(s.fs) {
+			return
+		}
+		if s.projectRefDts != nil {
+			s.resFS = cachedvfs.From(&projectReferenceDtsFakingVfs{
+				FS:   s.fs,
+				data: s.projectRefDts,
+			})
+			return
+		}
+		s.resFS = s.fs
+	})
+	return s.resFS
+}
 
 func (fs *projectReferenceDtsFakingVfs) toPathKey(path tspath.RootedPath) tspath.PathKey {
 	return fs.data.caseSensitivity.PathKey(path)
@@ -251,18 +294,5 @@ func (p *Program) ResolutionFS() vfs.FS {
 		return nil
 	}
 	p.noteExternalFSRead()
-	baseFS := p.source.fileSystem()
-	if baseFS == nil {
-		return nil
-	}
-	return Cached(p, resolutionFSKey{}, func() vfs.FS {
-		data := p.source.projectReferenceDtsData()
-		if data == nil {
-			return baseFS
-		}
-		return cachedvfs.From(&projectReferenceDtsFakingVfs{
-			FS:   baseFS,
-			data: data,
-		})
-	})
+	return p.source.resolutionFS()
 }

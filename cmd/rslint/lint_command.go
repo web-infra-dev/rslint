@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
@@ -418,8 +417,8 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	projectRequest.Targets = targetPlan
 	projectRequest.Policies = projectPolicies
 	if !typeCheck && !typeCheckOnly && configResolver != nil {
-		projectRequest.LazyModuleResolutionForTarget = newLazyModuleResolutionPredicate(configResolver)
-		projectRequest.SkipSourceBinding = newSkipSourceBindingPredicate(configResolver)
+		projectRequest.LazyModuleResolutionForTarget = configResolver.LazyModuleResolutionPredicate()
+		projectRequest.SkipSourceBinding = configResolver.SkipSourceBindingPredicate()
 	}
 	// Freeze IO before constructing source/metadata caches. Program names stay
 	// lexical, while every generation reads the same planned physical inputs.
@@ -798,72 +797,4 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		return 1
 	}
 	return 0
-}
-
-// newLazyModuleResolutionPredicate returns a concurrency-safe target predicate
-// reporting whether a target has zero enabled native Go rules declaring
-// RequiresModuleResolution, allowing source-only root batches composed solely
-// of such targets to defer direct module resolution while keeping batches that
-// may query Program module resolution eager to preserve Program's point-in-time
-// snapshot guarantee on disk-backed CLI runs. Syntax-only JS plugin sessions
-// (typeservice.NewSyntaxOnly) never retain Program or query its module
-// resolution, so ESLint-plugin rules never break this invariant.
-func newLazyModuleResolutionPredicate(configResolver *configLint.Resolver) func(target.File) bool {
-	if configResolver == nil {
-		return nil
-	}
-	var requiresResolutionByMerged collections.SyncMap[*rslintconfig.MergedConfig, bool]
-	return func(file target.File) bool {
-		resolved, ok := configResolver.ResolveTarget(file)
-		if !ok {
-			return false
-		}
-		if resolved.MergedConfig == nil {
-			return true
-		}
-		if requiresResolution, found := requiresResolutionByMerged.Load(resolved.MergedConfig); found {
-			return !requiresResolution
-		}
-		requiresResolution := false
-		for _, configured := range resolved.EnabledRules {
-			if !configured.IsEslintPluginRule && configured.RequiresModuleResolution {
-				requiresResolution = true
-				break
-			}
-		}
-		requiresResolutionByMerged.Store(resolved.MergedConfig, requiresResolution)
-		return !requiresResolution
-	}
-}
-
-// newSkipSourceBindingPredicate returns a concurrency-safe target predicate
-// reporting whether a target has zero native Go rules configured (such as pure
-// JS-plugin-only or zero-rule targets), allowing source-only root batches that
-// contain only such targets to skip binder.BindSourceFile.
-func newSkipSourceBindingPredicate(configResolver *configLint.Resolver) func(target.File) bool {
-	if configResolver == nil {
-		return nil
-	}
-	var hasNativeByMerged collections.SyncMap[*rslintconfig.MergedConfig, bool]
-	return func(file target.File) bool {
-		resolved, ok := configResolver.ResolveTarget(file)
-		if !ok {
-			return false
-		}
-		if resolved.MergedConfig == nil {
-			return true
-		}
-		if hasNative, found := hasNativeByMerged.Load(resolved.MergedConfig); found {
-			return !hasNative
-		}
-		hasNative := false
-		for _, configured := range resolved.EnabledRules {
-			if !configured.IsEslintPluginRule {
-				hasNative = true
-				break
-			}
-		}
-		hasNativeByMerged.Store(resolved.MergedConfig, hasNative)
-		return !hasNative
-	}
 }

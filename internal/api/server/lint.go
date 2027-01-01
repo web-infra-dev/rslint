@@ -500,13 +500,17 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		projectConfigs = map[string]rslintconfig.RslintConfig{configDirectory: rslintConfig}
 	}
 	projectRequest := loader.ProjectBuildRequest{
-		Configs:               projectConfigs,
-		Targets:               targetPlan,
-		Policies:              projectPolicies,
-		Scope:                 loader.Targeted,
-		OneShot:               !req.Fix,
-		RightSizeCheckerPools: true,
-		ReclaimCheckers:       true,
+		Configs:                       projectConfigs,
+		Targets:                       targetPlan,
+		Policies:                      projectPolicies,
+		Scope:                         loader.Targeted,
+		OneShot:                       !req.Fix,
+		RightSizeCheckerPools:         true,
+		ReclaimCheckers:               true,
+		LazyModuleResolutionForTarget: configResolver.LazyModuleResolutionPredicate(),
+	}
+	if !req.IncludeEncodedSourceFiles {
+		projectRequest.SkipSourceBinding = configResolver.SkipSourceBindingPredicate()
 	}
 	// Keep exact request buffers above physical IO projection, including when
 	// callers supply different contents under two spellings of the same file.
@@ -566,7 +570,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		if buildErr != nil {
 			return loader.LoadResult{}, buildErr
 		}
-		return session.LoadAPI(projects, plan, configDirectory, false)
+		return session.LoadCLI(projects, plan, configDirectory, false)
 	}
 	buildBinding := func(session *loader.Session) (loader.LoadResult, error) {
 		return buildBindingFor(session, projectRequest, targetPlan, req.Fix, false)
@@ -736,7 +740,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 				mismatches,
 				currentDirect,
 			)
-			localSession := loader.NewSession(localFS)
+			localSession := session.NewReadThroughASTSession(localFS)
 			subPlan := targetPlan
 			subPlan.Files = programTargets
 			subReq := projectRequest
@@ -847,7 +851,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	}
 	if !req.Fix {
 		provider.loads = func(ctx context.Context) ([]linter.GenerationLoad, error) {
-			loads, err := programSession.PlanLoads(projectRequest, configDirectory, true)
+			loads, err := programSession.PlanLoads(projectRequest, configDirectory, false)
 			if err != nil {
 				return nil, err
 			}

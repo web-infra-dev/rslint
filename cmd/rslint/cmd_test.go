@@ -4380,7 +4380,7 @@ func TestCLILazyModuleResolutionZeroProbesAndImportParity(t *testing.T) {
 			Catalog:              catalog,
 			PathSpaces:           rslintconfig.NewPathSpaceSnapshot(configMap, nil),
 		})
-		predicate := newLazyModuleResolutionPredicate(resolver)
+		predicate := resolver.LazyModuleResolutionPredicate()
 		for _, tc := range []struct {
 			rel   string
 			owner string
@@ -4398,7 +4398,7 @@ func TestCLILazyModuleResolutionZeroProbesAndImportParity(t *testing.T) {
 		} {
 			file := pluginTargetForTest(tspath.ResolvePath(root, tc.rel), tc.owner)
 			if got := predicate(file); got != tc.want {
-				t.Errorf("newLazyModuleResolutionPredicate(%s) = %v, want %v", tc.rel, got, tc.want)
+				t.Errorf("LazyModuleResolutionPredicate(%s) = %v, want %v", tc.rel, got, tc.want)
 			}
 		}
 	})

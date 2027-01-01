@@ -6,7 +6,6 @@ package loader
 
 import (
 	"errors"
-	"reflect"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
@@ -43,17 +42,31 @@ type Session struct {
 }
 
 func NewSession(fsys vfs.FS) *Session {
-	if isNilFS(fsys) {
+	if hostfs.IsNilFS(fsys) {
 		return &Session{}
 	}
 	return &Session{context: newBuildContext(fsys)}
+}
+
+// NewReadThroughASTSession returns a fresh request-local Session backed by
+// localFS with independent source snapshots and metadata caches, while reading
+// unchanged parsed ASTs read-through from s's ParseCache without mutating or
+// evicting s's cache entries.
+func (s *Session) NewReadThroughASTSession(localFS vfs.FS) *Session {
+	if hostfs.IsNilFS(localFS) {
+		return &Session{}
+	}
+	if s == nil || s.context == nil || s.context.parseCache == nil {
+		return NewSession(localFS)
+	}
+	return &Session{context: newReadThroughBuildContext(localFS, s.context.parseCache)}
 }
 
 // NewOverlaySession separates the initial overlay from its underlying base
 // for later edits. NewSession treats the entire supplied view as immutable.
 // Only transparent wrappers can identify an overlay on behalf of the reader.
 func NewOverlaySession(fs vfs.FS) *Session {
-	if isNilFS(fs) {
+	if hostfs.IsNilFS(fs) {
 		return &Session{}
 	}
 	overlay, _ := hostfs.SourceSnapshotIdentity(fs).(*hostfs.OverlayVFS)
@@ -136,21 +149,8 @@ func (s *Session) wrapCompilerProgramsWithSharedFSCache(
 	return lintprogram.NewOwnedFromProjectPlanWithSharedFSCache(programs, generation, sharedFSCache)
 }
 
-func isNilFS(fsys vfs.FS) bool {
-	if fsys == nil {
-		return true
-	}
-	value := reflect.ValueOf(fsys)
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return value.IsNil()
-	default:
-		return false
-	}
-}
-
 func (s *Session) validate() error {
-	if s == nil || s.context == nil || isNilFS(s.context.FS()) {
+	if s == nil || s.context == nil || hostfs.IsNilFS(s.context.FS()) {
 		return errors.New("program loader: invalid session")
 	}
 	return nil

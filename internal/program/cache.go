@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -31,6 +32,14 @@ type derivedCache struct {
 	defaultLibOnce     sync.Once
 	defaultLibPaths    map[tspath.PathKey]struct{}
 	nonDefaultLibCount atomic.Int32 // 0 = unset; stores count + 1
+
+	// Pure immutable project-reference metadata derived from *compiler.Program
+	// (no vfs.FS or *compiler.Program references), safe to share across facades.
+	projectRefDtsOnce       sync.Once
+	projectRefDtsData       *projectReferenceDtsData
+	contentMapperRefsOnce   sync.Once
+	contentMapperRefSources *collections.Set[tspath.PathKey]
+	contentMapperRefExts    []string
 
 	pkgNamesMu         sync.Mutex
 	pkgNamesByFileDone atomic.Bool

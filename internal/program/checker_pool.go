@@ -454,8 +454,10 @@ func EstimatedCheckerMemoryBytes(p *Program) (perCheckerBytes uint64, checkerCou
 	effectiveGraphUnits := int64(effectiveFiles)
 	hasGraphWeight := false
 	var graphWeight int64
+	var pool *reclaimableCheckerPool
 	if backend, ok := p.types.(*compilerBackend); ok && backend != nil {
-		if pool, ok := backend.raw.GetCheckerPool().(*reclaimableCheckerPool); ok && pool != nil {
+		if rp, ok := backend.raw.GetCheckerPool().(*reclaimableCheckerPool); ok && rp != nil {
+			pool = rp
 			pool.initMu.Lock()
 			hasGraphWeight = pool.hasGraphWeight
 			graphWeight = pool.graphWeight
@@ -464,6 +466,14 @@ func EstimatedCheckerMemoryBytes(p *Program) (perCheckerBytes uint64, checkerCou
 	}
 	if !hasGraphWeight {
 		graphWeight = sumFileSyntaxWeight(files)
+		if pool != nil {
+			pool.initMu.Lock()
+			if !pool.hasGraphWeight {
+				pool.graphWeight = graphWeight
+				pool.hasGraphWeight = true
+			}
+			pool.initMu.Unlock()
+		}
 	}
 	if graphWeight > 0 {
 		effectiveGraphUnits = max(effectiveGraphUnits, graphWeight/checkerSyntaxWeightPerFileUnit)

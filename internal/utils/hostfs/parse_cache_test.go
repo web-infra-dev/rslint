@@ -1698,6 +1698,118 @@ func TestWithReadThroughASTCacheReadsSharedWithoutMutating(t *testing.T) {
 	}
 }
 
+func TestWithReadThroughCompilerCachesPreservesSnapshotsAndReadOnlyMode(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sharedPath = "/rt-snapshots/shared.ts"
+		localPath  = "/rt-snapshots/local.ts"
+		missPath   = "/rt-snapshots/miss.ts"
+	)
+	sharedText := "export const shared = 1;\n"
+	localTextV1 := "export const local = 1;\n"
+	localTextV2 := "export const local = 2;\n"
+	missTextV1 := "export const miss = 1;\n"
+	missTextV2 := "export const miss = 2;\n"
+
+	sharedFS := newMemoryReadFS(map[string]string{
+		sharedPath: sharedText,
+	})
+	shared := NewParseCache()
+	sharedOpts := testParseOpts(sharedPath, ast.ExternalModuleIndicatorOptions{})
+	residentSharedSF := WithASTCache(CreateCompilerHost("/", sharedFS), shared).GetSourceFile(sharedOpts)
+	if residentSharedSF == nil {
+		t.Fatal("expected resident shared SourceFile")
+	}
+
+	localFS := newMemoryReadFS(map[string]string{
+		sharedPath: sharedText,
+		localPath:  localTextV1,
+		missPath:   missTextV1,
+	})
+	local := NewParseCache()
+	sources := NewParseCache()
+	rwHost := WithReadThroughCompilerCaches(CreateCompilerHost("/", localFS), shared, local, sources)
+
+	// ReadSourceText must be exposed and populate sources for GetSourceFile.
+	reader, ok := rwHost.(interface {
+		ReadSourceText(path tspath.RootedFilePath) (string, bool)
+	})
+	if !ok {
+		t.Fatal("WithReadThroughCompilerCaches host does not implement ReadSourceText")
+	}
+	if text, ok := reader.ReadSourceText(tspath.RootedFilePathFromAbsolute(sharedPath)); !ok || text != sharedText {
+		t.Fatalf("ReadSourceText(shared) = (%q, %v), want (%q, true)", text, ok, sharedText)
+	}
+
+	localOpts := testParseOpts(localPath, ast.ExternalModuleIndicatorOptions{})
+	missOpts := testParseOpts(missPath, ast.ExternalModuleIndicatorOptions{})
+
+	// First GetSourceFile captures snapshots into sources, hits shared AST for
+	// shared.ts, and caches local.ts only in local.
+	if got := rwHost.GetSourceFile(sharedOpts); got != residentSharedSF {
+		t.Fatal("WithReadThroughCompilerCaches did not reuse shared AST")
+	}
+	localSF1 := rwHost.GetSourceFile(localOpts)
+	if localSF1 == nil || localSF1.Text() != localTextV1 {
+		t.Fatalf("localSF1 = %v, want v1 text", localSF1)
+	}
+
+	// Mutate underlying FS; both ReadSourceText and GetSourceFile must continue
+	// serving the captured point-in-time snapshots with zero extra reads.
+	localFS.set(sharedPath, "export const shared = 999;\n")
+	localFS.set(localPath, localTextV2)
+	localFS.set(missPath, missTextV2)
+
+	if text, ok := reader.ReadSourceText(tspath.RootedFilePathFromAbsolute(localPath)); !ok || text != localTextV1 {
+		t.Fatalf("ReadSourceText(local) after FS mutation = (%q, %v), want snapshot %q", text, ok, localTextV1)
+	}
+	if got := rwHost.GetSourceFile(sharedOpts); got != residentSharedSF {
+		t.Fatal("GetSourceFile(shared) after FS mutation did not preserve snapshot and shared AST")
+	}
+	if got := rwHost.GetSourceFile(localOpts); got != localSF1 {
+		t.Fatal("GetSourceFile(local) after FS mutation did not preserve snapshot and local AST")
+	}
+	if got := localFS.readCount(sharedPath); got != 1 {
+		t.Fatalf("sharedPath reads = %d, want 1", got)
+	}
+	if got := localFS.readCount(localPath); got != 1 {
+		t.Fatalf("localPath reads = %d, want 1", got)
+	}
+
+	// Read-only source mode reuses already-captured snapshots (shared/local),
+	// reads uncaptured misses (miss.ts) live from FS without inserting into
+	// sources, and still never mutates shared AST cache.
+	roHost := WithReadOnlyReadThroughCompilerCaches(CreateCompilerHost("/", localFS), shared, nil, sources)
+	roReader, ok := roHost.(interface {
+		ReadSourceText(path tspath.RootedFilePath) (string, bool)
+	})
+	if !ok {
+		t.Fatal("WithReadOnlyReadThroughCompilerCaches host does not implement ReadSourceText")
+	}
+	if text, ok := roReader.ReadSourceText(tspath.RootedFilePathFromAbsolute(localPath)); !ok || text != localTextV1 {
+		t.Fatalf("read-only ReadSourceText(local) = (%q, %v), want captured snapshot %q", text, ok, localTextV1)
+	}
+	if got := roHost.GetSourceFile(sharedOpts); got != residentSharedSF {
+		t.Fatal("read-only host did not reuse captured snapshot + shared AST")
+	}
+	if sf := roHost.GetSourceFile(missOpts); sf == nil || sf.Text() != missTextV2 {
+		t.Fatalf("read-only miss GetSourceFile = %v, want live v2 text", sf)
+	}
+	if _, captured := sources.currentSourceGeneration().lookup(missPath); captured {
+		t.Fatal("read-only read-through host unexpectedly inserted miss into sources")
+	}
+
+	sharedEntries := 0
+	shared.m.Range(func(_, _ any) bool {
+		sharedEntries++
+		return true
+	})
+	if sharedEntries != 1 {
+		t.Fatalf("shared ParseCache was mutated: entries = %d, want 1", sharedEntries)
+	}
+}
+
 func TestParseCacheRetainOnlySourceSnapshotsAndReadOnlyHost(t *testing.T) {
 	const (
 		keptPath    = "/repo/kept.ts"

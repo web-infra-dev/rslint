@@ -835,3 +835,40 @@ func TestResolverWithFrozenSourceMappings(t *testing.T) {
 		}
 	}
 }
+
+func TestResolverTargetRuleAbsencePredicateNilGuards(t *testing.T) {
+	t.Parallel()
+
+	var nilResolver *Resolver
+	if pred := nilResolver.TargetRuleAbsencePredicate(func(rule.ConfiguredRule) bool { return true }); pred != nil {
+		t.Fatal("expected nil predicate for nil resolver")
+	}
+
+	resolver := newBaseResolver(ResolverOptions{
+		ConfigDirectory: "/repo",
+		Config: config.RslintConfig{{
+			Files: []string{"src/**/*.ts"},
+			Rules: config.Rules{"no-debugger": "error"},
+		}},
+	})
+	if pred := resolver.TargetRuleAbsencePredicate(nil); pred != nil {
+		t.Fatal("expected nil predicate for nil disallows callback")
+	}
+
+	var calls atomic.Int32
+	pred := resolver.TargetRuleAbsencePredicate(func(configured rule.ConfiguredRule) bool {
+		calls.Add(1)
+		return configured.Name == "no-debugger"
+	})
+	if pred == nil {
+		t.Fatal("expected non-nil predicate for valid resolver and callback")
+	}
+	fileA := targetForTest("/repo/src/a.ts", "/repo")
+	fileB := targetForTest("/repo/src/b.ts", "/repo")
+	if pred(fileA) || pred(fileB) {
+		t.Fatal("expected predicate to report false when disallowed rule is enabled")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("memoized predicate invoked callback %d times across same merged config, want 1", got)
+	}
+}

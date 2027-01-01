@@ -289,7 +289,7 @@ func TestCLISkipSourceBindingPredicateAndExecution(t *testing.T) {
 			Catalog:              catalog,
 			PathSpaces:           pathSpaces,
 		})
-		predicate := newSkipSourceBindingPredicate(resolver)
+		predicate := resolver.SkipSourceBindingPredicate()
 		if predicate == nil {
 			t.Fatal("expected non-nil predicate")
 		}

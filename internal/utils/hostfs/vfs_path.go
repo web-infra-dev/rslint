@@ -175,7 +175,7 @@ func CachedAccessibleEntriesWithCompleteness(fsys vfs.FS, path tspath.RootedDire
 }
 
 func cachedAccessibleEntriesWithCompleteness(fsys vfs.FS, path tspath.RootedDirectoryPath, depth int) (AccessibleDirectoryEntries, bool) {
-	for ; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
+	for ; !IsNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
 		if cached, ok := fsys.(CachedAccessibleDirectoryEntriesFS); ok {
 			return cached.CachedAccessibleEntriesWithCompleteness(path, CachedDirectoryEntriesProbe{depth: depth})
 		}
@@ -187,7 +187,7 @@ func cachedAccessibleEntriesWithCompleteness(fsys vfs.FS, path tspath.RootedDire
 			continue
 		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
-			if next := provider.SourceSnapshotFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
+			if next := provider.SourceSnapshotFS(); !IsNilFS(next) && !SameComparableFS(next, fsys) {
 				fsys = next
 				continue
 			}

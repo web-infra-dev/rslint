@@ -3,7 +3,6 @@ package loader
 import (
 	"fmt"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,9 +37,10 @@ import (
 // or concurrent-query coalescing, and tsconfig extends parsing uses the upstream
 // no-cache path. ParseCache keeps its own independent escape hatch.
 type buildContext struct {
-	parseCache *hostfs.ParseCache
-	current    atomic.Pointer[sourceGeneration]
-	request    *requestSources
+	parseCache       *hostfs.ParseCache
+	sharedParseCache *hostfs.ParseCache
+	current          atomic.Pointer[sourceGeneration]
+	request          *requestSources
 }
 
 // Sessions sharing disk snapshots also share invalidation. Source reads and
@@ -198,7 +198,18 @@ func (p *overlayProbe) hasVirtualFile(path string) bool {
 	if !p.hasEntries() || path == "" {
 		return false
 	}
-	return cachedPathQuery(&p.touchedPaths, path, p.overlay.HasVirtualFile)
+	return hostfs.SingleFlightQuery(&p.touchedPaths, path, strings.Clone, p.overlay.HasVirtualFile)
+}
+
+func (p *overlayProbe) reset() {
+	if p == nil {
+		return
+	}
+	p.newOrPkgMu.Lock()
+	p.checkedNewOrPkg = false
+	p.addsNewOrPackageJSON = false
+	p.newOrPkgMu.Unlock()
+	p.touchedPaths.Clear()
 }
 
 func (g *sourceGeneration) baseFS() vfs.FS {
@@ -206,6 +217,12 @@ func (g *sourceGeneration) baseFS() vfs.FS {
 		return g.probe.overlay.BaseFS()
 	}
 	return g.FS
+}
+
+func newReadThroughBuildContext(fs vfs.FS, sharedParseCache *hostfs.ParseCache) *buildContext {
+	c := newBuildContext(fs)
+	c.sharedParseCache = sharedParseCache
+	return c
 }
 
 func newOverlayBuildContext(fs vfs.FS, overlay *hostfs.OverlayVFS, parent *buildContext) *buildContext {
@@ -216,6 +233,7 @@ func newOverlayBuildContext(fs vfs.FS, overlay *hostfs.OverlayVFS, parent *build
 		c.request = &requestSources{root: &c.current}
 	} else {
 		c.parseCache = parent.parseCache
+		c.sharedParseCache = parent.sharedParseCache
 		c.request = parent.request
 		previous = parent.current.Load()
 	}
@@ -372,7 +390,7 @@ func (c *buildContext) compilerFS() vfs.FS {
 
 func (c *buildContext) newCompilerHostWithCache(cwd string) compiler.CompilerHost {
 	host, sources := c.compilerHost(cwd)
-	return hostfs.WithCompilerCaches(host, c.parseCache, sources)
+	return hostfs.WithReadThroughCompilerCaches(host, c.sharedParseCache, c.parseCache, sources)
 }
 
 func (c *buildContext) compilerHost(cwd string) (compiler.CompilerHost, *hostfs.ParseCache) {
@@ -470,7 +488,7 @@ func (c *buildContext) createProjectProgram(singleThreaded bool, cwd string, tsc
 		c.newCompilerHostWithCache(cwd),
 		false,
 		compiler.ProgramFactories{
-			CreateModuleResolver: newProgramModuleResolver,
+			CreateModuleResolver: hostfs.NewProgramModuleResolver,
 		},
 	)
 }
@@ -630,17 +648,20 @@ func (c *buildContext) createCompatibilityProgramWithSnapshots(
 	host, sources := c.compilerHost(cwd)
 	switch snapshotMode {
 	case unboundSnapshotsReadWrite:
-		host = hostfs.WithCompilerCaches(host, c.parseCache, sources)
+		host = hostfs.WithReadThroughCompilerCaches(host, c.sharedParseCache, c.parseCache, sources)
 	case unboundSnapshotsReadOnly:
-		host = hostfs.WithReadOnlyCompilerCaches(host, c.parseCache, sources)
+		host = hostfs.WithReadOnlyReadThroughCompilerCaches(host, c.sharedParseCache, c.parseCache, sources)
 	default:
-		host = hostfs.WithASTCache(host, c.parseCache)
+		host = hostfs.WithReadThroughASTCache(host, c.sharedParseCache, c.parseCache)
 	}
-	return hostfs.CreateProgramFromOptionsLenient(
+	return hostfs.CreateProgramFromOptionsLenientWithFactories(
 		singleThreaded,
 		compilerOptions,
 		rootFileNames,
 		host,
+		compiler.ProgramFactories{
+			CreateModuleResolver: hostfs.NewProgramModuleResolver,
+		},
 	)
 }
 
@@ -722,7 +743,7 @@ type programExtendedConfigCache struct {
 	metadataFS *programMetadataFS
 }
 
-type programExtendedConfigGeneration = collections.SyncMap[string, *tsoptions.ExtendedConfigCacheEntry]
+type programExtendedConfigGeneration = sync.Map
 
 type configDepTrackingFS struct {
 	vfs.FS
@@ -914,7 +935,7 @@ func (d *configDependencies) merge(other *configDependencies) {
 			}
 		}
 	}
-	other.extended.Range(func(key string, entry *tsoptions.ExtendedConfigCacheEntry) bool {
+	other.extended.Range(func(key, entry any) bool {
 		d.extended.LoadOrStore(key, entry)
 		return true
 	})
@@ -935,27 +956,8 @@ func (c *programExtendedConfigCache) GetExtendedConfig(
 	if tracker, ok := fs.(extendedConfigTrackingFS); ok {
 		entries = tracker.extendedConfigEntries()
 	}
-	key := fileName.AsString()
-	c.metadataFS.registerTSConfig(key)
-	// tsgo truncates a cycle at the first ancestor it encounters. A parse
-	// that reaches the current stack is specific to this entry point.
-	touchesStack := func(entry *tsoptions.ExtendedConfigCacheEntry) bool {
-		for _, name := range entry.ExtendedFileNames() {
-			if slices.Contains(resolutionStack, fs.CaseSensitivity().PathKey(name.AsPath())) {
-				return true
-			}
-		}
-		return false
-	}
-	if cached, ok := entries.Load(key); ok && !touchesStack(cached) {
-		return cached
-	}
-	parsed := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, fs, c)
-	if touchesStack(parsed) {
-		return parsed
-	}
-	actual, _ := entries.LoadOrStore(key, parsed)
-	return actual
+	c.metadataFS.registerTSConfig(fileName.AsString())
+	return hostfs.GetExtendedConfig(entries, fileName, path, resolutionStack, fs, c)
 }
 
 // programMetadataFS snapshots only successful reads of package.json and
@@ -1329,7 +1331,7 @@ func (f *programMetadataFS) invalidate(timestampsOnly bool) {
 		f.inputs.unstable.Store(true)
 	}
 	if f.probe != nil {
-		f.probe.touchedPaths.Clear()
+		f.probe.reset()
 		f.baseState.generation.Store(&programMetadataGeneration{})
 		f.baseState.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
 		f.baseState.metadataInvalidations.Add(1)

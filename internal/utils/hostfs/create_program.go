@@ -87,17 +87,23 @@ func configNotFoundError(resolvedConfigPath string) error {
 }
 
 func CreateProgram(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath string, host compiler.CompilerHost) (*compiler.Program, error) {
-	return createProgram(singleThreaded, fs, cwd, tsconfigPath, host, false)
+	return createProgram(singleThreaded, fs, cwd, tsconfigPath, host, false, compiler.ProgramFactories{})
+}
+
+// CreateProgramWithFactories creates a Program like CreateProgram with optional
+// compiler factories (such as a custom ModuleResolver or CheckerPool).
+func CreateProgramWithFactories(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath string, host compiler.CompilerHost, factories compiler.ProgramFactories) (*compiler.Program, error) {
+	return createProgram(singleThreaded, fs, cwd, tsconfigPath, host, false, factories)
 }
 
 // CreateProgramUsingProjectReferenceSources creates a Program that redirects
 // project-reference declaration outputs back to their source files. This is
 // the mode used by the TypeScript language service for live source analysis.
 func CreateProgramUsingProjectReferenceSources(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath string, host compiler.CompilerHost) (*compiler.Program, error) {
-	return createProgram(singleThreaded, fs, cwd, tsconfigPath, host, true)
+	return createProgram(singleThreaded, fs, cwd, tsconfigPath, host, true, compiler.ProgramFactories{})
 }
 
-func createProgram(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath string, host compiler.CompilerHost, useSourceOfProjectReference bool) (*compiler.Program, error) {
+func createProgram(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath string, host compiler.CompilerHost, useSourceOfProjectReference bool, factories compiler.ProgramFactories) (*compiler.Program, error) {
 	resolvedConfigPath := tspath.ResolvePath(cwd, tsconfigPath)
 	rootedConfigPath, ok := tspath.TryRootedFilePathFromAbsolute(resolvedConfigPath)
 	if !ok || !fs.FileExists(rootedConfigPath) {
@@ -106,7 +112,7 @@ func createProgram(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath stri
 
 	configParseResult, _ := tsoptions.GetParsedCommandLineOfConfigFile(rootedConfigPath, &core.CompilerOptions{}, nil, tsoptions.NewDefaultParseConfigHost(fs), nil)
 
-	return createProgramFromConfig(singleThreaded, configParseResult, host, useSourceOfProjectReference)
+	return createProgramFromConfig(singleThreaded, configParseResult, host, useSourceOfProjectReference, factories)
 }
 
 // CreateProgramLenient creates a tsconfig-backed Program but tolerates
@@ -136,7 +142,7 @@ func CreateProgramFromOptions(singleThreaded bool, compilerOptions *core.Compile
 		host.FS().CaseSensitivity(),
 	)
 
-	return createProgramFromConfig(singleThreaded, configParseResult, host, false)
+	return createProgramFromConfig(singleThreaded, configParseResult, host, false, compiler.ProgramFactories{})
 }
 
 // CreateProgramFromOptionsLenient creates a Program like
@@ -295,7 +301,7 @@ func createProgramFromParsedConfigLenient(
 	return program, nil
 }
 
-func createProgramFromConfig(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, useSourceOfProjectReference bool) (*compiler.Program, error) {
+func createProgramFromConfig(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, useSourceOfProjectReference bool, factories compiler.ProgramFactories) (*compiler.Program, error) {
 	opts := compiler.ProgramOptions{
 		ProgramConfig: compiler.ProgramConfig{
 			Config:                      config,
@@ -305,6 +311,7 @@ func createProgramFromConfig(singleThreaded bool, config *tsoptions.ParsedComman
 		ProgramHosts: compiler.ProgramHosts{
 			Host: host,
 		},
+		ProgramFactories: factories,
 	}
 	if !singleThreaded {
 		opts.SingleThreaded = core.TSFalse

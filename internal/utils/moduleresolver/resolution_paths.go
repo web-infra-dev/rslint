@@ -95,28 +95,10 @@ func ResolvePathAliasCandidate(
 type parsedPathAliasPatternsKey struct{ configPath string }
 type pathAliasCandidateResolverKey struct{ configPath string }
 
-// PathAliasResolver probes compiler paths independently of package lookup.
-type PathAliasResolver struct {
-	program *program.Program
-}
-
-func NewPathAliasResolver(p *program.Program) *PathAliasResolver {
-	return &PathAliasResolver{program: p}
-}
-
-// HasAliasAt reports whether the selected paths pattern resolves a candidate
-// name in the original reference's context, including resolution-mode attributes.
-// A missing substitution does not suppress ordinary package lookup.
-func (r *PathAliasResolver) HasAliasAt(sourceFile *ast.SourceFile, name string, source modules.Source) bool {
-	if r == nil {
-		return false
-	}
-	return HasPathAliasAt(r.program, sourceFile, name, source)
-}
-
 // HasPathAliasAt reports whether the selected paths pattern resolves a candidate
-// name in the original reference's context, reusing program-cached parsed
-// patterns and path-alias candidate resolvers across files.
+// name in the original reference's context, including resolution-mode attributes,
+// reusing program-cached parsed patterns and path-alias candidate resolvers
+// across files. A missing substitution does not suppress ordinary package lookup.
 func HasPathAliasAt(p *program.Program, sourceFile *ast.SourceFile, name string, source modules.Source) bool {
 	if !p.OwnsSourceFile(sourceFile) || source.Specifier() == nil || !ast.IsStringLiteralLike(source.Specifier()) {
 		return false

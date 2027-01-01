@@ -4656,3 +4656,192 @@ func TestPlanLoadsProjectKeyClearedOnMidBuildSnapshotRotation(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionNewReadThroughASTSessionReusesWithoutMutatingParent(t *testing.T) {
+	t.Parallel()
+
+	root := "/read-through"
+	baseFS := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+		root + "/tsconfig.json": `{"compilerOptions":{"noLib":true},"include":["a.ts","shared.ts"]}`,
+		root + "/shared.ts":     `export const shared = 1;`,
+		root + "/a.ts":          `import { shared } from "./shared"; export const a = shared;`,
+	})
+	parent := NewSession(baseFS)
+	defer parent.ReleaseBuildCache()
+
+	parentProg, err := parent.context.createProjectProgram(true, root, "tsconfig.json")
+	if err != nil {
+		t.Fatalf("parent createProjectProgram: %v", err)
+	}
+	parentShared := parentProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(root + "/shared.ts"))
+	parentA := parentProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(root + "/a.ts"))
+	if parentShared == nil || parentA == nil {
+		t.Fatal("parent program missing expected source files")
+	}
+
+	localFS := hostfs.NewOverlayVFS(baseFS, map[string]string{
+		root + "/a.ts": `import { shared } from "./shared"; export const a = shared + 1;`,
+	})
+	local := parent.NewReadThroughASTSession(localFS)
+	localProg, err := local.context.createProjectProgram(true, root, "tsconfig.json")
+	if err != nil {
+		t.Fatalf("local createProjectProgram: %v", err)
+	}
+	localShared := localProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(root + "/shared.ts"))
+	localA := localProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(root + "/a.ts"))
+	if localShared != parentShared {
+		t.Fatal("read-through session did not reuse unchanged shared.ts AST from parent ParseCache")
+	}
+	if localA == nil || localA == parentA || !strings.Contains(localA.Text(), "shared + 1") {
+		t.Fatal("read-through session did not parse locally overridden a.ts")
+	}
+
+	// Releasing local's build cache must not evict or mutate parent's ParseCache.
+	local.ReleaseBuildCache()
+	local.InvalidateSourceSnapshots()
+
+	parentProg2, err := parent.context.createProjectProgram(true, root, "tsconfig.json")
+	if err != nil {
+		t.Fatalf("second parent createProjectProgram: %v", err)
+	}
+	if got := parentProg2.GetSourceFile(tspath.RootedFilePathFromAbsolute(root + "/shared.ts")); got != parentShared {
+		t.Fatal("local.ReleaseBuildCache() evicted parent ParseCache entry for shared.ts")
+	}
+	if got := parentProg2.GetSourceFile(tspath.RootedFilePathFromAbsolute(root + "/a.ts")); got != parentA {
+		t.Fatal("local.ReleaseBuildCache() evicted or mutated parent ParseCache entry for a.ts")
+	}
+}
+
+func TestSessionNewReadThroughASTSessionPreservesSourceSnapshotsAndSnapshotModes(t *testing.T) {
+	t.Parallel()
+
+	root := tspath.NormalizePath(t.TempDir())
+	sharedPath := tspath.ResolvePath(root, "shared.ts")
+	editedPath := tspath.ResolvePath(root, "edited.ts")
+	coldPath := tspath.ResolvePath(root, "cold.ts")
+	writeProgramBuildFixture(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["shared.ts","edited.ts"]}`,
+		"shared.ts":     "export const shared = 1;\n",
+		"edited.ts":     "export const edited = 1;\n",
+		"cold.ts":       "export const cold = 1;\n",
+	})
+
+	parentFS := bundled.WrapFS(osvfs.FS())
+	parent := NewSession(parentFS)
+	defer parent.ReleaseBuildCache()
+
+	parentProg, err := parent.context.createProjectProgram(true, root, "tsconfig.json")
+	if err != nil {
+		t.Fatalf("parent createProjectProgram: %v", err)
+	}
+	parentShared := parentProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(sharedPath))
+	if parentShared == nil {
+		t.Fatal("parent program missing shared.ts")
+	}
+
+	localFS := bundled.WrapFS(osvfs.FS())
+	local := parent.NewReadThroughASTSession(localFS)
+	defer local.ReleaseBuildCache()
+
+	// Build a configured project in local so g.sources captures point-in-time
+	// snapshots of shared.ts and edited.ts while reusing shared.ts AST from parent.
+	localProg1, err := local.context.createProjectProgram(true, root, "tsconfig.json")
+	if err != nil {
+		t.Fatalf("local createProjectProgram #1: %v", err)
+	}
+	if got := localProg1.GetSourceFile(tspath.RootedFilePathFromAbsolute(sharedPath)); got != parentShared {
+		t.Fatal("read-through session did not reuse unchanged shared.ts AST from parent")
+	}
+	localEdited1 := localProg1.GetSourceFile(tspath.RootedFilePathFromAbsolute(editedPath))
+	if localEdited1 == nil || !strings.Contains(localEdited1.Text(), "edited = 1") {
+		t.Fatalf("local edited.ts v1 = %v", localEdited1)
+	}
+
+	// Mutate all three files on disk after local has captured shared.ts and edited.ts.
+	writeProgramBuildFixture(t, root, map[string]string{
+		"shared.ts": "export const shared = 2;\n",
+		"edited.ts": "export const edited = 2;\n",
+		"cold.ts":   "export const cold = 2;\n",
+	})
+
+	// 1. Configured project host must keep serving the captured g.sources snapshots
+	//    and still reuse parentShared AST without observing the disk mutation.
+	localProg2, err := local.context.createProjectProgram(true, root, "tsconfig.json")
+	if err != nil {
+		t.Fatalf("local createProjectProgram #2: %v", err)
+	}
+	if got := localProg2.GetSourceFile(tspath.RootedFilePathFromAbsolute(sharedPath)); got != parentShared {
+		t.Fatal("read-through session lost g.sources snapshot for shared.ts across disk mutation")
+	}
+	if got := localProg2.GetSourceFile(tspath.RootedFilePathFromAbsolute(editedPath)); got != localEdited1 {
+		t.Fatal("read-through session lost g.sources snapshot for edited.ts across disk mutation")
+	}
+
+	// 2. rootBatchCompilerHost must expose ReadSourceText backed by g.sources and
+	//    honor unboundSnapshotsReadWrite vs unboundSnapshotsReadOnly vs unboundSnapshotsNone.
+	_, rwHost, _, _ := local.rootBatchCompilerHost(root, unboundSnapshotsReadWrite, false)
+	rwReader, ok := rwHost.(interface {
+		ReadSourceText(path tspath.RootedFilePath) (string, bool)
+	})
+	if !ok {
+		t.Fatal("read-through rootBatchCompilerHost (ReadWrite) does not implement ReadSourceText")
+	}
+	if text, ok := rwReader.ReadSourceText(tspath.RootedFilePathFromAbsolute(editedPath)); !ok || !strings.Contains(text, "edited = 1") {
+		t.Fatalf("rootBatchCompilerHost ReadSourceText(edited.ts) = (%q, %v), want v1 snapshot", text, ok)
+	}
+
+	_, roHost, _, _ := local.rootBatchCompilerHost(root, unboundSnapshotsReadOnly, false)
+	roReader, ok := roHost.(interface {
+		ReadSourceText(path tspath.RootedFilePath) (string, bool)
+	})
+	if !ok {
+		t.Fatal("read-through rootBatchCompilerHost (ReadOnly) does not implement ReadSourceText")
+	}
+	if text, ok := roReader.ReadSourceText(tspath.RootedFilePathFromAbsolute(editedPath)); !ok || !strings.Contains(text, "edited = 1") {
+		t.Fatalf("ReadOnly ReadSourceText(edited.ts) = (%q, %v), want v1 snapshot", text, ok)
+	}
+	if text, ok := roReader.ReadSourceText(tspath.RootedFilePathFromAbsolute(coldPath)); !ok || !strings.Contains(text, "cold = 2") {
+		t.Fatalf("ReadOnly ReadSourceText(cold.ts) = (%q, %v), want live v2", text, ok)
+	}
+
+	// Mutate cold.ts again; because ReadOnly must NOT have inserted cold.ts into
+	// g.sources, a ReadOnly compatibility program must observe cold = 3 while
+	// still preserving edited = 1 from g.sources.
+	writeProgramBuildFixture(t, root, map[string]string{
+		"cold.ts": "export const cold = 3;\n",
+	})
+	compatRO, err := local.context.createCompatibilityProgramWithSnapshots(
+		true,
+		root,
+		&core.CompilerOptions{NoLib: core.TSTrue},
+		[]string{sharedPath, editedPath, coldPath},
+		unboundSnapshotsReadOnly,
+	)
+	if err != nil {
+		t.Fatalf("createCompatibilityProgramWithSnapshots(ReadOnly): %v", err)
+	}
+	if got := compatRO.GetSourceFile(tspath.RootedFilePathFromAbsolute(sharedPath)); got != parentShared {
+		t.Fatal("ReadOnly compatibility program did not reuse parentShared AST via g.sources snapshot")
+	}
+	if got := compatRO.GetSourceFile(tspath.RootedFilePathFromAbsolute(editedPath)); got == nil || !strings.Contains(got.Text(), "edited = 1") {
+		t.Fatalf("ReadOnly compatibility program edited.ts = %v, want v1 snapshot", got)
+	}
+	if got := compatRO.GetSourceFile(tspath.RootedFilePathFromAbsolute(coldPath)); got == nil || !strings.Contains(got.Text(), "cold = 3") {
+		t.Fatalf("ReadOnly compatibility program cold.ts = %v, want live v3 (not cached by prior ReadOnly read)", got)
+	}
+
+	// 3. unboundSnapshotsNone bypasses g.sources and observes live edited = 2.
+	compatNone, err := local.context.createCompatibilityProgramWithSnapshots(
+		true,
+		root,
+		&core.CompilerOptions{NoLib: core.TSTrue},
+		[]string{editedPath},
+		unboundSnapshotsNone,
+	)
+	if err != nil {
+		t.Fatalf("createCompatibilityProgramWithSnapshots(None): %v", err)
+	}
+	if got := compatNone.GetSourceFile(tspath.RootedFilePathFromAbsolute(editedPath)); got == nil || !strings.Contains(got.Text(), "edited = 2") {
+		t.Fatalf("unboundSnapshotsNone compatibility program edited.ts = %v, want live v2", got)
+	}
+}

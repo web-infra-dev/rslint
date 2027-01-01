@@ -2205,7 +2205,7 @@ func TestResolveTypeScript(t *testing.T) {
 			t.Fatal("noPathsResolver pinned *compiler.Program through program.Cached")
 		})
 
-		t.Run("scoped contentMappers honor include across paths, moduleSuffixes, custom FS, #imports, PathAliasResolver, project references, symlinks, and GC", func(t *testing.T) {
+		t.Run("scoped contentMappers honor include across paths, moduleSuffixes, custom FS, #imports, HasPathAliasAt, project references, symlinks, and GC", func(t *testing.T) {
 			const root = "/scoped-content-mappers"
 			tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
 			pkgPath := tspath.ResolvePath(root, "package.json")
@@ -2339,13 +2339,12 @@ func TestResolveTypeScript(t *testing.T) {
 			// Unfiltered ResolveTypeScript must remain unaffected after hidingFS call.
 			assertTSResolved(t, appCtx, appSources, map[string]string{"#pkg-config/site.toml": configToml})
 
-			// PathAliasResolver must honor scoped contentMappers too.
-			aliasResolver := moduleresolver.NewPathAliasResolver(prog)
-			if !aliasResolver.HasAliasAt(appCtx.SourceFile, "#config/site.toml", appSources["#config/site.toml"]) {
-				t.Fatal("PathAliasResolver rejected #config/site.toml inside include")
+			// HasPathAliasAt must honor scoped contentMappers too.
+			if !moduleresolver.HasPathAliasAt(prog, appCtx.SourceFile, "#config/site.toml", appSources["#config/site.toml"]) {
+				t.Fatal("HasPathAliasAt rejected #config/site.toml inside include")
 			}
-			if aliasResolver.HasAliasAt(appCtx.SourceFile, "#assets/site.toml", appSources["#assets/site.toml"]) {
-				t.Fatal("PathAliasResolver accepted #assets/site.toml outside include")
+			if moduleresolver.HasPathAliasAt(prog, appCtx.SourceFile, "#assets/site.toml", appSources["#assets/site.toml"]) {
+				t.Fatal("HasPathAliasAt accepted #assets/site.toml outside include")
 			}
 
 			// Referenced project redirect must use lib's scoped FileMatcher, paths, and uncollected require().
@@ -2363,11 +2362,11 @@ func TestResolveTypeScript(t *testing.T) {
 				"#lib-assets/lib.toml",
 				"./assets/lib.toml",
 			})
-			if !aliasResolver.HasAliasAt(libCtx.SourceFile, "#lib-config/lib.toml", libSources["#lib-config/lib.toml"]) {
-				t.Fatal("PathAliasResolver rejected redirected #lib-config/lib.toml inside lib include")
+			if !moduleresolver.HasPathAliasAt(prog, libCtx.SourceFile, "#lib-config/lib.toml", libSources["#lib-config/lib.toml"]) {
+				t.Fatal("HasPathAliasAt rejected redirected #lib-config/lib.toml inside lib include")
 			}
-			if aliasResolver.HasAliasAt(libCtx.SourceFile, "#lib-assets/lib.toml", libSources["#lib-assets/lib.toml"]) {
-				t.Fatal("PathAliasResolver accepted redirected #lib-assets/lib.toml outside lib include")
+			if moduleresolver.HasPathAliasAt(prog, libCtx.SourceFile, "#lib-assets/lib.toml", libSources["#lib-assets/lib.toml"]) {
+				t.Fatal("HasPathAliasAt accepted redirected #lib-assets/lib.toml outside lib include")
 			}
 
 			// Symlinked project root: package.json #imports must keep logical pkgDir so FileMatcher matches.
@@ -2417,7 +2416,7 @@ func TestResolveTypeScript(t *testing.T) {
 				assertTSUnresolved(t, symCtx, symSources, []string{"#pkg-assets/site.toml"})
 			})
 
-			// Symlinked node_modules target in paths: ResolveTypeScript and PathAliasResolver must
+			// Symlinked node_modules target in paths: ResolveTypeScript and HasPathAliasAt must
 			// evaluate FileMatcher against the dereferenced realpath, matching tsgo's shouldResolveSymlink.
 			t.Run("symlinked node_modules paths alias evaluates FileMatcher against realpath", func(t *testing.T) {
 				for _, tc := range []struct {
@@ -2487,11 +2486,10 @@ func TestResolveTypeScript(t *testing.T) {
 						}
 						wsProg := loadTSProgram(t, wsDir, "tsconfig.json")
 						wsCtx, wsSources := loadFileSources(t, wsProg, entry)
-						wsAlias := moduleresolver.NewPathAliasResolver(wsProg)
 						// .js must resolve to .d.ts ahead of .js, and resolveJsonModule:false must reject .json.
 						assertTSResolved(t, wsCtx, wsSources, map[string]string{"#pkg/foo.js": wantDTS})
-						if wsAlias.HasAliasAt(wsCtx.SourceFile, "#pkg/data.json", wsSources["#pkg/data.json"]) {
-							t.Fatal("PathAliasResolver bypassed resolveJsonModule:false on symlinked node_modules paths alias")
+						if moduleresolver.HasPathAliasAt(wsProg, wsCtx.SourceFile, "#pkg/data.json", wsSources["#pkg/data.json"]) {
+							t.Fatal("HasPathAliasAt bypassed resolveJsonModule:false on symlinked node_modules paths alias")
 						}
 						if tc.wantMatch {
 							assertTSResolved(t, wsCtx, wsSources, map[string]string{
@@ -2500,15 +2498,15 @@ func TestResolveTypeScript(t *testing.T) {
 								"@dir-alias":     wantReal,
 							})
 							for _, spec := range []string{"#pkg/site.toml", "#dir-alias", "@dir-alias"} {
-								if !wsAlias.HasAliasAt(wsCtx.SourceFile, spec, wsSources[spec]) {
-									t.Fatalf("PathAliasResolver rejected realpath-included symlinked alias %q", spec)
+								if !moduleresolver.HasPathAliasAt(wsProg, wsCtx.SourceFile, spec, wsSources[spec]) {
+									t.Fatalf("HasPathAliasAt rejected realpath-included symlinked alias %q", spec)
 								}
 							}
 						} else {
 							assertTSUnresolved(t, wsCtx, wsSources, []string{"#pkg/site.toml", "#dir-alias", "@dir-alias"})
 							for _, spec := range []string{"#pkg/site.toml", "#dir-alias", "@dir-alias"} {
-								if wsAlias.HasAliasAt(wsCtx.SourceFile, spec, wsSources[spec]) {
-									t.Fatalf("PathAliasResolver accepted symlink-only include outside realpath for %q", spec)
+								if moduleresolver.HasPathAliasAt(wsProg, wsCtx.SourceFile, spec, wsSources[spec]) {
+									t.Fatalf("HasPathAliasAt accepted symlink-only include outside realpath for %q", spec)
 								}
 							}
 						}
