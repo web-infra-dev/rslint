@@ -223,8 +223,10 @@ type syntaxSessionData struct {
 	compilerOptions  json.RawMessage
 	languageVersion  core.ScriptTarget
 	caseSensitivity  tspath.CaseSensitivity
-	order            []string
 	files            map[string]*syntaxSourceEntry
+	orderOnce        sync.Once
+	order            []string
+	byKeyOnce        sync.Once
 	byKey            map[string]string
 	onParse          atomic.Pointer[func()]
 }
@@ -279,6 +281,35 @@ func (e *syntaxSourceEntry) sourceFile(onParse *atomic.Pointer[func()]) *ast.Sou
 	return e.parsed
 }
 
+func (d *syntaxSessionData) sortedOrder() []string {
+	d.orderOnce.Do(func() {
+		order := make([]string, 0, len(d.files))
+		for fileName := range d.files {
+			order = append(order, fileName)
+		}
+		slices.Sort(order)
+		d.order = order
+	})
+	return d.order
+}
+
+func (d *syntaxSessionData) lookupByKey() map[string]string {
+	d.byKeyOnce.Do(func() {
+		order := d.sortedOrder()
+		byKey := make(map[string]string, len(order)*3)
+		for _, fileName := range order {
+			entry := d.files[fileName]
+			byKey[tspath.NormalizePath(fileName)] = fileName
+			if pathKey := string(entry.path); pathKey != "" {
+				byKey[pathKey] = fileName
+			}
+			byKey[hostfs.PathKey(fileName, d.currentDirectory, d.caseSensitivity).AsString()] = fileName
+		}
+		d.byKey = byKey
+	})
+	return d.byKey
+}
+
 func (d *syntaxSessionData) lookup(name string) *syntaxSourceEntry {
 	if d == nil {
 		return nil
@@ -286,10 +317,11 @@ func (d *syntaxSessionData) lookup(name string) *syntaxSourceEntry {
 	if entry := d.files[name]; entry != nil {
 		return entry
 	}
-	if canonical, ok := d.byKey[tspath.NormalizePath(name)]; ok {
+	byKey := d.lookupByKey()
+	if canonical, ok := byKey[tspath.NormalizePath(name)]; ok {
 		return d.files[canonical]
 	}
-	if canonical, ok := d.byKey[hostfs.PathKey(name, d.currentDirectory, d.caseSensitivity).AsString()]; ok {
+	if canonical, ok := byKey[hostfs.PathKey(name, d.currentDirectory, d.caseSensitivity).AsString()]; ok {
 		return d.files[canonical]
 	}
 	return nil
@@ -375,9 +407,7 @@ func newSession(ctx context.Context, p *program.Program, eligible []*ast.SourceF
 			compilerOptions:  options,
 			languageVersion:  languageVersion,
 			caseSensitivity:  caseSensitivity,
-			order:            make([]string, 0, len(eligible)),
 			files:            make(map[string]*syntaxSourceEntry, len(eligible)),
-			byKey:            make(map[string]string, len(eligible)*3),
 		}
 		for _, f := range eligible {
 			if !p.OwnsSourceFile(f) {
@@ -401,15 +431,8 @@ func newSession(ctx context.Context, p *program.Program, eligible []*ast.SourceF
 				desc:         syntaxSource(f),
 				weakSource:   weakSource,
 			}
-			data.order = append(data.order, fileName)
 			data.files[fileName] = entry
-			data.byKey[tspath.NormalizePath(fileName)] = fileName
-			if pathKey := string(f.PathKey()); pathKey != "" {
-				data.byKey[pathKey] = fileName
-			}
-			data.byKey[hostfs.PathKey(fileName, currentDir, caseSensitivity).AsString()] = fileName
 		}
-		slices.Sort(data.order)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -710,8 +733,9 @@ func (s *Session) Descriptor() (Descriptor, error) {
 	}
 	if s.syntaxOnly {
 		d := s.syntaxDescriptor()
-		d.Sources = make([]Source, 0, len(s.syntax.order))
-		for _, fileName := range s.syntax.order {
+		order := s.syntax.sortedOrder()
+		d.Sources = make([]Source, 0, len(order))
+		for _, fileName := range order {
 			d.Sources = append(d.Sources, s.syntax.files[fileName].desc)
 		}
 		return d, nil

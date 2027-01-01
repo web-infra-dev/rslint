@@ -94,6 +94,33 @@ define.lib(() => {
     },
   };
 
+  const lazyCjsBase = {
+    format: 'cjs' as const,
+    bundle: true,
+    output: {
+      autoExternal: true,
+      minify: {
+        jsOptions: {
+          minimizerOptions: {
+            compress: {
+              toplevel: true,
+            },
+            mangle: {
+              toplevel: true,
+            },
+          },
+        },
+      },
+      target: 'node' as const,
+      distPath: { root: './dist/eslint-plugin' },
+    },
+    source: {
+      tsconfigPath: './tsconfig.worker.json',
+    },
+    tools: workerBase.tools,
+    dts: false as const,
+  };
+
   return {
     lib: [
       librarySurface,
@@ -126,6 +153,46 @@ define.lib(() => {
         // Keep this host bundle limited to worker coordination. The CLI loads
         // its native memory arena separately through the common binding loader.
         dts: false,
+      },
+      // Lazy sibling CJS chunks loaded synchronously via `createRequire` only
+      // on first actual scope analysis, non-bare esquery selector compile, or
+      // typed / syntax-map access — keeping ~620 KB of cold JS out of every
+      // worker isolate's startup parse/compile/heap.
+      {
+        ...lazyCjsBase,
+        source: {
+          ...lazyCjsBase.source,
+          entry: {
+            'ts-scope-manager': './src/languages/js/lazy-ts-scope-manager.ts',
+          },
+        },
+      },
+      {
+        ...lazyCjsBase,
+        source: {
+          ...lazyCjsBase.source,
+          entry: {
+            'eslint-scope': './src/languages/js/lazy-eslint-scope.ts',
+          },
+        },
+      },
+      {
+        ...lazyCjsBase,
+        source: {
+          ...lazyCjsBase.source,
+          entry: {
+            esquery: './src/eslint-plugin/linter/lazy-esquery.ts',
+          },
+        },
+      },
+      {
+        ...lazyCjsBase,
+        source: {
+          ...lazyCjsBase.source,
+          entry: {
+            'type-service-worker': './src/eslint-plugin/type-service-worker.ts',
+          },
+        },
       },
     ],
   };

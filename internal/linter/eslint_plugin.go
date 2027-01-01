@@ -730,13 +730,32 @@ func dispatchEslintPluginRules(
 // Program units share both admission and reusable buffers; splitting loading
 // must never multiply ESTree capacity or Node requests.
 type pluginDispatchResources struct {
-	slots    chan struct{}
-	builders chan *pluginProjectionBuffers
+	slots         chan struct{}
+	builders      chan *pluginProjectionBuffers
+	giantSlots    chan struct{}
+	giantSlotOnce sync.Once
 }
 
 func newPluginDispatchResources() *pluginDispatchResources {
 	limit := dispatchConcurrency()
-	return &pluginDispatchResources{slots: make(chan struct{}, limit), builders: make(chan *pluginProjectionBuffers, limit)}
+	return &pluginDispatchResources{
+		slots:      make(chan struct{}, limit),
+		builders:   make(chan *pluginProjectionBuffers, limit),
+		giantSlots: make(chan struct{}, 1),
+	}
+}
+
+func (resources *pluginDispatchResources) giantConcurrencySlots() chan struct{} {
+	resources.giantSlotOnce.Do(func() {
+		if resources.giantSlots == nil {
+			resources.giantSlots = make(chan struct{}, 1)
+		}
+	})
+	return resources.giantSlots
+}
+
+func isGiantPluginBatch(batch scheduledPluginBatch) bool {
+	return pluginBatchWindowCap(batch.maxFileSize) == pluginGiantWindowFiles
 }
 
 func releasePluginInputSliceSources(files []EslintPluginFileInput, onSourcesReleased func([]*ast.SourceFile)) {
@@ -891,27 +910,32 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 	}
 
 	var g errgroup.Group
-	for _, batchIdx := range dispatchOrder {
-		i := batchIdx
-		scheduled := batches[i]
-		batch := scheduled.files
-		select {
-		case resources.slots <- struct{}{}:
-		case <-ctx.Done():
+	cancelRemaining := func(indices []int) {
+		for _, batchIdx := range indices {
+			batch := batches[batchIdx].files
 			releasePluginInputSliceSources(batch, onSourcesReleased)
 			for _, f := range batch {
 				onFailure.incomplete(f)
 			}
-			batchErrs[i] = ctx.Err()
+			batchErrs[batchIdx] = ctx.Err()
 			clear(batch)
-			continue
 		}
+	}
+	launchBatch := func(batchIdx int, releaseGiant chan struct{}) {
+		scheduled := batches[batchIdx]
 		g.Go(func() error {
-			defer func() { <-resources.slots }()
+			defer func() {
+				// Release the giant-batch cap before freeing the worker slot so the
+				// next wake-up on resources.slots immediately sees giantSlots free.
+				if releaseGiant != nil {
+					<-releaseGiant
+				}
+				<-resources.slots
+			}()
 			// Each file owns a unique slot in fileDiags / fileNotices, so
 			// concurrent batches share no state; diagnostics are emitted
 			// serially in exact original group & file order after Wait.
-			batchErrs[i] = dispatchOneBatchWithSlots(
+			batchErrs[batchIdx] = dispatchOneBatchWithSlots(
 				ctx,
 				dispatch,
 				scheduled,
@@ -931,6 +955,88 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 			)
 			return nil
 		})
+	}
+
+	var giantOrder, normalOrder []int
+	if parallelDispatch {
+		for _, batchIdx := range dispatchOrder {
+			if isGiantPluginBatch(batches[batchIdx]) {
+				giantOrder = append(giantOrder, batchIdx)
+			} else {
+				normalOrder = append(normalOrder, batchIdx)
+			}
+		}
+	}
+
+	if parallelDispatch && len(giantOrder) > 0 {
+		// Start giant batches immediately at t=0 (preserving LPT anti-straggler
+		// tail) while bounding concurrent in-flight giant batches to one so
+		// multiple worker isolates do not promote giant ASTs into Old Space
+		// simultaneously. Remaining slots pull normal batches immediately.
+		giantSlots := resources.giantConcurrencySlots()
+		gi, ni := 0, 0
+	dispatchLoop:
+		for gi < len(giantOrder) || ni < len(normalOrder) {
+			if ctx.Err() != nil {
+				cancelRemaining(giantOrder[gi:])
+				cancelRemaining(normalOrder[ni:])
+				break
+			}
+			if ni == len(normalOrder) {
+				// Only giant batches remain: acquire giantSlots before
+				// resources.slots so a waiting giant batch never holds a
+				// general dispatch slot needed by another unit sharing resources.
+				select {
+				case giantSlots <- struct{}{}:
+				case <-ctx.Done():
+					cancelRemaining(giantOrder[gi:])
+					break dispatchLoop
+				}
+				select {
+				case resources.slots <- struct{}{}:
+				case <-ctx.Done():
+					<-giantSlots
+					cancelRemaining(giantOrder[gi:])
+					break dispatchLoop
+				}
+				batchIdx := giantOrder[gi]
+				gi++
+				launchBatch(batchIdx, giantSlots)
+				continue
+			}
+
+			select {
+			case resources.slots <- struct{}{}:
+			case <-ctx.Done():
+				cancelRemaining(giantOrder[gi:])
+				cancelRemaining(normalOrder[ni:])
+				break dispatchLoop
+			}
+			if gi < len(giantOrder) {
+				select {
+				case giantSlots <- struct{}{}:
+					batchIdx := giantOrder[gi]
+					gi++
+					launchBatch(batchIdx, giantSlots)
+					continue
+				default:
+				}
+			}
+			batchIdx := normalOrder[ni]
+			ni++
+			launchBatch(batchIdx, nil)
+		}
+	} else {
+	normalLoop:
+		for idx, batchIdx := range dispatchOrder {
+			select {
+			case resources.slots <- struct{}{}:
+			case <-ctx.Done():
+				cancelRemaining(dispatchOrder[idx:])
+				break normalLoop
+			}
+			launchBatch(batchIdx, nil)
+		}
 	}
 	_ = g.Wait()
 

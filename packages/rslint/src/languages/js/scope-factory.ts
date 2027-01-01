@@ -21,16 +21,9 @@
  * `languageOptions`, which Go computes via `GetConfigForFile`).
  */
 
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import type { ScopeManager as EslintScopeManager } from 'eslint-scope';
-// CJS-only scope analyzers, imported statically so rslib bundles them into the
-// worker (consumers of @rslint/core don't need them at runtime). They run in
-// the synchronous scope-analysis path, so a dynamic `import()` (async) isn't
-// usable here. BOTH must use the namespace form (`import * as`): under rslib's
-// CJS interop a DEFAULT import of these bundles to `undefined`, which crashed
-// scope analysis on every .ts/.tsx file ("Cannot read properties of undefined
-// (reading 'analyze')") while .js (eslint-scope) silently kept working.
-import * as tsScopeManagerPkg from '@typescript-eslint/scope-manager';
-import * as eslintScopePkg from 'eslint-scope';
 
 import { getVisitorKeys, VISITOR_KEYS } from './visitor-keys.js';
 import {
@@ -39,6 +32,59 @@ import {
   LATEST_ECMASCRIPT_VERSION,
 } from './builtin-globals.js';
 import type { GlobalAccess, GlobalsConfig } from './types.js';
+
+const nodeRequire = createRequire(import.meta.url);
+const TS_SCOPE_MANAGER_CHUNK = './ts-scope-manager.cjs';
+const ESLINT_SCOPE_CHUNK = './eslint-scope.cjs';
+
+type TsScopeAnalyzer = {
+  readonly analyze: (ast: object, options?: object) => unknown;
+};
+type EslintScopeAnalyzer = {
+  readonly analyze: (ast: object, options?: object) => EslintScopeManager;
+};
+
+let cachedTsScopeAnalyzer: TsScopeAnalyzer | undefined;
+let cachedEslintScopeAnalyzer: EslintScopeAnalyzer | undefined;
+
+function loadLazyScopeChunk<T>(siblingFile: string, fallbackPkg: string): T {
+  const siblingPath = fileURLToPath(
+    new URL(/* rspackIgnore: true */ siblingFile, import.meta.url),
+  );
+  try {
+    return nodeRequire(siblingPath) as T;
+  } catch (err) {
+    if (
+      err !== null &&
+      typeof err === 'object' &&
+      'code' in err &&
+      err.code === 'MODULE_NOT_FOUND'
+    ) {
+      return nodeRequire(fallbackPkg) as T;
+    }
+    throw err;
+  }
+}
+
+function getTsScopeAnalyzer(): TsScopeAnalyzer {
+  if (cachedTsScopeAnalyzer === undefined) {
+    cachedTsScopeAnalyzer = loadLazyScopeChunk<TsScopeAnalyzer>(
+      TS_SCOPE_MANAGER_CHUNK,
+      '@typescript-eslint/scope-manager',
+    );
+  }
+  return cachedTsScopeAnalyzer;
+}
+
+function getEslintScopeAnalyzer(): EslintScopeAnalyzer {
+  if (cachedEslintScopeAnalyzer === undefined) {
+    cachedEslintScopeAnalyzer = loadLazyScopeChunk<EslintScopeAnalyzer>(
+      ESLINT_SCOPE_CHUNK,
+      'eslint-scope',
+    );
+  }
+  return cachedEslintScopeAnalyzer;
+}
 
 export type NormalizedGlobalAccess = 'readonly' | 'writable' | 'off';
 
@@ -141,10 +187,6 @@ const EMPTY_PROGRAM_AST = {
   },
 } as const;
 
-type TsScopeAnalyzer = {
-  readonly analyze: (ast: object, options?: object) => unknown;
-};
-
 const resolvedScopeLibCache = new Map<string, string | null>();
 
 function isScopeManagerLibSupported(
@@ -228,7 +270,7 @@ function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
       ? opts.useTsScope
       : shouldUseTsScopeManager(opts.filePath);
   if (useTsScope) {
-    const tsScope = tsScopeManagerPkg as unknown as TsScopeAnalyzer;
+    const tsScope = getTsScopeAnalyzer();
     return tsScope.analyze(ast, {
       sourceType: opts.sourceType ?? 'module',
       // eslint-scope (the JS-side analyzer) auto-enables nodejsScope
@@ -255,9 +297,7 @@ function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
     });
   }
 
-  const eslintScope = eslintScopePkg as unknown as {
-    analyze: (ast: object, options?: object) => EslintScopeManager;
-  };
+  const eslintScope = getEslintScopeAnalyzer();
   // Share SourceCode's canonical lookup for caller-created nodes; enumerating
   // every property would follow parent backreferences and other metadata.
   return eslintScope.analyze(ast, {
