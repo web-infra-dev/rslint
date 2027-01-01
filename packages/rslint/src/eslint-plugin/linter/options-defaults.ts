@@ -268,54 +268,110 @@ type CachedSchemaDefault =
   | { readonly kind: 'json'; readonly json: string | undefined }
   | { readonly kind: 'structured'; readonly snapshot: object };
 
-const schemaDefaultCache = new WeakMap<RuleSchemaEntry, CachedSchemaDefault>();
+type RuleSchemaDefaultMap = Map<RuleSchemaEntry, CachedSchemaDefault>;
+
+interface CachedRuleSchema {
+  readonly schema: readonly RuleSchemaEntry[] | RuleSchemaEntry;
+  readonly defaults: RuleSchemaDefaultMap;
+}
+
+const ruleSchemaDefaultsCache = new WeakMap<object, CachedRuleSchema>();
 const NO_SCHEMA_DEFAULT: CachedSchemaDefault = { kind: 'none' };
 
-function getCachedSchemaDefault(
+function compileSchemaDefault(
   propSchema: RuleSchemaEntry,
 ): CachedSchemaDefault {
-  const hit = schemaDefaultCache.get(propSchema);
-  if (hit !== undefined) return hit;
-
   const value = propSchema.default;
-  let entry: CachedSchemaDefault;
-  if (value === undefined) {
-    entry = NO_SCHEMA_DEFAULT;
-  } else if (
+  if (value === undefined) return NO_SCHEMA_DEFAULT;
+  if (
     value === null ||
     typeof value === 'string' ||
     typeof value === 'boolean'
   ) {
-    entry = { kind: 'value', value };
-  } else if (typeof value === 'number') {
-    entry = {
+    return { kind: 'value', value };
+  }
+  if (typeof value === 'number') {
+    return {
       kind: 'value',
       value: !Number.isFinite(value) ? null : value === 0 ? 0 : value,
     };
-  } else if (typeof value === 'function' || typeof value === 'symbol') {
-    entry = { kind: 'value', value: undefined };
-  } else if (typeof value !== 'object') {
-    entry = { kind: 'value', value };
-  } else {
-    const fast = walkPlainJson(value, 'try-clone', 0, new Set(), true);
-    if (fast !== NOT_PLAIN_JSON) {
-      entry = { kind: 'plain', snapshot: fast as object };
-    } else {
-      try {
-        entry = { kind: 'json', json: JSON.stringify(value) };
-      } catch {
-        try {
-          entry = {
-            kind: 'structured',
-            snapshot: structuredClone<object>(value),
-          };
-        } catch {
-          entry = { kind: 'value', value };
-        }
-      }
+  }
+  if (typeof value === 'function' || typeof value === 'symbol') {
+    return { kind: 'value', value: undefined };
+  }
+  if (typeof value !== 'object') return { kind: 'value', value };
+  const fast = walkPlainJson(value, 'try-clone', 0, new Set(), true);
+  if (fast !== NOT_PLAIN_JSON) {
+    return { kind: 'plain', snapshot: fast as object };
+  }
+  try {
+    return { kind: 'json', json: JSON.stringify(value) };
+  } catch {
+    try {
+      return {
+        kind: 'structured',
+        snapshot: structuredClone<object>(value),
+      };
+    } catch {
+      return { kind: 'value', value };
     }
   }
-  schemaDefaultCache.set(propSchema, entry);
+}
+
+function compileSchemaNode(
+  entry: RuleSchemaEntry,
+  cache: RuleSchemaDefaultMap,
+  visited: Set<object>,
+): void {
+  if (visited.has(entry)) return;
+  visited.add(entry);
+  const props = entry.properties;
+  if (props == null || typeof props !== 'object') return;
+  for (const key of Object.keys(props)) {
+    if (key === '__proto__') continue;
+    const propSchema = props[key];
+    if (propSchema == null || typeof propSchema !== 'object') continue;
+    if (!cache.has(propSchema)) {
+      cache.set(propSchema, compileSchemaDefault(propSchema));
+    }
+    compileSchemaNode(propSchema, cache, visited);
+  }
+}
+
+/**
+ * Compile and cache every `properties[k].default` for a rule on first
+ * validation (matching ESLint's per-rule cached Ajv validator).
+ */
+function getOrCompileRuleSchemaDefaults(
+  owner: object,
+  schema: readonly RuleSchemaEntry[] | RuleSchemaEntry,
+): CachedRuleSchema {
+  const cached = ruleSchemaDefaultsCache.get(owner);
+  if (cached !== undefined) return cached;
+  const defaults: RuleSchemaDefaultMap = new Map();
+  const visited = new Set<object>();
+  if (Array.isArray(schema)) {
+    for (let i = 0; i < schema.length; i++) {
+      const entry = schema[i] as RuleSchemaEntry | undefined;
+      if (entry != null && typeof entry === 'object') {
+        compileSchemaNode(entry, defaults, visited);
+      }
+    }
+  } else {
+    const items = (schema as RuleSchemaEntry).items;
+    if (Array.isArray(items)) {
+      for (let i = 0; i < items.length; i++) {
+        const entry = items[i] as RuleSchemaEntry | undefined;
+        if (entry != null && typeof entry === 'object') {
+          compileSchemaNode(entry, defaults, visited);
+        }
+      }
+    } else if (items != null && typeof items === 'object') {
+      compileSchemaNode(items as RuleSchemaEntry, defaults, visited);
+    }
+  }
+  const entry: CachedRuleSchema = { schema, defaults };
+  ruleSchemaDefaultsCache.set(owner, entry);
   return entry;
 }
 
@@ -355,21 +411,21 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
   if (root === null || typeof root !== 'object') {
     return {
       cloneable: typeof root !== 'function' && typeof root !== 'symbol',
-      hasSideEffect: false,
+      hasSideEffect: typeof root === 'function',
       nodes,
     };
   }
 
   let cloneable = true;
-  let hasSideEffect = false;
+  let hasOpaque = false;
   const stack: object[] = [root];
   const enqueue = (v: unknown, checkPrimitive: boolean): void => {
     if (v !== null && typeof v === 'object') {
       if (!nodes.has(v)) stack.push(v);
-    } else if (
-      checkPrimitive &&
-      (typeof v === 'function' || typeof v === 'symbol')
-    ) {
+    } else if (typeof v === 'function') {
+      cloneable = false;
+      hasOpaque = true;
+    } else if (checkPrimitive && typeof v === 'symbol') {
       cloneable = false;
     }
   };
@@ -378,10 +434,13 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
     const n = stack.pop()!;
     if (nodes.has(n)) continue;
     nodes.add(n);
-    if (types.isProxy(n)) {
-      cloneable = false;
-      hasSideEffect = true;
-      continue;
+    if (
+      types.isProxy(n) ||
+      types.isWeakMap(n) ||
+      types.isWeakSet(n) ||
+      types.isPromise(n)
+    ) {
+      return { cloneable: false, hasSideEffect: true, nodes };
     }
 
     const proto: unknown = Object.getPrototypeOf(n);
@@ -392,8 +451,11 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
     for (let i = 0; i < symKeys.length; i++) {
       const d = Object.getOwnPropertyDescriptor(n, symKeys[i]);
       if (d === undefined) continue;
-      if (!('value' in d)) hasSideEffect = true;
-      else enqueue(d.value, false);
+      if (!('value' in d)) {
+        return { cloneable: false, hasSideEffect: true, nodes };
+      }
+      enqueue(d.value, false);
+      if (hasOpaque) return { cloneable: false, hasSideEffect: true, nodes };
     }
 
     const isArr = Array.isArray(n);
@@ -401,36 +463,56 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
     let nameStart = 0;
 
     if (isArr) {
-      if (
-        proto !== Array.prototype ||
-        Object.getOwnPropertyDescriptor(n, 'length')?.writable === false
-      ) {
+      if (proto !== Array.prototype) {
+        return { cloneable: false, hasSideEffect: true, nodes };
+      }
+      if (Object.getOwnPropertyDescriptor(n, 'length')?.writable === false) {
         cloneable = false;
       }
     } else if (types.isMap(n)) {
-      if (proto !== Map.prototype || names.length !== 0) cloneable = false;
+      if (proto !== Map.prototype) {
+        return { cloneable: false, hasSideEffect: true, nodes };
+      }
+      if (names.length !== 0) cloneable = false;
       for (const e of mapEntries.call(n)) {
         enqueue(e[0], true);
         enqueue(e[1], true);
+        if (hasOpaque) return { cloneable: false, hasSideEffect: true, nodes };
       }
     } else if (types.isSet(n)) {
-      if (proto !== Set.prototype || names.length !== 0) cloneable = false;
-      for (const v of setValues.call(n)) enqueue(v, true);
-    } else if (types.isDate(n)) {
-      if (proto !== Date.prototype || names.length !== 0) cloneable = false;
-    } else if (types.isArrayBuffer(n)) {
-      if (
-        proto !== ArrayBuffer.prototype ||
-        names.length !== 0 ||
-        abDetached?.call(n)
-      ) {
-        cloneable = false;
+      if (proto !== Set.prototype) {
+        return { cloneable: false, hasSideEffect: true, nodes };
       }
+      if (names.length !== 0) cloneable = false;
+      for (const v of setValues.call(n)) {
+        enqueue(v, true);
+        if (hasOpaque) return { cloneable: false, hasSideEffect: true, nodes };
+      }
+    } else if (types.isDate(n)) {
+      if (proto !== Date.prototype) {
+        return { cloneable: false, hasSideEffect: true, nodes };
+      }
+      if (names.length !== 0) cloneable = false;
+    } else if (types.isArrayBuffer(n)) {
+      if (proto !== ArrayBuffer.prototype) {
+        return { cloneable: false, hasSideEffect: true, nodes };
+      }
+      if (names.length !== 0 || abDetached?.call(n)) cloneable = false;
+    } else if (types.isSharedArrayBuffer(n)) {
+      if (proto !== SharedArrayBuffer.prototype) {
+        return { cloneable: false, hasSideEffect: true, nodes };
+      }
+      cloneable = false;
     } else if (isRe) {
+      if (proto !== RegExp.prototype) {
+        return { cloneable: false, hasSideEffect: true, nodes };
+      }
       const li = Object.getOwnPropertyDescriptor(n, 'lastIndex');
-      if (li && 'value' in li) enqueue(li.value, false);
+      if (li && 'value' in li) {
+        enqueue(li.value, false);
+        if (hasOpaque) return { cloneable: false, hasSideEffect: true, nodes };
+      }
       if (
-        proto !== RegExp.prototype ||
         names.length !== 1 ||
         !li ||
         !('value' in li) ||
@@ -440,7 +522,10 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
         cloneable = false;
       }
     } else if (types.isDataView(n)) {
-      if (proto !== DataView.prototype || names.length !== 0) cloneable = false;
+      if (proto !== DataView.prototype) {
+        return { cloneable: false, hasSideEffect: true, nodes };
+      }
+      if (names.length !== 0) cloneable = false;
       try {
         const b = dvBuf.call(n);
         enqueue(b, false);
@@ -450,6 +535,12 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
         cloneable = false;
       }
     } else if (types.isTypedArray(n)) {
+      const isStdTa =
+        proto !== null && Object.getPrototypeOf(proto) === taProto;
+      const isNodeBuf = Buffer.isBuffer(n) && proto === Buffer.prototype;
+      if (!isStdTa && !isNodeBuf) {
+        return { cloneable: false, hasSideEffect: true, nodes };
+      }
       try {
         const b = taBuf.call(n);
         enqueue(b, false);
@@ -457,17 +548,14 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
         taCopyWithin.call(n, 0, 0, 0);
         const len = taLen.call(n);
         nameStart = len;
-        if (
-          proto === null ||
-          Object.getPrototypeOf(proto) !== taProto ||
-          names.length !== len
-        ) {
-          cloneable = false;
-        }
+        if (!isStdTa || names.length !== len) cloneable = false;
       } catch {
         cloneable = false;
       }
     } else if (proto !== Object.prototype) {
+      if (proto !== null) {
+        return { cloneable: false, hasSideEffect: true, nodes };
+      }
       cloneable = false;
     }
 
@@ -477,9 +565,7 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
       const d = Object.getOwnPropertyDescriptor(n, k);
       if (d === undefined) continue;
       if (!('value' in d)) {
-        cloneable = false;
-        hasSideEffect = true;
-        continue;
+        return { cloneable: false, hasSideEffect: true, nodes };
       }
       if (cloneable) {
         if (isArr) {
@@ -496,18 +582,15 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
         if (!d.enumerable || !d.writable || !d.configurable) cloneable = false;
       }
       enqueue(d.value, true);
+      if (hasOpaque) return { cloneable: false, hasSideEffect: true, nodes };
     }
   }
-  return { cloneable, hasSideEffect, nodes };
+  return { cloneable, hasSideEffect: false, nodes };
 }
 
 type PreparedDefaults =
   | { readonly mode: 'eager'; readonly values: unknown[] }
-  | {
-      readonly mode: 'lazy';
-      readonly defLen: number;
-      readonly tainted: Set<object>;
-    };
+  | { readonly mode: 'passthrough'; readonly defLen: number };
 
 function intersectsTainted(
   nodes: ReadonlySet<object>,
@@ -600,35 +683,29 @@ function prepareDefaultOptions(
   }
   const len = defaultOptions.length;
   if (types.isProxy(defaultOptions)) {
-    return { mode: 'lazy', defLen: len, tainted: new Set() };
+    return { mode: 'passthrough', defLen: len };
   }
   const arr = new Array<unknown>(len);
   for (let i = 0; i < len; i++) {
     const d = Object.getOwnPropertyDescriptor(defaultOptions, i);
     if (d === undefined) {
-      if (i in defaultOptions) {
-        return { mode: 'lazy', defLen: len, tainted: new Set() };
-      }
+      if (i in defaultOptions) return { mode: 'passthrough', defLen: len };
       arr[i] = undefined;
       continue;
     }
-    if (!('value' in d)) {
-      return { mode: 'lazy', defLen: len, tainted: new Set() };
-    }
+    if (!('value' in d)) return { mode: 'passthrough', defLen: len };
     arr[i] = d.value;
   }
 
   const infos = new Array<SlotInspection>(len);
   const tainted = new Set<object>();
-  let hasSideEffect = false;
   for (let i = 0; i < len; i++) {
     const info = inspectDefaultSlot(arr[i]);
-    if (info.hasSideEffect) hasSideEffect = true;
+    if (info.hasSideEffect) return { mode: 'passthrough', defLen: len };
     infos[i] = info;
     if (!info.cloneable) for (const node of info.nodes) tainted.add(node);
   }
 
-  if (hasSideEffect) return { mode: 'lazy', defLen: len, tainted };
   cloneCleanDefaultSlots(arr, infos, tainted);
   return { mode: 'eager', values: arr };
 }
@@ -649,7 +726,12 @@ export function applyOptionDefaults(
   defaultOptions?: readonly unknown[],
   sharedJsonOptions = false,
   plainUserOptions = false,
+  schemaCacheOwner?: object,
 ): unknown[] {
+  const cachedSchema =
+    schema != null && typeof schema === 'object'
+      ? getOrCompileRuleSchemaDefaults(schemaCacheOwner ?? schema, schema)
+      : undefined;
   const hasDefaults =
     Array.isArray(defaultOptions) && defaultOptions.length > 0;
   const userLen = userOptions ? userOptions.length : 0;
@@ -676,47 +758,24 @@ export function applyOptionDefaults(
     if (prep.mode === 'eager') {
       for (let i = 0; i < defLen; i++) applySlot(i, prep.values[i]);
     } else {
-      const deferredIdx: number[] = [];
-      const deferredVals: unknown[] = [];
-      const deferredInfos: SlotInspection[] = [];
-      for (let i = 0; i < defLen; i++) {
-        const d = defaultOptions[i];
-        const info = inspectDefaultSlot(d);
-        if (
-          info.hasSideEffect ||
-          (i < userLen && isObj(ua[i]) && types.isProxy(ua[i]))
-        ) {
-          applySlot(i, d);
-          for (const node of info.nodes) prep.tainted.add(node);
-          if (ua[i] !== d && ua[i] !== null && typeof ua[i] === 'object') {
-            for (const node of inspectDefaultSlot(ua[i]).nodes) {
-              prep.tainted.add(node);
-            }
-          }
-        } else {
-          deferredIdx.push(i);
-          deferredVals.push(d);
-          deferredInfos.push(info);
-          if (!info.cloneable) {
-            for (const node of info.nodes) prep.tainted.add(node);
-          }
-        }
-      }
-      if (deferredVals.length > 0) {
-        cloneCleanDefaultSlots(deferredVals, deferredInfos, prep.tainted);
-        for (let j = 0; j < deferredIdx.length; j++) {
-          applySlot(deferredIdx[j], deferredVals[j]);
-        }
-      }
+      for (let i = 0; i < defLen; i++) applySlot(i, defaultOptions[i]);
     }
   }
 
-  if (schema != null) {
+  if (cachedSchema !== undefined) {
+    const activeSchema =
+      schemaCacheOwner !== undefined ? cachedSchema.schema : schema;
     for (let i = 0; i < ua.length; i++) {
       const slot = ua[i];
       if (isObj(slot)) {
-        const slotSchema = schemaForSlot(schema, i);
-        if (slotSchema) ua[i] = fillSchemaPropertyDefaults(slot, slotSchema);
+        const slotSchema = schemaForSlot(activeSchema, i);
+        if (slotSchema) {
+          ua[i] = fillSchemaPropertyDefaults(
+            slot,
+            slotSchema,
+            cachedSchema.defaults,
+          );
+        }
       }
     }
   }
@@ -790,6 +849,7 @@ function getInheritedDescriptor(
 function fillSchemaPropertyDefaults(
   target: ObjRec,
   schemaEntry: RuleSchemaEntry,
+  schemaCache: RuleSchemaDefaultMap,
   seen?: ObjPairMap,
 ): ObjRec {
   const props = schemaEntry.properties;
@@ -839,7 +899,11 @@ function fillSchemaPropertyDefaults(
     if (key === '__proto__') continue;
     const propSchema = props[key];
     if (propSchema == null || typeof propSchema !== 'object') continue;
-    const cachedDef = getCachedSchemaDefault(propSchema);
+    let cachedDef = schemaCache.get(propSchema);
+    if (cachedDef === undefined) {
+      cachedDef = compileSchemaDefault(propSchema);
+      schemaCache.set(propSchema, cachedDef);
+    }
     const hasDef = cachedDef.kind !== 'none';
     const hasNested =
       propSchema.properties != null &&
@@ -881,7 +945,12 @@ function fillSchemaPropertyDefaults(
       }
       const cur = out[key];
       if (isObj(cur)) {
-        const next = fillSchemaPropertyDefaults(cur, propSchema, seen);
+        const next = fillSchemaPropertyDefaults(
+          cur,
+          propSchema,
+          schemaCache,
+          seen,
+        );
         if (next !== cur) writeKey(key, next, true);
       }
     }

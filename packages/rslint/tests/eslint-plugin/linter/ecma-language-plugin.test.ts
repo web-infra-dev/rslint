@@ -1104,6 +1104,122 @@ describe('Global bindings and prepared rule isolation', () => {
     expect(m1.diagnostics[0]?.message).toBe('0|false|hit');
     expect(m2.diagnostics[0]?.message).toBe('0|false|hit');
     expect(parent).toEqual({});
+
+    // Schema default snapshots are scoped per rule and captured on first validation
+    // even when file A passes empty options (matching ESLint Config._getRuleValidator).
+    let dynamicMode = 'strict';
+    const sharedField = {
+      type: 'object',
+      default: {
+        toJSON() {
+          return { mode: dynamicMode };
+        },
+      },
+    };
+    const sharedSchema = [
+      { type: 'object', properties: { preset: sharedField } },
+    ];
+    const makeModeRule = () => {
+      const seenPresets: unknown[] = [];
+      const rule = {
+        meta: { schema: sharedSchema },
+        create(ctx: {
+          options: Array<{ preset?: { mode: string } }>;
+          report: (d: {
+            loc: { line: number; column: number };
+            message: string;
+          }) => void;
+        }) {
+          const preset = ctx.options[0]?.preset;
+          seenPresets.push(preset);
+          ctx.report({
+            loc: { line: 1, column: 0 },
+            message: preset ? preset.mode : 'empty',
+          });
+          return {};
+        },
+      };
+      return { rule, seenPresets };
+    };
+
+    const ruleA = makeModeRule();
+    const ruleB = makeModeRule();
+    const ruleEmptyFirst = makeModeRule();
+    const prepA = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/a': { options: [{}] } } },
+      { plugins: [], rules: new Map([['test/a', ruleA.rule]]) },
+    );
+    const prepEmptyA = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/e': { options: [] } } },
+      { plugins: [], rules: new Map([['test/e', ruleEmptyFirst.rule]]) },
+    );
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'a.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepA,
+      ).diagnostics[0]?.message,
+    ).toBe('strict');
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'a.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepEmptyA,
+      ).diagnostics[0]?.message,
+    ).toBe('empty');
+
+    dynamicMode = 'loose';
+
+    const prepB = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/b': { options: [{}] } } },
+      { plugins: [], rules: new Map([['test/b', ruleB.rule]]) },
+    );
+    const prepEmptyB = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/e': { options: [{}] } } },
+      { plugins: [], rules: new Map([['test/e', ruleEmptyFirst.rule]]) },
+    );
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'b.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepA,
+      ).diagnostics[0]?.message,
+    ).toBe('strict');
+    expect(ruleA.seenPresets[0]).not.toBe(ruleA.seenPresets[1]);
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'b.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepB,
+      ).diagnostics[0]?.message,
+    ).toBe('loose');
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'b.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepEmptyB,
+      ).diagnostics[0]?.message,
+    ).toBe('strict');
   });
 
   test('short-file cancellation inside Program listener discards diagnostics and fixes and sets cancelled: true', () => {

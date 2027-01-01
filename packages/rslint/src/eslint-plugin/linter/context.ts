@@ -106,6 +106,8 @@ export interface CreateContextOptions {
   plainUserOptions?: boolean;
   /** rule.meta.schema for default-filling user options. */
   schema?: RuleSchema;
+  /** Owning rule object used to scope cached compiled schema defaults (ESLint parity). */
+  schemaCacheOwner?: object;
   /**
    * `rule.meta.defaultOptions` (ESLint v10): per-slot default objects
    * that get deep-merged with the user's values before invocation. Many
@@ -228,6 +230,7 @@ export function createRuleContext(opts: CreateContextOptions): RuleContext {
     opts.defaultOptions,
     opts.sharedJsonOptions,
     opts.plainUserOptions,
+    opts.schemaCacheOwner,
   );
 
   // lintFile builds one SourceCode per file (carrying the Go-projected token/comment

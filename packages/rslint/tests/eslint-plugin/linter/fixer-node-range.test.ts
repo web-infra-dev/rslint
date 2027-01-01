@@ -2432,7 +2432,6 @@ describe('applyOptionDefaults', () => {
     ]) as [{ mode: string }, typeof sh3, typeof sh3];
     expect(g0.mode).toBe('m');
     expect(g1).toBe(g2);
-    expect(g1).not.toBe(sh3);
 
     const sh4 = { v: 4 };
     const dynDef: unknown[] = [
@@ -2457,7 +2456,32 @@ describe('applyOptionDefaults', () => {
     expect(d0).toEqual({ mode: 'm' });
     expect(d1.extra).toBe(2);
     expect(d1.ref).toBe(d2.ref);
-    expect(d1.ref).not.toBe(sh4);
+
+    // Retained getter or Proxy preserves shared object identity even with omitted userOptions.
+    for (const firstSlot of [
+      (shared: Record<string, unknown>) => ({
+        get preset() {
+          return shared;
+        },
+      }),
+      (shared: Record<string, unknown>) => new Proxy({ preset: shared }, {}),
+    ]) {
+      const shOmit: Record<string, unknown> = {};
+      const omitSchema = [
+        { type: 'object' },
+        {
+          type: 'object',
+          properties: { mode: { type: 'string', default: 'strict' } },
+        },
+      ];
+      const [omitA, omitB] = applyOptionDefaults([], omitSchema, [
+        firstSlot(shOmit),
+        shOmit,
+      ]) as [{ preset: Record<string, unknown> }, Record<string, unknown>];
+      expect(omitA.preset).toBe(omitB);
+      expect(omitA.preset.mode).toBe('strict');
+      expect(omitB.mode).toBe('strict');
+    }
 
     const sh5 = { v: 5 };
     const [gm0, gm1] = applyOptionDefaults([{}], undefined, [
@@ -2469,6 +2493,215 @@ describe('applyOptionDefaults', () => {
       sh5,
     ]) as [{ a: typeof sh5 }, typeof sh5];
     expect(gm0.a).toBe(gm1);
+
+    // Later getter cannot retroactively alter an earlier option merge (ESLint index order).
+    const firstOrder = { mode: 'strict' };
+    const [ord0, ord1] = applyOptionDefaults(
+      [{}, {}],
+      [{ type: 'object' }, { type: 'object' }],
+      [
+        firstOrder,
+        {
+          get label() {
+            firstOrder.mode = 'loose';
+            return 'B';
+          },
+        },
+      ],
+    ) as [{ mode: string }, { label: string }];
+    expect(ord0.mode).toBe('strict');
+    expect(ord1.label).toBe('B');
+
+    // Per-rule schema default cache isolates different rules sharing a schema/field
+    // and captures defaults on first validation even when File A passes empty options.
+    let ruleMode = 'strict';
+    const sharedField = {
+      type: 'object',
+      default: {
+        toJSON() {
+          return { mode: ruleMode };
+        },
+      },
+    };
+    const sharedSchema = [
+      { type: 'object', properties: { preset: sharedField } },
+    ];
+    const ruleOwnerA = {};
+    const ruleOwnerB = {};
+    const ruleOwnerEmpty = {};
+
+    const [ra1] = applyOptionDefaults(
+      [{}],
+      sharedSchema,
+      undefined,
+      false,
+      false,
+      ruleOwnerA,
+    ) as [{ preset: { mode: string } }];
+    // Empty first validation on ruleOwnerEmpty still captures 'strict'.
+    expect(
+      applyOptionDefaults(
+        [],
+        sharedSchema,
+        undefined,
+        false,
+        false,
+        ruleOwnerEmpty,
+      ),
+    ).toEqual([]);
+
+    ruleMode = 'loose';
+
+    const [ra2] = applyOptionDefaults(
+      [{}],
+      sharedSchema,
+      undefined,
+      false,
+      false,
+      ruleOwnerA,
+    ) as [{ preset: { mode: string } }];
+    const [rb1] = applyOptionDefaults(
+      [{}],
+      sharedSchema,
+      undefined,
+      false,
+      false,
+      ruleOwnerB,
+    ) as [{ preset: { mode: string } }];
+    const [re2] = applyOptionDefaults(
+      [{}],
+      sharedSchema,
+      undefined,
+      false,
+      false,
+      ruleOwnerEmpty,
+    ) as [{ preset: { mode: string } }];
+    expect(ra1.preset.mode).toBe('strict');
+    expect(ra2.preset.mode).toBe('strict');
+    expect(ra2.preset).not.toBe(ra1.preset);
+    expect(rb1.preset.mode).toBe('loose');
+    expect(re2.preset.mode).toBe('strict');
+
+    // Dynamic `get schema()` returning fresh schema objects per call reuses the
+    // cached schema captured on first validation for the same rule owner.
+    let dynMode = 'strict';
+    const dynOwner = {};
+    const makeDynSchema = () => [
+      {
+        type: 'object',
+        properties: {
+          preset: {
+            type: 'object',
+            default: {
+              toJSON() {
+                return { mode: dynMode };
+              },
+            },
+          },
+        },
+      },
+    ];
+    const [dyn1] = applyOptionDefaults(
+      [{}],
+      makeDynSchema(),
+      undefined,
+      false,
+      false,
+      dynOwner,
+    ) as [{ preset: { mode: string } }];
+    dynMode = 'loose';
+    const [dyn2] = applyOptionDefaults(
+      [{}],
+      makeDynSchema(),
+      undefined,
+      false,
+      false,
+      dynOwner,
+    ) as [{ preset: { mode: string } }];
+    expect(dyn1.preset.mode).toBe('strict');
+    expect(dyn2.preset.mode).toBe('strict');
+    expect(dyn2.preset).not.toBe(dyn1.preset);
+
+    // Opaque containers/prototypes/closures in defaultOptions preserve shared
+    // object references across slots via index-order passthrough.
+    const opaqueSchema = [
+      { type: 'object' },
+      {
+        type: 'object',
+        properties: { mode: { type: 'string', default: 'strict' } },
+      },
+    ];
+    const protoShared: Record<string, unknown> = {};
+    class ProtoHolder {
+      get preset() {
+        return protoShared;
+      }
+    }
+    const [ph0, ph1] = applyOptionDefaults(undefined, opaqueSchema, [
+      new ProtoHolder(),
+      protoShared,
+    ]) as [ProtoHolder, Record<string, unknown>];
+    expect(ph0.preset).toBe(ph1);
+    expect(ph0.preset.mode).toBe('strict');
+
+    const baseShared: Record<string, unknown> = {};
+    class BaseProto {
+      declare preset: Record<string, unknown>;
+    }
+    BaseProto.prototype.preset = baseShared;
+    const [bp0, bp1] = applyOptionDefaults(undefined, opaqueSchema, [
+      new BaseProto(),
+      baseShared,
+    ]) as [BaseProto, Record<string, unknown>];
+    expect(bp0.preset).toBe(bp1);
+    expect(bp0.preset.mode).toBe('strict');
+
+    const privShared: Record<string, unknown> = {};
+    class PrivateBox {
+      #inner: Record<string, unknown>;
+      constructor(v: Record<string, unknown>) {
+        this.#inner = v;
+      }
+      getInner() {
+        return this.#inner;
+      }
+    }
+    const [pb0, pb1] = applyOptionDefaults(undefined, opaqueSchema, [
+      new PrivateBox(privShared),
+      privShared,
+    ]) as [PrivateBox, Record<string, unknown>];
+    expect(pb0.getInner()).toBe(pb1);
+    expect(pb0.getInner().mode).toBe('strict');
+
+    const wmShared: Record<string, unknown> = {};
+    const wm = new WeakMap<object, string>([[wmShared, 'hit']]);
+    const ws = new WeakSet<object>([wmShared]);
+    const [wmOut, wsOut, wmSlot] = applyOptionDefaults(
+      undefined,
+      [
+        { type: 'object' },
+        { type: 'object' },
+        {
+          type: 'object',
+          properties: { mode: { type: 'string', default: 'strict' } },
+        },
+      ],
+      [wm, ws, wmShared],
+    ) as [WeakMap<object, string>, WeakSet<object>, Record<string, unknown>];
+    expect(wmOut.get(wmSlot)).toBe('hit');
+    expect(wsOut.has(wmSlot)).toBe(true);
+    expect(wmSlot.mode).toBe('strict');
+
+    const fnShared: Record<string, unknown> = {};
+    const [fn0, fn1] = applyOptionDefaults(undefined, opaqueSchema, [
+      { getPreset: () => fnShared },
+      fnShared,
+    ]) as [
+      { getPreset: () => Record<string, unknown> },
+      Record<string, unknown>,
+    ];
+    expect(fn0.getPreset()).toBe(fn1);
+    expect(fn0.getPreset().mode).toBe('strict');
 
     // 11. RegExp.lastIndex object refs and shrunk-OOB TypedArray/DataView taint shared refs.
     const reShared = { tag: 1 };
