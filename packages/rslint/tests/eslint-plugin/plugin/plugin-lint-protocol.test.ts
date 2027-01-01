@@ -499,9 +499,9 @@ describe('binary plugin frame boundary', () => {
       expect(crossResult.results[0].diagnostics).toEqual(
         localResult.results[0].diagnostics,
       );
-      expect(crossResult.results[0].diagnostics[0]?.message).toBe(
-        'flagged-program',
-      );
+      expect(crossResult.results[0].diagnostics[0]).toMatchObject({
+        message: 'flagged-program',
+      });
       // Caller-supplied cross-realm buffer must remain intact (not detached).
       expect(crossRealmFrame.byteLength).toBe(localFrame.byteLength);
     } finally {
