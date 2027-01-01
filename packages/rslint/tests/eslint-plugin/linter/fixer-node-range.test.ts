@@ -758,36 +758,34 @@ describe('applyOptionDefaults', () => {
     expect(objGetterCalls).toBe(1);
   });
 
-  test('merges class-instance defaults on plain overrides, fills schema defaults safely, and preserves untouched instance methods', () => {
-    class CustomMatcher {
-      readonly match = () => true;
-      constructor(public readonly pattern: string) {}
-    }
+  test('merges class-instance defaults and user instances, fills schema defaults safely, and preserves untouched instance methods', () => {
     const userRe = /bar/g;
-    const defaultRe = /foo/i;
+    userRe.test('bar'); // advance lastIndex to 3
+    const defaultRe = /foo/gi;
+    defaultRe.test('foo'); // advance lastIndex to 3
     const defaultDate = Object.freeze(new Date('2025-01-01T00:00:00.000Z'));
     const userMap = new Map([['k', 1]]);
-    const userInst = new CustomMatcher('hello');
+
+    // Non-colliding user RegExp (lastIndex reset to 0) and Map survive alongside
+    // default Date and default RegExp (lastIndex preserved), matching ESLint 10.17.0.
     const mergedSpecial = applyOptionDefaults(
-      [{ re: userRe, map: userMap, inst: userInst }],
+      [{ re: userRe, map: userMap }],
       undefined,
-      [
-        {
-          re: defaultRe,
-          date: defaultDate,
-          map: { fallback: true },
-          inst: { fallback: true },
-        },
-      ],
+      [{ defRe: defaultRe, date: defaultDate }],
     ) as Array<{
       re: RegExp;
+      defRe: RegExp;
       date: Date;
       map: Map<string, number>;
-      inst: CustomMatcher;
     }>;
     expect(mergedSpecial[0].re).toBeInstanceOf(RegExp);
     expect(mergedSpecial[0].re.source).toBe('bar');
     expect(mergedSpecial[0].re.flags).toBe('g');
+    expect(mergedSpecial[0].re.lastIndex).toBe(0);
+    expect(mergedSpecial[0].re.test('bar')).toBe(true);
+    expect(userRe.lastIndex).toBe(3);
+    expect(mergedSpecial[0].defRe).toBeInstanceOf(RegExp);
+    expect(mergedSpecial[0].defRe.lastIndex).toBe(3);
     expect(mergedSpecial[0].date).toBeInstanceOf(Date);
     expect(mergedSpecial[0].date.toISOString()).toBe(
       '2025-01-01T00:00:00.000Z',
@@ -795,8 +793,35 @@ describe('applyOptionDefaults', () => {
     expect(mergedSpecial[0].date).not.toBe(defaultDate);
     expect(mergedSpecial[0].map).toBeInstanceOf(Map);
     expect(mergedSpecial[0].map.get('k')).toBe(1);
-    expect(mergedSpecial[0].inst).toBeInstanceOf(CustomMatcher);
-    expect(mergedSpecial[0].inst.pattern).toBe('hello');
+
+    // Direct JS caller class instance & nested Map override merge per ESLint 10.17.0
+    // without mutating the caller's instance.
+    class User {
+      warn = false;
+    }
+    const callerUser = new User();
+    const mergedUserInst = applyOptionDefaults(
+      [callerUser],
+      [
+        {
+          type: 'object',
+          properties: {
+            mode: { type: 'string', default: 'schema' },
+            warn: { type: 'boolean' },
+          },
+        },
+      ],
+      [{ mode: 'preset', warn: true }],
+    ) as Array<{ mode: string; warn: boolean }>;
+    expect(mergedUserInst).toEqual([{ mode: 'preset', warn: false }]);
+    expect('mode' in callerUser).toBe(false);
+
+    const nestedMapOverride = applyOptionDefaults(
+      [{ m: new Map([['b', 2]]) }],
+      undefined,
+      [{ m: { mode: 'preset', warn: true } }],
+    );
+    expect(nestedMapOverride).toEqual([{ m: { mode: 'preset', warn: true } }]);
 
     class Policy {
       #mode = 'strict';
@@ -1040,11 +1065,12 @@ describe('applyOptionDefaults', () => {
     expect(Object.hasOwn(pNullOut, '__proto__')).toBe(false);
     expect(pNullOut.ok).toBe(42);
 
-    // 3. Inherited prototype property is never mutated by nested schema fill.
+    // 3. Inherited prototype data property is never mutated by nested schema fill
+    //    (both in defaultOptions preserving the prototype and normalized userOptions).
     const sharedProto = { nested: { inner: 1 } };
-    const inheritedObj = Object.create(sharedProto) as Record<string, unknown>;
-    const [inhOut] = applyOptionDefaults(
-      [inheritedObj],
+    const inheritedDef = Object.create(sharedProto) as Record<string, unknown>;
+    const [inhDefOut] = applyOptionDefaults(
+      [],
       [
         {
           type: 'object',
@@ -1058,12 +1084,33 @@ describe('applyOptionDefaults', () => {
           },
         },
       ],
+      [inheritedDef],
     ) as [Record<string, unknown>];
     expect(
       (sharedProto.nested as Record<string, unknown>).leaked,
     ).toBeUndefined();
-    expect(Object.hasOwn(inhOut, 'nested')).toBe(false);
-    expect(inhOut.added).toBe(9);
+    expect(Object.hasOwn(inhDefOut, 'nested')).toBe(false);
+    expect(inhDefOut.added).toBe(9);
+
+    const inheritedUser = Object.create(sharedProto) as Record<string, unknown>;
+    applyOptionDefaults(
+      [inheritedUser],
+      [
+        {
+          type: 'object',
+          properties: {
+            nested: {
+              type: 'object',
+              default: { fromDef: true },
+              properties: { leaked: { default: true } },
+            },
+          },
+        },
+      ],
+    );
+    expect(
+      (sharedProto.nested as Record<string, unknown>).leaked,
+    ).toBeUndefined();
 
     // 4. CoW on frozen/non-writable/getter-only plain object handles sibling writes
     //    without invoking untouched getters, and invokes checked getters at most once.
@@ -1753,6 +1800,258 @@ describe('applyOptionDefaults', () => {
     expect(() => maxOut.fxMaxTa.copyWithin(0, 0, 0)).toThrow(TypeError);
     expect(() => maxOut.ltMaxBuf.copyWithin(0, 0, 0)).not.toThrow();
     expect(() => maxOut.fxMaxBuf.copyWithin(0, 0, 0)).toThrow(TypeError);
+  });
+
+  test('isolates class-instance schema defaults, invokes prototype setters/getters, clones 5000-level defaults iteratively, and isolates sibling [u,u]+[d,d] slots', () => {
+    // Review #1: Schema default class instance never leaks across files.
+    class Preset {
+      allow: string[] = [];
+    }
+    const preset = new Preset();
+    const presetSchema = [
+      {
+        type: 'object',
+        properties: { preset: { type: 'object', default: preset } },
+      },
+    ];
+    const [f1] = applyOptionDefaults([{}], presetSchema) as [
+      { preset: { allow: string[] } },
+    ];
+    expect(f1.preset.allow).toEqual([]);
+    f1.preset.allow.push('file1');
+    const [f2] = applyOptionDefaults([{}], presetSchema) as [
+      { preset: { allow: string[] } },
+    ];
+    expect(f2.preset.allow).toEqual([]);
+    expect(preset.allow).toEqual([]);
+
+    // Review #2: Prototype setter receives default, copying setter gets nested
+    // defaults applied to the stored value, and prototype getter nested object fills.
+    class Options {
+      #mode: string | undefined;
+      #nested: Record<string, unknown> | undefined;
+      get mode(): string | undefined {
+        return this.#mode;
+      }
+      set mode(v: string | undefined) {
+        this.#mode = v;
+      }
+      get nested(): Record<string, unknown> | undefined {
+        return this.#nested;
+      }
+      set nested(v: Record<string, unknown> | undefined) {
+        this.#nested = v ? { ...v, copied: true } : v;
+      }
+    }
+    const optSchema = [
+      {
+        type: 'object',
+        properties: {
+          mode: { type: 'string', default: 'allow' },
+          nested: {
+            type: 'object',
+            default: { a: 1 },
+            properties: { b: { type: 'number', default: 2 } },
+          },
+        },
+      },
+    ];
+    const [optOut] = applyOptionDefaults([], optSchema, [new Options()]) as [
+      Options,
+    ];
+    expect(optOut.mode).toBe('allow');
+    expect(optOut.nested).toEqual({ a: 1, copied: true, b: 2 });
+
+    class OptionsWithNested {
+      #nested: Record<string, unknown> = { a: 1 };
+      get nested(): Record<string, unknown> {
+        return this.#nested;
+      }
+    }
+    const [nestedGetterOut] = applyOptionDefaults(
+      [],
+      [
+        {
+          type: 'object',
+          properties: {
+            nested: {
+              type: 'object',
+              properties: { b: { type: 'number', default: 2 } },
+            },
+          },
+        },
+      ],
+      [new OptionsWithNested()],
+    ) as [OptionsWithNested];
+    expect(nestedGetterOut.nested).toEqual({ a: 1, b: 2 });
+
+    // Review #3: 5,000-level deep plugin defaults clone iteratively without RangeError.
+    let deepRoot: Record<string, unknown> = { ok: true };
+    for (let i = 0; i < 5000; i++) deepRoot = { next: deepRoot };
+    const [deepCloned] = applyOptionDefaults(
+      [],
+      [{ type: 'object' }],
+      [deepRoot],
+    ) as [Record<string, unknown>];
+    let cur = deepCloned;
+    for (let i = 0; i < 5000; i++) cur = cur.next as Record<string, unknown>;
+    expect(cur.ok).toBe(true);
+    cur.ok = false;
+    let orig = deepRoot;
+    for (let i = 0; i < 5000; i++) orig = orig.next as Record<string, unknown>;
+    expect(orig.ok).toBe(true);
+
+    // Review #5: Two slots [u, u] + [d, d] receive independent merges ['a', 'b'].
+    const sharedD = {};
+    const sharedU = {};
+    const twoSlotSchema = [
+      {
+        type: 'object',
+        properties: { mode: { type: 'string', default: 'a' } },
+      },
+      {
+        type: 'object',
+        properties: { mode: { type: 'string', default: 'b' } },
+      },
+    ];
+    const twoSlotOut = applyOptionDefaults([sharedU, sharedU], twoSlotSchema, [
+      sharedD,
+      sharedD,
+    ]) as Array<{ mode: string }>;
+    expect(twoSlotOut[0]).not.toBe(twoSlotOut[1]);
+    expect(twoSlotOut.map((o) => o.mode)).toEqual(['a', 'b']);
+
+    // Review #6: User RegExp /x/g with lastIndex = 1 resets to 0 on normalization.
+    const uRe = /x/g;
+    expect(uRe.test('x')).toBe(true);
+    expect(uRe.lastIndex).toBe(1);
+    const [reOut] = applyOptionDefaults([{ r: uRe }], undefined) as [
+      { r: RegExp },
+    ];
+    expect(reOut.r.lastIndex).toBe(0);
+    expect(reOut.r.test('x')).toBe(true);
+    expect(uRe.lastIndex).toBe(1);
+
+    // Regression 1: Depth-25 diamond DAG in mergeDefault runs in O(N), not O(2^25).
+    let uDag: Record<string, unknown> = { fromUser: 1 };
+    let dDag: Record<string, unknown> = { fromDef: 2 };
+    for (let i = 0; i < 25; i++) {
+      uDag = { left: uDag, right: uDag };
+      dDag = { left: dDag, right: dDag };
+    }
+    const tDag = performance.now();
+    const [dagMerged] = applyOptionDefaults([uDag], undefined, [dDag]) as [
+      Record<string, unknown>,
+    ];
+    expect(performance.now() - tDag).toBeLessThan(100);
+    let curDag = dagMerged;
+    for (let i = 0; i < 25; i++) {
+      expect(curDag.left).toBe(curDag.right);
+      curDag = curDag.left as Record<string, unknown>;
+    }
+    expect(curDag).toEqual({ fromDef: 2, fromUser: 1 });
+
+    // Regression 2: SharedArrayBuffer, Error, and built-in subclasses in userOptions survive intact.
+    class MyMap extends Map<string, number> {}
+    class MyDate extends Date {}
+    class MyUint8Array extends Uint8Array {}
+    const userSab = new SharedArrayBuffer(4);
+    new Int32Array(userSab)[0] = 42;
+    const userErr = new TypeError('boom');
+    const userSubMap = new MyMap([['a', 1]]);
+    const userSubDate = new MyDate('2026-01-01T00:00:00.000Z');
+    const userSubTa = new MyUint8Array([7, 8]);
+    const [subOut] = applyOptionDefaults(
+      [
+        {
+          sab: userSab,
+          err: userErr,
+          map: userSubMap,
+          date: userSubDate,
+          ta: userSubTa,
+        },
+      ],
+      undefined,
+    ) as [
+      {
+        sab: SharedArrayBuffer;
+        err: Error;
+        map: Map<string, number>;
+        date: Date;
+        ta: Uint8Array;
+      },
+    ];
+    expect(subOut.sab).toBe(userSab);
+    expect(subOut.err).toBeInstanceOf(TypeError);
+    expect(subOut.err.message).toBe('boom');
+    expect(subOut.err).not.toBe(userErr);
+    expect(subOut.map).toBeInstanceOf(Map);
+    expect(subOut.map.get('a')).toBe(1);
+    expect(subOut.date).toBeInstanceOf(Date);
+    expect(subOut.date.toISOString()).toBe('2026-01-01T00:00:00.000Z');
+    expect(subOut.ta).toBeInstanceOf(Uint8Array);
+    expect([...subOut.ta]).toEqual([7, 8]);
+
+    // Regression 3: Virtual Proxy with has/get traps keeps virtual values and fills nested defaults.
+    const virtualNested: Record<string, unknown> = { a: 1 };
+    const virtualProxy = new Proxy(
+      {},
+      {
+        has: (_t, prop) => prop === 'mode' || prop === 'nested',
+        get: (_t, prop) =>
+          prop === 'mode'
+            ? 'strict'
+            : prop === 'nested'
+              ? virtualNested
+              : undefined,
+      },
+    );
+    const [vpOut] = applyOptionDefaults(
+      [],
+      [
+        {
+          type: 'object',
+          properties: {
+            mode: { type: 'string', default: 'loose' },
+            nested: {
+              type: 'object',
+              properties: { b: { type: 'number', default: 2 } },
+            },
+          },
+        },
+      ],
+      [virtualProxy],
+    ) as [{ mode: string; nested: Record<string, unknown> }];
+    expect(vpOut).toBe(virtualProxy);
+    expect(vpOut.mode).toBe('strict');
+    expect(vpOut.nested).toEqual({ a: 1, b: 2 });
+
+    // Regression 4: Schema defaults preserve Buffer and null-prototype objects cleanly.
+    const nullSchemaDef = Object.assign(
+      Object.create(null) as Record<string, unknown>,
+      { k: [1] },
+    );
+    const bufSchemaDef = Buffer.from('ok');
+    const [sdOut] = applyOptionDefaults(
+      [{}],
+      [
+        {
+          type: 'object',
+          properties: {
+            map: { type: 'object', default: nullSchemaDef },
+            buf: { type: 'object', default: bufSchemaDef },
+          },
+        },
+      ],
+    ) as [{ map: Record<string, unknown>; buf: Buffer }];
+    expect(Object.getPrototypeOf(sdOut.map)).toBeNull();
+    expect(sdOut.map).toEqual(nullSchemaDef);
+    expect(sdOut.map).not.toBe(nullSchemaDef);
+    expect(Buffer.isBuffer(sdOut.buf)).toBe(true);
+    expect(sdOut.buf.toString()).toBe('ok');
+    expect(sdOut.buf).not.toBe(bufSchemaDef);
+    sdOut.buf[0] = 0x58;
+    expect(bufSchemaDef.toString()).toBe('ok');
   });
 });
 

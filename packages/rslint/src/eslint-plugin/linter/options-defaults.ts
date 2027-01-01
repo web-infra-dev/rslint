@@ -22,17 +22,65 @@ type ResizableAbCtor = new (
   o?: { maxByteLength?: number },
 ) => ArrayBuffer;
 
-const propGetter = <T, R>(proto: object, key: string) =>
-  Object.getOwnPropertyDescriptor(proto, key)?.get as
-    ((this: T) => R) | undefined;
+const propGetter = <T, R>(
+  proto: object,
+  key: string,
+): ((this: T) => R) | undefined => {
+  const desc = Object.getOwnPropertyDescriptor(proto, key);
+  const fn: unknown = desc ? Reflect.get(desc, 'get') : undefined;
+  return typeof fn === 'function' ? (fn as (this: T) => R) : undefined;
+};
 
-const propEnum = Object.prototype.propertyIsEnumerable;
-const mapForEach = Map.prototype.forEach;
-const mapSet = Map.prototype.set;
-const setForEach = Set.prototype.forEach;
-const setAdd = Set.prototype.add;
-const dateGetTime = Date.prototype.getTime;
-const reSource = propGetter<RegExp, string>(RegExp.prototype, 'source')!;
+const propMethod = <T, A extends readonly unknown[], R>(
+  proto: object,
+  key: string,
+): ((this: T, ...args: A) => R) | undefined => {
+  const desc = Object.getOwnPropertyDescriptor(proto, key);
+  const fn: unknown = desc ? Reflect.get(desc, 'value') : undefined;
+  return typeof fn === 'function'
+    ? (fn as (this: T, ...args: A) => R)
+    : undefined;
+};
+
+const requireGetter = <T, R>(proto: object, key: string): ((this: T) => R) => {
+  const fn = propGetter<T, R>(proto, key);
+  if (fn === undefined) throw new TypeError(`Missing intrinsic getter: ${key}`);
+  return fn;
+};
+
+const requireMethod = <T, A extends readonly unknown[], R>(
+  proto: object,
+  key: string,
+): ((this: T, ...args: A) => R) => {
+  const fn = propMethod<T, A, R>(proto, key);
+  if (fn === undefined) throw new TypeError(`Missing intrinsic method: ${key}`);
+  return fn;
+};
+
+const propEnum = requireMethod<object, [PropertyKey], boolean>(
+  Object.prototype,
+  'propertyIsEnumerable',
+);
+const mapForEach = requireMethod<
+  Map<unknown, unknown>,
+  [(v: unknown, k: unknown) => void],
+  void
+>(Map.prototype, 'forEach');
+const mapSet = requireMethod<
+  Map<unknown, unknown>,
+  [unknown, unknown],
+  Map<unknown, unknown>
+>(Map.prototype, 'set');
+const setForEach = requireMethod<Set<unknown>, [(v: unknown) => void], void>(
+  Set.prototype,
+  'forEach',
+);
+const setAdd = requireMethod<Set<unknown>, [unknown], Set<unknown>>(
+  Set.prototype,
+  'add',
+);
+const dateGetTime = requireMethod<Date, [], number>(Date.prototype, 'getTime');
+const reSource = requireGetter<RegExp, string>(RegExp.prototype, 'source');
 const RE_FLAGS = (
   [
     ['hasIndices', 'd'],
@@ -50,27 +98,30 @@ const RE_FLAGS = (
 });
 
 const abProto = ArrayBuffer.prototype;
-const abLen = propGetter<ArrayBuffer, number>(abProto, 'byteLength')!;
+const abLen = requireGetter<ArrayBuffer, number>(abProto, 'byteLength');
 const abDetached = propGetter<ArrayBuffer, boolean>(abProto, 'detached');
 const abResizable = propGetter<ArrayBuffer, boolean>(abProto, 'resizable');
 const abMaxLen = propGetter<ArrayBuffer, number>(abProto, 'maxByteLength');
-const abResize = (
-  abProto as unknown as {
-    resize?: (this: ArrayBuffer, newByteLength: number) => void;
-  }
-).resize;
+const abResize = propMethod<ArrayBuffer, [number], void>(abProto, 'resize');
 
 const dvProto = DataView.prototype;
-const dvBuf = propGetter<DataView, ArrayBufferLike>(dvProto, 'buffer')!;
-const dvOff = propGetter<DataView, number>(dvProto, 'byteOffset')!;
-const dvLen = propGetter<DataView, number>(dvProto, 'byteLength')!;
+const dvBuf = requireGetter<DataView, ArrayBufferLike>(dvProto, 'buffer');
+const dvOff = requireGetter<DataView, number>(dvProto, 'byteOffset');
+const dvLen = requireGetter<DataView, number>(dvProto, 'byteLength');
 
 const taProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
-const taBuf = propGetter<ArrayBufferView, ArrayBufferLike>(taProto, 'buffer')!;
-const taOff = propGetter<ArrayBufferView, number>(taProto, 'byteOffset')!;
-const taByteLen = propGetter<ArrayBufferView, number>(taProto, 'byteLength')!;
-const taLen = propGetter<ArrayBufferView, number>(taProto, 'length')!;
-const taCopyWithin = (taProto as Uint8Array).copyWithin;
+const taBuf = requireGetter<ArrayBufferView, ArrayBufferLike>(
+  taProto,
+  'buffer',
+);
+const taOff = requireGetter<ArrayBufferView, number>(taProto, 'byteOffset');
+const taByteLen = requireGetter<ArrayBufferView, number>(taProto, 'byteLength');
+const taLen = requireGetter<ArrayBufferView, number>(taProto, 'length');
+const taCopyWithin = requireMethod<
+  ArrayBufferView,
+  [number, number, number],
+  ArrayBufferView
+>(taProto, 'copyWithin');
 
 const TA_CTORS = new Map<object, { Ctor: TypedArrayCtor; bpe: number }>();
 for (const c of [
@@ -237,28 +288,30 @@ export function clonePlainJsonOrStructured<T>(value: T): T {
 interface CloneState {
   readonly seen: Map<object, unknown>;
   readonly preserveFrozen: boolean;
+  readonly resetRegExpLastIndex?: boolean;
+  readonly cloneClassInstances?: boolean;
   frozenMemo?: Map<object, boolean>;
 }
 
 function cloneOwnProperties(
   src: object,
   dst: object,
-  state?: CloneState,
+  forceWritable = false,
+  mapValue?: (v: unknown) => unknown,
   skipKey?: PropertyKey,
   startIndex = 0,
 ): void {
   const keys = Reflect.ownKeys(src);
-  const forceWritable = state !== undefined && !state.preserveFrozen;
   for (let i = startIndex; i < keys.length; i++) {
     const key = keys[i];
     if (key === skipKey) continue;
     const d = Object.getOwnPropertyDescriptor(src, key);
     if (d === undefined) continue;
     const desc: PropertyDescriptor =
-      state === undefined
+      mapValue === undefined
         ? { ...d, configurable: true }
         : 'value' in d
-          ? { ...d, value: cloneValue(d.value, state) }
+          ? { ...d, value: mapValue(d.value) }
           : { ...d };
     if (forceWritable) {
       if ('value' in desc) desc.writable = true;
@@ -268,17 +321,15 @@ function cloneOwnProperties(
   }
 }
 
-// ── Primitive 3: Intrinsic-safe built-in cloning + memoized frozen check ──
+// ── Primitive 3: Iterative intrinsic-safe cloning + O(V+E) frozen check ──
 
 const isObj = (v: unknown): v is Record<PropertyKey, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
-const isPlainObjLike = (v: unknown): v is Record<PropertyKey, unknown> => {
-  if (!isObj(v)) return false;
+const isPlainObj = (v: unknown): v is Record<PropertyKey, unknown> => {
+  if (!isObj(v) || types.isProxy(v)) return false;
   const p: unknown = Object.getPrototypeOf(v);
   return p === Object.prototype || p === null;
 };
-const isPlainObj = (v: unknown): v is Record<PropertyKey, unknown> =>
-  isPlainObjLike(v) && !types.isProxy(v);
 
 function isDeeplyFrozenPlainData(
   root: object,
@@ -321,7 +372,7 @@ function isDeeplyFrozenPlainData(
     for (const k of Reflect.ownKeys(n)) {
       const d = Object.getOwnPropertyDescriptor(n, k);
       if (d === undefined || !('value' in d)) return fail(n);
-      const v = d.value;
+      const v: unknown = d.value;
       if (v !== null && typeof v === 'object') {
         if (visited.has(v)) continue;
         const vPrev = memo.get(v);
@@ -337,7 +388,70 @@ function isDeeplyFrozenPlainData(
   return true;
 }
 
-function cloneValue(value: unknown, state: CloneState): unknown {
+type CloneWork =
+  | {
+      readonly kind: 'props';
+      readonly src: object;
+      readonly dst: object;
+      readonly skipKey?: PropertyKey;
+      readonly startIndex?: number;
+    }
+  | {
+      readonly kind: 'enum-props';
+      readonly src: object;
+      readonly dst: Record<PropertyKey, unknown>;
+    }
+  | {
+      readonly kind: 'map';
+      readonly src: Map<unknown, unknown>;
+      readonly dst: Map<unknown, unknown>;
+    }
+  | {
+      readonly kind: 'set';
+      readonly src: Set<unknown>;
+      readonly dst: Set<unknown>;
+    };
+
+function cloneValue(root: unknown, state: CloneState): unknown {
+  if (root === null || typeof root !== 'object') return root;
+  const work: CloneWork[] = [];
+  const forceWritable = !state.preserveFrozen;
+  const mapChild = (v: unknown): unknown => materializeShell(v, state, work);
+  const result = mapChild(root);
+
+  while (work.length > 0) {
+    const item = work.pop()!;
+    if (item.kind === 'props') {
+      cloneOwnProperties(
+        item.src,
+        item.dst,
+        forceWritable,
+        mapChild,
+        item.skipKey,
+        item.startIndex,
+      );
+    } else if (item.kind === 'enum-props') {
+      for (const k of Reflect.ownKeys(item.src)) {
+        if (propEnum.call(item.src, k)) {
+          setOwnDataProperty(item.dst, k, mapChild(Reflect.get(item.src, k)));
+        }
+      }
+    } else if (item.kind === 'map') {
+      mapForEach.call(item.src, (v, k) =>
+        mapSet.call(item.dst, mapChild(k), mapChild(v)),
+      );
+    } else {
+      setForEach.call(item.src, (v) => setAdd.call(item.dst, mapChild(v)));
+    }
+  }
+  return result;
+}
+
+function materializeShell(
+  value: unknown,
+  state: CloneState,
+  work: CloneWork[],
+): unknown {
   if (value === null || typeof value !== 'object') return value;
   const cached = state.seen.get(value);
   if (cached !== undefined) return cached;
@@ -351,62 +465,119 @@ function cloneValue(value: unknown, state: CloneState): unknown {
   }
 
   const proto: unknown = Object.getPrototypeOf(value);
-  let copy: object;
-  let skipKey: PropertyKey | undefined;
-
   if (Array.isArray(value)) {
-    if (proto !== Array.prototype) return value;
-    skipKey = 'length';
-    state.seen.set(value, (copy = new Array<unknown>(value.length)));
-  } else if (proto === Object.prototype || proto === null) {
-    copy = (proto === null ? Object.create(null) : {}) as object;
+    if (proto !== Array.prototype && !state.cloneClassInstances) return value;
+    const copy = new Array<unknown>(value.length);
     state.seen.set(value, copy);
-  } else if (types.isMap(value) && proto === Map.prototype) {
-    const m = new Map<unknown, unknown>();
-    state.seen.set(value, (copy = m));
-    mapForEach.call(value, (v, k) =>
-      mapSet.call(m, cloneValue(k, state), cloneValue(v, state)),
+    work.push({ kind: 'props', src: value, dst: copy, skipKey: 'length' });
+    return copy;
+  }
+  if (proto === Object.prototype || proto === null) {
+    const copy = (proto === null ? Object.create(null) : {}) as object;
+    state.seen.set(value, copy);
+    work.push({ kind: 'props', src: value, dst: copy });
+    return copy;
+  }
+  if (
+    types.isMap(value) &&
+    (proto === Map.prototype || state.cloneClassInstances)
+  ) {
+    const copy = new Map<unknown, unknown>();
+    state.seen.set(value, copy);
+    work.push(
+      { kind: 'props', src: value, dst: copy },
+      { kind: 'map', src: value, dst: copy },
     );
-  } else if (types.isSet(value) && proto === Set.prototype) {
-    const s = new Set<unknown>();
-    state.seen.set(value, (copy = s));
-    setForEach.call(value, (v) => setAdd.call(s, cloneValue(v, state)));
-  } else if (types.isDate(value) && proto === Date.prototype) {
-    state.seen.set(value, (copy = new Date(dateGetTime.call(value))));
-  } else if (types.isRegExp(value) && proto === RegExp.prototype) {
+    return copy;
+  }
+  if (
+    types.isSet(value) &&
+    (proto === Set.prototype || state.cloneClassInstances)
+  ) {
+    const copy = new Set<unknown>();
+    state.seen.set(value, copy);
+    work.push(
+      { kind: 'props', src: value, dst: copy },
+      { kind: 'set', src: value, dst: copy },
+    );
+    return copy;
+  }
+  if (
+    types.isDate(value) &&
+    (proto === Date.prototype || state.cloneClassInstances)
+  ) {
+    const copy = new Date(dateGetTime.call(value));
+    state.seen.set(value, copy);
+    work.push({ kind: 'props', src: value, dst: copy });
+    return copy;
+  }
+  if (
+    types.isRegExp(value) &&
+    (proto === RegExp.prototype || state.cloneClassInstances)
+  ) {
     let flags = '';
     for (const [g, c] of RE_FLAGS) if (g.call(value)) flags += c;
-    const re = new RegExp(reSource.call(value), flags);
-    state.seen.set(value, (copy = re));
-    skipKey = 'lastIndex';
-    const li = Object.getOwnPropertyDescriptor(value, 'lastIndex');
-    if (li !== undefined && 'value' in li) {
-      Object.defineProperty(re, 'lastIndex', {
-        value: cloneValue(li.value, state),
-        writable: !state.preserveFrozen ? true : li.writable,
-      });
+    const copy = new RegExp(reSource.call(value), flags);
+    state.seen.set(value, copy);
+    if (!state.resetRegExpLastIndex) {
+      const li = Object.getOwnPropertyDescriptor(value, 'lastIndex');
+      if (li !== undefined && 'value' in li) {
+        Object.defineProperty(copy, 'lastIndex', {
+          value: materializeShell(li.value, state, work),
+          writable: !state.preserveFrozen ? true : li.writable,
+        });
+      }
     }
-  } else if (types.isArrayBuffer(value) && proto === ArrayBuffer.prototype) {
+    work.push({ kind: 'props', src: value, dst: copy, skipKey: 'lastIndex' });
+    return copy;
+  }
+  if (
+    types.isArrayBuffer(value) &&
+    (proto === ArrayBuffer.prototype || state.cloneClassInstances)
+  ) {
     if (abDetached?.call(value)) {
       state.seen.set(value, value);
       return value;
     }
     const len = abLen.call(value);
-    const ab = abResizable?.call(value)
+    const copy = abResizable?.call(value)
       ? new (ArrayBuffer as unknown as ResizableAbCtor)(len, {
           maxByteLength: abMaxLen!.call(value),
         })
       : new ArrayBuffer(len);
-    if (len > 0) new Uint8Array(ab).set(new Uint8Array(value));
-    state.seen.set(value, (copy = ab));
-  } else if (ArrayBuffer.isView(value)) {
-    return cloneBinaryView(value, proto, state);
-  } else {
+    if (len > 0) new Uint8Array(copy).set(new Uint8Array(value));
+    state.seen.set(value, copy);
+    work.push({ kind: 'props', src: value, dst: copy });
+    return copy;
+  }
+  if (ArrayBuffer.isView(value)) {
+    return materializeBinaryView(value, proto, state, work);
+  }
+  if (
+    types.isSharedArrayBuffer(value) ||
+    types.isWeakMap(value) ||
+    types.isWeakSet(value) ||
+    types.isPromise(value)
+  ) {
     return value;
   }
-
-  cloneOwnProperties(value, copy, state, skipKey);
-  return copy;
+  if (types.isNativeError(value)) {
+    if (!state.cloneClassInstances) return value;
+    try {
+      const copy = structuredClone(value);
+      state.seen.set(value, copy);
+      return copy;
+    } catch {
+      return value;
+    }
+  }
+  if (state.cloneClassInstances) {
+    const copy: Record<PropertyKey, unknown> = {};
+    state.seen.set(value, copy);
+    work.push({ kind: 'enum-props', src: value, dst: copy });
+    return copy;
+  }
+  return value;
 }
 
 function isLengthTrackingView(
@@ -443,29 +614,47 @@ function isLengthTrackingView(
   }
 }
 
-function cloneBinaryView(
+function resolveTypedArrayCtor(
+  proto: unknown,
+  allowSubclass: boolean,
+): { Ctor: TypedArrayCtor; bpe: number } | undefined {
+  if (typeof proto !== 'object' || proto === null) return undefined;
+  const direct = TA_CTORS.get(proto);
+  if (direct !== undefined || !allowSubclass) return direct;
+  let cur = Object.getPrototypeOf(proto) as object | null;
+  while (cur !== null) {
+    const hit = TA_CTORS.get(cur);
+    if (hit !== undefined) return hit;
+    cur = Object.getPrototypeOf(cur) as object | null;
+  }
+  return undefined;
+}
+
+function materializeBinaryView(
   value: ArrayBufferView,
   proto: unknown,
   state: CloneState,
+  work: CloneWork[],
 ): ArrayBufferView {
-  const isDv = types.isDataView(value) && proto === dvProto;
+  const allowSub = Boolean(state.cloneClassInstances);
+  const isDv = types.isDataView(value) && (proto === dvProto || allowSub);
   const isBuf = !isDv && proto === Buffer.prototype && Buffer.isBuffer(value);
   const ta =
     !isDv && !isBuf && types.isTypedArray(value)
-      ? TA_CTORS.get(proto as object)
+      ? resolveTypedArrayCtor(proto, allowSub)
       : undefined;
   if (!isDv && !isBuf && ta === undefined) return value;
 
   try {
-    const buf = isDv ? dvBuf.call(value as DataView) : taBuf.call(value);
+    const buf = isDv ? dvBuf.call(value) : taBuf.call(value);
     if (!types.isArrayBuffer(buf) || abDetached?.call(buf)) return value;
     const resizable = Boolean(abResizable?.call(buf));
     if (!isDv && resizable) taCopyWithin.call(value, 0, 0, 0);
 
-    const off = isDv ? dvOff.call(value as DataView) : taOff.call(value);
-    const bLen = isDv ? dvLen.call(value as DataView) : taByteLen.call(value);
+    const off = isDv ? dvOff.call(value) : taOff.call(value);
+    const bLen = isDv ? dvLen.call(value) : taByteLen.call(value);
     const len = isDv ? 0 : taLen.call(value);
-    const clonedBuf = cloneValue(buf, state);
+    const clonedBuf = materializeShell(buf, state, work);
     if (!types.isArrayBuffer(clonedBuf) || clonedBuf === buf) return value;
     const existing = state.seen.get(value);
     if (existing !== undefined) return existing as ArrayBufferView;
@@ -489,7 +678,7 @@ function cloneBinaryView(
           ? new ta!.Ctor(clonedBuf, off)
           : new ta!.Ctor(clonedBuf, off, len);
     state.seen.set(value, copy);
-    cloneOwnProperties(value, copy, state, undefined, len);
+    work.push({ kind: 'props', src: value, dst: copy, startIndex: len });
     return copy;
   } catch {
     return value;
@@ -502,21 +691,36 @@ function cloneRoot(
   value: unknown,
   state: CloneState | undefined,
   preserveFrozen: boolean,
-  jsonFallback = false,
+  resetRegExpLastIndex = false,
+  cloneClassInstances = false,
 ): unknown {
   if (value === null || typeof value !== 'object') return value;
   if (state === undefined) {
     const fast = walkPlainJson(value, 'try-clone', 0, new Set());
     if (fast !== NOT_PLAIN_JSON) return fast;
   }
-  try {
-    return cloneValue(value, state ?? { seen: new Map(), preserveFrozen });
-  } catch (err) {
-    if (jsonFallback && err instanceof RangeError) {
-      return JSON.parse(JSON.stringify(value)) as unknown;
-    }
-    throw err;
-  }
+  return cloneValue(
+    value,
+    state ?? {
+      seen: new Map(),
+      preserveFrozen,
+      resetRegExpLastIndex,
+      cloneClassInstances,
+    },
+  );
+}
+
+function cloneSchemaDefault(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  const fast = walkPlainJson(value, 'try-clone', 0, new Set());
+  return fast !== NOT_PLAIN_JSON
+    ? fast
+    : cloneValue(value, {
+        seen: new Map(),
+        preserveFrozen: false,
+        resetRegExpLastIndex: true,
+        cloneClassInstances: true,
+      });
 }
 
 export function applyOptionDefaults(
@@ -544,14 +748,19 @@ export function applyOptionDefaults(
   if (userObjCount > 0) {
     const userState: CloneState | undefined =
       !plainUserOptions && userObjCount > 1
-        ? { seen: new Map(), preserveFrozen: !sharedJsonOptions }
+        ? {
+            seen: new Map(),
+            preserveFrozen: !sharedJsonOptions,
+            resetRegExpLastIndex: true,
+            cloneClassInstances: true,
+          }
         : undefined;
     for (let i = 0; i < userLen; i++) {
       const v = ua[i];
       if (v !== null && typeof v === 'object') {
         ua[i] = plainUserOptions
           ? clonePlainJson(v)
-          : cloneRoot(v, userState, !sharedJsonOptions, sharedJsonOptions);
+          : cloneRoot(v, userState, !sharedJsonOptions, true, true);
       }
     }
   }
@@ -559,8 +768,6 @@ export function applyOptionDefaults(
   // Step 1: `rule.meta.defaultOptions` overlay (`deepMergeArrays`)
   if (hasDefaults) {
     let defState: CloneState | undefined;
-    let pairSeen:
-      Map<object, Map<object, Record<PropertyKey, unknown>>> | undefined;
     const getDef = (): CloneState =>
       (defState ??= { seen: new Map(), preserveFrozen: true });
     for (let i = 0; i < defaultOptions.length; i++) {
@@ -573,9 +780,14 @@ export function applyOptionDefaults(
           defaultOptions.length === 1 ? undefined : getDef(),
           true,
         );
-      } else if (isPlainObjLike(u) && isObj(d)) {
+      } else if (isObj(u) && isObj(d)) {
         hasObjectSlot = true;
-        ua[i] = mergeDefault(u, d, getDef(), (pairSeen ??= new Map()));
+        ua[i] = mergeDefault(
+          u,
+          d,
+          getDef(),
+          new Map<object, Map<object, Record<PropertyKey, unknown>>>(),
+        );
       }
     }
   }
@@ -600,7 +812,7 @@ function mergeDefault(
   pairSeen: Map<object, Map<object, Record<PropertyKey, unknown>>>,
 ): unknown {
   if (userVal === undefined) return cloneValue(defVal, defState);
-  if (!isPlainObjLike(userVal) || !isObj(defVal)) return userVal;
+  if (!isObj(userVal) || !isObj(defVal)) return userVal;
 
   let byDef = pairSeen.get(userVal);
   const existing = byDef?.get(defVal);
@@ -612,7 +824,10 @@ function mergeDefault(
       ? Object.create(null)
       : {}
   ) as Record<PropertyKey, unknown>;
-  if (byDef === undefined) pairSeen.set(userVal, (byDef = new Map()));
+  if (byDef === undefined) {
+    byDef = new Map<object, Record<PropertyKey, unknown>>();
+    pairSeen.set(userVal, byDef);
+  }
   byDef.set(defVal, result);
 
   for (const k of Reflect.ownKeys(defVal)) {
@@ -653,6 +868,19 @@ function isWriteBlocked(
   return 'value' in d ? !d.writable : d.set === undefined;
 }
 
+function getInheritedDescriptor(
+  obj: object,
+  key: string,
+): PropertyDescriptor | undefined {
+  let proto = Object.getPrototypeOf(obj) as object | null;
+  while (proto !== null) {
+    const d = Object.getOwnPropertyDescriptor(proto, key);
+    if (d !== undefined) return d;
+    proto = Object.getPrototypeOf(proto) as object | null;
+  }
+  return undefined;
+}
+
 function fillSchemaPropertyDefaults(
   target: Record<PropertyKey, unknown>,
   schemaEntry: RuleSchemaEntry,
@@ -665,6 +893,7 @@ function fillSchemaPropertyDefaults(
   if (hit !== undefined) return hit;
 
   const plain = isPlainObj(target);
+  const isProxy = !plain && types.isProxy(target);
   let out = target;
   let cloned = false;
   let bySchema: Map<object, Record<PropertyKey, unknown>> | undefined;
@@ -699,17 +928,30 @@ function fillSchemaPropertyDefaults(
 
     if (hasDef) {
       const hasOwn = Object.hasOwn(out, key);
-      let cur = hasOwn ? out[key] : undefined;
-      let present = hasOwn;
-      if (hasOwn ? cur === undefined : !(key in out)) {
-        const val = cloneRoot(propSchema.default, undefined, false);
+      const ownDesc = hasOwn
+        ? Object.getOwnPropertyDescriptor(out, key)
+        : undefined;
+      const inhDesc = hasOwn ? undefined : getInheritedDescriptor(out, key);
+      const hasProxyKey = isProxy && inhDesc === undefined && key in out;
+      let cur =
+        hasOwn || inhDesc !== undefined || hasProxyKey ? out[key] : undefined;
+      let present = hasOwn || inhDesc?.get !== undefined || hasProxyKey;
+      let wroteViaSetter = false;
+      if (cur === undefined) {
+        const val = cloneSchemaDefault(propSchema.default);
         if (writeKey(key, val)) {
+          wroteViaSetter =
+            !plain || ownDesc?.set !== undefined || inhDesc?.set !== undefined;
           cur = val;
           present = true;
         }
       }
-      if (hasNested && present && isObj(cur)) {
-        (nested ??= []).push([key, propSchema, cur, true]);
+      if (hasNested && present) {
+        if (wroteViaSetter) {
+          (nested ??= []).push([key, propSchema, undefined, false]);
+        } else if (isObj(cur)) {
+          (nested ??= []).push([key, propSchema, cur, true]);
+        }
       }
     } else {
       (nested ??= []).push([key, propSchema, undefined, false]);
@@ -717,16 +959,27 @@ function fillSchemaPropertyDefaults(
   }
 
   if (seen !== undefined || nested !== undefined) {
-    seen ??= new Map();
+    seen ??= new Map<object, Map<object, Record<PropertyKey, unknown>>>();
     bySchema = seen.get(target);
-    if (bySchema === undefined) seen.set(target, (bySchema = new Map()));
+    if (bySchema === undefined) {
+      bySchema = new Map<object, Record<PropertyKey, unknown>>();
+      seen.set(target, bySchema);
+    }
     bySchema.set(schemaEntry, out);
   }
 
   if (nested !== undefined) {
     for (let i = 0; i < nested.length; i++) {
       const [key, propSchema, stashed, hasStashed] = nested[i];
-      if (!hasStashed && !Object.hasOwn(out, key)) continue;
+      if (!hasStashed && !Object.hasOwn(out, key)) {
+        const inhDesc = getInheritedDescriptor(out, key);
+        if (
+          inhDesc?.get === undefined &&
+          !(isProxy && inhDesc === undefined && key in out)
+        ) {
+          continue;
+        }
+      }
       const cur = hasStashed ? stashed : out[key];
       if (isObj(cur)) {
         const next = fillSchemaPropertyDefaults(cur, propSchema, seen);
