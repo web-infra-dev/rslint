@@ -601,29 +601,84 @@ func (s *lintProgramStore) removeResidentProgram(key lintProgramKey) {
 	}
 }
 
-func (s *lintProgramStore) preserveEvictedProgramDeps(key lintProgramKey, state *lintProgramState) {
+func (s *lintProgramStore) preserveEvictedProgramDeps(key lintProgramKey, state *lintProgramState) lintProgramLookups {
 	if state == nil {
-		return
+		return lintProgramLookups{}
 	}
-	if state.tracker != nil && state.borrowers == 0 {
-		var lookupFS vfs.FS
+	var lookups lintProgramLookups
+	var lookupFS vfs.FS
+	if state.tracker != nil {
 		if state.tracker.FS != nil {
 			lookupFS = state.tracker.Inner
 		}
-		if lookups := state.tracker.drain(); len(lookups.seenFiles) > 0 || len(lookups.failedLookups) > 0 {
-			if state.program != nil {
+		if state.borrowers == 0 {
+			lookups = state.tracker.drain()
+			if state.program != nil && (len(lookups.seenFiles) > 0 || len(lookups.failedLookups) > 0) {
 				state.recordLookups(lookups, lookupFS, s.server.fs)
 			}
+		} else {
+			lookups = state.snapshotTrackerLookups()
 		}
 	}
-	if existing := s.evictedPrograms[key]; existing != nil {
+	existing := s.evictedPrograms[key]
+	if existing == nil {
+		existing = newEvictedProgramDeps(state, s.server.fs)
+		s.evictedPrograms[key] = existing
+	} else {
 		existing.mergeLookupsFrom(state)
-		s.mergeOwnerDocGenerations(&existing.ownerDocGenerations, state.ownerDocGenerations, key)
+	}
+	s.mergeOwnerDocGenerations(&existing.ownerDocGenerations, state.ownerDocGenerations, key)
+	if state.borrowers > 0 && (len(lookups.seenFiles) > 0 || len(lookups.failedLookups) > 0) {
+		if existing.sourcePaths == nil {
+			existing.sourcePaths = make(map[tspath.PathKey]struct{})
+		}
+		if existing.failedLookups == nil {
+			existing.failedLookups = make(map[tspath.PathKey]struct{})
+		}
+		state.copyLookupsInto(lookups, lookupFS, s.server.fs, existing.sourcePaths, existing.failedLookups)
+	}
+	return lookups
+}
+
+func (s *lintProgramStore) invalidateStateOwnerDocGenerations(
+	state *lintProgramState,
+	excludeURI lsproto.DocumentUri,
+) {
+	if s == nil || s.server == nil || !s.server.initialized || state == nil || len(state.ownerDocGenerations) == 0 {
 		return
 	}
-	deps := newEvictedProgramDeps(state, s.server.fs)
-	s.mergeOwnerDocGenerations(&deps.ownerDocGenerations, state.ownerDocGenerations, key)
-	s.evictedPrograms[key] = deps
+	server := s.server
+	uris := slices.Sorted(maps.Keys(state.ownerDocGenerations))
+	for _, uri := range uris {
+		if uri == excludeURI {
+			continue
+		}
+		if _, open := server.documents[uri]; !open {
+			continue
+		}
+		if server.docGeneration[uri] != state.ownerDocGenerations[uri] {
+			continue
+		}
+		server.invalidateMatchedPendingDocument(uri)
+	}
+}
+
+func (r *lintProgramRequest) coverDetachedReplacedState(prev *lintProgramState, seenFiles []string) {
+	if len(seenFiles) == 0 || !r.store.Usable() {
+		return
+	}
+	if r.ctx.Err() != nil {
+		r.store.invalidateStateOwnerDocGenerations(prev, r.uri)
+		return
+	}
+	prevDir := ""
+	if prev.program != nil {
+		prevDir = prev.program.GetCurrentDirectory().AsString()
+	}
+	added, safe := r.store.ensureCoverage(r.ctx, seenFiles, prevDir)
+	if !safe || added {
+		r.store.invalidateStateOwnerDocGenerations(prev, r.uri)
+	}
 }
 
 func (r *lintProgramRequest) rebuild(
@@ -631,8 +686,11 @@ func (r *lintProgramRequest) rebuild(
 	metadata *lintProjectMetadata,
 ) (*compiler.Program, *ast.SourceFile, error) {
 	key := r.key(configFileName)
-	if prev := r.store.programs[key]; prev != nil && prev.borrowers == 0 && r.store.hasProgramOwner(key) {
-		r.store.preserveEvictedProgramDeps(key, prev)
+	if prev := r.store.programs[key]; prev != nil && r.store.hasProgramOwner(key) {
+		lookups := r.store.preserveEvictedProgramDeps(key, prev)
+		if prev.borrowers > 0 && len(lookups.seenFiles) > 0 && r.store.Usable() {
+			r.coverDetachedReplacedState(prev, lookups.seenFiles)
+		}
 	}
 	r.store.removeResidentProgram(key)
 	if metadata == nil {
@@ -708,6 +766,15 @@ func (r *lintProgramRequest) rebuild(
 		state.recordProjectReferences(tracker.Inner, r.store.server.fs)
 		r.store.deleteProjectMetadata(configFileName)
 		key := r.key(configFileName)
+		if prev := r.store.programs[key]; prev != nil && r.store.hasProgramOwner(key) {
+			lookups := r.store.preserveEvictedProgramDeps(key, prev)
+			if prev.borrowers > 0 && len(lookups.seenFiles) > 0 && r.store.Usable() {
+				r.coverDetachedReplacedState(prev, lookups.seenFiles)
+				if !r.store.Usable() {
+					return program, sourceFile, nil
+				}
+			}
+		}
 		if evicted := r.store.evictedPrograms[key]; evicted != nil {
 			if r.store.hasProgramOwner(key) {
 				if len(evicted.sourcePaths) > 0 {
@@ -719,10 +786,6 @@ func (r *lintProgramRequest) rebuild(
 				r.store.mergeOwnerDocGenerations(&state.ownerDocGenerations, evicted.ownerDocGenerations, key)
 			}
 			delete(r.store.evictedPrograms, key)
-		}
-		if prev := r.store.programs[key]; prev != nil && prev.borrowers == 0 && r.store.hasProgramOwner(key) {
-			state.mergeLookupsFrom(prev)
-			r.store.mergeOwnerDocGenerations(&state.ownerDocGenerations, prev.ownerDocGenerations, key)
 		}
 		r.store.removeResidentProgram(key)
 		r.store.programs[key] = state
@@ -1817,10 +1880,23 @@ func (s *lintProgramStore) applyContentUpdate(
 			state.recordPendingBorrowedUpdate(id.detachFS(s.server.fs), opts.invalidatePossibleNewSource)
 		}
 	}
+	var detachedAffected []lsproto.DocumentUri
 	for state := range s.detachedBorrowed {
-		if state.borrowers > 0 {
-			state.recordPendingBorrowedUpdate(id.detachFS(s.server.fs), opts.invalidatePossibleNewSource)
+		if state.borrowers <= 0 {
+			continue
 		}
+		if s.detachedStateMatchesContentUpdate(state, id, decodedText, hasBOM, fsys, opts) {
+			for uri, expectedGen := range state.ownerDocGenerations {
+				if _, open := s.server.documents[uri]; !open {
+					continue
+				}
+				if s.server.docGeneration[uri] != expectedGen {
+					continue
+				}
+				detachedAffected = append(detachedAffected, uri)
+			}
+		}
+		state.recordPendingBorrowedUpdate(id.detachFS(s.server.fs), opts.invalidatePossibleNewSource)
 	}
 	for configKey, deps := range s.evictedPrograms {
 		if deps.matchesSourcePath(id) ||
@@ -1832,7 +1908,57 @@ func (s *lintProgramStore) applyContentUpdate(
 	// Report ownership affected by this update without making the Program store
 	// responsible for diagnostic scheduling or publication. Unowned documents
 	// have no resident graph with which to establish dependency membership.
-	return s.ownersForKeys(changed), id.resolvedPathIdentity()
+	affected := s.ownersForKeys(changed)
+	if len(detachedAffected) > 0 {
+		seen := make(map[lsproto.DocumentUri]struct{}, len(affected)+len(detachedAffected))
+		for _, uri := range affected {
+			seen[uri] = struct{}{}
+		}
+		for _, uri := range detachedAffected {
+			if _, exists := seen[uri]; !exists {
+				seen[uri] = struct{}{}
+				affected = append(affected, uri)
+			}
+		}
+		slices.Sort(affected)
+	}
+	return affected, id.resolvedPathIdentity()
+}
+
+func (s *lintProgramStore) detachedStateMatchesContentUpdate(
+	state *lintProgramState,
+	id *eventPathIdentity,
+	decodedText string,
+	hasBOM func() bool,
+	fsys vfs.FS,
+	opts contentUpdateOptions,
+) bool {
+	if state == nil {
+		return false
+	}
+	previousIdentity, identityKnown := state.selectedSourceIdentities[id.lexicalID]
+	if identityKnown && previousIdentity != id.physical() {
+		return true
+	}
+	if len(state.aliasedPhysicalKeys) > 0 {
+		if _, aliasedPhysical := state.aliasedPhysicalKeys[id.physical()]; aliasedPhysical {
+			return true
+		}
+	}
+	if sourceFile := s.sourceFileForContentUpdate(state, id); sourceFile != nil {
+		if !identityKnown && !state.sourceIdentityMatchesUnaliased(sourceFile, id, fsys) {
+			return true
+		}
+		return opts.includeUnchangedOwners ||
+			sourceFile.Text() != decodedText ||
+			state.sourceBOMFlipped(sourceFile, hasBOM)
+	}
+	return state.seenFileMatches(id) ||
+		state.trackerSeenFileMatches(id, s.server.fs) ||
+		(opts.invalidatePossibleNewSource &&
+			(matchesCommandLines(state.commandLines, id) ||
+				state.failedLookupMatches(id) ||
+				state.trackerFailedLookupMatches(id, s.server.fs)))
 }
 
 func decodeEditorContent(content string) (decodedText string, hasBOM bool) {

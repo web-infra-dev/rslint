@@ -5536,26 +5536,99 @@ func TestLintProgramStoreReplacedStateContinuity(t *testing.T) {
 		releaseC()
 		clear(s.lintSchedule.pending)
 
-		// Now late-external.ts changes while B still holds detached state2; B releases state2.
+		// Now late-external.ts changes while B still holds detached state2:
+		// because rebuild() snapshotted state2's inherited seenFiles into state3
+		// and detachedBorrowed checks immediate matches, uriA is invalidated
+		// immediately even before B releases state2.
 		if err := s.handleDidChange(context.Background(), makeDidChangeParams(extURI, 2, "export const ext = 2;\n")); err != nil {
 			t.Fatal(err)
 		}
-		releaseB2()
-
 		if got := s.docGeneration[uriA]; got != 2 {
-			t.Fatalf("uriA docGeneration after state2 matched late-external.ts = %d, want 2", got)
+			t.Fatalf("uriA docGeneration immediately after late-external.ts edit = %d, want 2", got)
 		}
 		if _, queued := s.lintSchedule.pending[uriA]; !queued {
-			t.Fatal("uriA was not queued for refresh after state1->state2->state3 late external edit")
+			t.Fatal("uriA was not queued immediately after state1->state2->state3 late external edit")
 		}
-		if got := s.docGeneration[uriB]; got != 3 {
-			t.Fatalf("uriB docGeneration = %d, want 3", got)
-		}
-		if got := s.docGeneration[uriC]; got != 2 {
-			t.Fatalf("uriC on fresh state3 was unexpectedly invalidated: docGeneration = %d, want 2", got)
-		}
+		releaseB2()
 		if state1.borrowers != 0 || state2.borrowers != 0 {
 			t.Fatalf("expected zero borrowers on old states: state1=%d state2=%d", state1.borrowers, state2.borrowers)
+		}
+
+		// Also verify the late-read-after-replacement path where state3 never saw
+		// late-external2.ts, while detached state2 inherited uriA's ownerDocGeneration:
+		// releaseB3 must invalidate both uriA and uriB while leaving fresh uriC untouched.
+		lateExt2 := tspath.ResolvePath(s.cwd, "late-external2.ts")
+		if err := os.WriteFile(lateExt2, []byte("export const ext2 = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ext2URI := documentURIFromPath(lateExt2)
+		s.documents[ext2URI] = "export const ext2 = 1;\n"
+
+		s.docGeneration[uriA] = 10
+		s.docGeneration[uriB] = 10
+		s.docGeneration[uriC] = 10
+		pA := f.load(t)
+		for _, uri := range []lsproto.DocumentUri{uriB, uriC} {
+			load, _, release := f.request(uri)
+			if prog, _, err := load(f.configPath); err != nil || prog != pA {
+				t.Fatalf("reload %s failed: err=%v same=%v", uri, err, prog == pA)
+			}
+			release()
+		}
+		loadA2, _, releaseA2 := f.request(uriA)
+		borrowedA2, _, err := loadA2(f.configPath)
+		if err != nil || borrowedA2 != pA {
+			t.Fatalf("borrow A2 failed: err=%v", err)
+		}
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(u1URI, 3, "export const u1 = 3;\n")); err != nil {
+			t.Fatal(err)
+		}
+		s.docGeneration[uriB] = 11
+		loadB3, _, releaseB3 := f.request(uriB)
+		pB3, _, err := loadB3(f.configPath)
+		if err != nil || pB3 == pA {
+			t.Fatalf("expected second-gen replacement, err=%v", err)
+		}
+		releaseB3()
+		releaseA2() // carries uriA (gen 10) into stateB3
+
+		loadB4, _, releaseB4 := f.request(uriB)
+		borrowedB4, _, err := loadB4(f.configPath)
+		if err != nil || borrowedB4 != pB3 {
+			t.Fatalf("borrow B4 failed: err=%v", err)
+		}
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(u2URI, 3, "export const u2 = 3;\n")); err != nil {
+			t.Fatal(err)
+		}
+		s.docGeneration[uriC] = 11
+		loadC2, _, releaseC2 := f.request(uriC)
+		pC2, _, err := loadC2(f.configPath)
+		if err != nil || pC2 == pB3 {
+			t.Fatalf("expected third-gen replacement, err=%v", err)
+		}
+		releaseC2()
+		clear(s.lintSchedule.pending)
+
+		// Edit late-external2.ts BEFORE B4 reads it on detached stateB3; stateC2 never saw it.
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(ext2URI, 2, "export const ext2 = 2;\n")); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := borrowedB4.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(lateExt2)); !ok {
+			t.Fatal("failed late read of late-external2.ts on detached stateB3")
+		}
+		releaseB4()
+
+		if got := s.docGeneration[uriA]; got != 11 {
+			t.Fatalf("inherited uriA docGeneration after detached late read = %d, want 11", got)
+		}
+		if _, queued := s.lintSchedule.pending[uriA]; !queued {
+			t.Fatal("inherited uriA was not queued after detached late read")
+		}
+		if got := s.docGeneration[uriB]; got != 12 {
+			t.Fatalf("uriB docGeneration after detached late read = %d, want 12", got)
+		}
+		if got := s.docGeneration[uriC]; got != 11 {
+			t.Fatalf("uriC on unaffected fresh stateC2 was unexpectedly invalidated: docGeneration = %d, want 11", got)
 		}
 	})
 
@@ -5828,5 +5901,120 @@ func TestLintProgramStoreReplacedStateContinuity(t *testing.T) {
 		if _, queued := s.lintSchedule.pending[uriA]; !queued {
 			t.Fatal("uriA was not scheduled for refresh after inherited late-external.ts edit")
 		}
+	})
+
+	t.Run("rebuild replacing borrowed state with unwatched external read covers and invalidates completed owner while peer stays active", func(t *testing.T) {
+		f := newLintProgramStoreFixture(t, "export const a = 1;\n")
+		s := f.server
+		s.fs = osvfs.FS()
+		s.initialized = true
+		s.lintPrograms = f.store
+
+		pathB := tspath.ResolvePath(s.cwd, "src/b.ts")
+		pathC := tspath.ResolvePath(s.cwd, "src/c.ts")
+		unrelated := tspath.ResolvePath(s.cwd, "unrelated.ts")
+		outsideDir := tspath.NormalizePath(t.TempDir())
+		outsideFile := tspath.ResolvePath(outsideDir, "dep.ts")
+		for p, content := range map[string]string{
+			pathB:       "export const b = 1;\n",
+			pathC:       "export const c = 1;\n",
+			unrelated:   "export const u = 1;\n",
+			outsideFile: "export const ext = 1;\n",
+		} {
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		uriA := f.sourceURI
+		uriB := documentURIFromPath(pathB)
+		uriC := documentURIFromPath(pathC)
+		uURI := documentURIFromPath(unrelated)
+		s.documents[uriB] = "export const b = 1;\n"
+		s.documents[uriC] = "export const c = 1;\n"
+		s.documents[uURI] = "export const u = 1;\n"
+
+		s.docGeneration[uriA] = 1
+		s.docGeneration[uriB] = 1
+		s.docGeneration[uriC] = 1
+		p1 := f.load(t)
+		for _, uri := range []lsproto.DocumentUri{uriB, uriC} {
+			load, _, release := f.request(uri)
+			if prog, _, err := load(f.configPath); err != nil || prog != p1 {
+				t.Fatalf("initial load %s failed: err=%v same=%v", uri, err, prog == p1)
+			}
+			release()
+		}
+		key := f.store.documentPrograms[uriA]
+		state1 := f.store.programs[key]
+
+		var watchedOutside bool
+		outsideRealDir := outsideDir
+		if realPath := s.fs.Realpath(tspath.RootedPathFromAbsolute(outsideDir)); realPath != "" {
+			outsideRealDir = tspath.NormalizePath(realPath.AsString())
+		}
+		f.store.coverage.watchFiles = func(_ context.Context, _ project.WatcherID, watchers []*lsproto.FileSystemWatcher) error {
+			for _, watcher := range watchers {
+				glob := strings.ToLower(project.FileSystemWatcherGlobString(watcher))
+				if strings.Contains(glob, strings.ToLower(outsideDir)) || strings.Contains(glob, strings.ToLower(outsideRealDir)) {
+					watchedOutside = true
+				}
+			}
+			return nil
+		}
+
+		// A and B concurrently borrow state1; unrelated edit queues pendingBorrowedUpdates.
+		loadA, _, releaseA := f.request(uriA)
+		borrowedA, _, err := loadA(f.configPath)
+		if err != nil || borrowedA != p1 {
+			t.Fatalf("borrow A failed: err=%v", err)
+		}
+		loadB, _, releaseB := f.request(uriB)
+		borrowedB, _, err := loadB(f.configPath)
+		if err != nil || borrowedB != p1 || state1.borrowers != 2 {
+			t.Fatalf("borrow B failed: err=%v borrowers=%d", err, state1.borrowers)
+		}
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(uURI, 2, "export const u = 2;\n")); err != nil {
+			t.Fatal(err)
+		}
+
+		// A reads unwatched outsideFile and finishes while B still borrows state1.
+		if _, ok := borrowedA.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(outsideFile)); !ok {
+			t.Fatal("failed to read outsideFile from state1")
+		}
+		releaseA()
+		if state1.borrowers != 1 {
+			t.Fatalf("borrowers after releaseA = %d, want 1", state1.borrowers)
+		}
+		clear(s.lintSchedule.pending)
+
+		// C (gen 2) triggers rebuild() while B is still active on state1:
+		// must register watcher for outsideDir and immediately invalidate A (and B),
+		// while leaving C's fresh state2 untouched.
+		s.docGeneration[uriC] = 2
+		loadC, _, releaseC := f.request(uriC)
+		p2, _, err := loadC(f.configPath)
+		if err != nil || p2 == p1 {
+			t.Fatalf("expected C to rebuild state2: err=%v same=%v", err, p2 == p1)
+		}
+		releaseC()
+
+		if !watchedOutside {
+			t.Fatal("rebuild replacing borrowed state1 did not register watcher coverage for unwatched outsideFile")
+		}
+		for _, wantURI := range []lsproto.DocumentUri{uriA, uriB} {
+			if got := s.docGeneration[wantURI]; got != 2 {
+				t.Fatalf("%s docGeneration after rebuild = %d, want 2", wantURI, got)
+			}
+			if _, queued := s.lintSchedule.pending[wantURI]; !queued {
+				t.Fatalf("%s was not queued after rebuild covered unwatched outsideFile", wantURI)
+			}
+		}
+		if got := s.docGeneration[uriC]; got != 2 {
+			t.Fatalf("rebuilding caller uriC was unexpectedly invalidated: docGeneration = %d, want 2", got)
+		}
+		if f.store.programs[key] == nil || f.store.programs[key].program != p2 {
+			t.Fatal("expected fresh state2 to remain resident at key")
+		}
+		releaseB()
 	})
 }

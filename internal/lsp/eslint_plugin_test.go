@@ -2236,6 +2236,8 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 		"after replacement",
 		"queued edit without replacement",
 		"queued edit with replacement",
+		"queued edit with overlapping peer and no replacement",
+		"queued edit with overlapping peer and replacement",
 		"edit after publication with replacement",
 	} {
 		t.Run(order, func(t *testing.T) {
@@ -2269,8 +2271,20 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 			}
 			queuedEdit := strings.HasPrefix(order, "queued edit")
 			afterPublication := order == "edit after publication with replacement"
-			replace := order == "after replacement" || order == "queued edit with replacement" || afterPublication
-			var peerURI, unrelatedURI lsproto.DocumentUri
+			overlap := strings.HasPrefix(order, "queued edit with overlapping peer")
+			replace := order == "after replacement" ||
+				order == "queued edit with replacement" ||
+				order == "queued edit with overlapping peer and replacement" ||
+				afterPublication
+			var heldURI, peerURI, unrelatedURI lsproto.DocumentUri
+			if overlap {
+				held := tspath.ResolvePath(s.cwd, "src/held.ts")
+				if err := os.WriteFile(held, []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				heldURI = documentURIFromPath(held)
+				s.documents[heldURI] = text
+			}
 			if replace || queuedEdit {
 				for _, rel := range []string{"src/peer.ts", "unrelated.ts"} {
 					name := tspath.ResolvePath(s.cwd, rel)
@@ -2289,12 +2303,29 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 			firstProg := fixture.load(t)
 			key := s.lintPrograms.documentPrograms[uri]
 
+			// Give both files established ownership before their overlapping lints.
+			heldStarted := make(chan bool, 1)
+			if overlap {
+				load, _, release := fixture.request(heldURI)
+				if prog, _, err := load(fixture.configPath); err != nil || prog != firstProg {
+					t.Fatalf("expected a shared program, err=%v", err)
+				}
+				release()
+			}
 			started := make(chan bool, 1)
 			proceed := make(chan struct{})
 			var firstRunOnce sync.Once
 			s.eslintPluginDispatch = func(dispatchCtx context.Context, request linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
 				if len(request.Files) == 0 {
 					return &linter.EslintPluginLintResult{}, nil
+				}
+				if overlap && tspath.GetBaseFileName(request.Files[0].Path) == "held.ts" {
+					select {
+					case heldStarted <- request.Files[0].TypeServices != nil:
+					default:
+					}
+					<-dispatchCtx.Done()
+					return nil, dispatchCtx.Err()
 				}
 				var msg string
 				isFirst := false
@@ -2348,6 +2379,29 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 			handle := s.inflightPluginDispatch[uri]
 			s.inflightPluginDispatchMu.Unlock()
 
+			finishWorker := func() {
+				close(proceed)
+				select {
+				case <-handle.done:
+				case <-ctx.Done():
+					t.Error("plugin worker did not finish")
+				}
+			}
+			if overlap {
+				if err := s.pushDiagnostics(ctx, heldURI); err != nil {
+					t.Fatal(err)
+				}
+				defer s.cancelInflightPluginDispatch(heldURI)
+				select {
+				case typed := <-heldStarted:
+					if !typed || state.borrowers != 2 {
+						t.Fatalf("expected two typed borrowers, got %d", state.borrowers)
+					}
+				case <-ctx.Done():
+					t.Fatal("second plugin did not start")
+				}
+				<-queue // second file's baseline
+			}
 			if replace || queuedEdit {
 				// An unrelated edit prevents reusing this borrowed program for another owner,
 				// detaching state while uri's worker still holds its borrow.
@@ -2355,7 +2409,23 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 					t.Fatal(err)
 				}
 			}
-			if replace {
+			if overlap {
+				// The first result is buffered. Preparing a third file drains its
+				// release before rebuilding, with the second worker still active.
+				finishWorker()
+				if replace {
+					delete(s.lintSchedule.pending, peerURI)
+					s.pendingDiagnosticResult = s.prepareDiagnostics(ctx, peerURI)
+					if s.pendingDiagnosticResult == nil || s.lintPrograms.programs[key] == nil || s.lintPrograms.programs[key] == state {
+						t.Fatal("expected the third lint to replace the program")
+					}
+				} else {
+					s.drainGenerationReleases()
+				}
+				if state.borrowers != 1 {
+					t.Fatalf("expected a single remaining borrower, got %d", state.borrowers)
+				}
+			} else if replace {
 				loadPeer, _, releasePeer := fixture.request(peerURI)
 				replacement, _, err := loadPeer(fixture.configPath)
 				if err != nil || replacement == firstProg {
@@ -2379,19 +2449,11 @@ func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate
 				}
 			}
 
-			finishWorker := func() {
-				close(proceed)
-				select {
-				case <-handle.done:
-				case <-ctx.Done():
-					t.Error("plugin worker did not finish")
-				}
-			}
 			if order == "during release drain" {
 				// Complete the worker mid-batch inside drainGenerationReleases so its
 				// finalizer lands in generationReleases while its result lands in pluginResultCh.
 				s.queueGenerationRelease(finishWorker)
-			} else {
+			} else if !overlap {
 				finishWorker()
 			}
 			if order == "after replacement" {
