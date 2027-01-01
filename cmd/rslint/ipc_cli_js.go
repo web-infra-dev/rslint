@@ -2,12 +2,10 @@
 
 package main
 
-import (
-	"fmt"
-	"os"
-)
+import "os"
 
-func runCLI(_ []string, _ bool) int {
-	fmt.Fprintln(os.Stderr, "--cli is not supported on js/wasm")
-	return 2
+// runCLI rejects explicit IPC --cli mode on js/wasm and falls back to direct
+// native flag parsing and lint execution for direct invocations (e.g. --help).
+func runCLI(args []string, explicitCLI bool) int {
+	return runDirectWasmCLI(args, explicitCLI, os.Stderr)
 }

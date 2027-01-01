@@ -25,6 +25,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/typeservice"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
@@ -5626,11 +5627,10 @@ func TestMultiProgramGenerationLoadWithOuterReservation(t *testing.T) {
 		})
 	}
 
-	t.Run("aggregates unique Programs and raises reservation to minPluginCheckerBytes upfront", func(t *testing.T) {
+	t.Run("deduplicates repeated Programs and tracks per-Program reservations when retained", func(t *testing.T) {
 		t.Parallel()
-		// Include programs[0] twice plus programs[1] to verify deduplication,
-		// and set minPluginCheckerBytes larger than the native sum to verify
-		// single upfront reservation with singlePerChecker cleared to 0.
+		// Include programs[0] twice plus programs[1] to verify deduplication
+		// and per-Program byte tracking when retained for plugins/owner.
 		plan := makePlan(t, []*program.Program{programs[0], programs[0], programs[1]}, [][]string{
 			{pathsA["a.ts"]},
 			{pathsA["a.ts"]},
@@ -5641,8 +5641,7 @@ func TestMultiProgramGenerationLoadWithOuterReservation(t *testing.T) {
 			t.Fatalf("prepareLintExecution: %v", err)
 		}
 
-		pluginFloor := perA + perB + (64 << 20)
-		admission := newProgramAdmissionWithCheckerBudget(8, 2, constrainedProgramMemoryBudget, pluginFloor*2)
+		admission := newProgramAdmissionWithCheckerBudget(8, 2, constrainedProgramMemoryBudget, (perA+perB)*4)
 		admission.mu.Lock()
 		res := admission.reserveLocked(2, 100, false, false)
 		admission.mu.Unlock()
@@ -5650,7 +5649,7 @@ func TestMultiProgramGenerationLoadWithOuterReservation(t *testing.T) {
 
 		exec.ctx = t.Context()
 		exec.options.reservation = res
-		exec.minPluginCheckerBytes = pluginFloor
+		exec.retainProgramsUntilClose = true
 		lintRes, _ := exec.run(rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}})
 		if lintRes.LintedFileCount != 3 {
 			t.Fatalf("LintedFileCount = %d, want 3", lintRes.LintedFileCount)
@@ -5659,12 +5658,17 @@ func TestMultiProgramGenerationLoadWithOuterReservation(t *testing.T) {
 		admission.mu.Lock()
 		gotBytes := res.checkerMemBytes
 		gotPerChecker := res.perCheckerBytes
+		gotA := res.programCheckerBytes[programs[0]]
+		gotB := res.programCheckerBytes[programs[1]]
 		admission.mu.Unlock()
-		if gotBytes != pluginFloor {
-			t.Fatalf("reservation.checkerMemBytes = %d, want pluginFloor %d", gotBytes, pluginFloor)
+		if gotBytes != perA+perB {
+			t.Fatalf("reservation.checkerMemBytes = %d, want perA+perB (%d)", gotBytes, perA+perB)
+		}
+		if gotA != perA || gotB != perB {
+			t.Fatalf("programCheckerBytes = (A=%d, B=%d), want (%d, %d)", gotA, gotB, perA, perB)
 		}
 		if gotPerChecker != 0 {
-			t.Fatalf("reservation.perCheckerBytes = %d, want 0 when multiple/expanded Programs", gotPerChecker)
+			t.Fatalf("reservation.perCheckerBytes = %d, want 0 when multiple Programs reserved", gotPerChecker)
 		}
 	})
 
@@ -5725,7 +5729,8 @@ func TestMultiProgramGenerationLoadWithOuterReservation(t *testing.T) {
 		}
 		perMulti, _ := program.EstimatedCheckerMemoryBytes(progMulti)
 
-		// Disjoint slots across two tasks sharing progMulti -> must reserve 2 * perMulti.
+		// Disjoint slots across two tasks sharing progMulti -> peak reservation
+		// must be 2 * perMulti, and non-retained runs release back to 0 on exit.
 		disjointPlan := makePlan(t, []*program.Program{progMulti, progMulti}, [][]string{
 			{firstPath},
 			{disjointPath},
@@ -5734,22 +5739,27 @@ func TestMultiProgramGenerationLoadWithOuterReservation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("prepareLintExecution disjoint: %v", err)
 		}
-		admission := newProgramAdmissionWithCheckerBudget(8, 2, constrainedProgramMemoryBudget, perMulti*8)
-		admission.mu.Lock()
-		resDisjoint := admission.reserveLocked(2, 100, false, false)
-		admission.mu.Unlock()
+		admissionDisjoint := newProgramAdmissionWithCheckerBudget(8, 2, constrainedProgramMemoryBudget, perMulti*8)
+		admissionDisjoint.mu.Lock()
+		resDisjoint := admissionDisjoint.reserveLocked(2, 100, false, false)
+		admissionDisjoint.mu.Unlock()
 		defer resDisjoint.close()
 		disjointExec.ctx = t.Context()
 		disjointExec.options.reservation = resDisjoint
 		disjointExec.run(rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}})
-		admission.mu.Lock()
-		gotDisjoint := resDisjoint.checkerMemBytes
-		admission.mu.Unlock()
-		if gotDisjoint != 2*perMulti {
-			t.Fatalf("disjoint slots checkerMemBytes = %d, want 2*perMulti (%d)", gotDisjoint, 2*perMulti)
+		admissionDisjoint.mu.Lock()
+		gotDisjointPeak := admissionDisjoint.wavePeakCheckerUsed
+		gotDisjointAfter := resDisjoint.checkerMemBytes
+		admissionDisjoint.mu.Unlock()
+		if gotDisjointPeak != 2*perMulti {
+			t.Fatalf("disjoint slots peak checkerMemUsed = %d, want 2*perMulti (%d)", gotDisjointPeak, 2*perMulti)
+		}
+		if gotDisjointAfter != 0 {
+			t.Fatalf("disjoint slots checkerMemBytes after non-retained run = %d, want 0", gotDisjointAfter)
 		}
 
-		// Overlapping slots across two tasks sharing progMulti -> must reserve 1 * perMulti.
+		// Overlapping slots across two tasks sharing progMulti -> peak reservation
+		// must be 1 * perMulti (and stays at 1 * perMulti when retained for plugins).
 		overlapPlan := makePlan(t, []*program.Program{progMulti, progMulti}, [][]string{
 			{firstPath},
 			{sameSlotPath},
@@ -5758,18 +5768,21 @@ func TestMultiProgramGenerationLoadWithOuterReservation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("prepareLintExecution overlap: %v", err)
 		}
-		admission.mu.Lock()
-		resOverlap := admission.reserveLocked(2, 100, false, false)
-		admission.mu.Unlock()
+		admissionOverlap := newProgramAdmissionWithCheckerBudget(8, 2, constrainedProgramMemoryBudget, perMulti*8)
+		admissionOverlap.mu.Lock()
+		resOverlap := admissionOverlap.reserveLocked(2, 100, false, false)
+		admissionOverlap.mu.Unlock()
 		defer resOverlap.close()
 		overlapExec.ctx = t.Context()
 		overlapExec.options.reservation = resOverlap
+		overlapExec.retainProgramsUntilClose = true
 		overlapExec.run(rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}})
-		admission.mu.Lock()
-		gotOverlap := resOverlap.checkerMemBytes
-		admission.mu.Unlock()
-		if gotOverlap != perMulti {
-			t.Fatalf("overlapping slots checkerMemBytes = %d, want 1*perMulti (%d)", gotOverlap, perMulti)
+		admissionOverlap.mu.Lock()
+		gotOverlapPeak := admissionOverlap.wavePeakCheckerUsed
+		gotOverlapAfter := resOverlap.checkerMemBytes
+		admissionOverlap.mu.Unlock()
+		if gotOverlapPeak != perMulti || gotOverlapAfter != perMulti {
+			t.Fatalf("overlapping slots (peak, after) = (%d, %d), want (%d, %d)", gotOverlapPeak, gotOverlapAfter, perMulti, perMulti)
 		}
 	})
 
@@ -5983,17 +5996,23 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 		}
 		defer lease.close()
 
-		estTotal, estSingle := lease.checkerEstimate.result()
-		if estTotal != perSmall+perLarge || estSingle != 0 {
-			t.Fatalf("lease.checkerEstimate = (%d, %d), want (%d, 0)", estTotal, estSingle, perSmall+perLarge)
+		anchors := lease.typedPluginAnchors()
+		if len(anchors) != 2 || anchors[0].program != progSmall || anchors[0].anchorBytes != perSmall ||
+			anchors[1].program != progLarge || anchors[1].anchorBytes != perLarge {
+			t.Fatalf("lease.typedPluginAnchors() = %+v, want [(small,%d), (large,%d)]", anchors, perSmall, perLarge)
 		}
 
-		slotsDropped, releasedBytes, materializedBytes := lease.shrinkCheckersAfterNative()
+		slotsDropped, shrinks := lease.shrinkCheckersAfterNative()
 		wantReleased := 3*perSmall + 3*perLarge
 		wantMaterialized := 3*perSmall + 1*perLarge
-		if slotsDropped != 6 || releasedBytes != wantReleased || materializedBytes != wantMaterialized {
-			t.Fatalf("shrinkCheckersAfterNative() = (%d, %d, %d), want (6, %d, %d)",
-				slotsDropped, releasedBytes, materializedBytes, wantReleased, wantMaterialized)
+		var gotReleased, gotMaterialized uint64
+		for _, s := range shrinks {
+			gotReleased += s.releasedBytes
+			gotMaterialized += s.materializedBytes
+		}
+		if slotsDropped != 6 || len(shrinks) != 2 || gotReleased != wantReleased || gotMaterialized != wantMaterialized {
+			t.Fatalf("shrinkCheckersAfterNative() = (slots=%d, shrinks=%+v, released=%d, mat=%d), want (6, 2, %d, %d)",
+				slotsDropped, shrinks, gotReleased, gotMaterialized, wantReleased, wantMaterialized)
 		}
 
 		// Apply to a multi-Program outer reservation (perCheckerBytes == 0): must
@@ -6005,19 +6024,24 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 		admission.mu.Unlock()
 		defer res.close()
 
-		if err := res.acquireCheckerMemory(t.Context(), totalBudget, 0); err != nil {
-			t.Fatalf("acquireCheckerMemory: %v", err)
+		if err := res.acquireProgramCheckerMemory(t.Context(), progSmall, 4*perSmall, perSmall); err != nil {
+			t.Fatalf("acquireProgramCheckerMemory small: %v", err)
 		}
-		res.downgradeTypedAfterNativeWithReclaimed(1, 0, releasedBytes, materializedBytes, perSmall+perLarge)
+		if err := res.acquireProgramCheckerMemory(t.Context(), progLarge, 4*perLarge, perLarge); err != nil {
+			t.Fatalf("acquireProgramCheckerMemory large: %v", err)
+		}
+		res.downgradeTypedAfterNativeWithShrunk(1, 0, shrinks)
 
 		admission.mu.Lock()
 		gotMem := res.checkerMemBytes
 		gotUsed := admission.checkerMemUsed
 		gotCredit := admission.releasedCheckerBytesSinceGC
+		gotSmall := res.programCheckerBytes[progSmall]
+		gotLarge := res.programCheckerBytes[progLarge]
 		admission.mu.Unlock()
-		if gotMem != perSmall+perLarge || gotUsed != perSmall+perLarge {
-			t.Fatalf("after multi-Program shrink: checkerMem/used = (%d, %d), want (%d, %d)",
-				gotMem, gotUsed, perSmall+perLarge, perSmall+perLarge)
+		if gotMem != perSmall+perLarge || gotUsed != perSmall+perLarge || gotSmall != perSmall || gotLarge != perLarge {
+			t.Fatalf("after multi-Program shrink: checkerMem/used/small/large = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+				gotMem, gotUsed, gotSmall, gotLarge, perSmall+perLarge, perSmall+perLarge, perSmall, perLarge)
 		}
 		if gotCredit != wantMaterialized {
 			t.Fatalf("releasedCheckerBytesSinceGC = %d, want %d (materialized only)", gotCredit, wantMaterialized)
@@ -6048,8 +6072,8 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 			observedDispatches int
 		)
 		dispatcher := stubDispatcher(func(EslintPluginLintRequest) {
-			observedDispatches++
 			admission.mu.Lock()
+			observedDispatches++
 			observedCheckerMem = res.checkerMemBytes
 			observedCredit = admission.releasedCheckerBytesSinceGC
 			admission.mu.Unlock()
@@ -6113,9 +6137,10 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 		if err != nil {
 			t.Fatalf("prepareObservation: %v", err)
 		}
-		if prepared.typedPluginCheckerBytes != perSmall+perLarge || prepared.typedPluginPerCheckerBytes != 0 {
-			t.Fatalf("prepared typedPlugin = (%d, %d), want (%d, 0)",
-				prepared.typedPluginCheckerBytes, prepared.typedPluginPerCheckerBytes, perSmall+perLarge)
+		if len(prepared.typedPluginAnchors) != 2 ||
+			prepared.typedPluginAnchors[0].anchorBytes+prepared.typedPluginAnchors[1].anchorBytes != perSmall+perLarge {
+			t.Fatalf("prepared.typedPluginAnchors = %+v, want 2 anchors summing to %d",
+				prepared.typedPluginAnchors, perSmall+perLarge)
 		}
 		if prepared.actualCheckerCount != 8 {
 			t.Fatalf("prepared.actualCheckerCount = %d, want 8", prepared.actualCheckerCount)
@@ -6149,11 +6174,11 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 			t.Fatalf("unexpected checker estimates: native=%d plugin=%d", perNative, perPlugin)
 		}
 
-		// Subcase A: only progNative runs native typed rules (so outer reservation
-		// holds 4*perNative with perCheckerBytes == perNative!), while progPlugin
-		// only runs a typed plugin rule (3 cold slots dropped on shrink).
-		// Shrinking progPlugin MUST release 3*perPlugin (NOT 3*perNative!) and
-		// credit 0 materialized bytes.
+		// Subcase A: only progNative runs native typed rules (4*perNative reserved
+		// for progNative), while progPlugin runs only a typed plugin rule (0
+		// native bytes reserved; 3 cold slots dropped on shrink). Dropping
+		// progPlugin's unreserved slots MUST NOT reduce progNative's live balance,
+		// and progPlugin's 1 anchor must be reserved before plugin dispatch.
 		budget := (4*perNative + 4*perPlugin) * 2
 		admissionA := newProgramAdmissionWithCheckerBudget(8, 4, defaultProgramMemoryBudget, budget)
 		admissionA.mu.Lock()
@@ -6167,8 +6192,8 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 			dispatchesA     int
 		)
 		dispatcherA := stubDispatcher(func(EslintPluginLintRequest) {
-			dispatchesA++
 			admissionA.mu.Lock()
+			dispatchesA++
 			observedMemA = resA.checkerMemBytes
 			observedCreditA = admissionA.releasedCheckerBytesSinceGC
 			admissionA.mu.Unlock()
@@ -6240,10 +6265,10 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 		if dispatchesA == 0 {
 			t.Fatal("subcase A: expected plugin dispatch")
 		}
-		wantMemA := 4*perNative - 3*perPlugin
+		wantMemA := 4*perNative + perPlugin
 		if observedMemA != wantMemA {
-			t.Fatalf("subcase A: checkerMemBytes = %d, want 4*perNative - 3*perPlugin = %d (must use plugin price %d, not native price %d)",
-				observedMemA, wantMemA, perPlugin, perNative)
+			t.Fatalf("subcase A: checkerMemBytes = %d, want 4*perNative + perPlugin = %d (dropping B's unreserved slots must not reduce A's balance)",
+				observedMemA, wantMemA)
 		}
 		if observedCreditA != 0 {
 			t.Fatalf("subcase A: releasedCheckerBytesSinceGC = %d, want 0 (plugin slots were cold)", observedCreditA)
@@ -6270,8 +6295,8 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 			dispatchesB     int
 		)
 		dispatcherB := stubDispatcher(func(EslintPluginLintRequest) {
-			dispatchesB++
 			admissionB.mu.Lock()
+			dispatchesB++
 			observedMemB = resB.checkerMemBytes
 			observedCreditB = admissionB.releasedCheckerBytesSinceGC
 			admissionB.mu.Unlock()
@@ -6383,6 +6408,854 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 			t.Fatal("pluginTask with nil lease unexpectedly reported usesTypeCheckers() = true")
 		}
 	})
+
+	t.Run("shrinking unused slots on typed-plugin-only Program B preserves non-shrinkable Program A checkers and reserves B anchor", func(t *testing.T) {
+		t.Parallel()
+		buildFourSlotProgram := func(root string, allowShrink bool) (*program.Program, []string) {
+			const fileCount = 12
+			files := make(map[string]string, fileCount)
+			names := make([]string, 0, fileCount)
+			for i := range fileCount {
+				p := tspath.ResolvePath(root, fmt.Sprintf("f%02d.ts", i))
+				files[p] = fmt.Sprintf("export const v_%d: number = %d;\n", i, i)
+				names = append(names, p)
+			}
+			fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+			host := hostfs.CreateCompilerHost(root, fsys)
+			four := 4
+			cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+				Module:   core.ModuleKindESNext,
+				NoLib:    core.TSTrue,
+				Checkers: &four,
+			}, names, host)
+			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				false,
+				cfg,
+				host,
+				false,
+				program.NewRightSizedCheckerPoolFactory(len(names), names, allowShrink),
+			)
+			if err != nil {
+				t.Fatalf("CreateProgram %s: %v", root, err)
+			}
+			prog := program.NewFromCompiler(raw)
+			if got := prog.ConfiguredCheckerCount(); got != 4 {
+				t.Fatalf("%s ConfiguredCheckerCount = %d, want 4", root, got)
+			}
+			return prog, names
+		}
+
+		// Program A: 4-slot pool with shrinking disabled, native rules on all 4 slots + typed plugin.
+		// Program B: identical 4-slot pool with shrinking enabled, 0 native rules + typed plugin.
+		progA, namesA := buildFourSlotProgram("/shrink-preserve-a", false)
+		progB, namesB := buildFourSlotProgram("/shrink-preserve-b", true)
+		perA, _ := program.EstimatedCheckerMemoryBytes(progA)
+		perB, _ := program.EstimatedCheckerMemoryBytes(progB)
+		if perA == 0 || perA != perB {
+			t.Fatalf("expected identical non-zero checker estimates, got A=%d B=%d", perA, perB)
+		}
+
+		budget := (4*perA + 4*perB) * 2
+		admission := newProgramAdmissionWithCheckerBudget(8, 4, defaultProgramMemoryBudget, budget)
+		admission.mu.Lock()
+		res := admission.reserveLocked(4, 1000, false, false)
+		admission.mu.Unlock()
+		defer res.close()
+
+		var (
+			observedTotal   uint64
+			observedA       uint64
+			observedB       uint64
+			observedCredit  uint64
+			queriedSessions int
+		)
+		dispatcher := EslintPluginDispatchFunc(func(ctx context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			if len(req.Files) == 0 {
+				return &EslintPluginLintResult{}, nil
+			}
+			for _, f := range req.Files {
+				if f.TypeServices == nil {
+					return nil, fmt.Errorf("missing TypeServices on %s", f.Path)
+				}
+				svc := f.TypeServices
+				result, err := QueryEslintPluginTypes(ctx, EslintPluginTypeRequest{
+					Session:    svc.Session,
+					Generation: svc.Binding.Generation,
+					Queries:    []typeservice.Query{{Scope: svc.Binding.Scope, Request: &typeservice.CheckerRequest{Op: "void"}}},
+				})
+				if err != nil {
+					return nil, fmt.Errorf("QueryEslintPluginTypes(%s): %w", f.Path, err)
+				}
+				if len(result.Packets) != 1 {
+					return nil, fmt.Errorf("QueryEslintPluginTypes(%s) returned %d packets, want 1", f.Path, len(result.Packets))
+				}
+			}
+			admission.mu.Lock()
+			queriedSessions += len(req.Files)
+			observedTotal = res.checkerMemBytes
+			observedA = res.programCheckerBytes[progA]
+			observedB = res.programCheckerBytes[progB]
+			observedCredit = admission.releasedCheckerBytesSinceGC
+			admission.mu.Unlock()
+			return &EslintPluginLintResult{}, nil
+		})
+
+		aSet := make(map[string]struct{}, len(namesA))
+		for _, p := range namesA {
+			aSet[p] = struct{}{}
+		}
+		policy := ObservationPolicy{
+			Plugin:           PluginConcurrentJoined,
+			ProgramExecution: ProgramComplete,
+		}
+		prepared, err := prepareObservation(
+			t.Context(),
+			func(context.Context) (Generation, ReleaseFunc, error) {
+				return Generation{
+					Native: NativeGeneration{
+						Programs:         []*program.Program{progA, progB},
+						TargetsByProgram: [][]string{namesA, {namesB[0]}},
+						RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+							name := sf.FileName().AsString()
+							if _, isA := aSet[name]; isA {
+								rules := []rule.ConfiguredRule{{
+									Name:             "test/native-a",
+									RequiresTypeInfo: true,
+									Run: func(ctx rule.RuleContext) rule.RuleListeners {
+										return rule.RuleListeners{
+											ast.KindIdentifier: func(node *ast.Node) {
+												if ctx.TypeChecker != nil {
+													_ = ctx.TypeChecker.GetTypeAtLocation(node)
+												}
+											},
+										}
+									},
+								}}
+								if name == namesA[0] {
+									rules = append(rules, rule.ConfiguredRule{
+										Name:               "plugin/typed-a",
+										IsEslintPluginRule: true,
+										RequiresTypeInfo:   true,
+									})
+								}
+								return rules
+							}
+							return []rule.ConfiguredRule{{
+								Name:               "plugin/typed-b",
+								IsEslintPluginRule: true,
+								RequiresTypeInfo:   true,
+							}}
+						},
+					},
+					Target: TargetProjection{
+						ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+					},
+					Plugin: &PluginGeneration{
+						ConfigForFile: func(string) EslintPluginFileConfig {
+							return EslintPluginFileConfig{TypeServices: true}
+						},
+					},
+				}, nil, nil
+			},
+			SourceSnapshot{},
+			policy,
+			dispatcher,
+			false,
+			false,
+			false,
+			res,
+			make(pluginSourceReadSlots, 2),
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("prepareObservation: %v", err)
+		}
+		if _, err := executePreparedObservation(t.Context(), prepared, SourceSnapshot{}, policy, dispatcher, false, false); err != nil {
+			t.Fatalf("executePreparedObservation: %v", err)
+		}
+		if queriedSessions != 2 {
+			t.Fatalf("queriedSessions = %d, want 2 (both Program A and Program B plugin sessions)", queriedSessions)
+		}
+		if gotA, gotB := progA.ConfiguredCheckerCount(), progB.ConfiguredCheckerCount(); gotA != 4 || gotB != 1 {
+			t.Fatalf("post-shrink ConfiguredCheckerCount = (A=%d, B=%d), want (4, 1)", gotA, gotB)
+		}
+		// Program A keeps all 4 live checkers (non-shrinkable) and Program B uses 1 anchor -> 5 checkers total.
+		wantTotal := 4*perA + perB
+		if observedTotal != wantTotal || observedA != 4*perA || observedB != perB {
+			t.Fatalf("at plugin dispatch: (total=%d, A=%d, B=%d), want (total=%d, A=%d, B=%d)",
+				observedTotal, observedA, observedB, wantTotal, 4*perA, perB)
+		}
+		if observedCredit != 0 {
+			t.Fatalf("releasedCheckerBytesSinceGC = %d, want 0 (Program B dropped only unreserved cold slots)", observedCredit)
+		}
+	})
+}
+
+func TestMultiProgramGenerationLoadRespectsBudgetsInRunPipeline(t *testing.T) {
+	t.Run("two typed programs exceeding 48 MiB checker budget run sequentially", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(2)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+		prevLimit := hostMemoryLimit
+		hostMemoryLimit = func() sysmem.MemoryLimit {
+			return sysmem.MemoryLimit{Known: true, Bytes: 192 << 20} // 48 MiB checker budget
+		}
+		t.Cleanup(func() { hostMemoryLimit = prevLimit })
+
+		buildOneCheckerProgram := func(root, fileName string) (*program.Program, string) {
+			p := tspath.ResolvePath(root, fileName)
+			fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+				p: "export const x: number = 1;\n",
+			})
+			host := hostfs.CreateCompilerHost(root, fsys)
+			one := 1
+			cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+				Module:   core.ModuleKindESNext,
+				NoLib:    core.TSTrue,
+				Checkers: &one,
+			}, []string{p}, host)
+			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
+			if err != nil {
+				t.Fatalf("CreateProgram %s: %v", root, err)
+			}
+			prog := program.NewFromCompiler(raw)
+			per, count := program.EstimatedCheckerMemoryBytes(prog)
+			budget := program.CheckerMemoryBudgetBytes(hostMemoryLimit())
+			if count != 1 || per == 0 || per >= budget || 2*per <= budget {
+				t.Fatalf("unexpected setup: per=%d count=%d budget=%d (want per < budget < 2*per)", per, count, budget)
+			}
+			return prog, p
+		}
+
+		progA, pathA := buildOneCheckerProgram("/pipeline-budget-a", "a.ts")
+		progB, pathB := buildOneCheckerProgram("/pipeline-budget-b", "b.ts")
+
+		var inFlight, peakInFlight, ran atomic.Int32
+		provider := pipelinePlanProvider{
+			plan: GenerationPlan{
+				Loads: []GenerationLoad{
+					{
+						CheckerCount:  2,
+						RootFileCount: 2,
+						TargetCount:   2,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         []*program.Program{progA, progB},
+									TargetsByProgram: [][]string{{pathA}, {pathB}},
+									RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+										return []rule.ConfiguredRule{{
+											Name:             "test/typed-budget",
+											RequiresTypeInfo: true,
+											Run: func(ctx rule.RuleContext) rule.RuleListeners {
+												return rule.RuleListeners{
+													ast.KindVariableStatement: func(*ast.Node) {
+														cur := inFlight.Add(1)
+														for {
+															prev := peakInFlight.Load()
+															if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+																break
+															}
+														}
+														time.Sleep(40 * time.Millisecond)
+														ran.Add(1)
+														inFlight.Add(-1)
+													},
+												}
+											},
+										}}
+									},
+								},
+							}, nil, nil
+						},
+					},
+					{
+						// Second empty load triggers top-level programAdmission scheduling
+						// so Load 0 runs with an outer programReservation.
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{}, nil, nil
+						},
+					},
+				},
+			},
+		}
+
+		if _, err := RunPipeline(t.Context(), NewLintRequest(
+			provider,
+			ObservationPolicy{Plugin: PluginConcurrentJoined, ProgramExecution: ProgramComplete},
+			nil,
+		)); err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+		if gotRan := ran.Load(); gotRan != 2 {
+			t.Fatalf("ran = %d, want 2", gotRan)
+		}
+		if gotPeak := peakInFlight.Load(); gotPeak != 1 {
+			t.Fatalf("peak concurrent typed programs = %d, want 1 (2 × ~32 MiB exceeds 48 MiB budget)", gotPeak)
+		}
+	})
+
+	t.Run("three single-file source-only programs respect GOMAXPROCS=2 active shard limit", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(2)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+
+		makeSourceOnly := func(root, fileName string) (*program.Program, string) {
+			p := tspath.ResolvePath(root, fileName)
+			fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+				p: "export const v = 1;\n",
+			})
+			host := hostfs.CreateCompilerHost(root, fsys)
+			cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+				Module: core.ModuleKindESNext,
+				NoLib:  core.TSTrue,
+			}, []string{p}, host)
+			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
+			if err != nil {
+				t.Fatalf("CreateProgram %s: %v", root, err)
+			}
+			return program.NewSourceOnlyFromCompiler(raw), p
+		}
+
+		prog0, p0 := makeSourceOnly("/pipeline-shards-0", "a.ts")
+		prog1, p1 := makeSourceOnly("/pipeline-shards-1", "b.ts")
+		prog2, p2 := makeSourceOnly("/pipeline-shards-2", "c.ts")
+		progs := []*program.Program{prog0, prog1, prog2}
+
+		var inFlight, peakInFlight, ran atomic.Int32
+		provider := pipelinePlanProvider{
+			plan: GenerationPlan{
+				Loads: []GenerationLoad{
+					{
+						TargetCount: 3,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         progs,
+									TargetsByProgram: [][]string{{p0}, {p1}, {p2}},
+									RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+										return []rule.ConfiguredRule{{
+											Name: "test/source-only-shard-cap",
+											Run: func(ctx rule.RuleContext) rule.RuleListeners {
+												return rule.RuleListeners{
+													ast.KindVariableStatement: func(*ast.Node) {
+														cur := inFlight.Add(1)
+														for {
+															prev := peakInFlight.Load()
+															if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+																break
+															}
+														}
+														time.Sleep(40 * time.Millisecond)
+														ran.Add(1)
+														inFlight.Add(-1)
+													},
+												}
+											},
+										}}
+									},
+								},
+							}, nil, nil
+						},
+					},
+					{
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{}, nil, nil
+						},
+					},
+				},
+			},
+		}
+
+		if _, err := RunPipeline(t.Context(), NewLintRequest(
+			provider,
+			ObservationPolicy{Plugin: PluginConcurrentJoined, ProgramExecution: ProgramComplete},
+			nil,
+		)); err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+		if gotRan := ran.Load(); gotRan != 3 {
+			t.Fatalf("ran = %d, want 3", gotRan)
+		}
+		if gotPeak := peakInFlight.Load(); gotPeak > 2 {
+			t.Fatalf("peak overlapping source-only rule callbacks = %d, want <= 2 (GOMAXPROCS=2)", gotPeak)
+		}
+	})
+
+	t.Run("oversized single typed program still makes forward progress without overlapping sibling", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(2)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+		prevLimit := hostMemoryLimit
+		hostMemoryLimit = func() sysmem.MemoryLimit {
+			// 64 MiB host limit -> 16 MiB checker budget (< ~32 MiB single checker).
+			return sysmem.MemoryLimit{Known: true, Bytes: 64 << 20}
+		}
+		t.Cleanup(func() { hostMemoryLimit = prevLimit })
+
+		rawA, pathsA := createTestProgramWithFiles(t, map[string]string{"a.ts": "export const a: number = 1;\n"})
+		rawB, pathsB := createTestProgramWithFiles(t, map[string]string{"b.ts": "export const b: number = 2;\n"})
+		progs := wrapTestPrograms(rawA, rawB)
+
+		var inFlight, peakInFlight, ran atomic.Int32
+		provider := pipelinePlanProvider{
+			plan: GenerationPlan{
+				Loads: []GenerationLoad{
+					{
+						CheckerCount:  2,
+						RootFileCount: 2,
+						TargetCount:   2,
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{
+								Native: NativeGeneration{
+									Programs:         progs,
+									TargetsByProgram: [][]string{{pathsA["a.ts"]}, {pathsB["b.ts"]}},
+									RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+										return []rule.ConfiguredRule{{
+											Name:             "test/oversized-single",
+											RequiresTypeInfo: true,
+											Run: func(ctx rule.RuleContext) rule.RuleListeners {
+												return rule.RuleListeners{
+													ast.KindVariableStatement: func(*ast.Node) {
+														cur := inFlight.Add(1)
+														for {
+															prev := peakInFlight.Load()
+															if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+																break
+															}
+														}
+														time.Sleep(30 * time.Millisecond)
+														ran.Add(1)
+														inFlight.Add(-1)
+													},
+												}
+											},
+										}}
+									},
+								},
+							}, nil, nil
+						},
+					},
+					{
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							return Generation{}, nil, nil
+						},
+					},
+				},
+			},
+		}
+
+		if _, err := RunPipeline(t.Context(), NewLintRequest(
+			provider,
+			ObservationPolicy{Plugin: PluginConcurrentJoined, ProgramExecution: ProgramComplete},
+			nil,
+		)); err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+		if gotRan := ran.Load(); gotRan != 2 {
+			t.Fatalf("ran = %d, want 2", gotRan)
+		}
+		if gotPeak := peakInFlight.Load(); gotPeak != 1 {
+			t.Fatalf("peak concurrent oversized typed programs = %d, want 1", gotPeak)
+		}
+	})
+}
+
+func TestCheckerMemoryHoldAndWaitDeadlockFreedom(t *testing.T) {
+	t.Parallel()
+
+	const mib = uint64(1) << 20
+
+	t.Run("concurrent ensureProgramCheckerAnchors acquires atomically without AB-BA deadlock", func(t *testing.T) {
+		t.Parallel()
+		admission := newProgramAdmissionWithCheckerBudget(8, 2, defaultProgramMemoryBudget, 300*mib)
+		admission.mu.Lock()
+		res1 := admission.reserveLocked(1, 100, false, false)
+		res2 := admission.reserveLocked(1, 100, false, false)
+		admission.mu.Unlock()
+
+		progA, progB := &program.Program{}, &program.Program{}
+		progC, progD := &program.Program{}, &program.Program{}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		var (
+			inFlight        atomic.Int32
+			peakInFlight    atomic.Int32
+			peakCheckerUsed uint64
+		)
+		done1 := make(chan error, 1)
+		done2 := make(chan error, 1)
+		go func() {
+			defer res1.close()
+			err := res1.ensureProgramCheckerAnchors(ctx, []programCheckerAnchor{
+				{program: progA, anchorBytes: 150 * mib},
+				{program: progB, anchorBytes: 200 * mib},
+			})
+			if err == nil {
+				cur := inFlight.Add(1)
+				for {
+					prev := peakInFlight.Load()
+					if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				admission.mu.Lock()
+				gotA := res1.programCheckerBytes[progA]
+				gotB := res1.programCheckerBytes[progB]
+				if admission.checkerMemUsed > peakCheckerUsed {
+					peakCheckerUsed = admission.checkerMemUsed
+				}
+				admission.mu.Unlock()
+				if gotA != 150*mib || gotB != 200*mib {
+					err = fmt.Errorf("res1 anchors = (%d, %d), want (%d, %d)", gotA, gotB, 150*mib, 200*mib)
+				}
+				time.Sleep(15 * time.Millisecond)
+				inFlight.Add(-1)
+			}
+			done1 <- err
+		}()
+		go func() {
+			defer res2.close()
+			err := res2.ensureProgramCheckerAnchors(ctx, []programCheckerAnchor{
+				{program: progC, anchorBytes: 150 * mib},
+				{program: progD, anchorBytes: 200 * mib},
+			})
+			if err == nil {
+				cur := inFlight.Add(1)
+				for {
+					prev := peakInFlight.Load()
+					if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				admission.mu.Lock()
+				gotC := res2.programCheckerBytes[progC]
+				gotD := res2.programCheckerBytes[progD]
+				if admission.checkerMemUsed > peakCheckerUsed {
+					peakCheckerUsed = admission.checkerMemUsed
+				}
+				admission.mu.Unlock()
+				if gotC != 150*mib || gotD != 200*mib {
+					err = fmt.Errorf("res2 anchors = (%d, %d), want (%d, %d)", gotC, gotD, 150*mib, 200*mib)
+				}
+				time.Sleep(15 * time.Millisecond)
+				inFlight.Add(-1)
+			}
+			done2 <- err
+		}()
+
+		for _, ch := range []chan error{done1, done2} {
+			select {
+			case err := <-ch:
+				if err != nil {
+					t.Fatalf("ensureProgramCheckerAnchors failed: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("deadlock in concurrent ensureProgramCheckerAnchors")
+			}
+		}
+
+		if gotPeak := peakInFlight.Load(); gotPeak != 1 {
+			t.Fatalf("peak concurrent atomic anchor holders = %d, want 1 (350 MiB each > 300 MiB budget)", gotPeak)
+		}
+		admission.mu.Lock()
+		gotUsed := admission.checkerMemUsed
+		gotHolders := admission.checkerHolders
+		gotWaitingHolders := admission.holdingCheckerWaiters
+		gotPeakBytes := peakCheckerUsed
+		admission.mu.Unlock()
+		if gotUsed != 0 || gotHolders != 0 || gotWaitingHolders != 0 {
+			t.Fatalf("after close: (used=%d, holders=%d, holdingWaiters=%d), want (0, 0, 0)", gotUsed, gotHolders, gotWaitingHolders)
+		}
+		if gotPeakBytes != 350*mib {
+			t.Fatalf("peakCheckerUsed = %d, want %d (atomic serialization)", gotPeakBytes, 350*mib)
+		}
+	})
+
+	t.Run("concurrent multi-Program loads with retained checkers break AB-BA hold-and-wait cycle", func(t *testing.T) {
+		t.Parallel()
+		admission := newProgramAdmissionWithCheckerBudget(8, 2, defaultProgramMemoryBudget, 300*mib)
+		admission.mu.Lock()
+		res1 := admission.reserveLocked(1, 100, false, false)
+		res2 := admission.reserveLocked(1, 100, false, false)
+		admission.mu.Unlock()
+
+		progA, progB := &program.Program{}, &program.Program{}
+		progC, progD := &program.Program{}, &program.Program{}
+
+		res1.beginChildPrograms(2)
+		res2.beginChildPrograms(2)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		// Both loads acquire and finish their first retained Program (150 MiB each = 300 MiB budget).
+		c1, err := res1.acquireChildProgram(ctx, progA, 1, 150*mib, 150*mib)
+		if err != nil {
+			t.Fatalf("res1 progA: %v", err)
+		}
+		c1.finishChildReleasing(false)
+
+		c2, err := res2.acquireChildProgram(ctx, progC, 1, 150*mib, 150*mib)
+		if err != nil {
+			t.Fatalf("res2 progC: %v", err)
+		}
+		c2.finishChildReleasing(false)
+
+		// Now both loads concurrently need +200 MiB for their second Program while retaining 150 MiB.
+		done1 := make(chan error, 1)
+		done2 := make(chan error, 1)
+		go func() {
+			defer res1.close()
+			defer res1.endChildProgramsReleasing(false)
+			child, err := res1.acquireChildProgram(ctx, progB, 1, 200*mib, 200*mib)
+			if err != nil {
+				done1 <- err
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+			child.finishChildReleasing(false)
+			done1 <- nil
+		}()
+		go func() {
+			defer res2.close()
+			defer res2.endChildProgramsReleasing(false)
+			child, err := res2.acquireChildProgram(ctx, progD, 1, 200*mib, 200*mib)
+			if err != nil {
+				done2 <- err
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+			child.finishChildReleasing(false)
+			done2 <- nil
+		}()
+
+		for _, ch := range []chan error{done1, done2} {
+			select {
+			case err := <-ch:
+				if err != nil {
+					t.Fatalf("second retained child acquire failed: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("AB-BA hold-and-wait deadlock across concurrent retained loads")
+			}
+		}
+
+		admission.mu.Lock()
+		gotUsed := admission.checkerMemUsed
+		gotHolders := admission.checkerHolders
+		gotWaitingHolders := admission.holdingCheckerWaiters
+		admission.mu.Unlock()
+		if gotUsed != 0 || gotHolders != 0 || gotWaitingHolders != 0 {
+			t.Fatalf("after close: (used=%d, holders=%d, holdingWaiters=%d), want (0, 0, 0)", gotUsed, gotHolders, gotWaitingHolders)
+		}
+	})
+
+	t.Run("concurrent ensureProgramCheckerAnchors after partial native retention breaks AB-BA cycle", func(t *testing.T) {
+		t.Parallel()
+		admission := newProgramAdmissionWithCheckerBudget(8, 2, defaultProgramMemoryBudget, 300*mib)
+		admission.mu.Lock()
+		res1 := admission.reserveLocked(1, 100, false, false)
+		res2 := admission.reserveLocked(1, 100, false, false)
+		admission.mu.Unlock()
+
+		progA, progB := &program.Program{}, &program.Program{}
+		progC, progD := &program.Program{}, &program.Program{}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		if err := res1.acquireProgramCheckerMemory(ctx, progA, 150*mib, 150*mib); err != nil {
+			t.Fatalf("res1 progA: %v", err)
+		}
+		if err := res2.acquireProgramCheckerMemory(ctx, progC, 150*mib, 150*mib); err != nil {
+			t.Fatalf("res2 progC: %v", err)
+		}
+
+		done1 := make(chan error, 1)
+		done2 := make(chan error, 1)
+		go func() {
+			defer res1.close()
+			err := res1.ensureProgramCheckerAnchors(ctx, []programCheckerAnchor{
+				{program: progA, anchorBytes: 150 * mib},
+				{program: progB, anchorBytes: 200 * mib},
+			})
+			time.Sleep(10 * time.Millisecond)
+			done1 <- err
+		}()
+		go func() {
+			defer res2.close()
+			err := res2.ensureProgramCheckerAnchors(ctx, []programCheckerAnchor{
+				{program: progC, anchorBytes: 150 * mib},
+				{program: progD, anchorBytes: 200 * mib},
+			})
+			time.Sleep(10 * time.Millisecond)
+			done2 <- err
+		}()
+
+		for _, ch := range []chan error{done1, done2} {
+			select {
+			case err := <-ch:
+				if err != nil {
+					t.Fatalf("ensureProgramCheckerAnchors failed: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("AB-BA hold-and-wait deadlock in ensureProgramCheckerAnchors")
+			}
+		}
+
+		admission.mu.Lock()
+		gotUsed := admission.checkerMemUsed
+		gotHolders := admission.checkerHolders
+		gotWaitingHolders := admission.holdingCheckerWaiters
+		admission.mu.Unlock()
+		if gotUsed != 0 || gotHolders != 0 || gotWaitingHolders != 0 {
+			t.Fatalf("after close: (used=%d, holders=%d, holdingWaiters=%d), want (0, 0, 0)", gotUsed, gotHolders, gotWaitingHolders)
+		}
+	})
+
+	t.Run("non-holding reservation never breaks budget while active holders exist", func(t *testing.T) {
+		t.Parallel()
+		admission := newProgramAdmissionWithCheckerBudget(8, 3, defaultProgramMemoryBudget, 300*mib)
+		admission.mu.Lock()
+		res1 := admission.reserveLocked(1, 100, false, false)
+		res2 := admission.reserveLocked(1, 100, false, false)
+		res3 := admission.reserveLocked(1, 100, false, false)
+		admission.mu.Unlock()
+		defer res2.close()
+		defer res3.close()
+
+		progA, progB, progC := &program.Program{}, &program.Program{}, &program.Program{}
+		if err := res1.acquireProgramCheckerMemory(t.Context(), progA, 150*mib, 150*mib); err != nil {
+			t.Fatalf("res1 acquire: %v", err)
+		}
+		if err := res2.acquireProgramCheckerMemory(t.Context(), progB, 150*mib, 150*mib); err != nil {
+			t.Fatalf("res2 acquire: %v", err)
+		}
+
+		acquired := make(chan error, 1)
+		go func() {
+			acquired <- res3.acquireProgramCheckerMemory(t.Context(), progC, 100*mib, 100*mib)
+		}()
+
+		select {
+		case err := <-acquired:
+			t.Fatalf("non-holding res3 bypassed budget while res1/res2 active: err=%v", err)
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		res1.close()
+		select {
+		case err := <-acquired:
+			if err != nil {
+				t.Fatalf("res3 acquire after res1 closed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("res3 did not unblock after res1 closed")
+		}
+	})
+}
+
+func TestDuplicateProgramActiveChildRefcountPreventsBudgetBypass(t *testing.T) {
+	t.Parallel()
+
+	const mib = uint64(1) << 20
+
+	for _, retain := range []bool{false, true} {
+		name := "non-retained"
+		if retain {
+			name = "retained"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			admission := newProgramAdmissionWithCheckerBudget(8, 2, defaultProgramMemoryBudget, 500*mib)
+			admission.mu.Lock()
+			outer := admission.reserveLocked(2, 100, false, false)
+			admission.mu.Unlock()
+			defer outer.close()
+
+			progA, progB := &program.Program{}, &program.Program{}
+			outer.beginChildPrograms(3)
+			defer outer.endChildProgramsReleasing(!retain)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			// task1 and task2 share progA (400 MiB). task1 pays need=400; task2 pays need=0.
+			child1, err := outer.acquireChildProgram(ctx, progA, 1, 400*mib, 400*mib)
+			if err != nil {
+				t.Fatalf("child1 acquire: %v", err)
+			}
+			child2, err := outer.acquireChildProgram(ctx, progA, 1, 400*mib, 400*mib)
+			if err != nil {
+				t.Fatalf("child2 acquire: %v", err)
+			}
+
+			// Finish child1 while child2 is still active on progA.
+			child1.finishChildReleasing(false)
+
+			admission.mu.Lock()
+			activeBytes := outer.activeChildCheckerBytesLocked()
+			activeRef := outer.activeProgramChildren[progA]
+			admission.mu.Unlock()
+			if activeBytes != 400*mib || activeRef != 1 {
+				t.Fatalf("while child2 still active: (activeBytes=%d, ref=%d), want (%d, 1)", activeBytes, activeRef, 400*mib)
+			}
+
+			// task3 wants progB (400 MiB) under 500 MiB budget -> MUST block until child2 finishes.
+			child3Done := make(chan struct {
+				child *programReservation
+				err   error
+			}, 1)
+			go func() {
+				child, err := outer.acquireChildProgram(ctx, progB, 1, 400*mib, 400*mib)
+				child3Done <- struct {
+					child *programReservation
+					err   error
+				}{child: child, err: err}
+			}()
+
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				admission.mu.Lock()
+				waiters := admission.checkerWaiters
+				admission.mu.Unlock()
+				if waiters == 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("timed out waiting for child3(progB) to block behind child2(progA)")
+				}
+				time.Sleep(time.Millisecond)
+			}
+
+			select {
+			case got := <-child3Done:
+				t.Fatalf("child3(progB) bypassed 500 MiB budget while child2(progA) was still active: err=%v", got.err)
+			case <-time.After(25 * time.Millisecond):
+			}
+
+			// Once child2 finishes, child3 must unblock cleanly.
+			child2.finishChildReleasing(!retain)
+			select {
+			case got := <-child3Done:
+				if got.err != nil {
+					t.Fatalf("child3 acquire after child2 finished: %v", got.err)
+				}
+				got.child.finishChildReleasing(!retain)
+			case <-time.After(5 * time.Second):
+				t.Fatal("child3 did not unblock after child2 finished")
+			}
+
+			if !retain {
+				admission.mu.Lock()
+				gotPeak := admission.wavePeakCheckerUsed
+				admission.mu.Unlock()
+				if gotPeak != 400*mib {
+					t.Fatalf("non-retained wavePeakCheckerUsed = %d, want %d (progA and progB never overlapped)", gotPeak, 400*mib)
+				}
+			}
+		})
+	}
 }
 
 func TestAcquireCheckerMemoryMultiPhasePerCheckerBytes(t *testing.T) {

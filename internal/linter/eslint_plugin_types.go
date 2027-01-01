@@ -237,17 +237,19 @@ type linkedSessionCtx struct {
 }
 
 type pluginTypeSession struct {
-	syntaxOnly  bool
-	mu          sync.RWMutex
-	session     *typeservice.Session
-	generation  uint32
-	descriptor  func() (typeservice.Descriptor, error)
-	targets     map[string]pluginTypeTarget
-	ctx         context.Context
-	cancel      context.CancelFunc
-	linkedMu    sync.Mutex
-	linkedQuery atomic.Pointer[linkedSessionCtx]
-	linkedBatch atomic.Pointer[linkedSessionCtx]
+	syntaxOnly      bool
+	mu              sync.RWMutex
+	session         *typeservice.Session
+	program         *program.Program // nil for syntax-only sessions; cleared on close
+	perCheckerBytes uint64           // estimated per-checker bytes for typed sessions
+	generation      uint32
+	descriptor      func() (typeservice.Descriptor, error)
+	targets         map[string]pluginTypeTarget
+	ctx             context.Context
+	cancel          context.CancelFunc
+	linkedMu        sync.Mutex
+	linkedQuery     atomic.Pointer[linkedSessionCtx]
+	linkedBatch     atomic.Pointer[linkedSessionCtx]
 }
 
 // acquireQueryContext returns a context cancelled when either caller ctx or
@@ -350,13 +352,24 @@ var estreeBuilderPool = sync.Pool{
 // pluginTypeLease contains opaque registry identities, never detached compiler
 // pointers. Closing it cancels pending reads before releasing the producer.
 type pluginTypeLease struct {
-	once            sync.Once
-	ids             []string
-	perCheckerBytes []uint64 // parallel to ids; estimated per-checker bytes per typed session
-	syntaxIDs       []string
-	checkerEstimate checkerMemoryEstimate
-	release         ReleaseFunc
-	onSyntaxClosed  func()
+	once           sync.Once
+	ids            []string
+	syntaxIDs      []string
+	release        ReleaseFunc
+	onSyntaxClosed func()
+}
+
+type programCheckerAnchor struct {
+	program     *program.Program
+	anchorBytes uint64
+}
+
+type programCheckerShrink struct {
+	program           *program.Program
+	slotsDropped      int
+	releasedBytes     uint64
+	materializedBytes uint64
+	anchorBytes       uint64
 }
 
 func (l *pluginTypeLease) setSyntaxSessionHooks(onParse func(), onClose func()) {
@@ -412,6 +425,7 @@ func (l *pluginTypeLease) close() {
 					if entry.session != nil {
 						entry.session.Close()
 					}
+					entry.program = nil
 					entry.targets = nil
 				}()
 			}
@@ -419,40 +433,90 @@ func (l *pluginTypeLease) close() {
 	})
 }
 
-func (l *pluginTypeLease) shrinkCheckersAfterNative() (slotsDropped int, releasedBytes uint64, materializedBytes uint64) {
+func (l *pluginTypeLease) typedPluginAnchors() []programCheckerAnchor {
 	if l == nil || len(l.ids) == 0 {
-		return 0, 0, 0
+		return nil
 	}
-	for i, id := range l.ids {
+	var (
+		anchors []programCheckerAnchor
+		seen    map[*program.Program]struct{}
+	)
+	for _, id := range l.ids {
 		pluginTypeSessions.RLock()
 		entry := pluginTypeSessions.byID[id]
+		var (
+			prog       *program.Program
+			perChecker uint64
+		)
 		if entry != nil {
 			entry.mu.RLock()
+			prog = entry.program
+			perChecker = entry.perCheckerBytes
+			entry.mu.RUnlock()
 		}
 		pluginTypeSessions.RUnlock()
-		if entry == nil {
+		if prog == nil || perChecker == 0 {
 			continue
 		}
-		session := entry.session
-		entry.mu.RUnlock()
-		if session != nil {
-			slots, materialized := session.ShrinkProgramCheckers()
-			slotsDropped += slots
-			var perChecker uint64
-			if i < len(l.perCheckerBytes) {
-				perChecker = l.perCheckerBytes[i]
-			}
-			if perChecker > 0 {
-				if slots > 0 {
-					releasedBytes = cappedAddUint64(releasedBytes, cappedMulUint64(slots, perChecker, math.MaxUint64), math.MaxUint64)
-				}
-				if materialized > 0 {
-					materializedBytes = cappedAddUint64(materializedBytes, cappedMulUint64(materialized, perChecker, math.MaxUint64), math.MaxUint64)
-				}
-			}
+		if len(anchors) == 0 {
+			anchors = append(anchors, programCheckerAnchor{program: prog, anchorBytes: perChecker})
+			continue
+		}
+		if len(anchors) == 1 && anchors[0].program == prog {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[*program.Program]struct{}, len(l.ids))
+			seen[anchors[0].program] = struct{}{}
+		}
+		if _, dup := seen[prog]; dup {
+			continue
+		}
+		seen[prog] = struct{}{}
+		anchors = append(anchors, programCheckerAnchor{program: prog, anchorBytes: perChecker})
+	}
+	return anchors
+}
+
+func (l *pluginTypeLease) shrinkCheckersAfterNative() (slotsDropped int, shrinks []programCheckerShrink) {
+	if l == nil || len(l.ids) == 0 {
+		return 0, nil
+	}
+	for _, id := range l.ids {
+		pluginTypeSessions.RLock()
+		entry := pluginTypeSessions.byID[id]
+		var (
+			session    *typeservice.Session
+			prog       *program.Program
+			perChecker uint64
+		)
+		if entry != nil {
+			entry.mu.RLock()
+			session = entry.session
+			prog = entry.program
+			perChecker = entry.perCheckerBytes
+			entry.mu.RUnlock()
+		}
+		pluginTypeSessions.RUnlock()
+		if session == nil {
+			continue
+		}
+		slots, materialized := session.ShrinkProgramCheckers()
+		if slots <= 0 {
+			continue
+		}
+		slotsDropped += slots
+		if perChecker > 0 {
+			shrinks = append(shrinks, programCheckerShrink{
+				program:           prog,
+				slotsDropped:      slots,
+				releasedBytes:     cappedMulUint64(slots, perChecker, math.MaxUint64),
+				materializedBytes: cappedMulUint64(materialized, perChecker, math.MaxUint64),
+				anchorBytes:       perChecker,
+			})
 		}
 	}
-	return slotsDropped, releasedBytes, materializedBytes
+	return slotsDropped, shrinks
 }
 
 //nolint:nilnil // No eligible plugin targets require no semantic lease.
@@ -525,12 +589,38 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 			if !syntaxOnly {
 				scopeLibs = scopeanalysis.ResolveScopeLibs(options)
 			}
+			var (
+				sessionProg     *program.Program
+				perCheckerBytes uint64
+			)
+			if !syntaxOnly {
+				sessionProg = p.program
+				if firstTypedProg == nil {
+					firstTypedProg = p.program
+					perCheckerBytes, _ = program.EstimatedCheckerMemoryBytes(p.program)
+					firstTypedPerChecker = perCheckerBytes
+				} else if p.program == firstTypedProg {
+					perCheckerBytes = firstTypedPerChecker
+				} else {
+					if seenTypedProgs == nil {
+						seenTypedProgs = map[*program.Program]uint64{firstTypedProg: firstTypedPerChecker}
+					}
+					if cached, dup := seenTypedProgs[p.program]; dup {
+						perCheckerBytes = cached
+					} else {
+						perCheckerBytes, _ = program.EstimatedCheckerMemoryBytes(p.program)
+						seenTypedProgs[p.program] = perCheckerBytes
+					}
+				}
+			}
 			id := fmt.Sprintf("%016x%016x", rand.Uint64(), rand.Uint64())
 			entry := &pluginTypeSession{
-				syntaxOnly: syntaxOnly,
-				session:    session,
-				descriptor: sync.OnceValues(session.Descriptor),
-				targets:    make(map[string]pluginTypeTarget, len(items)),
+				syntaxOnly:      syntaxOnly,
+				session:         session,
+				program:         sessionProg,
+				perCheckerBytes: perCheckerBytes,
+				descriptor:      sync.OnceValues(session.Descriptor),
+				targets:         make(map[string]pluginTypeTarget, len(items)),
 			}
 			for _, item := range items {
 				binding, bindErr := session.BindTarget(item.file)
@@ -570,31 +660,6 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 				lease.syntaxIDs = append(lease.syntaxIDs, id)
 			} else {
 				lease.ids = append(lease.ids, id)
-				var perChecker uint64
-				isNewProg := false
-				if firstTypedProg == nil {
-					firstTypedProg = p.program
-					perChecker, _ = program.EstimatedCheckerMemoryBytes(p.program)
-					firstTypedPerChecker = perChecker
-					isNewProg = true
-				} else if p.program == firstTypedProg {
-					perChecker = firstTypedPerChecker
-				} else {
-					if seenTypedProgs == nil {
-						seenTypedProgs = map[*program.Program]uint64{firstTypedProg: firstTypedPerChecker}
-					}
-					if cached, dup := seenTypedProgs[p.program]; dup {
-						perChecker = cached
-					} else {
-						perChecker, _ = program.EstimatedCheckerMemoryBytes(p.program)
-						seenTypedProgs[p.program] = perChecker
-						isNewProg = true
-					}
-				}
-				lease.perCheckerBytes = append(lease.perCheckerBytes, perChecker)
-				if isNewProg && perChecker > 0 {
-					lease.checkerEstimate.add(perChecker, 1)
-				}
 			}
 			return nil
 		}

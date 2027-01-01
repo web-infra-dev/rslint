@@ -6,6 +6,8 @@ import (
 	"math"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
@@ -22,6 +24,7 @@ type typeCheckRequest struct {
 	SingleThreaded     bool
 	ProjectSources     bool
 	CheckCheckerBudget bool
+	Reservation        *programReservation
 	// RetainsPrograms indicates that prepared Programs and their warmed
 	// checkers remain retained for a subsequent phase (such as Phase-2 native
 	// lint under ProgramPhases / --fix --type-check), so closing a Phase-1
@@ -67,6 +70,91 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 		} else {
 			req.Programs[i] = nil
 		}
+	}
+	if req.Reservation != nil {
+		if len(indices) == 0 {
+			return collected
+		}
+		if len(indices) == 1 || req.SingleThreaded {
+			remainingByProg := make(map[*program.Program]int, len(indices))
+			for _, progIndex := range indices {
+				remainingByProg[req.Programs[progIndex]]++
+			}
+			for _, progIndex := range indices {
+				if ctx.Err() != nil {
+					break
+				}
+				prog := req.Programs[progIndex]
+				req.Programs[progIndex] = nil
+				perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
+				cost := cappedMulUint64(count, perChecker, math.MaxUint64)
+				if cost > 0 {
+					if err := req.Reservation.acquireProgramCheckerMemory(ctx, prog, cost, perChecker); err != nil {
+						break
+					}
+				}
+				collected[progIndex] = runTypeCheckForProgramWithContext(ctx, prog, req.ProjectSources)
+				remainingByProg[prog]--
+				if !req.RetainsPrograms && remainingByProg[prog] == 0 {
+					req.Reservation.releaseProgramCheckerMemory(prog)
+				}
+			}
+			return collected
+		}
+		outer := req.Reservation
+		remainingByProg := make(map[*program.Program]*atomic.Int32, len(indices))
+		for _, progIndex := range indices {
+			prog := req.Programs[progIndex]
+			if counter := remainingByProg[prog]; counter != nil {
+				counter.Add(1)
+			} else {
+				c := &atomic.Int32{}
+				c.Store(1)
+				remainingByProg[prog] = c
+			}
+		}
+		outer.beginChildPrograms(len(indices))
+		defer outer.endChildProgramsReleasing(!req.RetainsPrograms)
+		var wg sync.WaitGroup
+		var panics workerPanic
+		for _, progIndex := range indices {
+			if ctx.Err() != nil || panics.aborted.Load() {
+				break
+			}
+			prog := req.Programs[progIndex]
+			req.Programs[progIndex] = nil
+			perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
+			cost := cappedMulUint64(count, perChecker, math.MaxUint64)
+			checkers := max(1, programCheckerHint(prog))
+			child, err := outer.acquireChildProgram(ctx, prog, checkers, cost, perChecker)
+			if err != nil {
+				break
+			}
+			if panics.aborted.Load() {
+				child.finishChildReleasing(!req.RetainsPrograms && remainingByProg[prog].Add(-1) == 0)
+				break
+			}
+			programIndex := progIndex
+			programRef := prog
+			counter := remainingByProg[prog]
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() {
+					release := !req.RetainsPrograms && counter.Add(-1) == 0
+					child.finishChildReleasing(release)
+				}()
+				panics.run(func() {
+					if ctx.Err() != nil {
+						return
+					}
+					collected[programIndex] = runTypeCheckForProgramWithContext(ctx, programRef, req.ProjectSources)
+				})
+			}()
+		}
+		wg.Wait()
+		panics.rethrow()
+		return collected
 	}
 	if !req.SingleThreaded && len(indices) > 1 {
 		budget := max(1, runtime.GOMAXPROCS(0))

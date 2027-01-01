@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"sync"
 	"time"
@@ -88,14 +87,15 @@ func (t pluginTask) closeTypes() {
 	}
 }
 
-func (t pluginTask) shrinkCheckersAfterNative() (slotsDropped int, releasedBytes uint64, materializedBytes uint64) {
+func (t pluginTask) shrinkCheckersAfterNative() (slotsDropped int, shrinks []programCheckerShrink) {
 	for _, lease := range t.types {
-		slots, released, materialized := lease.shrinkCheckersAfterNative()
+		slots, leaseShrinks := lease.shrinkCheckersAfterNative()
 		slotsDropped += slots
-		releasedBytes = cappedAddUint64(releasedBytes, released, math.MaxUint64)
-		materializedBytes = cappedAddUint64(materializedBytes, materialized, math.MaxUint64)
+		if len(leaseShrinks) > 0 {
+			shrinks = append(shrinks, leaseShrinks...)
+		}
 	}
-	return slotsDropped, releasedBytes, materializedBytes
+	return slotsDropped, shrinks
 }
 
 func newDeferredPluginRun(task pluginTask) (DeferredPluginRun, error) {

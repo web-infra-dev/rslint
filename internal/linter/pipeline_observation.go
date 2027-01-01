@@ -40,14 +40,13 @@ type preparedObservation struct {
 	reservation                *programReservation
 	readFixText                sourceTextReader
 	targetSyntaxBlocked        bool
-	hasLoadedPrograms          bool
-	loadedWeightFiles          int
-	actualCheckerCount         int
-	perExtraCheckerWeight      int
-	typedPluginCheckerBytes    uint64
-	typedPluginPerCheckerBytes uint64
-	loadedASTs                 []*ast.SourceFile
-	programRootIdentities      []string
+	hasLoadedPrograms     bool
+	loadedWeightFiles     int
+	actualCheckerCount    int
+	perExtraCheckerWeight int
+	typedPluginAnchors    []programCheckerAnchor
+	loadedASTs            []*ast.SourceFile
+	programRootIdentities []string
 }
 
 func prepareObservation(
@@ -147,6 +146,7 @@ func prepareObservation(
 	}
 	nativeWork.execution.options.reservation = reservation
 	nativeWork.execution.retainProgramsForPlugins = pluginWork.usesTypeCheckers()
+	nativeWork.execution.retainProgramsUntilClose = pluginWork.usesTypeCheckers() || lease.hasOwnerRelease()
 	for index := range pluginWork.inputs {
 		input := &pluginWork.inputs[index]
 		if input.SourceFile != nil {
@@ -219,26 +219,24 @@ func prepareObservation(
 	if !allReclaimable {
 		actualCheckerCount = 0
 	}
-	var typedPluginCheckerBytes, typedPluginPerCheckerBytes uint64
+	var typedPluginAnchors []programCheckerAnchor
 	if len(pluginWork.types) == 1 && pluginWork.types[0] != nil && len(pluginWork.types[0].ids) != 0 {
-		typedPluginCheckerBytes, typedPluginPerCheckerBytes = pluginWork.types[0].checkerEstimate.result()
+		typedPluginAnchors = pluginWork.types[0].typedPluginAnchors()
 	} else if len(pluginWork.types) > 1 {
 		return preparedObservation{}, errors.New("linter pipeline: unexpected multiple plugin type leases in single observation")
 	}
-	nativeWork.execution.minPluginCheckerBytes = typedPluginCheckerBytes
 	prepared := preparedObservation{
-		native:                     nativeWork,
-		plugin:                     pluginWork,
-		lease:                      lease,
-		reservation:                reservation,
-		targetSyntaxBlocked:        targetSyntaxBlocked,
-		hasLoadedPrograms:          hasLoadedPrograms,
-		loadedWeightFiles:          loadedWeightFiles,
-		actualCheckerCount:         actualCheckerCount,
-		typedPluginCheckerBytes:    typedPluginCheckerBytes,
-		typedPluginPerCheckerBytes: typedPluginPerCheckerBytes,
-		loadedASTs:                 loadedASTs,
-		programRootIdentities:      generation.ProgramRootIdentities,
+		native:                nativeWork,
+		plugin:                pluginWork,
+		lease:                 lease,
+		reservation:           reservation,
+		targetSyntaxBlocked:   targetSyntaxBlocked,
+		hasLoadedPrograms:     hasLoadedPrograms,
+		loadedWeightFiles:     loadedWeightFiles,
+		actualCheckerCount:    actualCheckerCount,
+		typedPluginAnchors:    typedPluginAnchors,
+		loadedASTs:            loadedASTs,
+		programRootIdentities: generation.ProgramRootIdentities,
 	}
 	if planChanges {
 		prepared.readFixText = generation.Target.ReadText
@@ -289,8 +287,7 @@ func executePreparedObservation(
 			canDowngradeAfterNative,
 			canShrinkTypedCheckers,
 			prepared.perExtraCheckerWeight,
-			prepared.typedPluginCheckerBytes,
-			prepared.typedPluginPerCheckerBytes,
+			prepared.typedPluginAnchors,
 			policy.Demand.SourceFiles,
 			execution,
 		)
@@ -362,11 +359,12 @@ func executePreparedObservation(
 			execution.pluginKind = pluginObservationNone
 			return execution, nil
 		}
-		if pluginWork.usesTypeCheckers() && prepared.reservation != nil && prepared.typedPluginCheckerBytes > 0 {
-			if err := prepared.reservation.acquireCheckerMemory(ctx, prepared.typedPluginCheckerBytes, prepared.typedPluginPerCheckerBytes); err != nil {
+		if pluginWork.usesTypeCheckers() && prepared.reservation != nil && len(prepared.typedPluginAnchors) > 0 {
+			if err := prepared.reservation.ensureProgramCheckerAnchors(ctx, prepared.typedPluginAnchors); err != nil {
 				return execution, joinContextError(err, ctx)
 			}
 		}
+		prepared.typedPluginAnchors = nil
 		outcome := pluginWork.runRaw(ctx, dispatcher)
 		execution.pluginKind = pluginObservationJoined
 		execution.pluginOutcome = outcome
@@ -432,8 +430,7 @@ func executeConcurrentObservation(
 	canDowngradeAfterNative bool,
 	canShrinkTypedCheckers bool,
 	perExtraCheckerWeight int,
-	typedPluginCheckerBytes uint64,
-	typedPluginPerCheckerBytes uint64,
+	typedPluginAnchors []programCheckerAnchor,
 	retainResultASTs bool,
 	execution observationUnitExecution,
 ) (observationUnitExecution, error) {
@@ -530,27 +527,21 @@ func executeConcurrentObservation(
 			// checker so non-anchor checkers are garbage-collected before Node IPC,
 			// deducting only the weight of dropped slots and crediting GC
 			// release pressure only for checkers that were actually materialized.
-			slotsDropped, releasedBytes, materializedBytes := pluginTask.shrinkCheckersAfterNative()
+			slotsDropped, shrinks := pluginTask.shrinkCheckersAfterNative()
 			if reservation != nil {
-				minRetainedCheckerBytes := uint64(0)
-				if slotsDropped > 0 {
-					minRetainedCheckerBytes = typedPluginCheckerBytes
-				}
 				if canDowngradeAfterNative {
-					reservation.downgradeTypedAfterNativeWithReclaimed(
+					reservation.downgradeTypedAfterNativeWithShrunk(
 						1,
 						slotsDropped*perExtraCheckerWeight,
-						releasedBytes,
-						materializedBytes,
-						minRetainedCheckerBytes,
+						shrinks,
 					)
-				} else if releasedBytes > 0 {
-					reservation.releaseReclaimedCheckersRetaining(releasedBytes, materializedBytes, minRetainedCheckerBytes)
+				} else if len(shrinks) > 0 {
+					reservation.releaseReclaimedProgramCheckers(shrinks)
 				}
 			}
 		}
-		if reservation != nil && typedPluginCheckerBytes > 0 {
-			if err := reservation.acquireCheckerMemory(ctx, typedPluginCheckerBytes, typedPluginPerCheckerBytes); err != nil {
+		if reservation != nil && len(typedPluginAnchors) > 0 {
+			if err := reservation.ensureProgramCheckerAnchors(ctx, typedPluginAnchors); err != nil {
 				return execution, joinContextError(err, ctx)
 			}
 		}

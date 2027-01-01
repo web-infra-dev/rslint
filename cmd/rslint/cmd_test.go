@@ -4581,3 +4581,35 @@ func TestCLILazyModuleResolutionZeroProbesAndImportParity(t *testing.T) {
 		}
 	})
 }
+
+func TestRunDirectWasmCLI(t *testing.T) {
+	t.Run("explicit --cli returns exit code 2", func(t *testing.T) {
+		var stderr bytes.Buffer
+		if code := runDirectWasmCLI(nil, true, &stderr); code != 2 {
+			t.Fatalf("exit code = %d, want 2", code)
+		}
+		if got := strings.TrimSpace(stderr.String()); got != "--cli is not supported on js/wasm" {
+			t.Fatalf("stderr = %q, want %q", got, "--cli is not supported on js/wasm")
+		}
+	})
+
+	t.Run("explicit --cli rejects even with --help", func(t *testing.T) {
+		var stderr bytes.Buffer
+		if code := runDirectWasmCLI([]string{"--help"}, true, &stderr); code != 2 {
+			t.Fatalf("exit code = %d, want 2", code)
+		}
+		if got := strings.TrimSpace(stderr.String()); got != "--cli is not supported on js/wasm" {
+			t.Fatalf("stderr = %q, want %q", got, "--cli is not supported on js/wasm")
+		}
+	})
+
+	t.Run("direct --help prints usage and returns exit code 0", func(t *testing.T) {
+		var stderr bytes.Buffer
+		if code := runDirectWasmCLI([]string{"--help"}, false, &stderr); code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+		if got := stderr.String(); got != usage {
+			t.Fatalf("stderr did not match usage banner: got %q", got)
+		}
+	})
+}
