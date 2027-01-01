@@ -216,12 +216,17 @@ func (s *Server) queueGenerationRelease(release linter.ReleaseFunc) {
 }
 
 func (s *Server) drainGenerationReleases() {
-	s.generationReleaseMu.Lock()
-	releases := s.generationReleases
-	s.generationReleases = nil
-	s.generationReleaseMu.Unlock()
-	for _, release := range releases {
-		release()
+	for {
+		s.generationReleaseMu.Lock()
+		releases := s.generationReleases
+		s.generationReleases = nil
+		s.generationReleaseMu.Unlock()
+		if len(releases) == 0 {
+			return
+		}
+		for _, release := range releases {
+			release()
+		}
 	}
 }
 
@@ -259,6 +264,9 @@ func (s *Server) clearInflightPluginDispatch(uri lsproto.DocumentUri, handle *pl
 // s.diagnostics map). Stale results (a newer relint bumped the generation, or
 // the document was closed) are dropped.
 func (s *Server) mergePluginDiagnostics(r pluginLintResult) {
+	// Drain any release finalizers queued before this worker delivered its
+	// result so matched late dependency updates bump docGeneration first.
+	s.drainGenerationReleases()
 	if s.docGeneration[r.uri] != r.generation {
 		return // superseded by a newer lint, or doc closed (generation cleared)
 	}

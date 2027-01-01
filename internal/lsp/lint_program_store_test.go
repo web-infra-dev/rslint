@@ -5317,3 +5317,124 @@ func TestLintProgramStoreIncrementalDeclarationWeightTriggersEviction(t *testing
 		t.Fatalf("resident programs = %d, want 2 after weight exceeded budget %d", len(f.store.programs), f.store.memoryBudget)
 	}
 }
+
+func TestLintProgramStorePrunesClosedAndTransferredOwnerDocGenerations(t *testing.T) {
+	f := newLintProgramStoreFixture(t, "export const main = 1;\n")
+	s := f.server
+	s.fs = osvfs.FS()
+	s.initialized = true
+	s.lintPrograms = f.store
+	const count = 24
+	const text = "export const item = 1;\n"
+	s.outgoingQueue = make(chan *lsproto.Message, count+4)
+
+	var files []string
+	for i := range count {
+		p := tspath.ResolvePath(s.cwd, fmt.Sprintf("src/item%d.ts", i))
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, p)
+	}
+
+	first := f.load(t)
+	key := f.store.documentPrograms[f.sourceURI]
+	state := f.store.programs[key]
+
+	// Open, lint, and close 24 files while keeping main open.
+	for _, path := range files {
+		uri := documentURIFromPath(path)
+		if err := s.handleDidOpen(t.Context(), &lsproto.DidOpenTextDocumentParams{
+			TextDocument: &lsproto.TextDocumentItem{Uri: uri, Text: text},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		load, _, release := f.request(uri)
+		program, _, err := load(f.configPath)
+		if err != nil || program != first {
+			t.Fatalf("expected shared program, got err=%v same=%v", err, program == first)
+		}
+		release()
+		genBeforeClose := s.docGeneration[uri]
+		if err := s.handleDidClose(t.Context(), &lsproto.DidCloseTextDocumentParams{
+			TextDocument: lsproto.TextDocumentIdentifier{Uri: uri},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Server's monotonic document generation counter must be preserved.
+		if s.docGeneration[uri] <= genBeforeClose {
+			t.Fatalf("DidClose did not preserve monotonic docGeneration for %s: before=%d after=%d", uri, genBeforeClose, s.docGeneration[uri])
+		}
+	}
+
+	if f.store.programs[key] != state || state.borrowers != 0 || len(f.store.documentPrograms) != 1 {
+		t.Fatalf("unexpected residency: same=%v borrowers=%d owners=%d", f.store.programs[key] == state, state.borrowers, len(f.store.documentPrograms))
+	}
+	if got := len(state.ownerDocGenerations); got != 1 {
+		t.Fatalf("ownerDocGenerations len = %d, want 1 (open=%d owners=%d borrowers=%d)",
+			got, len(s.documents), len(f.store.documentPrograms), state.borrowers)
+	}
+
+	// Closing a peer while another document holds a borrow must prune the closed
+	// peer once the active borrow finishes.
+	peerURI := documentURIFromPath(files[0])
+	if err := s.handleDidOpen(t.Context(), &lsproto.DidOpenTextDocumentParams{
+		TextDocument: &lsproto.TextDocumentItem{Uri: peerURI, Text: text},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loadPeer, _, releasePeer := f.request(peerURI)
+	if prog, _, err := loadPeer(f.configPath); err != nil || prog != first {
+		t.Fatalf("peer load failed: err=%v same=%v", err, prog == first)
+	}
+	releasePeer()
+	if got := len(state.ownerDocGenerations); got != 2 {
+		t.Fatalf("ownerDocGenerations with open peer = %d, want 2", got)
+	}
+
+	loadMain, _, releaseMain := f.request(f.sourceURI)
+	if prog, _, err := loadMain(f.configPath); err != nil || prog != first || state.borrowers != 1 {
+		t.Fatalf("main borrow failed: err=%v same=%v borrowers=%d", err, prog == first, state.borrowers)
+	}
+	if err := s.handleDidClose(t.Context(), &lsproto.DidCloseTextDocumentParams{
+		TextDocument: lsproto.TextDocumentIdentifier{Uri: peerURI},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	releaseMain()
+	if got := len(state.ownerDocGenerations); got != 1 {
+		t.Fatalf("ownerDocGenerations after borrowed peer close + finalize = %d, want 1", got)
+	}
+
+	// Transferring an open document to another tsconfig removes it from the old
+	// program's ownerDocGenerations.
+	otherConfig := tspath.ResolvePath(s.cwd, "tsconfig.other.json")
+	if err := os.WriteFile(otherConfig, []byte(`{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handleDidOpen(t.Context(), &lsproto.DidOpenTextDocumentParams{
+		TextDocument: &lsproto.TextDocumentItem{Uri: peerURI, Text: text},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loadPeerA, _, releasePeerA := f.request(peerURI)
+	if prog, _, err := loadPeerA(f.configPath); err != nil || prog != first {
+		t.Fatalf("peer load on config A failed: err=%v same=%v", err, prog == first)
+	}
+	releasePeerA()
+	if got := len(state.ownerDocGenerations); got != 2 {
+		t.Fatalf("ownerDocGenerations before transfer = %d, want 2", got)
+	}
+
+	loadPeerB, _, releasePeerB := f.request(peerURI)
+	if _, _, err := loadPeerB(otherConfig); err != nil {
+		t.Fatalf("peer load on config B failed: %v", err)
+	}
+	releasePeerB()
+	if got := len(state.ownerDocGenerations); got != 1 {
+		t.Fatalf("ownerDocGenerations on old program after transfer = %d, want 1", got)
+	}
+	if _, stillTracked := state.ownerDocGenerations[peerURI]; stillTracked {
+		t.Fatal("transferred document remained in old program's ownerDocGenerations")
+	}
+}

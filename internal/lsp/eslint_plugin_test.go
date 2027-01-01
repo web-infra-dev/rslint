@@ -2230,137 +2230,197 @@ func TestEditorPluginDiagnosticsAndFixAllPreserveJSXScope(t *testing.T) {
 }
 
 func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate(t *testing.T) {
-	const text = "export const value = 1;\n"
-	s, uri, queue := newPushDiagnosticsPluginFixture(t, text, config.RslintConfig{{
-		Plugins: []string{"progressive"},
-		Rules:   config.Rules{"progressive/check": "error"},
-		LanguageOptions: &config.LanguageOptions{
-			ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./tsconfig.json"}},
-		},
-	}})
-	s.fs = osvfs.FS()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	for _, order := range []string{"before dispatch", "during release drain", "after replacement"} {
+		t.Run(order, func(t *testing.T) {
+			const text = "export const value = 1;\n"
+			s, uri, queue := newPushDiagnosticsPluginFixture(t, text, config.RslintConfig{{
+				Plugins: []string{"progressive"},
+				Rules:   config.Rules{"progressive/check": "error"},
+				LanguageOptions: &config.LanguageOptions{
+					ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./tsconfig.json"}},
+				},
+			}})
+			s.fs = osvfs.FS()
+			s.generationReleaseReady = make(chan struct{}, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
 
-	dep := tspath.ResolvePath(s.cwd, "late-external.ts")
-	depURI := documentURIFromPath(dep)
-	const oldContent = "export const ext = 1;"
-	const newContent = "export const ext = 2;"
-	if err := os.WriteFile(dep, []byte(oldContent), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	s.documents[depURI] = oldContent
-
-	fixture := &lintProgramStoreFixture{
-		server:     s,
-		store:      s.lintPrograms,
-		configPath: tspath.ResolvePath(s.cwd, "tsconfig.json"),
-		sourceURI:  uri,
-	}
-	firstProg := fixture.load(t)
-	key := s.lintPrograms.documentPrograms[uri]
-
-	started := make(chan bool, 1)
-	proceed := make(chan struct{})
-	var firstRunOnce sync.Once
-	s.eslintPluginDispatch = func(dispatchCtx context.Context, request linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
-		if len(request.Files) == 0 {
-			return &linter.EslintPluginLintResult{}, nil
-		}
-		var msg string
-		isFirst := false
-		firstRunOnce.Do(func() {
-			isFirst = true
-			started <- request.Files[0].TypeServices != nil
-			select {
-			case <-proceed:
-			case <-dispatchCtx.Done():
-				return
+			dep := tspath.ResolvePath(s.cwd, "late-external.ts")
+			depURI := documentURIFromPath(dep)
+			const oldContent = "export const ext = 1;"
+			const newContent = "export const ext = 2;"
+			if err := os.WriteFile(dep, []byte(oldContent), 0o644); err != nil {
+				t.Fatal(err)
 			}
-			msg, _ = firstProg.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(dep))
-		})
-		if !isFirst {
-			msg = newContent
-		}
-		entry := linter.EslintPluginFileResult{FilePath: request.Files[0].Path}
-		if msg != "" {
-			entry.Diagnostics = []linter.EslintPluginDiagnostic{{
-				RuleName: "progressive/check",
-				Message:  msg,
-				StartPos: 0,
-				EndPos:   6,
-			}}
-		}
-		return &linter.EslintPluginLintResult{Results: []linter.EslintPluginFileResult{entry}}, nil
-	}
+			s.documents[depURI] = oldContent
 
-	if err := s.pushDiagnostics(ctx, uri); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-queue:
-	case <-ctx.Done():
-		t.Fatal("missing initial baseline diagnostic publication")
-	}
-	select {
-	case typed := <-started:
-		if !typed {
-			t.Fatal("expected typed plugin request")
-		}
-	case <-ctx.Done():
-		t.Fatal("plugin worker did not start")
-	}
+			fixture := &lintProgramStoreFixture{
+				server:     s,
+				store:      s.lintPrograms,
+				configPath: tspath.ResolvePath(s.cwd, "tsconfig.json"),
+				sourceURI:  uri,
+			}
+			var peerURI, unrelatedURI lsproto.DocumentUri
+			if order == "after replacement" {
+				for _, rel := range []string{"src/peer.ts", "unrelated.ts"} {
+					name := tspath.ResolvePath(s.cwd, rel)
+					if err := os.WriteFile(name, []byte(text), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					u := documentURIFromPath(name)
+					s.documents[u] = text
+					if rel == "src/peer.ts" {
+						peerURI = u
+					} else {
+						unrelatedURI = u
+					}
+				}
+			}
+			firstProg := fixture.load(t)
+			key := s.lintPrograms.documentPrograms[uri]
 
-	state := s.lintPrograms.programs[key]
-	if state == nil || state.program != firstProg || state.borrowers == 0 {
-		t.Fatal("expected retained typed borrow")
-	}
-	s.inflightPluginDispatchMu.Lock()
-	handle := s.inflightPluginDispatch[uri]
-	s.inflightPluginDispatchMu.Unlock()
+			started := make(chan bool, 1)
+			proceed := make(chan struct{})
+			var firstRunOnce sync.Once
+			s.eslintPluginDispatch = func(dispatchCtx context.Context, request linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+				if len(request.Files) == 0 {
+					return &linter.EslintPluginLintResult{}, nil
+				}
+				var msg string
+				isFirst := false
+				firstRunOnce.Do(func() {
+					isFirst = true
+					started <- request.Files[0].TypeServices != nil
+					select {
+					case <-proceed:
+					case <-dispatchCtx.Done():
+						return
+					}
+					msg, _ = firstProg.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(dep))
+				})
+				if !isFirst {
+					msg = newContent
+				}
+				entry := linter.EslintPluginFileResult{FilePath: request.Files[0].Path}
+				if msg != "" {
+					entry.Diagnostics = []linter.EslintPluginDiagnostic{{
+						RuleName: "progressive/check",
+						Message:  msg,
+						StartPos: 0,
+						EndPos:   6,
+					}}
+				}
+				return &linter.EslintPluginLintResult{Results: []linter.EslintPluginFileResult{entry}}, nil
+			}
 
-	if err := s.handleDidChange(ctx, makeDidChangeParams(depURI, 2, newContent)); err != nil {
-		t.Fatal(err)
-	}
-	if len(state.pendingBorrowedUpdates) == 0 {
-		t.Fatal("expected pendingBorrowedUpdates to record external edit")
-	}
+			if err := s.pushDiagnostics(ctx, uri); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-queue:
+			case <-ctx.Done():
+				t.Fatal("missing initial baseline diagnostic publication")
+			}
+			select {
+			case typed := <-started:
+				if !typed {
+					t.Fatal("expected typed plugin request")
+				}
+			case <-ctx.Done():
+				t.Fatal("plugin worker did not start")
+			}
 
-	close(proceed)
-	select {
-	case <-handle.done:
-	case <-ctx.Done():
-		t.Fatal("plugin worker did not finish")
-	}
+			state := s.lintPrograms.programs[key]
+			if state == nil || state.program != firstProg || state.borrowers == 0 {
+				t.Fatal("expected retained typed borrow")
+			}
+			s.inflightPluginDispatchMu.Lock()
+			handle := s.inflightPluginDispatch[uri]
+			s.inflightPluginDispatchMu.Unlock()
 
-	// Let dispatchLoop process both the queued release finalizer and the buffered
-	// stale plugin result, then run the refreshed lint.
-	loopDone := make(chan error, 1)
-	go func() { loopDone <- s.dispatchLoop(ctx) }()
+			if order == "after replacement" {
+				// An unrelated edit prevents reusing this borrowed program for another owner,
+				// detaching state while uri's worker still holds its borrow.
+				if err := s.handleDidChange(ctx, makeDidChangeParams(unrelatedURI, 2, text+"// unrelated")); err != nil {
+					t.Fatal(err)
+				}
+				loadPeer, _, releasePeer := fixture.request(peerURI)
+				replacement, _, err := loadPeer(fixture.configPath)
+				if err != nil || replacement == firstProg {
+					t.Fatalf("expected replacement program, err=%v same=%v", err, replacement == firstProg)
+				}
+				releasePeer()
+				if s.lintPrograms.programs[key] == state || state.borrowers == 0 {
+					t.Fatal("expected detached borrower after replacement")
+				}
+				if _, tracked := s.lintPrograms.detachedBorrowed[state]; !tracked {
+					t.Fatal("expected detached borrowed state to be tracked in detachedBorrowed")
+				}
+			}
 
-	sawFresh := false
-	for !sawFresh {
-		select {
-		case msg := <-queue:
-			published := msg.AsRequest().Params.(*lsproto.PublishDiagnosticsParams)
-			for _, diag := range published.Diagnostics {
-				if diag.Message.String != nil && strings.Contains(*diag.Message.String, oldContent) {
+			if err := s.handleDidChange(ctx, makeDidChangeParams(depURI, 2, newContent)); err != nil {
+				t.Fatal(err)
+			}
+			if len(state.pendingBorrowedUpdates) == 0 {
+				t.Fatal("expected pendingBorrowedUpdates to record external edit")
+			}
+
+			finishWorker := func() {
+				close(proceed)
+				select {
+				case <-handle.done:
+				case <-ctx.Done():
+					t.Error("plugin worker did not finish")
+				}
+			}
+			if order == "during release drain" {
+				// Complete the worker mid-batch inside drainGenerationReleases so its
+				// finalizer lands in generationReleases while its result lands in pluginResultCh.
+				s.queueGenerationRelease(finishWorker)
+			} else {
+				finishWorker()
+			}
+			if order == "after replacement" {
+				s.drainGenerationReleases()
+				if _, stillTracked := s.lintPrograms.detachedBorrowed[state]; stillTracked {
+					t.Fatal("detachedBorrowed retained finished state after final borrower released")
+				}
+				if _, queued := s.lintSchedule.pending[uri]; !queued {
+					t.Fatal("owner was not queued for refresh after detached matched update")
+				}
+			}
+
+			loopDone := make(chan error, 1)
+			go func() { loopDone <- s.dispatchLoop(ctx) }()
+
+			sawFresh := false
+			for !sawFresh {
+				select {
+				case msg := <-queue:
+					published := msg.AsRequest().Params.(*lsproto.PublishDiagnosticsParams)
+					if published.Uri != uri {
+						continue
+					}
+					for _, diag := range published.Diagnostics {
+						if diag.Message.String != nil && strings.Contains(*diag.Message.String, oldContent) {
+							cancel()
+							<-loopDone
+							t.Fatalf("%s: dispatch loop published stale diagnostic for %s after matched update: %q", order, published.Uri, *diag.Message.String)
+						}
+						if diag.Message.String != nil && strings.Contains(*diag.Message.String, newContent) {
+							sawFresh = true
+						}
+					}
+				case <-ctx.Done():
 					cancel()
 					<-loopDone
-					t.Fatalf("dispatch loop published stale diagnostic for %s after matched update: %q", published.Uri, *diag.Message.String)
-				}
-				if diag.Message.String != nil && strings.Contains(*diag.Message.String, newContent) {
-					sawFresh = true
+					t.Fatalf("%s: timed out waiting for fresh post-refresh plugin diagnostic", order)
 				}
 			}
-		case <-ctx.Done():
 			cancel()
 			<-loopDone
-			t.Fatal("timed out waiting for fresh post-refresh plugin diagnostic")
-		}
+		})
 	}
-	cancel()
-	<-loopDone
 }
 
 func TestOlderMatchedPendingFinalizerDoesNotDiscardNewerPluginResult(t *testing.T) {

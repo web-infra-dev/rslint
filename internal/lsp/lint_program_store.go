@@ -127,6 +127,7 @@ type lintProgramStore struct {
 	parseCache          *hostfs.ParseCache
 	coverage            *lintProgramCoverage
 	programs            map[lintProgramKey]*lintProgramState
+	detachedBorrowed    map[*lintProgramState]struct{}
 	evictedPrograms     map[lintProgramKey]*evictedProgramDeps
 	projectMetadata     map[string]cachedProjectMetadata
 	observedRootConfigs map[string]struct{}
@@ -249,6 +250,7 @@ func newLintProgramStore(server *Server) *lintProgramStore {
 		parseCache:          hostfs.NewParseCache(),
 		coverage:            newLintProgramCoverage(server),
 		programs:            make(map[lintProgramKey]*lintProgramState),
+		detachedBorrowed:    make(map[*lintProgramState]struct{}),
 		evictedPrograms:     make(map[lintProgramKey]*evictedProgramDeps),
 		projectMetadata:     make(map[string]cachedProjectMetadata),
 		observedRootConfigs: make(map[string]struct{}),
@@ -586,11 +588,23 @@ func (r *lintProgramRequest) loadFresh(
 	return program, sourceFileForTarget(program, r.target, r.overlayFS), nil
 }
 
+func (s *lintProgramStore) removeResidentProgram(key lintProgramKey) {
+	if old := s.programs[key]; old != nil {
+		if old.borrowers > 0 {
+			if s.detachedBorrowed == nil {
+				s.detachedBorrowed = make(map[*lintProgramState]struct{})
+			}
+			s.detachedBorrowed[old] = struct{}{}
+		}
+		delete(s.programs, key)
+	}
+}
+
 func (r *lintProgramRequest) rebuild(
 	configFileName string,
 	metadata *lintProjectMetadata,
 ) (*compiler.Program, *ast.SourceFile, error) {
-	delete(r.store.programs, r.key(configFileName))
+	r.store.removeResidentProgram(r.key(configFileName))
 	if metadata == nil {
 		var err error
 		metadata, err = r.metadata(configFileName)
@@ -665,6 +679,7 @@ func (r *lintProgramRequest) rebuild(
 		r.store.deleteProjectMetadata(configFileName)
 		key := r.key(configFileName)
 		delete(r.store.evictedPrograms, key)
+		r.store.removeResidentProgram(key)
 		r.store.programs[key] = state
 		return r.result(configFileName, state)
 	}
@@ -683,6 +698,9 @@ func (r *lintProgramRequest) result(
 		if r.borrowedState != state {
 			if r.borrowedState != nil {
 				r.borrowedState.borrowers--
+				if r.borrowedState.borrowers == 0 {
+					delete(r.store.detachedBorrowed, r.borrowedState)
+				}
 			}
 			state.borrowers++
 			r.borrowedState = state
@@ -821,9 +839,23 @@ func (r *lintProgramRequest) evictMatchedPendingState(updateOwner bool, open boo
 	r.requeueMatchedPendingOwners(updateOwner, open, false)
 }
 
+func (s *lintProgramStore) pruneOwnerDocGenerations(key lintProgramKey, state *lintProgramState) {
+	if state == nil || state.borrowers != 0 || len(state.ownerDocGenerations) == 0 {
+		return
+	}
+	for uri := range state.ownerDocGenerations {
+		if _, open := s.server.documents[uri]; !open || s.documentPrograms[uri] != key {
+			delete(state.ownerDocGenerations, uri)
+		}
+	}
+}
+
 func (r *lintProgramRequest) finalize() {
 	if r.borrowedState != nil {
 		r.borrowedState.borrowers--
+		if r.borrowedState.borrowers == 0 {
+			delete(r.store.detachedBorrowed, r.borrowedState)
+		}
 		r.borrowedState = nil
 	}
 	defer r.store.prune()
@@ -851,6 +883,11 @@ func (r *lintProgramRequest) finalize() {
 	updateOwner := open && r.storeGeneration == r.store.generation && r.store.documentPrograms[r.uri] == r.previousOwner
 	if updateOwner {
 		delete(r.store.documentPrograms, r.uri)
+		if r.previousOwner != "" && r.previousOwner != r.usedKey {
+			if prevState := r.store.programs[r.previousOwner]; prevState != nil && prevState.borrowers == 0 {
+				delete(prevState.ownerDocGenerations, r.uri)
+			}
+		}
 	}
 	if !r.store.Usable() || (r.store.server != nil && r.store.server.shuttingDown.Load()) {
 		return
@@ -925,11 +962,19 @@ func (r *lintProgramRequest) finalize() {
 	if _, open := r.store.server.documents[r.uri]; updateOwner && open && r.store.programs[r.usedKey] == r.usedState {
 		r.store.documentPrograms[r.uri] = r.usedKey
 	}
+	if r.store.programs[r.usedKey] == r.usedState {
+		r.store.pruneOwnerDocGenerations(r.usedKey, r.usedState)
+	}
 }
 
 func (s *Server) releaseDocumentProgram(uri lsproto.DocumentUri) {
 	if s.lintPrograms != nil {
-		delete(s.lintPrograms.documentPrograms, uri)
+		if key, owned := s.lintPrograms.documentPrograms[uri]; owned {
+			delete(s.lintPrograms.documentPrograms, uri)
+			if state := s.lintPrograms.programs[key]; state != nil && state.borrowers == 0 {
+				delete(state.ownerDocGenerations, uri)
+			}
+		}
 		s.lintPrograms.prune()
 	}
 }
@@ -1101,7 +1146,12 @@ func (s *lintProgramStore) DidSave(uri lsproto.DocumentUri, open bool) programSt
 }
 
 func (s *lintProgramStore) DidClose(uri lsproto.DocumentUri) []lsproto.DocumentUri {
-	delete(s.documentPrograms, uri)
+	if key, owned := s.documentPrograms[uri]; owned {
+		delete(s.documentPrograms, uri)
+		if state := s.programs[key]; state != nil && state.borrowers == 0 {
+			delete(state.ownerDocGenerations, uri)
+		}
+	}
 	defer s.prune()
 	if !isDiskDocumentURI(uri) {
 		return nil
@@ -1205,6 +1255,7 @@ func (s *lintProgramStore) Invalidate() bool {
 		len(s.projectMetadata) != 0 ||
 		len(s.observedRootConfigs) != 0
 	clear(s.programs)
+	clear(s.detachedBorrowed)
 	clear(s.evictedPrograms)
 	clear(s.documentPrograms)
 	s.parseCache.RetainOnlyKeepingBundled(nil)
@@ -1564,7 +1615,7 @@ func (s *lintProgramStore) applyContentUpdate(
 	}
 	for configFileName, state := range s.programs {
 		evictProgram := func(retainEvicted bool) {
-			delete(s.programs, configFileName)
+			s.removeResidentProgram(configFileName)
 			if state.metadata != nil {
 				s.deleteProjectMetadata(state.metadata.configPath)
 			}
@@ -1605,6 +1656,11 @@ func (s *lintProgramStore) applyContentUpdate(
 			evictProgram(false)
 			continue
 		}
+		if state.borrowers > 0 {
+			state.recordPendingBorrowedUpdate(id.detachFS(s.server.fs), opts.invalidatePossibleNewSource)
+		}
+	}
+	for state := range s.detachedBorrowed {
 		if state.borrowers > 0 {
 			state.recordPendingBorrowedUpdate(id.detachFS(s.server.fs), opts.invalidatePossibleNewSource)
 		}
