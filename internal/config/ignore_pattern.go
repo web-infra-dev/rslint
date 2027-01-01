@@ -648,28 +648,55 @@ func isDirAbsolutelyBlocked(dirPath string, patterns []IgnorePattern) bool {
 // Keep rule order so a block on a parent can skip all remaining rules.
 func isDirAbsolutelyBlockedAboveFloor(dirPath string, patterns []IgnorePattern, minimumDepth int) bool {
 	var probes []string
+	var lowerDirPath string
+	var lowerDirReady bool
+	var lowerProbes []string
 	first := true
 	for _, p := range patterns {
 		if p.Negated || p.Kind != dirAbsoluteBlock {
 			continue
 		}
+		targetDir := dirPath
+		if p.CaseInsensitive {
+			if !lowerDirReady {
+				lowerDirPath = strings.ToLower(dirPath)
+				lowerDirReady = true
+			}
+			targetDir = lowerDirPath
+			if p.matchKind == globmatch.KindUnprepared {
+				p.Glob = strings.ToLower(p.Glob)
+			}
+		}
 		// The common unscoped, single-rule case needs no candidate list.
 		if first && minimumDepth == 0 {
 			first = false
-			if directoryPatternAbsolutelyBlocks(p, dirPath) {
+			if directoryPatternAbsolutelyBlocksFolded(p, targetDir) {
 				return true
 			}
 			continue
 		}
-		if probes == nil {
-			probes = directoryBlockProbes(dirPath, minimumDepth)
-			if len(probes) == 0 {
-				return false
+		var targetProbes []string
+		if p.CaseInsensitive {
+			if lowerProbes == nil {
+				lowerProbes = directoryBlockProbes(targetDir, minimumDepth)
+				if len(lowerProbes) == 0 {
+					return false
+				}
 			}
+			targetProbes = lowerProbes
+		} else {
+			if probes == nil {
+				probes = directoryBlockProbes(dirPath, minimumDepth)
+				if len(probes) == 0 {
+					return false
+				}
+			}
+			targetProbes = probes
 		}
-		for _, probe := range probes {
+		m := p.matcher()
+		for _, probe := range targetProbes {
 			dir := probe[:len(probe)-len("/x")]
-			if ignorePatternMatches(p, dir) || ignorePatternMatches(p, probe) {
+			if m.Match(dir) || m.Match(probe) {
 				return true
 			}
 		}
@@ -677,13 +704,14 @@ func isDirAbsolutelyBlockedAboveFloor(dirPath string, patterns []IgnorePattern, 
 	return false
 }
 
-func directoryPatternAbsolutelyBlocks(pattern IgnorePattern, dirPath string) bool {
-	if ignorePatternMatches(pattern, dirPath) || ignorePatternMatches(pattern, dirPath+"/x") {
+func directoryPatternAbsolutelyBlocksFolded(pattern IgnorePattern, dirPath string) bool {
+	m := pattern.matcher()
+	if m.Match(dirPath) || m.Match(dirPath+"/x") {
 		return true
 	}
 	for slash := strings.IndexByte(dirPath, '/'); slash >= 0; {
 		partial := dirPath[:slash]
-		if ignorePatternMatches(pattern, partial) || ignorePatternMatches(pattern, partial+"/x") {
+		if m.Match(partial) || m.Match(partial+"/x") {
 			return true
 		}
 		next := strings.IndexByte(dirPath[slash+1:], '/')
@@ -691,6 +719,295 @@ func directoryPatternAbsolutelyBlocks(pattern IgnorePattern, dirPath string) boo
 			break
 		}
 		slash += next + 1
+	}
+	return false
+}
+
+// dirBlockIndex pre-filters, deduplicates, and indexes positive
+// dirAbsoluteBlock patterns within one ignorePatternCoordinateGroup. Because
+// absolute directory blocking is an order-independent boolean OR over positive
+// directory-level patterns that share one CaseInsensitive flag, exact literal,
+// subtree, any-depth segment, and rooted first-segment dispatch preserve exact
+// doublestar parity while avoiding O(P × D) scans.
+type dirBlockIndex struct {
+	caseInsensitive      bool
+	literals             map[string]struct{}
+	subtrees             map[string]struct{}
+	anyDepthSubtreeSegs  map[string]struct{}
+	anyDepthBasenameSegs map[string]struct{}
+	byFirstSeg           map[string][]IgnorePattern
+	unrooted             []IgnorePattern
+}
+
+func buildDirBlockIndex(patterns []IgnorePattern) *dirBlockIndex {
+	if len(patterns) == 0 {
+		return nil
+	}
+	caseInsensitive := patterns[0].CaseInsensitive
+	var idx *dirBlockIndex
+	var seen map[string]struct{}
+	for _, p := range patterns {
+		if p.Negated || p.Kind != dirAbsoluteBlock {
+			continue
+		}
+		if p.matchKind == globmatch.KindUnprepared {
+			if p.CaseInsensitive {
+				p.Glob = strings.ToLower(p.Glob)
+			}
+			p.prepare()
+		}
+		if idx == nil {
+			idx = &dirBlockIndex{caseInsensitive: caseInsensitive}
+			seen = make(map[string]struct{})
+		}
+		if _, dup := seen[p.Glob]; dup {
+			continue
+		}
+		seen[p.Glob] = struct{}{}
+
+		switch p.matchKind {
+		case globmatch.KindLiteral:
+			if idx.literals == nil {
+				idx.literals = make(map[string]struct{})
+			}
+			idx.literals[p.Glob] = struct{}{}
+			if strings.HasSuffix(p.Glob, "/x") {
+				idx.literals[p.Glob[:len(p.Glob)-len("/x")]] = struct{}{}
+			}
+			continue
+		case globmatch.KindSubtree:
+			prefix := p.Glob[:len(p.Glob)-len("/**")]
+			if !strings.HasSuffix(prefix, "/x") {
+				if idx.subtrees == nil {
+					idx.subtrees = make(map[string]struct{})
+				}
+				idx.subtrees[prefix] = struct{}{}
+				continue
+			}
+		case globmatch.KindAnyDepthSubtree:
+			seg := p.Glob[len("**/") : len(p.Glob)-len("/**")]
+			if strings.IndexByte(seg, '/') < 0 && seg != "x" {
+				if idx.anyDepthSubtreeSegs == nil {
+					idx.anyDepthSubtreeSegs = make(map[string]struct{})
+				}
+				idx.anyDepthSubtreeSegs[seg] = struct{}{}
+				continue
+			}
+		case globmatch.KindAnyDepthBasename:
+			seg := p.Glob[len("**/"):]
+			if seg != "x" {
+				if idx.anyDepthBasenameSegs == nil {
+					idx.anyDepthBasenameSegs = make(map[string]struct{})
+				}
+				idx.anyDepthBasenameSegs[seg] = struct{}{}
+				continue
+			}
+		}
+
+		if firstSeg, ok := rootedLiteralFirstSegment(p.Glob); ok {
+			if idx.byFirstSeg == nil {
+				idx.byFirstSeg = make(map[string][]IgnorePattern)
+			}
+			idx.byFirstSeg[firstSeg] = append(idx.byFirstSeg[firstSeg], p)
+		} else {
+			idx.unrooted = append(idx.unrooted, p)
+		}
+	}
+	return idx
+}
+
+// rootedLiteralFirstSegment returns the exact literal first path segment of
+// glob when glob can only match candidates starting with that exact segment.
+func rootedLiteralFirstSegment(glob string) (string, bool) {
+	firstSeg := glob
+	if slash := strings.IndexByte(glob, '/'); slash >= 0 {
+		firstSeg = glob[:slash]
+	}
+	if firstSeg == "" || !globmatch.IsExactDoublestarLiteral(firstSeg) {
+		return "", false
+	}
+	return firstSeg, true
+}
+
+// matches reports whether dirPath (or an ancestor deeper than minimumDepth) is
+// matched by any indexed positive dirAbsoluteBlock pattern. When onlySelf is
+// true (and minimumDepth == 0), the caller has already proven that dirPath's
+// exact parent in the same coordinate space is not blocked, so only dirPath
+// itself and dirPath+"/x" need probing.
+func (idx *dirBlockIndex) matches(dirPath string, minimumDepth int, onlySelf bool) bool {
+	if idx == nil {
+		return false
+	}
+	if idx.caseInsensitive {
+		dirPath = strings.ToLower(dirPath)
+	}
+	if minimumDepth > 0 && 1+strings.Count(dirPath, "/") <= minimumDepth {
+		return false
+	}
+	if onlySelf && minimumDepth == 0 {
+		if len(idx.literals) > 0 {
+			if _, ok := idx.literals[dirPath]; ok {
+				return true
+			}
+		}
+		if len(idx.subtrees) > 0 {
+			if _, ok := idx.subtrees[dirPath]; ok {
+				return true
+			}
+		}
+		if len(idx.anyDepthSubtreeSegs) > 0 || len(idx.anyDepthBasenameSegs) > 0 {
+			lastSeg := dirPath[strings.LastIndexByte(dirPath, '/')+1:]
+			if _, ok := idx.anyDepthSubtreeSegs[lastSeg]; ok {
+				return true
+			}
+			if _, ok := idx.anyDepthBasenameSegs[lastSeg]; ok {
+				return true
+			}
+		}
+		var bucket []IgnorePattern
+		if len(idx.byFirstSeg) > 0 {
+			firstSeg := dirPath
+			if slash := strings.IndexByte(dirPath, '/'); slash >= 0 {
+				firstSeg = dirPath[:slash]
+			}
+			bucket = idx.byFirstSeg[firstSeg]
+		}
+		if len(bucket) == 0 && len(idx.unrooted) == 0 {
+			return false
+		}
+		probe := dirPath + "/x"
+		for i := range bucket {
+			m := bucket[i].matcher()
+			if m.Match(dirPath) || m.Match(probe) {
+				return true
+			}
+		}
+		for i := range idx.unrooted {
+			m := idx.unrooted[i].matcher()
+			if m.Match(dirPath) || m.Match(probe) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if len(idx.anyDepthSubtreeSegs) > 0 || len(idx.anyDepthBasenameSegs) > 0 ||
+		len(idx.literals) > 0 || len(idx.subtrees) > 0 {
+		segIdx := 0
+		for start := 0; ; segIdx++ {
+			next := strings.IndexByte(dirPath[start:], '/')
+			end := len(dirPath)
+			if next >= 0 {
+				end = start + next
+			}
+			seg := dirPath[start:end]
+			if len(idx.anyDepthSubtreeSegs) > 0 {
+				if _, ok := idx.anyDepthSubtreeSegs[seg]; ok {
+					return true
+				}
+			}
+			if segIdx >= minimumDepth && len(idx.anyDepthBasenameSegs) > 0 {
+				if _, ok := idx.anyDepthBasenameSegs[seg]; ok {
+					return true
+				}
+			}
+			prefix := dirPath[:end]
+			if len(idx.subtrees) > 0 {
+				if _, ok := idx.subtrees[prefix]; ok {
+					return true
+				}
+			}
+			if segIdx >= minimumDepth && len(idx.literals) > 0 {
+				if _, ok := idx.literals[prefix]; ok {
+					return true
+				}
+			}
+			if next < 0 {
+				break
+			}
+			start = end + 1
+		}
+	}
+
+	var bucket []IgnorePattern
+	if len(idx.byFirstSeg) > 0 {
+		firstSeg := dirPath
+		if slash := strings.IndexByte(dirPath, '/'); slash >= 0 {
+			firstSeg = dirPath[:slash]
+		}
+		bucket = idx.byFirstSeg[firstSeg]
+	}
+	if len(bucket) == 0 && len(idx.unrooted) == 0 {
+		return false
+	}
+	if minimumDepth == 0 && len(bucket)+len(idx.unrooted) == 1 {
+		var p IgnorePattern
+		if len(bucket) == 1 {
+			p = bucket[0]
+		} else {
+			p = idx.unrooted[0]
+		}
+		return directoryPatternAbsolutelyBlocksFolded(p, dirPath)
+	}
+	probes := directoryBlockProbes(dirPath, minimumDepth)
+	for i := range bucket {
+		m := bucket[i].matcher()
+		for _, probe := range probes {
+			dir := probe[:len(probe)-len("/x")]
+			if m.Match(dir) || m.Match(probe) {
+				return true
+			}
+		}
+	}
+	for i := range idx.unrooted {
+		m := idx.unrooted[i].matcher()
+		for _, probe := range probes {
+			dir := probe[:len(probe)-len("/x")]
+			if m.Match(dir) || m.Match(probe) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractFileLevelCovers(patterns []IgnorePattern) []IgnorePattern {
+	var out []IgnorePattern
+	var seen map[string]struct{}
+	for _, p := range patterns {
+		if p.Negated || p.Kind != dirFileLevelCover {
+			continue
+		}
+		if p.matchKind == globmatch.KindUnprepared {
+			if p.CaseInsensitive {
+				p.Glob = strings.ToLower(p.Glob)
+			}
+			p.prepare()
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		if _, dup := seen[p.Glob]; dup {
+			continue
+		}
+		seen[p.Glob] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+func hasFileLevelCoverPrepared(dirPath string, covers []IgnorePattern, caseInsensitive bool) bool {
+	if len(covers) == 0 {
+		return false
+	}
+	if caseInsensitive {
+		dirPath = strings.ToLower(dirPath)
+	}
+	probe := dirPath + "/x"
+	for i := range covers {
+		if covers[i].matcher().Match(probe) {
+			return true
+		}
 	}
 	return false
 }

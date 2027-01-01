@@ -20,14 +20,15 @@ type targetResolverOptions struct {
 // Each distinct base resolves the target identity once per decision, so target
 // selection and effective config merging cannot drift onto different spaces.
 type configTargetResolver struct {
-	config             RslintConfig
-	fs                 vfs.FS
-	useCaseSensitive   bool
-	bases              []configTargetBase
-	entries            []configTargetEntry
-	globalEntryIndexes []int
-	gitPolicy          *GitPolicy
-	directoryBlocks    publishOnceCache[configTargetIdentity, bool]
+	config                 RslintConfig
+	fs                     vfs.FS
+	useCaseSensitive       bool
+	hasScopedGlobalIgnores bool
+	bases                  []configTargetBase
+	entries                []configTargetEntry
+	globalEntryIndexes     []int
+	gitPolicy              *GitPolicy
+	directoryBlocks        publishOnceCache[directoryBlockCacheKey, bool]
 }
 
 type configTargetBase struct {
@@ -50,8 +51,26 @@ type configTargetEntry struct {
 // pruning project their path once per authored root instead of once per
 // pattern.
 type ignorePatternCoordinateGroup struct {
-	patterns      []IgnorePattern
-	negationReach negReach
+	patterns         []IgnorePattern
+	negationReach    negReach
+	dirBlock         *dirBlockIndex
+	fileLevelCovers  []IgnorePattern
+	hasDirBlockIndex bool
+	caseInsensitive  bool
+}
+
+func (group *ignorePatternCoordinateGroup) matchesDirBlock(dirPath string, minimumDepth int, onlySelf bool) bool {
+	if group.hasDirBlockIndex {
+		return group.dirBlock.matches(dirPath, minimumDepth, onlySelf)
+	}
+	return isDirAbsolutelyBlockedAboveFloor(dirPath, group.patterns, minimumDepth)
+}
+
+func (group *ignorePatternCoordinateGroup) hasFileLevelCover(dirPath string) bool {
+	if group.hasDirBlockIndex {
+		return hasFileLevelCoverPrepared(dirPath, group.fileLevelCovers, group.caseInsensitive)
+	}
+	return hasFileLevelCover(dirPath, group.patterns)
 }
 
 type configTargetMatch struct {
@@ -330,11 +349,14 @@ func newConfigTargetResolverWithOptions(
 			configArrayBaseIndex: configArrayBaseIndex,
 		}
 		if isGlobalIgnoreEntry(entry) {
+			if configArrayBaseIndex >= 0 {
+				resolver.hasScopedGlobalIgnores = true
+			}
 			patterns := configEntryIgnorePatterns(entry)
 			if options.reusable {
 				prepareIgnorePatterns(patterns)
 			}
-			resolver.entries[index].ignorePatternGroups = buildIgnorePatternCoordinateGroups(patterns)
+			resolver.entries[index].ignorePatternGroups = buildIgnorePatternCoordinateGroups(patterns, options.reusable)
 			resolver.globalEntryIndexes = append(resolver.globalEntryIndexes, index)
 		} else if !options.globalOnly {
 			if compiled != nil && hasFileSelectors(entry) {
@@ -375,7 +397,7 @@ func configEntryIgnorePatterns(entry ConfigEntry) []IgnorePattern {
 	return ParseIgnorePatterns(entry.Ignores)
 }
 
-func buildIgnorePatternCoordinateGroups(patterns []IgnorePattern) []ignorePatternCoordinateGroup {
+func buildIgnorePatternCoordinateGroups(patterns []IgnorePattern, reusable bool) []ignorePatternCoordinateGroup {
 	var groups []ignorePatternCoordinateGroup
 	for start := 0; start < len(patterns); {
 		end := start + 1
@@ -383,10 +405,17 @@ func buildIgnorePatternCoordinateGroups(patterns []IgnorePattern) []ignorePatter
 			end++
 		}
 		groupPatterns := patterns[start:end]
-		groups = append(groups, ignorePatternCoordinateGroup{
-			patterns:      groupPatterns,
-			negationReach: buildNegReach(groupPatterns),
-		})
+		group := ignorePatternCoordinateGroup{
+			patterns:        groupPatterns,
+			negationReach:   buildNegReach(groupPatterns),
+			caseInsensitive: groupPatterns[0].CaseInsensitive,
+		}
+		if reusable {
+			group.hasDirBlockIndex = true
+			group.dirBlock = buildDirBlockIndex(groupPatterns)
+			group.fileLevelCovers = extractFileLevelCovers(groupPatterns)
+		}
+		groups = append(groups, group)
 		start = end
 	}
 	return groups
@@ -416,7 +445,7 @@ type directoryMatchCache struct {
 	gitDir      string
 	gitPlan     *gitDirectoryPlan
 	hasDirBlock bool
-	dirBlockKey configTargetIdentity
+	dirBlockKey directoryBlockCacheKey
 	dirBlocked  bool
 }
 
@@ -688,6 +717,145 @@ func (resolver *configTargetResolver) hasAbsoluteDirectoryBlock(
 	return resolver.hasAbsoluteDirectoryBlockWithCache(target, matches, fileTarget, nil)
 }
 
+type directoryBlockCacheKey struct {
+	identity   configTargetIdentity
+	fileTarget bool
+}
+
+func normalizeDirectoryBlockKey(path string, canonicalMatchPath string) configTargetIdentity {
+	if len(path) > tspath.GetRootLength(path) {
+		path = tspath.RemoveTrailingDirectorySeparator(path)
+	}
+	if canonicalMatchPath != "" && len(canonicalMatchPath) > tspath.GetRootLength(canonicalMatchPath) {
+		canonicalMatchPath = tspath.RemoveTrailingDirectorySeparator(canonicalMatchPath)
+	}
+	return configTargetIdentity{
+		path:               path,
+		canonicalMatchPath: canonicalMatchPath,
+	}
+}
+
+func isWithinNormalizedBaseFast(path string, root string) bool {
+	if path == "" || root == "" {
+		return false
+	}
+	if path[0] == '/' && root[0] == '/' {
+		return path == root || isStrictNormalizedDescendant(path, root)
+	}
+	return isPathWithinNormalizedRoot(path, root)
+}
+
+func dirMatchesBaseLexicallyForSharing(dirPath string, base configTargetBase) bool {
+	if base.directory == "" {
+		return false
+	}
+	if base.directory == base.physicalDirectory {
+		return isWithinNormalizedBaseFast(dirPath, base.directory)
+	}
+	if isWithinNormalizedBaseFast(dirPath, base.directory) {
+		return true
+	}
+	if isWithinNormalizedBaseFast(dirPath, base.physicalDirectory) {
+		return !isStrictNormalizedDescendant(base.directory, dirPath)
+	}
+	return false
+}
+
+// canShareDirectoryBlockWithFileTarget reports whether every global-ignore
+// base resolves dirPath and any direct child file via the exact lexical fast
+// paths in resolveConfigPathSpaceWithCanonicalParent (case-sensitive
+// containment within base.directory or base.physicalDirectory). Outside those
+// paths—for example on a case-aliased config root pointing through an external
+// symlink—directory and file-parent projections can diverge, so directory and
+// file lookups must keep separate directoryBlocks entries.
+func (resolver *configTargetResolver) canShareDirectoryBlockWithFileTarget(dirPath string) bool {
+	for _, entryIndex := range resolver.globalEntryIndexes {
+		entry := resolver.entries[entryIndex]
+		if !dirMatchesBaseLexicallyForSharing(dirPath, resolver.bases[entry.baseIndex]) {
+			return false
+		}
+		if entry.configArrayBaseIndex >= 0 &&
+			!dirMatchesBaseLexicallyForSharing(dirPath, resolver.bases[entry.configArrayBaseIndex]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (resolver *configTargetResolver) directoryBlockKey(
+	dirPath string,
+	canonDir string,
+	fileTarget bool,
+) directoryBlockCacheKey {
+	identity := normalizeDirectoryBlockKey(dirPath, canonDir)
+	if fileTarget && resolver.canShareDirectoryBlockWithFileTarget(identity.path) {
+		fileTarget = false
+	}
+	return directoryBlockCacheKey{
+		identity:   identity,
+		fileTarget: fileTarget,
+	}
+}
+
+func isStrictNormalizedDescendant(path, root string) bool {
+	if root == "" || len(path) <= len(root) {
+		return false
+	}
+	if root[len(root)-1] == '/' {
+		return strings.HasPrefix(path, root)
+	}
+	return path[len(root)] == '/' && strings.HasPrefix(path, root)
+}
+
+func dirSharesCachedParentBase(dir, parent string, base configTargetBase) bool {
+	if parent == "" || parent == dir {
+		return false
+	}
+	if base.directory != "" &&
+		tspath.IsRootedDiskPath(base.directory) &&
+		isStrictNormalizedDescendant(dir, base.directory) &&
+		isStrictNormalizedDescendant(parent, base.directory) {
+		return true
+	}
+	if base.physicalDirectory != "" &&
+		base.physicalDirectory != base.directory &&
+		tspath.IsRootedDiskPath(base.physicalDirectory) &&
+		!isPathWithinNormalizedRoot(dir, base.directory) &&
+		!isPathWithinNormalizedRoot(parent, base.directory) &&
+		isStrictNormalizedDescendant(dir, base.physicalDirectory) &&
+		isStrictNormalizedDescendant(parent, base.physicalDirectory) {
+		return true
+	}
+	return false
+}
+
+func (resolver *configTargetResolver) isTargetAncestorOfScopedConfigArrayBase(
+	target configTargetIdentity,
+	matches []configTargetMatch,
+) bool {
+	for _, entryIndex := range resolver.globalEntryIndexes {
+		entry := resolver.entries[entryIndex]
+		if entry.configArrayBaseIndex < 0 {
+			continue
+		}
+		match := &matches[entry.baseIndex]
+		withinBase, atBase := resolver.configTargetMatchWithinBase(match)
+		if !withinBase || atBase {
+			continue
+		}
+		configArrayMatch := &matches[entry.configArrayBaseIndex]
+		withinConfigArray, atConfigArrayBase := resolver.configTargetMatchWithinBase(configArrayMatch)
+		if !withinConfigArray && !atConfigArrayBase && resolver.targetContainsBase(
+			configArrayMatch,
+			entry.configArrayBaseIndex,
+			target,
+		) {
+			return true
+		}
+	}
+	return false
+}
+
 func (resolver *configTargetResolver) hasAbsoluteDirectoryBlockWithCache(
 	target configTargetIdentity,
 	matches []configTargetMatch,
@@ -697,40 +865,72 @@ func (resolver *configTargetResolver) hasAbsoluteDirectoryBlockWithCache(
 	if len(resolver.globalEntryIndexes) == 0 {
 		return false
 	}
+	dirPath := target.path
+	canonDir := target.canonicalMatchPath
 	if fileTarget {
-		target.path = tspath.GetDirectoryPath(target.path)
-		target.gitPath = ""
-		if target.canonicalMatchPath != "" {
-			target.canonicalMatchPath = tspath.GetDirectoryPath(target.canonicalMatchPath)
+		dirPath = tspath.GetDirectoryPath(dirPath)
+		if canonDir != "" {
+			canonDir = tspath.GetDirectoryPath(canonDir)
 		}
-		if dirCache != nil && dirCache.hasDirBlock && dirCache.dirBlockKey == target {
-			return dirCache.dirBlocked
-		}
-		var blocked bool
-		if cached, ok := resolver.directoryBlocks.load(target); ok {
-			blocked = cached
-		} else {
-			// Copy matches only on the cold cache-miss path so the caller's
-			// stack-backed slice does not escape on every file lookup.
-			matchesCopy := append([]configTargetMatch(nil), matches...)
-			blocked = resolver.directoryBlocks.getOrInit(target, func() bool {
-				return resolver.hasAbsoluteDirectoryBlockForDirectory(matchesCopy, true)
-			})
-		}
-		if dirCache != nil {
-			dirCache.dirBlockKey = target
-			dirCache.dirBlocked = blocked
-			dirCache.hasDirBlock = true
-		}
-		return blocked
 	}
-	return resolver.hasAbsoluteDirectoryBlockForDirectory(matches, false)
+	dirKey := resolver.directoryBlockKey(dirPath, canonDir, fileTarget)
+	if fileTarget && dirCache != nil && dirCache.hasDirBlock && dirCache.dirBlockKey == dirKey {
+		return dirCache.dirBlocked
+	}
+	var blocked bool
+	if cached, ok := resolver.directoryBlocks.load(dirKey); ok {
+		blocked = cached
+	} else {
+		// Copy matches only on the cold cache-miss path so the caller's
+		// stack-backed slice does not escape on every lookup.
+		matchesCopy := append([]configTargetMatch(nil), matches...)
+		blocked = resolver.directoryBlocks.getOrInit(dirKey, func() bool {
+			return resolver.hasAbsoluteDirectoryBlockForDirectory(dirKey, matchesCopy, fileTarget)
+		})
+	}
+	if fileTarget && dirCache != nil {
+		dirCache.dirBlockKey = dirKey
+		dirCache.dirBlocked = blocked
+		dirCache.hasDirBlock = true
+	}
+	return blocked
 }
 
 func (resolver *configTargetResolver) hasAbsoluteDirectoryBlockForDirectory(
+	dirKey directoryBlockCacheKey,
 	matches []configTargetMatch,
 	fileTarget bool,
 ) bool {
+	parentDir := tspath.GetDirectoryPath(dirKey.identity.path)
+	var parentBlocked, parentCached bool
+	if parentDir != "" && parentDir != dirKey.identity.path {
+		parentCanon := ""
+		canLookupParent := true
+		if dirKey.identity.canonicalMatchPath != "" {
+			parentCanon = tspath.GetDirectoryPath(dirKey.identity.canonicalMatchPath)
+			if parentCanon == dirKey.identity.canonicalMatchPath {
+				canLookupParent = false
+			}
+		}
+		if canLookupParent {
+			parentKey := resolver.directoryBlockKey(parentDir, parentCanon, fileTarget)
+			parentBlocked, parentCached = resolver.directoryBlocks.load(parentKey)
+		}
+	}
+	if parentCached && parentBlocked && !resolver.hasScopedGlobalIgnores {
+		allShareParent := true
+		for _, entryIndex := range resolver.globalEntryIndexes {
+			base := resolver.bases[resolver.entries[entryIndex].baseIndex]
+			if !dirSharesCachedParentBase(dirKey.identity.path, parentDir, base) {
+				allShareParent = false
+				break
+			}
+		}
+		if allShareParent {
+			return true
+		}
+	}
+
 	for _, entryIndex := range resolver.globalEntryIndexes {
 		entry := resolver.entries[entryIndex]
 		match := &matches[entry.baseIndex]
@@ -754,7 +954,14 @@ func (resolver *configTargetResolver) hasAbsoluteDirectoryBlockForDirectory(
 				continue
 			}
 		}
-		for _, group := range entry.ignorePatternGroups {
+		onlySelf := parentCached && !parentBlocked &&
+			entry.configArrayBaseIndex < 0 &&
+			dirSharesCachedParentBase(dirKey.identity.path, parentDir, resolver.bases[entry.baseIndex])
+		for i := range entry.ignorePatternGroups {
+			group := &entry.ignorePatternGroups[i]
+			if group.hasDirBlockIndex && group.dirBlock == nil {
+				continue
+			}
 			relative, ok := targetPathForPatternGroup(
 				directoryMatch,
 				group.patterns,
@@ -769,7 +976,7 @@ func (resolver *configTargetResolver) hasAbsoluteDirectoryBlockForDirectory(
 					&configArrayMatch,
 				)
 			}
-			if isDirAbsolutelyBlockedAboveFloor(relative, group.patterns, minimumDirectoryDepth) {
+			if group.matchesDirBlock(relative, minimumDirectoryDepth, onlySelf) {
 				return true
 			}
 		}
@@ -791,6 +998,23 @@ func (resolver *configTargetResolver) canPruneDirectoryWithEntry(path string, ca
 	if entering && resolver.gitPolicy.blocksDirectoryEntry(target.gitPath) {
 		fileLevelCovered, negationCanReach = true, false
 	}
+	if len(resolver.globalEntryIndexes) == 0 {
+		return fileLevelCovered && !negationCanReach
+	}
+
+	// Share resolver.directoryBlocks whenever no basePath-scoped entry treats
+	// this directory as an ancestor of configArrayBase (scopedDirectoryDescendantsOnly).
+	shareDirBlockCache := !resolver.hasScopedGlobalIgnores ||
+		!resolver.isTargetAncestorOfScopedConfigArrayBase(target, matches)
+	if shareDirBlockCache {
+		if resolver.hasAbsoluteDirectoryBlock(target, matches, false) {
+			return true
+		}
+		if negationCanReach {
+			return false
+		}
+	}
+
 	for _, entryIndex := range resolver.globalEntryIndexes {
 		entry := resolver.entries[entryIndex]
 		match := &matches[entry.baseIndex]
@@ -802,6 +1026,9 @@ func (resolver *configTargetResolver) canPruneDirectoryWithEntry(path string, ca
 			if relation == scopedDirectoryDescendantsOnly {
 				for _, group := range entry.ignorePatternGroups {
 					if len(group.negationReach.prefixes) > 0 {
+						if shareDirBlockCache {
+							return false
+						}
 						negationCanReach = true
 						break
 					}
@@ -810,9 +1037,17 @@ func (resolver *configTargetResolver) canPruneDirectoryWithEntry(path string, ca
 			}
 		}
 		_, atBase := resolver.configTargetMatchWithinBase(match)
-		for _, group := range entry.ignorePatternGroups {
+		for i := range entry.ignorePatternGroups {
+			group := &entry.ignorePatternGroups[i]
 			if atBase && len(group.negationReach.prefixes) > 0 {
+				if shareDirBlockCache {
+					return false
+				}
 				negationCanReach = true
+			}
+			if shareDirBlockCache && group.hasDirBlockIndex &&
+				len(group.negationReach.prefixes) == 0 && len(group.fileLevelCovers) == 0 {
+				continue
 			}
 			relative, ok := targetPathForPatternGroup(
 				match,
@@ -821,21 +1056,28 @@ func (resolver *configTargetResolver) canPruneDirectoryWithEntry(path string, ca
 			if !ok {
 				continue
 			}
-			minimumDirectoryDepth := 0
-			if entry.configArrayBaseIndex >= 0 {
-				minimumDirectoryDepth = resolver.entryDirectoryCandidateDepthFloor(
-					relative,
-					match,
-					&matches[entry.configArrayBaseIndex],
-				)
-			}
-			if isDirAbsolutelyBlockedAboveFloor(relative, group.patterns, minimumDirectoryDepth) {
-				return true
+			if !shareDirBlockCache {
+				minimumDirectoryDepth := 0
+				if entry.configArrayBaseIndex >= 0 {
+					minimumDirectoryDepth = resolver.entryDirectoryCandidateDepthFloor(
+						relative,
+						match,
+						&matches[entry.configArrayBaseIndex],
+					)
+				}
+				if group.matchesDirBlock(relative, minimumDirectoryDepth, false) {
+					return true
+				}
 			}
 			if !negationCanReach && group.negationReach.overlaps(relative) {
+				if shareDirBlockCache {
+					return false
+				}
 				negationCanReach = true
 			}
-			fileLevelCovered = fileLevelCovered || hasFileLevelCover(relative, group.patterns)
+			if !fileLevelCovered {
+				fileLevelCovered = group.hasFileLevelCover(relative)
+			}
 		}
 	}
 	return fileLevelCovered && !negationCanReach

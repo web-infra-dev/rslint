@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -928,5 +929,201 @@ func TestConfigTargetResolverZeroGlobalIgnoresAndStackMatches(t *testing.T) {
 				t.Fatalf("baseCount=%d: %s expected globallyIgnored", baseCount, ignored)
 			}
 		}
+	})
+}
+
+func TestConfigTargetResolverDirectoryBlocksSharingAndScoping(t *testing.T) {
+	t.Run("canPruneDirectory populates directoryBlocks reused by file resolution and child directories", func(t *testing.T) {
+		cfg := RslintConfig{
+			{Ignores: []string{"**/dist/**", "**/build/**", "packages/pkg-a/generated/**", "packages/*/vendor/**"}},
+			{Files: []string{"**/*.ts"}, Rules: Rules{"no-console": "error"}},
+		}
+		resolver := newConfigTargetResolver(cfg, "/repo", nil)
+
+		if resolver.canPruneDirectory("/repo/packages", "/repo/packages") {
+			t.Fatal("expected /repo/packages not to be pruned")
+		}
+		if resolver.canPruneDirectory("/repo/packages/pkg-a", "/repo/packages/pkg-a") {
+			t.Fatal("expected /repo/packages/pkg-a not to be pruned")
+		}
+		if resolver.canPruneDirectory("/repo/packages/pkg-a/src", "/repo/packages/pkg-a/src") {
+			t.Fatal("expected /repo/packages/pkg-a/src not to be pruned")
+		}
+		if !resolver.canPruneDirectory("/repo/packages/pkg-a/generated", "/repo/packages/pkg-a/generated") {
+			t.Fatal("expected /repo/packages/pkg-a/generated to be pruned")
+		}
+		// Child of an already-cached blocked parent must inherit blocked=true.
+		if !resolver.canPruneDirectory("/repo/packages/pkg-a/generated/deep", "/repo/packages/pkg-a/generated/deep") {
+			t.Fatal("expected child of blocked dir to be pruned")
+		}
+		// Trailing slash directory lookup shares the normalized directoryBlocks key.
+		if !resolver.blocksDirectory("/repo/packages/pkg-a/generated/", "/repo/packages/pkg-a/generated/") {
+			t.Fatal("expected trailing-slash blocksDirectory to match blocked dir")
+		}
+
+		entriesBeforeFiles := resolver.directoryBlocks.entries.Size()
+		if entriesBeforeFiles == 0 {
+			t.Fatal("expected canPruneDirectory to populate resolver.directoryBlocks")
+		}
+
+		// File resolution in already-walked directories must reuse cached directoryBlocks entries.
+		dec := resolver.resolveTarget(PathIdentity{
+			Path:                "/repo/packages/pkg-a/src/index.ts",
+			CanonicalPath:       "/repo/packages/pkg-a/src/index.ts",
+			CanonicalParentPath: "/repo/packages/pkg-a/src",
+		})
+		if dec.globallyIgnored || !dec.matched || !dec.selected {
+			t.Fatalf("unexpected file decision in open dir: %+v", dec)
+		}
+		blockedDec := resolver.resolveTarget(PathIdentity{
+			Path:                "/repo/packages/pkg-a/generated/deep/out.ts",
+			CanonicalPath:       "/repo/packages/pkg-a/generated/deep/out.ts",
+			CanonicalParentPath: "/repo/packages/pkg-a/generated/deep",
+		})
+		if !blockedDec.globallyIgnored {
+			t.Fatalf("expected file in blocked dir to be globallyIgnored: %+v", blockedDec)
+		}
+		if got := resolver.directoryBlocks.entries.Size(); got != entriesBeforeFiles {
+			t.Fatalf("file resolution added %d new directoryBlocks entries, want 0 (shared with canPruneDirectory)", got-entriesBeforeFiles)
+		}
+	})
+
+	t.Run("scopedDirectoryDescendantsOnly ancestor never poisoned in either call order", func(t *testing.T) {
+		basePath := "../.."
+		cfg := ConfigWithResolvedBasePaths(RslintConfig{
+			{BasePath: &basePath, Ignores: []string{"workspace", "workspace/repo/blocked/**"}},
+			{Files: []string{"**/*.js"}, Rules: Rules{"no-debugger": "error"}},
+		}, "/workspace/repo")
+
+		// Order 1: file match outside configArrayBase (which blocks /workspace) BEFORE canPruneDirectory.
+		r1 := newConfigTargetResolver(cfg, "/workspace/repo", nil)
+		if !r1.resolve("/workspace/other.js", "/workspace/other.js").globallyIgnored {
+			t.Fatal("order 1: expected /workspace/other.js to be globally ignored")
+		}
+		if r1.canPruneDirectory("/workspace", "/workspace") {
+			t.Fatal("order 1: /workspace is an ancestor of configArrayBase and must NOT be pruned")
+		}
+		if r1.resolve("/workspace/repo/nested/visible.js", "/workspace/repo/nested/visible.js").globallyIgnored {
+			t.Fatal("order 1: expected /workspace/repo/nested/visible.js to remain visible")
+		}
+		if !r1.canPruneDirectory("/workspace/repo/blocked", "/workspace/repo/blocked") {
+			t.Fatal("order 1: expected /workspace/repo/blocked to be pruned")
+		}
+
+		// Order 2: canPruneDirectory BEFORE file match outside configArrayBase.
+		r2 := newConfigTargetResolver(cfg, "/workspace/repo", nil)
+		if r2.canPruneDirectory("/workspace", "/workspace") {
+			t.Fatal("order 2: /workspace is an ancestor of configArrayBase and must NOT be pruned")
+		}
+		if !r2.resolve("/workspace/other.js", "/workspace/other.js").globallyIgnored {
+			t.Fatal("order 2: expected /workspace/other.js to be globally ignored even after canPruneDirectory")
+		}
+	})
+
+	t.Run("case-aliased external symlink isolates directory and file-parent cache entries in both orders", func(t *testing.T) {
+		fsys := &pathSpaceTestFS{
+			caseSensitive: false,
+			realPaths: map[string]string{
+				"/root/Repo":               "/root/real",
+				"/root/repo":               "/root/real",
+				"/root/Repo/alias":         "/root/external/dist",
+				"/root/repo/alias":         "/root/external/dist",
+				"/root/repo/alias/a.js":    "/root/external/dist/a.js",
+				"/root/repo/alias/b.js":    "/root/external/dist/b.js",
+				"/root/real":               "/root/real",
+				"/root/external/dist":      "/root/external/dist",
+				"/root/external/dist/a.js": "/root/external/dist/a.js",
+				"/root/external/dist/b.js": "/root/external/dist/b.js",
+			},
+		}
+		cfg := RslintConfig{
+			{Ignores: []string{"**/dist"}},
+			{Files: []string{"**/*.js"}},
+		}
+		fileA := PathIdentity{
+			Path:                "/root/repo/alias/a.js",
+			CanonicalPath:       "/root/external/dist/a.js",
+			CanonicalParentPath: "/root/external/dist",
+		}
+		fileB := PathIdentity{
+			Path:                "/root/repo/alias/b.js",
+			CanonicalPath:       "/root/external/dist/b.js",
+			CanonicalParentPath: "/root/external/dist",
+		}
+
+		// Order 1: directory check before file checks.
+		r1 := newConfigTargetResolver(cfg, "/root/Repo", fsys)
+		if r1.canPruneDirectory("/root/repo/alias", "/root/external/dist") {
+			t.Fatal("order 1: expected directory check on case-aliased alias not to prune")
+		}
+		if !r1.resolveTarget(fileA).globallyIgnored {
+			t.Fatal("order 1: expected file a.js under external/dist to be globally ignored")
+		}
+		if !r1.resolveTarget(fileB).globallyIgnored {
+			t.Fatal("order 1: expected file b.js under external/dist to be globally ignored")
+		}
+
+		// Order 2: explicit file check before directory check and sibling file check.
+		r2 := newConfigTargetResolver(cfg, "/root/Repo", fsys)
+		if !r2.resolveTarget(fileA).globallyIgnored {
+			t.Fatal("order 2: expected file a.js under external/dist to be globally ignored")
+		}
+		if r2.canPruneDirectory("/root/repo/alias", "/root/external/dist") {
+			t.Fatal("order 2: expected directory check not to be poisoned by prior file check")
+		}
+		if !r2.resolveTarget(fileB).globallyIgnored {
+			t.Fatal("order 2: expected sibling file b.js under external/dist to be globally ignored")
+		}
+	})
+
+	t.Run("concurrent canPruneDirectory blocksDirectory and resolveTarget stay race-free", func(t *testing.T) {
+		cfg := RslintConfig{
+			{Ignores: []string{"**/dist/**", "**/{build,coverage}/**", "packages/*/generated/**", "logs/**/*", "!logs/keep/**"}},
+			{Files: []string{"**/*.ts"}, Rules: Rules{"no-console": "error"}},
+		}
+		resolver := newConfigTargetResolver(cfg, "/repo", nil)
+
+		var wg sync.WaitGroup
+		for worker := range 8 {
+			wg.Go(func() {
+				for i := range 200 {
+					pkg := "/repo/packages/pkg-" + string(rune('a'+(worker+i)%6))
+					openDir := pkg + "/src/components"
+					blockedDir := pkg + "/generated/assets"
+					reopenedDir := "/repo/logs"
+
+					if resolver.canPruneDirectory(pkg, pkg) {
+						t.Errorf("unexpectedly pruned %s", pkg)
+					}
+					if resolver.canPruneDirectory(openDir, openDir) {
+						t.Errorf("unexpectedly pruned %s", openDir)
+					}
+					if !resolver.canPruneDirectory(blockedDir, blockedDir) {
+						t.Errorf("expected prune for %s", blockedDir)
+					}
+					if resolver.canPruneDirectory(reopenedDir, reopenedDir) {
+						t.Errorf("unexpectedly pruned negated cover %s", reopenedDir)
+					}
+					if !resolver.blocksDirectory(blockedDir, blockedDir) {
+						t.Errorf("expected blocksDirectory(%s) = true", blockedDir)
+					}
+					if dec := resolver.resolveTarget(PathIdentity{
+						Path:                openDir + "/index.ts",
+						CanonicalPath:       openDir + "/index.ts",
+						CanonicalParentPath: openDir,
+					}); dec.globallyIgnored || !dec.matched {
+						t.Errorf("unexpected decision for %s/index.ts: %+v", openDir, dec)
+					}
+					if dec := resolver.resolveTarget(PathIdentity{
+						Path:                blockedDir + "/gen.ts",
+						CanonicalPath:       blockedDir + "/gen.ts",
+						CanonicalParentPath: blockedDir,
+					}); !dec.globallyIgnored {
+						t.Errorf("expected globallyIgnored for %s/gen.ts", blockedDir)
+					}
+				}
+			})
+		}
+		wg.Wait()
 	})
 }

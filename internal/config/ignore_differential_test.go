@@ -363,5 +363,146 @@ func FuzzIsDirAbsolutelyBlockedMatchesStructuredReference(f *testing.F) {
 			t.Fatalf("dir=%q patterns=%q caseInsensitive=%v: got %v, want %v",
 				dirPath, encodedPatterns, caseInsensitive, got, want)
 		}
+		prepared := append([]IgnorePattern(nil), patterns...)
+		prepareIgnorePatterns(prepared)
+		idx := buildDirBlockIndex(prepared)
+		if got := idx.matches(dirPath, 0, false); got != want {
+			t.Fatalf("dirBlockIndex dir=%q patterns=%q caseInsensitive=%v: got %v, want %v",
+				dirPath, encodedPatterns, caseInsensitive, got, want)
+		}
 	})
+}
+
+func structuredDirBlockReferenceAboveFloor(dirPath string, patterns []IgnorePattern, minimumDepth int) bool {
+	depth := 1 + strings.Count(dirPath, "/")
+	if depth <= minimumDepth {
+		return false
+	}
+	segments := strings.Split(dirPath, "/")
+	for i := range patterns {
+		p := patterns[i]
+		if p.Negated || p.Kind != dirAbsoluteBlock {
+			continue
+		}
+		for d := depth; d > minimumDepth; d-- {
+			partial := strings.Join(segments[:d], "/")
+			if ignorePatternMatches(p, partial) || ignorePatternMatches(p, partial+"/x") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestDirBlockIndexDifferential(t *testing.T) {
+	patternSets := [][]string{
+		// Single-segment any-depth subtrees, brace subtrees, basenames, literals, subtrees,
+		// first-segment bucketed patterns, duplicates, negations, and file-level covers.
+		{
+			"**/node_modules/**",
+			"**/dist/**",
+			"**/dist/**", // duplicate
+			"**/{build,coverage,out}/**",
+			"**/__fixtures__",
+			"packages/app/generated/**",
+			"packages/app/vendor",
+			"packages/*/dist/**",
+			"apps/*/.next",
+			"**/*.generated.ts",
+			"**/*.{spec,test}.ts",
+			"!packages/app/generated/keep/**",
+			"logs/**/*",
+			"tmp/*",
+		},
+		// Synthetic "/x" probe edge cases: patterns literally matching "x" or ending in "/x".
+		{"**/x/**"},
+		{"**/x"},
+		{"**/{dist,x}/**"},
+		{"foo/x"},
+		{"foo/x/**"},
+		{"/x"},
+		{"x"},
+		// Empty-normalizing and leading-slash patterns.
+		{"foo/..", "/dist/**", "/public", "a/b/**"},
+		// Escaped and character-class patterns.
+		{"\\foo/bar/**", "[bd]ist/**", "{dist,build}/**", "di?t/**"},
+	}
+	dirs := []string{
+		"",
+		".",
+		"/",
+		"//",
+		"/repo",
+		"/dist",
+		"/dist/sub",
+		"/public",
+		"src",
+		"src/app",
+		"x",
+		"a/x",
+		"foo",
+		"foo/bar",
+		"foo/x",
+		"foo/x/y",
+		"packages/app/src/components",
+		"packages/app/generated",
+		"packages/app/generated/sub",
+		"packages/app/vendor",
+		"packages/app/vendor/sub",
+		"packages/web/dist",
+		"packages/web/dist/assets",
+		"packages/web/build/assets",
+		"packages/web/coverage",
+		"packages/web/__fixtures__/a",
+		"apps/web/.next",
+		"apps/web/.next/cache",
+		"PACKAGES/WEB/DIST/ASSETS",
+		"PACKAGES/APP/GENERATED/SUB",
+		"Packages/Web/Build",
+		"dist",
+		"bist/sub",
+		"dixt/sub",
+		"a//b",
+		"a/b/",
+		"α/β/γ",
+	}
+
+	for _, caseInsensitive := range []bool{false, true} {
+		for _, rawPatterns := range patternSets {
+			parsed := ParseIgnorePatterns(rawPatterns)
+			if caseInsensitive {
+				for i := range parsed {
+					parsed[i].CaseInsensitive = true
+				}
+			}
+			prepared := append([]IgnorePattern(nil), parsed...)
+			prepareIgnorePatterns(prepared)
+			idx := buildDirBlockIndex(prepared)
+
+			for _, dir := range dirs {
+				for _, minDepth := range []int{0, 1, 2, 3} {
+					want := structuredDirBlockReferenceAboveFloor(dir, parsed, minDepth)
+					if got := isDirAbsolutelyBlockedAboveFloor(dir, parsed, minDepth); got != want {
+						t.Fatalf("isDirAbsolutelyBlockedAboveFloor(dir=%q, pats=%v, ci=%v, floor=%d) = %v, want %v",
+							dir, rawPatterns, caseInsensitive, minDepth, got, want)
+					}
+					if got := idx.matches(dir, minDepth, false); got != want {
+						t.Fatalf("dirBlockIndex.matches(dir=%q, pats=%v, ci=%v, floor=%d, onlySelf=false) = %v, want %v",
+							dir, rawPatterns, caseInsensitive, minDepth, got, want)
+					}
+				}
+				// Verify onlySelf=true parity whenever the strict parent is genuinely non-blocked.
+				if lastSlash := strings.LastIndexByte(dir, '/'); lastSlash > 0 && !strings.HasSuffix(dir, "/") {
+					parent := dir[:lastSlash]
+					if !structuredDirBlockReference(parent, parsed) {
+						want := structuredDirBlockReference(dir, parsed)
+						if got := idx.matches(dir, 0, true); got != want {
+							t.Fatalf("dirBlockIndex.matches(dir=%q, pats=%v, ci=%v, onlySelf=true) = %v, want %v",
+								dir, rawPatterns, caseInsensitive, got, want)
+						}
+					}
+				}
+			}
+		}
+	}
 }
