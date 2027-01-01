@@ -29,11 +29,10 @@ import {
 import { makeMinimalProgramFrame } from './program-frame.js';
 import { cleanupTempDir } from '../cleanup-temp-dir.js';
 
-setWorkerEntryForTests(
-  fileURLToPath(
-    new URL('../../dist/eslint-plugin/lint-worker.js', import.meta.url),
-  ),
+const DEFAULT_WORKER_ENTRY = fileURLToPath(
+  new URL('../../dist/eslint-plugin/lint-worker.js', import.meta.url),
 );
+setWorkerEntryForTests(DEFAULT_WORKER_ENTRY);
 
 class FakePipe {
   constructor(
@@ -941,12 +940,12 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
       let earlyPrewarm: ((expectedFiles: number) => void) | undefined;
       const hostPromise = createPluginLintHostWithRpc(
         [{ configPath: 'fake', configDirectory: 'fake' }],
-        undefined,
-        false,
-        undefined,
-        (prewarm) => {
-          expect(initStarted).toBe(true);
-          earlyPrewarm = prewarm;
+        {
+          singleThreaded: false,
+          onPrewarmReady: (prewarm) => {
+            expect(initStarted).toBe(true);
+            earlyPrewarm = prewarm;
+          },
         },
       );
       expect(earlyPrewarm).toBeTypeOf('function');
@@ -1017,7 +1016,7 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     await pool.shutdown();
   });
 
-  test('single shared periodic timeout sweep tracks multiple tasks with one interval, stops on idle, and enforces short timeouts', async () => {
+  test('single earliest-deadline timeout sweep tracks monotonic tasks with one setTimeout, stops on idle, re-arms on shortened deadlines, and handles early ticks', async () => {
     const worker = new FakeWorker([]);
     const { pool, slots } = makePool(worker);
     const internals = pool as any;
@@ -1026,8 +1025,8 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     internals.attachOngoingHandlers(slots[0]);
 
     const setIntervalSpy = rs.spyOn(globalThis, 'setInterval');
-    const clearIntervalSpy = rs.spyOn(globalThis, 'clearInterval');
     const setTimeoutSpy = rs.spyOn(globalThis, 'setTimeout');
+    const clearTimeoutSpy = rs.spyOn(globalThis, 'clearTimeout');
     try {
       const tasks = Array.from({ length: 5 }, (_, i) => ({
         filePath: `fast${i}.ts`,
@@ -1038,9 +1037,10 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
         suggestionsMode: 'off' as const,
       }));
       const batch = pool.lintBatch(tasks);
-      // Exactly ONE shared sweep interval for all 5 tasks and ZERO per-task setTimeout calls.
-      expect(setIntervalSpy).toHaveBeenCalledTimes(1);
-      expect(setTimeoutSpy).not.toHaveBeenCalled();
+      // Exactly ONE shared earliest-deadline setTimeout for all 5 monotonic tasks
+      // and ZERO setInterval calls.
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+      expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
 
       for (let i = 0; i < 5; i++) {
         const msg = worker.posted[i] as { taskId: number; request: LintTask };
@@ -1058,11 +1058,13 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
       }
       await batch;
       // Sweep timer stops immediately when inflight drops to 0.
-      expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+      expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
       expect(internals.timeoutSweepTimer).toBeUndefined();
+      expect(internals.timeoutSweepDeadline).toBe(Infinity);
       expect(internals.inflightCount).toBe(0);
 
-      // Short timeout (40ms) fires accurately on a hung task without per-task setTimeout.
+      // Simulate libuv firing early before deadline: sweepTimeouts re-arms cleanly
+      // and the short timeout (40ms) still fires accurately on a hung task.
       const hungBatch = pool.lintBatch([
         {
           filePath: 'hung.ts',
@@ -1073,17 +1075,212 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
           suggestionsMode: 'off',
         },
       ]);
-      expect(setIntervalSpy).toHaveBeenCalledTimes(2);
+      expect(setTimeoutSpy).toHaveBeenCalledTimes(2);
+      // Early sweep before deadline must re-arm rather than losing the timeout.
+      internals.sweepTimeouts();
+      expect(setTimeoutSpy).toHaveBeenCalledTimes(3);
+      expect(internals.timeoutSweepTimer).toBeDefined();
+
       const [hungResult] = await hungBatch;
       expect(hungResult.parseError).toBe('task_timeout');
       expect(worker.terminateCalls).toBe(1);
       expect(internals.timeoutSweepTimer).toBeUndefined();
+      expect(internals.timeoutSweepDeadline).toBe(Infinity);
       expect(internals.inflightCount).toBe(0);
     } finally {
       setIntervalSpy.mockRestore();
-      clearIntervalSpy.mockRestore();
       setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
       await pool.shutdown();
+    }
+  });
+
+  test('config-loaded shortening deadline re-arms timeout sweep immediately instead of waiting for workerInitTimeoutMs', async () => {
+    const cfgA = {
+      configPath: '/cfg-a/rslint.config.ts',
+      configDirectory: '/cfg-a',
+    };
+    const cfgB = {
+      configPath: '/cfg-b/rslint.config.ts',
+      configDirectory: '/cfg-b',
+    };
+    const pool = new WorkerPool({
+      configs: [cfgA, cfgB],
+      workerCount: 1,
+      warmupWorkerCount: 1,
+      workerInitTimeoutMs: 60_000,
+      taskTimeoutMs: 35,
+      retryCap: 0,
+    });
+    const worker = new FakeWorker([]);
+    const slot = {
+      ...makeSlot(worker, 0),
+      lazyConfigs: true,
+      loadedConfigKeys: new Set<string>(),
+    };
+    const internals = pool as any;
+    internals.workers = [slot];
+    internals.attachOngoingHandlers(slot);
+
+    const setTimeoutSpy = rs.spyOn(globalThis, 'setTimeout');
+    const clearTimeoutSpy = rs.spyOn(globalThis, 'clearTimeout');
+    try {
+      const batch = pool.lintBatch([
+        {
+          filePath: 'lazy-hang.ts',
+          frame: new Uint8Array(),
+          configKey: cfgA.configDirectory,
+          rules: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+      const [taskId, pending] = [
+        ...(slot.inflight as Map<number, any>).entries(),
+      ][0];
+      expect(pending.awaitingConfigLoad).toBe(true);
+      const initDeadline = internals.timeoutSweepDeadline;
+
+      // Lazy config finishes loading: deadline shrinks from 60s to 35ms, so the
+      // existing 60s timer must be cleared and re-armed immediately.
+      worker.emit('message', {
+        kind: 'config-loaded',
+        taskId,
+        configKey: cfgA.configDirectory,
+      });
+      expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+      expect(setTimeoutSpy).toHaveBeenCalledTimes(2);
+      expect(internals.timeoutSweepDeadline).toBeLessThan(initDeadline);
+
+      const [res] = await batch;
+      expect(res.parseError).toBe('task_timeout');
+      expect(worker.terminateCalls).toBe(1);
+      worker.emit('exit', 1);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+      await pool.shutdown();
+    }
+  });
+
+  test('WorkerPool.init(signal) handles pre-aborted signals, mid-init aborts without misreporting exit code, and cleans up abort listeners', async () => {
+    // 1. Pre-aborted signal closes pool synchronously without spawning workers
+    //    and createPluginLintHostWithRpc skips onPrewarmReady.
+    {
+      const controller = new AbortController();
+      controller.abort(new Error('pre-aborted init'));
+      const pool = new WorkerPool({
+        configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+        workerCount: 1,
+      });
+      const internals = pool as any;
+      let spawnCalls = 0;
+      internals.spawnWorker = () => {
+        spawnCalls++;
+        return new Promise(() => undefined);
+      };
+      await expect(pool.init(controller.signal)).rejects.toThrow(
+        'pre-aborted init',
+      );
+      expect(spawnCalls).toBe(0);
+      expect(internals.closed).toBe(true);
+      await pool.shutdown();
+
+      let prewarmRegistered = false;
+      await expect(
+        createPluginLintHostWithRpc(
+          [{ configPath: 'fake', configDirectory: 'fake' }],
+          {
+            singleThreaded: true,
+            onPrewarmReady: () => {
+              prewarmRegistered = true;
+            },
+            signal: controller.signal,
+          },
+        ),
+      ).rejects.toThrow('pre-aborted init');
+      expect(prewarmRegistered).toBe(false);
+    }
+
+    // 2. Aborting mid-init terminates all initializing & prewarm workers and
+    //    reports the abort error rather than "worker exited during init (code=1)".
+    {
+      const controller = new AbortController();
+      const pool = new WorkerPool({
+        configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+      });
+      const internals = pool as any;
+      internals.opts.workerCount = 3;
+      const workers: FakeWorker[] = [];
+      internals.spawnWorker = () => {
+        const worker = new FakeWorker([]);
+        workers.push(worker);
+        internals.initializingWorkers.add(worker);
+        return new Promise((_resolve, reject) => {
+          const origTerminate = worker.terminate.bind(worker);
+          worker.terminate = async () => {
+            const code = await origTerminate();
+            internals.initializingWorkers.delete(worker);
+            reject(
+              new Error(
+                'worker exited during init (code=1) before sending ready',
+              ),
+            );
+            return code;
+          };
+        });
+      };
+
+      const addSpy = rs.spyOn(controller.signal, 'addEventListener');
+      const removeSpy = rs.spyOn(controller.signal, 'removeEventListener');
+      try {
+        const initPromise = pool.init(controller.signal);
+        pool.prewarm(128);
+        expect(workers).toHaveLength(3);
+        controller.abort(new Error('shutdown requested during init'));
+        await expect(initPromise).rejects.toThrow(
+          'shutdown requested during init',
+        );
+        expect(workers.every((w) => w.terminateCalls === 1)).toBe(true);
+        expect(internals.workers).toEqual([]);
+        expect(addSpy).toHaveBeenCalledTimes(1);
+        expect(removeSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        addSpy.mockRestore();
+        removeSpy.mockRestore();
+      }
+    }
+
+    // 3. Normal init completion removes the abort listener so later aborts on
+    //    a long-lived signal do not leak listeners or touch the pool.
+    {
+      const controller = new AbortController();
+      const pool = new WorkerPool({
+        configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+        workerCount: 1,
+      });
+      const internals = pool as any;
+      const worker = new FakeWorker([]);
+      internals.spawnWorker = async (id: number) => {
+        const slot = makeSlot(worker, id);
+        internals.attachOngoingHandlers(slot);
+        return slot;
+      };
+      const addSpy = rs.spyOn(controller.signal, 'addEventListener');
+      const removeSpy = rs.spyOn(controller.signal, 'removeEventListener');
+      try {
+        await pool.init(controller.signal);
+        expect(addSpy).toHaveBeenCalledTimes(1);
+        expect(removeSpy).toHaveBeenCalledTimes(1);
+        controller.abort();
+        expect(internals.closed).toBe(false);
+        expect(worker.terminateCalls).toBe(0);
+      } finally {
+        addSpy.mockRestore();
+        removeSpy.mockRestore();
+        await pool.shutdown();
+      }
     }
   });
 });
@@ -1213,7 +1410,9 @@ describe('Worker rule contexts', () => {
 
   test('IPC windows isolate file options and retain only the active rule plan', async () => {
     const { dir, config, frame, request } = probeProject();
-    const host = await createPluginLintHostWithRpc(config, undefined, true);
+    const host = await createPluginLintHostWithRpc(config, {
+      singleThreaded: true,
+    });
     const sent = rs.spyOn(Worker.prototype, 'postMessage');
     try {
       for (const count of [32, 1]) {
@@ -1278,7 +1477,9 @@ describe('Worker rule contexts', () => {
 
   test('compact tasks retry the current plan after preparation fails', async () => {
     const { dir, config, frame, request } = probeProject();
-    const host = await createPluginLintHostWithRpc(config, undefined, true);
+    const host = await createPluginLintHostWithRpc(config, {
+      singleThreaded: true,
+    });
     try {
       const arm = request('z');
       Object.assign(arm.files[0].settings, { failNextCwd: true });
@@ -1305,7 +1506,9 @@ describe('Worker rule contexts', () => {
 
   test('a replacement worker receives the rules again for the same IPC key', async () => {
     const { dir, config, frame, request } = probeProject();
-    const host = await createPluginLintHostWithRpc(config, undefined, true);
+    const host = await createPluginLintHostWithRpc(config, {
+      singleThreaded: true,
+    });
     try {
       const run = () => host.lint(request('z'), undefined, [frame]);
       const expected = { message: 'z,a|0|true' };
@@ -1450,7 +1653,9 @@ describe('Worker rule contexts', () => {
     );
     const config = [{ configDirectory: dir, configPath }];
     const frame = makeMinimalProgramFrame(Buffer.alloc(0), 0);
-    const host = await createPluginLintHostWithRpc(config, undefined, true);
+    const host = await createPluginLintHostWithRpc(config, {
+      singleThreaded: true,
+    });
     const sent = rs.spyOn(Worker.prototype, 'postMessage');
     try {
       const makeBatch = (count: number) => ({
@@ -1752,7 +1957,9 @@ describe('Worker rule contexts', () => {
 
   test('createPluginLintHostWithRpc transfers unique non-SHM IPC { bytes } attachments zero-copy and skips multi-referenced ones', async () => {
     const { dir, config } = probeProject();
-    const host = await createPluginLintHostWithRpc(config, undefined, true);
+    const host = await createPluginLintHostWithRpc(config, {
+      singleThreaded: true,
+    });
     const sent = rs.spyOn(Worker.prototype, 'postMessage');
     try {
       const standaloneSrc = ' '.repeat(Buffer.poolSize);
@@ -1954,7 +2161,7 @@ describe('Worker rule contexts', () => {
       expect(pending.awaitingConfigLoad).toBe(true);
       expect(pending.timeoutPhase).toBe('init');
 
-      // Backdate the deadline before the periodic sweep fires.
+      // Backdate the deadline before the earliest-deadline sweep fires.
       pending.deadline = performance.now() - 1;
       worker.emit('message', {
         kind: 'config-loaded',
@@ -2014,7 +2221,7 @@ describe('Worker rule contexts', () => {
       ][0];
       expect(pending.timeoutPhase).toBe('task');
 
-      // Backdate the deadline before the periodic sweep fires.
+      // Backdate the deadline before the earliest-deadline sweep fires.
       pending.deadline = performance.now() - 1;
       worker.emit('message', {
         kind: 'result',
@@ -2040,6 +2247,73 @@ describe('Worker rule contexts', () => {
       expect(worker.terminateCalls).toBe(1);
 
       worker.emit('exit', 1);
+      await pool.shutdown();
+    }
+
+    // 3. Late `result` for a task already cooperatively cancelled (`p.cancelled`
+    //    and `result.cancelled`) must resolve as cancelled without overwriting
+    //    with `task_timeout` or killing the healthy worker.
+    {
+      const pool = new WorkerPool({
+        configs: [cfgA],
+        workerCount: 1,
+        warmupWorkerCount: 1,
+        taskTimeoutMs: 5_000,
+        retryCap: 0,
+      });
+      const worker = new FakeWorker([]);
+      const slot = {
+        ...makeSlot(worker, 0),
+        lazyConfigs: false,
+        loadedConfigKeys: new Set([cfgA.configDirectory]),
+      };
+      const internals = pool as any;
+      internals.workers = [slot];
+      internals.attachOngoingHandlers(slot);
+
+      const batch = pool.lintBatch([
+        {
+          filePath: 'cancelled-late.ts',
+          frame: new Uint8Array(),
+          configKey: cfgA.configDirectory,
+          rules: {},
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+      ]);
+      const [taskId, pending] = [
+        ...(slot.inflight as Map<number, any>).entries(),
+      ][0];
+      expect(pool.cancelTask(taskId)).toBe(true);
+      expect(pending.cancelled).toBe(true);
+
+      // Backdate deadline before the cooperative cancellation result arrives.
+      pending.deadline = performance.now() - 1;
+      worker.emit('message', {
+        kind: 'result',
+        taskId,
+        result: {
+          filePath: 'cancelled-late.ts',
+          diagnostics: [],
+          fixes: [],
+          suggestionsCount: 0,
+          cancelled: true,
+        },
+      });
+
+      const results = await batch;
+      expect(results).toHaveLength(1);
+      expect(results[0]).toEqual({
+        filePath: 'cancelled-late.ts',
+        diagnostics: [],
+        fixes: [],
+        suggestionsCount: 0,
+        cancelled: true,
+      });
+      expect(slot.inflight.size).toBe(0);
+      expect(slot.ready).toBe(true);
+      expect(worker.terminateCalls).toBe(0);
+
       await pool.shutdown();
     }
   });
@@ -2176,5 +2450,263 @@ describe('Worker rule contexts', () => {
     expect(res1[0].filePath).toBe('/repo/a/one.ts');
     expect(res2[0].filePath).toBe('/repo/b/one.ts');
     await pool.shutdown();
+  });
+
+  test('shutdown signals cooperative cancellation on untyped inflight workers until worker exit', async () => {
+    const cfg = {
+      configPath: '/repo/rslint.config.ts',
+      configDirectory: '/repo',
+    };
+    const pool = new WorkerPool({
+      configs: [cfg],
+      workerCount: 1,
+      warmupWorkerCount: 1,
+      retryCap: 0,
+    });
+    const worker = new FakeWorker([]);
+    const slot = {
+      ...makeSlot(worker, 0),
+      lazyConfigs: false,
+      loadedConfigKeys: new Set([cfg.configDirectory]),
+    };
+    const internals = pool as any;
+    internals.workers = [slot];
+    internals.attachOngoingHandlers(slot);
+
+    const batch = pool.lintBatch([
+      {
+        filePath: 'untyped-inflight.ts',
+        frame: new Uint8Array(),
+        configKey: cfg.configDirectory,
+        rules: {},
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+    ]);
+    const pending = [...(slot.inflight as Map<number, any>).values()][0];
+    const cancelSlot = pending.cancelSlot as number;
+    expect(pending.typeSession).toBeUndefined();
+    expect(Atomics.load(internals.cancelPool.view, cancelSlot)).toBe(0);
+
+    const shutdownPromise = pool.shutdown();
+    // Before the worker exits, shutdown must keep the SAB cancel slot set to 1
+    // (not release/reset it back to 0) so untyped decode/visit loops unwind.
+    expect(Atomics.load(internals.cancelPool.view, cancelSlot)).toBe(1);
+    worker.emit('exit', 0);
+    await shutdownPromise;
+    await batch;
+    expect(Atomics.load(internals.cancelPool.view, cancelSlot)).toBe(0);
+  });
+
+  test('spawnWorker keeps error listener through teardown and arms exit grace on init error', async () => {
+    const dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'rslint-init-error-grace-'),
+    );
+    const workerEntry = path.join(dir, 'hang-worker.mjs');
+    fs.writeFileSync(
+      workerEntry,
+      [
+        "import { parentPort } from 'node:worker_threads';",
+        'const keepAlive = setInterval(() => {}, 60_000);',
+        "parentPort?.on('message', (msg) => {",
+        "  if (msg?.kind === 'exit-now') {",
+        '    clearInterval(keepAlive);',
+        '    process.exit(1);',
+        '  }',
+        '});',
+      ].join('\n'),
+    );
+
+    const captureInitTimers = () => {
+      const originalSetTimeout = globalThis.setTimeout;
+      const originalClearTimeout = globalThis.clearTimeout;
+      const timers: Array<CapturedTimer & { unrefCalled: boolean }> = [];
+      globalThis.setTimeout = ((
+        callback: (...args: unknown[]) => void,
+        delay?: number,
+        ...args: unknown[]
+      ) => {
+        if (delay === 5_000 || delay === 60_000) {
+          const timer: CapturedTimer & {
+            unrefCalled: boolean;
+            unref(): unknown;
+          } = {
+            delay,
+            cleared: false,
+            fired: false,
+            unrefCalled: false,
+            unref() {
+              timer.unrefCalled = true;
+              return timer;
+            },
+            fire() {
+              if (timer.cleared || timer.fired) return;
+              timer.fired = true;
+              callback(...args);
+            },
+          };
+          timers.push(timer);
+          return timer as unknown as NodeJS.Timeout;
+        }
+        return originalSetTimeout(callback, delay, ...args);
+      }) as typeof setTimeout;
+      globalThis.clearTimeout = ((handle: NodeJS.Timeout) => {
+        const timer = handle as unknown as CapturedTimer & {
+          unrefCalled: boolean;
+        };
+        if (timers.includes(timer)) {
+          timer.cleared = true;
+          return;
+        }
+        originalClearTimeout(handle);
+      }) as typeof clearTimeout;
+      return {
+        timers,
+        restore() {
+          globalThis.setTimeout = originalSetTimeout;
+          globalThis.clearTimeout = originalClearTimeout;
+        },
+      };
+    };
+
+    setWorkerEntryForTests(workerEntry);
+    try {
+      // 1. Init `'error'` followed by a second teardown `'error'` on a worker
+      //    that never exits on its own: neither error crashes the host, and
+      //    the armed exit-grace fallback terminates the worker so init() and
+      //    shutdown() complete instead of hanging on `workerExits`.
+      {
+        const capture = captureInitTimers();
+        const pool = new WorkerPool({
+          configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+          workerCount: 1,
+          warmupWorkerCount: 1,
+          workerInitTimeoutMs: 60_000,
+        });
+        const internals = pool as any;
+        try {
+          const initResult = pool.init().then(
+            () => 'ok',
+            (err: Error) => err.message,
+          );
+          const worker = [...internals.initializingWorkers][0] as Worker;
+          expect(worker).toBeDefined();
+          expect(capture.timers.map((t) => t.delay)).toEqual([60_000]);
+
+          worker.emit('error', new Error('init boom'));
+          expect(capture.timers[0].cleared).toBe(true);
+          expect(capture.timers.map((t) => t.delay)).toEqual([60_000, 5_000]);
+          expect(capture.timers[1].unrefCalled).toBe(true);
+
+          // A follow-up teardown error must stay caught and must not arm a
+          // duplicate grace timer.
+          expect(() =>
+            worker.emit('error', new Error('teardown boom')),
+          ).not.toThrow();
+          expect(capture.timers).toHaveLength(2);
+
+          // Firing the grace timer terminates the stuck worker so `workerExits`
+          // resolves and both init() and shutdown() complete cleanly.
+          capture.timers[1].fire();
+          expect(await initResult).toMatch(
+            /worker error during init: init boom/,
+          );
+          await pool.shutdown();
+          expect(internals.workerExits.size).toBe(0);
+        } finally {
+          capture.restore();
+          await pool.shutdown();
+        }
+      }
+
+      // 2. Init `'error'` where the worker exits naturally before the grace
+      //    deadline: the grace timer is cleared on exit without calling
+      //    `terminate()`, and subsequent teardown `'error'` stays handled.
+      {
+        const capture = captureInitTimers();
+        const pool = new WorkerPool({
+          configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+          workerCount: 1,
+          warmupWorkerCount: 1,
+          workerInitTimeoutMs: 60_000,
+        });
+        const internals = pool as any;
+        try {
+          const initResult = pool.init().then(
+            () => 'ok',
+            (err: Error) => err.message,
+          );
+          const worker = [...internals.initializingWorkers][0] as Worker;
+          const terminateSpy = rs.spyOn(worker, 'terminate');
+
+          worker.emit('error', new Error('natural exit boom'));
+          expect(capture.timers.map((t) => t.delay)).toEqual([60_000, 5_000]);
+          expect(() =>
+            worker.emit('error', new Error('second teardown boom')),
+          ).not.toThrow();
+
+          worker.postMessage({ kind: 'exit-now' });
+          expect(await initResult).toMatch(
+            /worker error during init: natural exit boom/,
+          );
+          expect(capture.timers[1].cleared).toBe(true);
+          expect(terminateSpy).not.toHaveBeenCalled();
+          await pool.shutdown();
+          expect(internals.workerExits.size).toBe(0);
+        } finally {
+          capture.restore();
+          await pool.shutdown();
+        }
+      }
+
+      // 3. `init-error` message followed by multiple teardown `'error'` events:
+      //    persistent `onError` handles every teardown error without crashing,
+      //    keeps a single grace timer, and cleans up once the worker exits.
+      {
+        const capture = captureInitTimers();
+        const pool = new WorkerPool({
+          configs: [{ configPath: 'fake', configDirectory: 'fake' }],
+          workerCount: 1,
+          warmupWorkerCount: 1,
+          workerInitTimeoutMs: 60_000,
+        });
+        const internals = pool as any;
+        try {
+          const initResult = pool.init().then(
+            () => 'ok',
+            (err: Error) => err.message,
+          );
+          const worker = [...internals.initializingWorkers][0] as Worker;
+
+          worker.emit('message', {
+            kind: 'init-error',
+            message: 'bad plugin config',
+          });
+          expect(capture.timers[0].cleared).toBe(true);
+          expect(capture.timers.map((t) => t.delay)).toEqual([60_000, 5_000]);
+
+          expect(() =>
+            worker.emit('error', new Error('teardown error 1')),
+          ).not.toThrow();
+          expect(() =>
+            worker.emit('error', new Error('teardown error 2')),
+          ).not.toThrow();
+          expect(capture.timers).toHaveLength(2);
+
+          capture.timers[1].fire();
+          expect(await initResult).toMatch(
+            /worker init failed: bad plugin config/,
+          );
+          await pool.shutdown();
+          expect(internals.workerExits.size).toBe(0);
+        } finally {
+          capture.restore();
+          await pool.shutdown();
+        }
+      }
+    } finally {
+      setWorkerEntryForTests(DEFAULT_WORKER_ENTRY);
+      await cleanupTempDir(dir);
+    }
   });
 });

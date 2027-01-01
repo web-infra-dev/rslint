@@ -24,6 +24,7 @@
  * as the result field for invalid frame input or abnormal worker failure.
  */
 
+import { isUint8Array } from 'node:util/types';
 import { getNativeBinding } from '../../native/binding.js';
 import type { PluginFileTypeServices } from '../plugin/type-service-protocol.js';
 import type { PluginFileScope } from '../plugin/plugin-lint-protocol.js';
@@ -337,7 +338,7 @@ function readSharedFrame(
 // existing ownership.
 function readFrame(req: CompactFileLintInput): ReturnType<typeof decodeFrame> {
   checkFrameCancellation(req.cancelFlag);
-  return req.frame instanceof Uint8Array
+  return isUint8Array(req.frame)
     ? decodeFrame(req.frame, req.cancelFlag)
     : readSharedFrame(req.frame, req.cancelFlag);
 }
@@ -688,36 +689,41 @@ function lintFileBody(
       continue;
     }
     const { rule: ruleAny, config } = slot;
-    const ctx = createRuleContext({
-      ruleName,
-      filePath: fileInput.filePath,
-      cwd: prepared ? context.cwd : context.seed.cwd,
-      userOptions: config.options ?? [],
-      sharedJsonOptions: prepared,
-      plainUserOptions: slot.plainUserOptions,
-      schema: ruleAny.meta?.schema as never,
-      defaultOptions: ruleAny.meta?.defaultOptions,
-      settings: fileInput.settings ?? {},
-      // Forward `languageOptions` as-is. The wire shape mirrors
-      // ESLint v10 exactly — `ecmaVersion` / `sourceType` / `globals`
-      // at the top level, parser-specific `ecmaFeatures` nested under
-      // `parserOptions` — so plugin rules reading
-      // `ctx.languageOptions.ecmaVersion` or
-      // `ctx.languageOptions.parserOptions.ecmaFeatures.jsx` see the
-      // exact same paths they would in ESLint itself (FileContext in
-      // ESLint just stores the reference unchanged).
-      languageOptions,
-      text: sourceText,
-      lsoCache: lso,
-      sourceCode: sharedSourceCode,
-      messages: ruleAny.meta?.messages,
-      collectFixes: fileInput.collectFixes,
-      suggestionsMode: fileInput.suggestionsMode,
-    });
-
+    let ctx: RuleContext;
     let returnedListeners: Record<string, ListenerFn | ListenerFn[]>;
-    const createStart = ruleTimes ? performance.now() : 0;
+    let createStart = 0;
+    let createStarted = false;
     try {
+      ctx = createRuleContext({
+        ruleName,
+        filePath: fileInput.filePath,
+        cwd: prepared ? context.cwd : context.seed.cwd,
+        userOptions: config.options ?? [],
+        sharedJsonOptions: prepared,
+        plainUserOptions: slot.plainUserOptions,
+        schema: ruleAny.meta?.schema as never,
+        defaultOptions: ruleAny.meta?.defaultOptions,
+        settings: fileInput.settings ?? {},
+        // Forward `languageOptions` as-is. The wire shape mirrors
+        // ESLint v10 exactly — `ecmaVersion` / `sourceType` / `globals`
+        // at the top level, parser-specific `ecmaFeatures` nested under
+        // `parserOptions` — so plugin rules reading
+        // `ctx.languageOptions.ecmaVersion` or
+        // `ctx.languageOptions.parserOptions.ecmaFeatures.jsx` see the
+        // exact same paths they would in ESLint itself (FileContext in
+        // ESLint just stores the reference unchanged).
+        languageOptions,
+        text: sourceText,
+        lsoCache: lso,
+        sourceCode: sharedSourceCode,
+        messages: ruleAny.meta?.messages,
+        collectFixes: fileInput.collectFixes,
+        suggestionsMode: fileInput.suggestionsMode,
+      });
+      if (ruleTimes) {
+        createStart = performance.now();
+        createStarted = true;
+      }
       returnedListeners = ruleAny.create?.(ctx) ?? {};
     } catch (err) {
       if (err instanceof FrameCancelled) throw err;
@@ -735,7 +741,7 @@ function lintFileBody(
       });
       continue;
     } finally {
-      if (ruleTimes) {
+      if (ruleTimes && createStarted) {
         ruleTimes[ruleName] =
           (ruleTimes[ruleName] ?? 0) + (performance.now() - createStart);
       }

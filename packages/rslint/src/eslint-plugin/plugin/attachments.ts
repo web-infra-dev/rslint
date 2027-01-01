@@ -1,5 +1,6 @@
 /* rslint-disable @typescript-eslint/no-unsafe-type-assertion */
 /** Resolve the matching Go producer's frame attachments, inline bytes, and batch option tables. */
+import { isUint8Array } from 'node:util/types';
 import type { ByteInput, SharedBytes } from '../../native/types.js';
 import {
   consumeOwnedIpcAttachmentBuffer,
@@ -44,12 +45,12 @@ export function hasMarkedOwnedFrameBuffers(): boolean {
 export function takeTransferableFrameBuffer(
   frame: unknown,
 ): ArrayBuffer | undefined {
-  if (!hasMarkedOwnedFrames || !(frame instanceof Uint8Array)) return undefined;
+  if (!hasMarkedOwnedFrames || !isUint8Array(frame)) return undefined;
   if (!ownedFrameBuffers.delete(frame)) return undefined;
   if (!isTransferableStandaloneBuffer(frame)) {
     return undefined;
   }
-  return frame.buffer as ArrayBuffer;
+  return frame.buffer;
 }
 
 /**
@@ -102,6 +103,37 @@ function resolveTableEntry<T>(
   return table[index];
 }
 
+function isSharedBytes(value: unknown): value is SharedBytes {
+  if (value === null || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.lease === 'number' &&
+    typeof candidate.offset === 'number' &&
+    typeof candidate.length === 'number'
+  );
+}
+
+function resolveFrameAttachment(
+  attachments: readonly ByteInput[],
+  index: unknown,
+): Uint8Array | SharedBytes {
+  if (
+    typeof index !== 'number' ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= attachments.length
+  ) {
+    throw new Error(`invalid plugin frame attachment index: ${String(index)}`);
+  }
+  const value: unknown = attachments[index];
+  if (isUint8Array(value) || isSharedBytes(value)) {
+    return value;
+  }
+  throw new Error(
+    `plugin frame attachment ${index} is neither Uint8Array nor SharedBytes`,
+  );
+}
+
 export interface ResolvePluginAttachmentsOptions {
   /**
    * Promote uniquely referenced transport-decoded `{ bytes }` IPC Buffers to
@@ -132,11 +164,11 @@ export function resolvePluginAttachments(
   registerTableKeys(settingsTable, settingsIds, 's');
 
   // Only when explicitly opted in by the private native IPC host and non-SHM
-  // IPC `{ bytes }` fallback buffers are active, count both index references
-  // and backing ArrayBuffer references across this request so only uniquely
-  // referenced transport-owned Buffers are promoted to zero-copy transfer.
+  // IPC `{ bytes }` fallback buffers are active, count backing ArrayBuffer
+  // references across this request so only uniquely referenced transport-owned
+  // Buffers are promoted to zero-copy transfer (duplicate attachment indices
+  // share the same backing buffer and increment its count to >= 2 as well).
   const allowTransferOwned = options?.transferOwnedAttachments === true;
-  let attachmentIndexCounts: Uint32Array | undefined;
   let attachmentBufferCounts: Map<ArrayBufferLike, number> | undefined;
   if (
     allowTransferOwned &&
@@ -152,11 +184,9 @@ export function resolvePluginAttachments(
         idx < attachments.length
       ) {
         const candidate = attachments[idx];
-        // Defer allocating count tables until a Uint8Array is seen so SHM-only
-        // batches avoid them even after a prior non-SHM `{ bytes }` fallback.
-        if (candidate instanceof Uint8Array) {
-          attachmentIndexCounts ??= new Uint32Array(attachments.length);
-          attachmentIndexCounts[idx]++;
+        // Defer allocating the count map until a Uint8Array is seen so SHM-only
+        // batches avoid it even after a prior non-SHM `{ bytes }` fallback.
+        if (isUint8Array(candidate)) {
           attachmentBufferCounts ??= new Map();
           attachmentBufferCounts.set(
             candidate.buffer,
@@ -195,14 +225,11 @@ export function resolvePluginAttachments(
           markOwnedFrameBuffer(decoded);
           resolvedFrame = decoded;
         } else {
-          resolvedFrame = attachments[frameAttachment] as
-            Uint8Array | SharedBytes;
+          resolvedFrame = resolveFrameAttachment(attachments, frameAttachment);
           if (
             allowTransferOwned &&
-            resolvedFrame instanceof Uint8Array &&
+            isUint8Array(resolvedFrame) &&
             consumeOwnedIpcAttachmentBuffer(resolvedFrame) &&
-            attachmentIndexCounts !== undefined &&
-            attachmentIndexCounts[frameAttachment] === 1 &&
             attachmentBufferCounts?.get(resolvedFrame.buffer) === 1
           ) {
             markOwnedFrameBuffer(resolvedFrame);

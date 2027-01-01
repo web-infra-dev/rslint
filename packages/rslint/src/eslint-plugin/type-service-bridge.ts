@@ -1,4 +1,5 @@
 import type { MessagePort } from 'node:worker_threads';
+import { isTransferableStandaloneBuffer } from '../native/owned-buffers.js';
 import {
   BRIDGE_CANCELLED_TASK_IDX,
   BRIDGE_CONTROL_BYTES,
@@ -35,10 +36,6 @@ export interface BridgeTaskContext {
   readonly typeServices?: InternalWorkerTypeTransport;
 }
 
-function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
-  return 'resizable' in buffer && buffer.resizable === true;
-}
-
 const replyTransferLists = new WeakMap<
   InternalTypeServiceWorkerResponse,
   ArrayBuffer[]
@@ -63,13 +60,7 @@ export function recordReplyTransfers<
     // Only transfer standalone, non-resizable ArrayBuffers explicitly owned by
     // the host boundary (never subarray views of a shared slab/Buffer pool,
     // SharedArrayBuffers, WebAssembly.Memory buffers, or empty views).
-    if (
-      buf.byteOffset !== 0 ||
-      buf.byteLength === 0 ||
-      !(buf.buffer instanceof ArrayBuffer) ||
-      isResizableArrayBuffer(buf.buffer) ||
-      buf.byteLength !== buf.buffer.byteLength
-    ) {
+    if (!isTransferableStandaloneBuffer(buf)) {
       continue;
     }
     if (!transfer) {

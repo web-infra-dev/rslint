@@ -164,6 +164,7 @@ export class Rslint {
   readonly #fix: boolean;
   readonly #virtualFiles?: Record<string, string>;
   readonly #pluginHosts = new PluginHostLifecycle();
+  readonly #closeController = new AbortController();
   readonly #queryPluginTypes = async (query: TypeServiceHostRequest) =>
     queryServiceNativePluginTypes(this.#service, query);
   #normalizedOverrideConfig?: Record<string, unknown>[];
@@ -197,10 +198,16 @@ export class Rslint {
     code: string,
     options: { filePath?: string } = {},
   ): Promise<LintResult[]> {
+    if (this.#closeRequested) {
+      throw new Error('rslint service is closing');
+    }
     const filePath = normalizePath(
       path.resolve(this.#cwd, options.filePath ?? '__text__.ts'),
     );
     const canonicalPath = await resolveCanonicalPath(filePath);
+    if (this.#closeRequested) {
+      throw new Error('rslint service is closing');
+    }
     const overrideConfig = this.#getNormalizedOverrideConfig() ?? [];
     const usesNativeDiscovery = this.#overrideConfigFile !== true;
     const discoverySession = usesNativeDiscovery
@@ -261,6 +268,9 @@ export class Rslint {
    * Inclusion patterns give existing files and directories literal precedence.
    */
   async lintFiles(patterns: string | string[]): Promise<LintResult[]> {
+    if (this.#closeRequested) {
+      throw new Error('rslint service is closing');
+    }
     const inputs = Array.isArray(patterns) ? patterns : [patterns];
     const overrideConfig = this.#getNormalizedOverrideConfig() ?? [];
     const usesNativeDiscovery = this.#overrideConfigFile !== true;
@@ -326,6 +336,7 @@ export class Rslint {
 
   async #closeResources(): Promise<void> {
     this.#closeRequested = true;
+    this.#closeController.abort(new Error('rslint service is closing'));
 
     // Await in-flight builds, then stop both published and post-prepare staged
     // workers before queuing the service exit behind any active lint request.
@@ -376,7 +387,10 @@ export class Rslint {
     return {
       handlers: {
         loadConfigs: async (request) => {
-          const response = await configHost.loadConfigs(request);
+          const response = await configHost.loadConfigs(
+            request,
+            this.#closeController.signal,
+          );
           transactions.add(request.transactionId);
           return response;
         },
@@ -385,12 +399,15 @@ export class Rslint {
             configHost,
             request,
             loadPluginHostFactory,
-            (record) => {
-              process.stderr.write(`[rslint:plugin] ${record.text}\n`);
+            {
+              onLog: (record) => {
+                process.stderr.write(`[rslint:plugin] ${record.text}\n`);
+              },
+              isClosing: () => this.#closeRequested,
+              lifecycle: this.#pluginHosts,
+              getRpcChannel: async () => openServiceRpc(this.#nodeService),
+              signal: this.#closeController.signal,
             },
-            () => this.#closeRequested,
-            this.#pluginHosts,
-            async () => openServiceRpc(this.#nodeService),
           );
           if (pluginHost) {
             if (this.#closeRequested) {
@@ -410,7 +427,7 @@ export class Rslint {
           }
           return pluginSession.host.lint(
             request,
-            undefined,
+            this.#closeController.signal,
             attachments,
             this.#queryPluginTypes,
           );

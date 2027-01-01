@@ -43,7 +43,7 @@ import {
   verifyConfigFingerprints,
   type LoadedPlugins,
 } from './plugin/plugin-loader.js';
-import { viewForSlot } from './cancel-flag.js';
+import { INITIAL_SLOTS, viewForSlot } from './cancel-flag.js';
 import type { WorkerRuleSeed, WorkerTask } from './worker-pool.js';
 import type { ConfigDescriptor } from './types.js';
 import type { PluginFileTypeServices } from './plugin/type-service-protocol.js';
@@ -469,7 +469,7 @@ function openFileTypeServices(
 // Cache length-1 Int32Array views over the growable cancel SAB for low slot
 // indices (which CancelFlagPool recycles via a LIFO stack), avoiding per-file
 // typed-array allocations on the hot path.
-const CANCEL_VIEW_CACHE_MAX_SLOT = 1024;
+const CANCEL_VIEW_CACHE_MAX_SLOT = INITIAL_SLOTS;
 const cancelFlagViews: Array<Int32Array | undefined> = [];
 
 function getCancelFlagView(slot: number): Int32Array | undefined {
@@ -696,8 +696,6 @@ async function runTaskAsync(
   cancelFlag: Int32Array | undefined,
   neededConfigKey: string | undefined,
 ): Promise<void> {
-  let result: LintFileResult;
-  let fileTypes: ActiveFileTypeServices | undefined;
   try {
     const loadedLazyConfig = await ensureConfigLoaded(
       neededConfigKey,
@@ -711,33 +709,16 @@ async function runTaskAsync(
       };
       parentPort!.postMessage(loadedMsg);
     }
-    const resolved = resolveTaskExecution(msg);
-    if (resolved.errorResult !== undefined) {
-      result = resolved.errorResult;
-    } else {
-      if (msg.request.typeServices) {
-        fileTypes = openFileTypeServices(
-          msg.request.typeServices,
-          msg.taskId,
-          cancelFlag,
-        );
-      }
-      const { context, languageOptions, settings } = resolved;
-      const fileInput: CompactFileLintInput =
-        languageOptions !== msg.request.languageOptions ||
-        settings !== msg.request.settings ||
-        cancelFlag !== undefined
-          ? { ...msg.request, languageOptions, settings, cancelFlag }
-          : msg.request;
-      result = lintFileWithContext(fileInput, context, fileTypes?.services);
-    }
   } catch (err) {
-    result = buildWorkerExceptionResult(msg.request.filePath, err);
-  } finally {
-    fileTypes?.close();
+    const out: ResultMessage = {
+      kind: 'result',
+      taskId: msg.taskId,
+      result: buildWorkerExceptionResult(msg.request.filePath, err),
+    };
+    if (!closing) parentPort!.postMessage(out);
+    return;
   }
-  const out: ResultMessage = { kind: 'result', taskId: msg.taskId, result };
-  if (!closing) parentPort!.postMessage(out);
+  if (!closing) runTaskSync(msg, cancelFlag);
 }
 
 function handleInboundMessage(msg: InboundMessage): void {

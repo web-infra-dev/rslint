@@ -1,4 +1,11 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { describe, test, expect } from 'rstack/test';
+import { createPluginLintHost } from '../../../src/eslint-plugin/host.js';
+import { setWorkerEntryForTests } from '../../../src/eslint-plugin/worker-pool.js';
 import {
   buildPluginLintTasks,
   buildPluginLintResult,
@@ -13,6 +20,14 @@ import {
 } from '../../../src/eslint-plugin/plugin/attachments.js';
 import { receiveAttachments } from '../../../src/ipc/memory-transport.js';
 import type { NativeEslintPluginLintRequest } from '../../../src/eslint-plugin/plugin/plugin-lint-protocol.js';
+import { makeMinimalProgramFrame } from '../program-frame.js';
+import { cleanupTempDir } from '../../cleanup-temp-dir.js';
+
+setWorkerEntryForTests(
+  fileURLToPath(
+    new URL('../../../dist/eslint-plugin/lint-worker.js', import.meta.url),
+  ),
+);
 
 describe('binary plugin frame boundary', () => {
   test('resolves owned bytes and capabilities without decoding either', () => {
@@ -243,7 +258,40 @@ describe('binary plugin frame boundary', () => {
     ).toBeUndefined();
   });
 
-  test('skips Uint32Array allocation for SHM-only batches after a non-SHM fallback while preserving Uint8Array aliasing checks', () => {
+  test('rejects invalid frameAttachment indices and non-frame attachment payloads', () => {
+    const buf = new Uint8Array([1, 2, 3]);
+    for (const badIndex of [-1, 1, 0.5, Number.NaN, '0' as unknown as number]) {
+      expect(() =>
+        resolvePluginAttachments(
+          {
+            collectFixes: false,
+            files: [{ path: 'bad.ts', frameAttachment: badIndex }],
+          },
+          [buf],
+        ),
+      ).toThrow(/invalid plugin frame attachment index/);
+    }
+
+    for (const badPayload of [
+      'not-binary',
+      { lease: 1, offset: 0 },
+      null,
+    ] as unknown[]) {
+      expect(() =>
+        resolvePluginAttachments(
+          {
+            collectFixes: false,
+            files: [{ path: 'bad.ts', frameAttachment: 0 }],
+          },
+          [badPayload as never],
+        ),
+      ).toThrow(
+        /plugin frame attachment 0 is neither Uint8Array nor SharedBytes/,
+      );
+    }
+  });
+
+  test('skips Map and Uint32Array allocation for SHM-only batches after a non-SHM fallback while preserving Uint8Array aliasing checks', () => {
     const standaloneRaw = Buffer.alloc(Buffer.poolSize, 0x3b);
     const standaloneB64 = standaloneRaw.toString('base64');
 
@@ -251,16 +299,27 @@ describe('binary plugin frame boundary', () => {
     receiveAttachments([{ bytes: standaloneB64 }], undefined);
 
     const OriginalUint32Array = globalThis.Uint32Array;
+    const OriginalMap = globalThis.Map;
     let uint32AllocCount = 0;
+    let mapAllocCount = 0;
     globalThis.Uint32Array = new Proxy(OriginalUint32Array, {
       construct(target, args: unknown[], newTarget) {
         uint32AllocCount++;
         return Reflect.construct(target, args, newTarget) as Uint32Array;
       },
     });
+    globalThis.Map = new Proxy(OriginalMap, {
+      construct(target, args: unknown[], newTarget) {
+        mapAllocCount++;
+        return Reflect.construct(target, args, newTarget) as Map<
+          unknown,
+          unknown
+        >;
+      },
+    });
 
     try {
-      // SHM-only batch: no Uint32Array allocation should occur.
+      // SHM-only batch: neither Uint32Array nor Map should allocate.
       const shmA = { lease: 10, offset: 0, length: 64 };
       const shmB = { lease: 11, offset: 0, length: 128 };
       const resolvedShmOnly = resolvePluginAttachments(
@@ -275,11 +334,12 @@ describe('binary plugin frame boundary', () => {
         { transferOwnedAttachments: true },
       );
       expect(uint32AllocCount).toBe(0);
+      expect(mapAllocCount).toBe(0);
       expect(resolvedShmOnly.files[0].frame).toBe(shmA);
       expect(resolvedShmOnly.files[1].frame).toBe(shmB);
 
       // Mixed batch with a standalone owned buffer and a subarray view aliasing
-      // its backing ArrayBuffer: count table allocates once and excludes both.
+      // its backing ArrayBuffer: count map allocates once (no Uint32Array) and excludes both.
       const receivedAliased = receiveAttachments(
         [{ bytes: standaloneB64 }],
         undefined,
@@ -298,7 +358,8 @@ describe('binary plugin frame boundary', () => {
         [shmA, ownedBuf, aliasedSubarray],
         { transferOwnedAttachments: true },
       );
-      expect(uint32AllocCount).toBe(1);
+      expect(uint32AllocCount).toBe(0);
+      expect(mapAllocCount).toBe(1);
       expect(resolvedAliasedSubarray.files[0].frame).toBe(shmA);
       expect(
         takeTransferableFrameBuffer(resolvedAliasedSubarray.files[1].frame),
@@ -308,7 +369,7 @@ describe('binary plugin frame boundary', () => {
       ).toBeUndefined();
 
       // Mixed batch where an SHM entry precedes a unique owned Uint8Array:
-      // deferred allocation still promotes the unique buffer.
+      // deferred allocation still promotes the unique buffer without Uint32Array.
       const receivedUnique = receiveAttachments(
         [{ bytes: standaloneB64 }],
         undefined,
@@ -325,12 +386,127 @@ describe('binary plugin frame boundary', () => {
         [shmB, uniqueBuf],
         { transferOwnedAttachments: true },
       );
-      expect(uint32AllocCount).toBe(2);
+      expect(uint32AllocCount).toBe(0);
+      expect(mapAllocCount).toBe(2);
       expect(resolvedDeferred.files[0].frame).toBe(shmB);
       expect(takeTransferableFrameBuffer(uniqueBuf)).toBe(uniqueBuf.buffer);
       expect(takeTransferableFrameBuffer(uniqueBuf)).toBeUndefined();
     } finally {
       globalThis.Uint32Array = OriginalUint32Array;
+      globalThis.Map = OriginalMap;
+    }
+  });
+
+  test('accepts cross-realm Uint8Array frames in resolvePluginAttachments and host.lint with identical diagnostics', async () => {
+    const src = 'const x = 1;';
+    const localFrame = makeMinimalProgramFrame(
+      Buffer.from(src, 'utf8'),
+      src.length,
+    );
+    const crossRealmFrame = vm.runInNewContext('new Uint8Array(bytes)', {
+      bytes: localFrame,
+    }) as Uint8Array;
+    expect(crossRealmFrame instanceof Uint8Array).toBe(false);
+
+    // 1. resolvePluginAttachments accepts cross-realm Uint8Array and preserves
+    //    caller ownership + cross-realm aliasing checks against owned buffers.
+    const resolvedCross = resolvePluginAttachments(
+      {
+        collectFixes: false,
+        files: [{ path: 'vm.ts', frameAttachment: 0 }],
+      },
+      [crossRealmFrame],
+      { transferOwnedAttachments: true },
+    );
+    expect(resolvedCross.files[0].frame).toBe(crossRealmFrame);
+    expect(
+      takeTransferableFrameBuffer(resolvedCross.files[0].frame),
+    ).toBeUndefined();
+
+    const standaloneRaw = Buffer.alloc(Buffer.poolSize, 0x41);
+    const receivedOwned = receiveAttachments(
+      [{ bytes: standaloneRaw.toString('base64') }],
+      undefined,
+    );
+    const ownedBuf = receivedOwned.values![0] as Uint8Array;
+    const crossRealmAlias = vm.runInNewContext('new Uint8Array(buf, 0, 16)', {
+      buf: ownedBuf.buffer,
+    }) as Uint8Array;
+    expect(crossRealmAlias instanceof Uint8Array).toBe(false);
+    const resolvedAliased = resolvePluginAttachments(
+      {
+        collectFixes: false,
+        files: [
+          { path: 'owned.ts', frameAttachment: 0 },
+          { path: 'vm-alias.ts', frameAttachment: 1 },
+        ],
+      },
+      [ownedBuf, crossRealmAlias],
+      { transferOwnedAttachments: true },
+    );
+    expect(
+      takeTransferableFrameBuffer(resolvedAliased.files[0].frame),
+    ).toBeUndefined();
+
+    // 2. End-to-end host.lint with a cross-realm Uint8Array attachment yields
+    //    identical diagnostics to a same-realm Uint8Array attachment.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rslint-vm-frame-'));
+    const configPath = path.join(dir, 'rslint.config.mjs');
+    fs.writeFileSync(
+      configPath,
+      [
+        'export default [{',
+        '  plugins: {',
+        '    plug: {',
+        '      rules: {',
+        '        flag: {',
+        '          create(ctx) {',
+        '            return {',
+        '              Program(node) {',
+        "                ctx.report({ node, message: 'flagged-program' });",
+        '              },',
+        '            };',
+        '          },',
+        '        },',
+        '      },',
+        '    },',
+        '  },',
+        '}];',
+      ].join('\n'),
+    );
+    const host = await createPluginLintHost(
+      [{ configPath, configDirectory: dir }],
+      undefined,
+      true,
+    );
+    try {
+      const req = {
+        cwd: dir,
+        collectFixes: false,
+        rules: { 'plug/flag': { options: [] } },
+        files: [
+          {
+            path: path.join(dir, 'sample.ts'),
+            frameAttachment: 0,
+            configKey: dir,
+          },
+        ],
+      };
+      const localResult = await host.lint(req, undefined, [localFrame]);
+      const crossResult = await host.lint(req, undefined, [crossRealmFrame]);
+      expect(localResult.results[0].parseError).toBeUndefined();
+      expect(crossResult.results[0].parseError).toBeUndefined();
+      expect(crossResult.results[0].diagnostics).toEqual(
+        localResult.results[0].diagnostics,
+      );
+      expect(crossResult.results[0].diagnostics[0]).toMatchObject({
+        message: 'flagged-program',
+      });
+      // Caller-supplied cross-realm buffer must remain intact (not detached).
+      expect(crossRealmFrame.byteLength).toBe(localFrame.byteLength);
+    } finally {
+      await host.shutdown();
+      await cleanupTempDir(dir);
     }
   });
 });

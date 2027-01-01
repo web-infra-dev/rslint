@@ -1179,11 +1179,12 @@ describe('createPluginLintHostWithRpc lazy RPC activation', () => {
     try {
       const host = await createPluginLintHostWithRpc(
         [{ configPath: '/repo/rslint.config.ts', configDirectory: '/repo' }],
-        undefined,
-        false,
-        async () => {
-          openCalls++;
-          return fakeChannel;
+        {
+          singleThreaded: false,
+          rpcChannel: async () => {
+            openCalls++;
+            return fakeChannel;
+          },
         },
       );
       expect(openCalls).toBe(0);

@@ -157,8 +157,10 @@ describe('native API config activation', () => {
               },
             };
           },
-          () => undefined,
-          () => false,
+          {
+            onLog: () => undefined,
+            isClosing: () => false,
+          },
         ),
       ).rejects.toThrow('plugin host was being prepared');
       expect(createCalls).toBe(1);
@@ -231,9 +233,11 @@ describe('native API config activation', () => {
             shutdownCalls++;
           },
         }),
-        () => undefined,
-        () => closing,
-        lifecycle,
+        {
+          onLog: () => undefined,
+          isClosing: () => closing,
+          lifecycle,
+        },
       );
       await postPrepareStarted;
       closing = true;
@@ -286,8 +290,8 @@ describe('native API config activation', () => {
       const { pluginHost } = await stageNativeConfigActivation(
         configHost,
         request,
-        async () => async (_configs, _onLog, _singleThreaded, rpcChannel) => {
-          receivedRpcArg = rpcChannel;
+        async () => async (_configs, options) => {
+          receivedRpcArg = options?.rpcChannel;
           return {
             async lint() {
               return { results: [] };
@@ -297,12 +301,13 @@ describe('native API config activation', () => {
             },
           };
         },
-        () => undefined,
-        () => false,
-        undefined,
-        async () => {
-          rpcOpenCalls++;
-          return undefined;
+        {
+          onLog: () => undefined,
+          isClosing: () => false,
+          getRpcChannel: async () => {
+            rpcOpenCalls++;
+            return undefined;
+          },
         },
       );
 
@@ -312,6 +317,84 @@ describe('native API config activation', () => {
       await (receivedRpcArg as () => Promise<unknown>)();
       expect(rpcOpenCalls).toBe(1);
       await pluginHost?.shutdown();
+    } finally {
+      configHost.deleteSession(request.transactionId);
+      await cleanupTempDir(root);
+    }
+  });
+
+  test('forwards AbortSignal to createPluginLintHost and cancels in-flight build', async () => {
+    const root = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'rslint-api-abort-activation-'),
+    );
+    const configPath = path.join(root, 'rslint.config.mjs');
+    fs.writeFileSync(configPath, '// stable config bytes\n');
+    const configHost = new ConfigModuleHost({
+      loadCached: async () => [
+        { plugins: { local: { rules: { example: {} } } } },
+      ],
+    });
+    const request = {
+      protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+      transactionId: 'api-abort-signal',
+      effectiveConfigIds: ['root'],
+    } as const;
+    const controller = new AbortController();
+    let receivedSignal: AbortSignal | undefined;
+    let receivedPrewarm: unknown;
+    let markBuildStarted!: () => void;
+    const buildStarted = new Promise<void>((resolve) => {
+      markBuildStarted = resolve;
+    });
+
+    try {
+      await configHost.loadConfigs({
+        protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        transactionId: request.transactionId,
+        loadMode: 'cached',
+        candidates: [
+          {
+            id: 'root',
+            configPath,
+            configDirectory: root,
+          },
+        ],
+      });
+
+      const activation = stageNativeConfigActivation(
+        configHost,
+        request,
+        async () => async (_configs, options) => {
+          receivedPrewarm = options?.onPrewarmReady;
+          receivedSignal = options?.signal;
+          markBuildStarted();
+          return new Promise((_resolve, reject) => {
+            options?.signal?.addEventListener(
+              'abort',
+              () => {
+                reject(
+                  options.signal?.reason instanceof Error
+                    ? options.signal.reason
+                    : new Error('aborted'),
+                );
+              },
+              { once: true },
+            );
+          });
+        },
+        {
+          onLog: () => undefined,
+          isClosing: () => controller.signal.aborted,
+          getRpcChannel: async () => undefined,
+          signal: controller.signal,
+        },
+      );
+
+      await buildStarted;
+      expect(receivedPrewarm).toBeUndefined();
+      expect(receivedSignal).toBe(controller.signal);
+      controller.abort(new Error('rslint service is closing'));
+      await expect(activation).rejects.toThrow('rslint service is closing');
     } finally {
       configHost.deleteSession(request.transactionId);
       await cleanupTempDir(root);

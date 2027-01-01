@@ -428,12 +428,6 @@ class PendingTaskDeque {
     this.items.length = 0;
   }
 
-  *[Symbol.iterator](): IterableIterator<QueuedTask> {
-    for (let i = this.head; i < this.tail; i++) {
-      yield this.items[i]!;
-    }
-  }
-
   private maybeCompact(): void {
     const len = this.tail - this.head;
     if (len === 0) {
@@ -1059,6 +1053,12 @@ function releaseSlotRpc(pool: WorkerPool, slot: WorkerSlot): void {
   getRpcChannel(pool)?.releaseSlot(rpc.slot);
 }
 
+function initAbortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  return new DOMException('WorkerPool: initialization aborted', 'AbortError');
+}
+
 const DEFAULT_MAX_WORKERS = 6;
 
 /**
@@ -1147,8 +1147,10 @@ export class WorkerPool {
   private readonly pendingQueue = new PendingTaskDeque();
   /** Total tasks currently tracked in `slot.inflight` across all workers. */
   private inflightCount = 0;
-  /** Single shared periodic timer sweeping `slot.inflight` deadlines while `inflightCount > 0`. */
+  /** Single shared earliest-deadline timer sweeping `slot.inflight` deadlines while `inflightCount > 0`. */
   private timeoutSweepTimer?: NodeJS.Timeout;
+  /** Monotonic `performance.now()` deadline currently armed on `timeoutSweepTimer`. */
+  private timeoutSweepDeadline = Infinity;
   /**
    * In-flight respawn promises. A crashed worker's `'exit'` handler
    * kicks off `spawnWorker(id)` asynchronously; `shutdown()` awaits
@@ -1270,34 +1272,50 @@ export class WorkerPool {
    * the CLI keep ONE code path regardless of whether plugins are
    * configured.
    */
-  async init(): Promise<void> {
+  async init(signal?: AbortSignal): Promise<void> {
     if (this.closed) throw new Error('WorkerPool: closed');
     if (this.initStarted) {
       throw new Error('WorkerPool: init called twice');
     }
+    if (signal?.aborted) {
+      this.closed = true;
+      throw initAbortError(signal);
+    }
     this.initStarted = true;
     if (this.opts.workerCount === 0) return;
-    // Adopt ready workers immediately so crash recovery can find their slots.
-    // Wait for all starts before cleaning up a failed warmup.
-    const settled = await Promise.allSettled(
-      Array.from(
-        { length: this.opts.warmupWorkerCount },
-        // rslint-disable-next-line @typescript-eslint/promise-function-async -- Preserve the tracked startup promise.
-        () => this.startWorker(),
-      ),
-    );
-    const failure = settled.find((result) => result.status === 'rejected');
-    if (failure) {
-      // Init failure and concurrent shutdown must await the same teardown.
-      this.shutdownPromise ??= this.close(true);
-      await this.shutdownPromise;
-      throw failure.reason instanceof Error
-        ? failure.reason
-        : new Error(`worker spawn rejected: ${String(failure.reason)}`);
-    }
-    if (this.closed) {
-      await this.shutdownPromise;
-      throw new Error('WorkerPool: closed during initialization');
+
+    const onAbort = (): void => {
+      void this.beginShutdown(true).catch(() => undefined);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      // Adopt ready workers immediately so crash recovery can find their slots.
+      // Wait for all starts before cleaning up a failed warmup.
+      const settled = await Promise.allSettled(
+        Array.from(
+          { length: this.opts.warmupWorkerCount },
+          // rslint-disable-next-line @typescript-eslint/promise-function-async -- Preserve the tracked startup promise.
+          () => this.startWorker(),
+        ),
+      );
+      if (signal?.aborted) {
+        await this.beginShutdown(true);
+        throw initAbortError(signal);
+      }
+      const failure = settled.find((result) => result.status === 'rejected');
+      if (failure) {
+        // Init failure and concurrent shutdown must await the same teardown.
+        await this.beginShutdown(true);
+        throw failure.reason instanceof Error
+          ? failure.reason
+          : new Error(`worker spawn rejected: ${String(failure.reason)}`);
+      }
+      if (this.closed) {
+        await this.shutdownPromise;
+        throw new Error('WorkerPool: closed during initialization');
+      }
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
     }
   }
 
@@ -2286,7 +2304,12 @@ export class WorkerPool {
   /** Graceful shutdown — message all workers, wait for exit. */
   // rslint-disable-next-line @typescript-eslint/promise-function-async -- Repeated calls share this exact promise.
   shutdown(): Promise<void> {
-    this.shutdownPromise ??= this.close();
+    return this.beginShutdown(false);
+  }
+
+  // rslint-disable-next-line @typescript-eslint/promise-function-async -- First caller chooses forced vs graceful; all callers join the same promise.
+  private beginShutdown(force = false): Promise<void> {
+    this.shutdownPromise ??= this.close(force);
     return this.shutdownPromise;
   }
 
@@ -2308,9 +2331,10 @@ export class WorkerPool {
       for (const [, p] of w.inflight) {
         // Each slot is released here or by its worker's exit listener before
         // inflight.clear() drops the task bookkeeping.
-        if (p.typeSession && !w.exited) {
-          // The synchronous query waiter must observe cancellation until its
-          // worker exits. No slot can be reused after this pool is closed.
+        if (!w.exited) {
+          // Signal cooperative cancellation to both typed and untyped inflight
+          // workers until exit so synchronous decode/visit loops unwind early
+          // instead of resetting the SAB cancel flag back to 0.
           this.cancelPool.cancel(p.cancelSlot);
           w.worker.once('exit', () => {
             this.cancelPool.release(p.cancelSlot);
@@ -2384,9 +2408,11 @@ export class WorkerPool {
       }
       return new Promise<void>((resolveOk) => {
         const t = setTimeout(() => {
-          void terminateWorker(w.worker).finally(() => {
-            resolveOk();
-          });
+          void terminateWorker(w.worker)
+            .catch(() => undefined)
+            .finally(() => {
+              resolveOk();
+            });
         }, WORKER_EXIT_GRACE_MS);
         w.worker.once('exit', () => {
           clearTimeout(t);
@@ -2464,8 +2490,28 @@ export class WorkerPool {
         typeSessions: new Set(),
         rpc,
       };
+      let workerExited = false;
+      let terminated = false;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearGraceTimer = (): void => {
+        if (graceTimer !== undefined) {
+          clearTimeout(graceTimer);
+          graceTimer = undefined;
+        }
+      };
+      const armExitGrace = (): void => {
+        if (workerExited || terminated || graceTimer !== undefined) return;
+        graceTimer = setTimeout(() => {
+          graceTimer = undefined;
+          terminated = true;
+          void terminateWorker(worker).catch(() => undefined);
+        }, WORKER_EXIT_GRACE_MS);
+        graceTimer.unref();
+      };
       const exited = new Promise<void>((resolve) => {
         worker.once('exit', () => {
+          workerExited = true;
+          clearGraceTimer();
           this.initializingWorkers.delete(worker);
           releaseSlotRpc(this, slot);
           resolve();
@@ -2535,8 +2581,18 @@ export class WorkerPool {
       worker.stdout?.on('error', ignorePipeError);
       worker.stderr?.on('error', ignorePipeError);
 
+      const finishInit = (): void => {
+        clearTimeout(initTimer);
+        this.initializingWorkers.delete(worker);
+        worker.off('message', onMessage);
+        worker.off('exit', onExit);
+      };
+
       const initTimer = setTimeout(() => {
-        void terminateWorker(worker);
+        finishInit();
+        terminated = true;
+        clearGraceTimer();
+        void terminateWorker(worker).catch(() => undefined);
         reject(
           new Error(
             `worker init timed out after ${this.opts.workerInitTimeoutMs}ms`,
@@ -2554,7 +2610,7 @@ export class WorkerPool {
       // on `'ready'` so the permanent exit/respawn handler in
       // `attachOngoingHandlers` is the only one live afterward.
       const onExit = (code: number) => {
-        clearTimeout(initTimer);
+        finishInit();
         reject(
           new Error(
             `worker exited during init (code=${code}) before sending ready`,
@@ -2563,22 +2619,16 @@ export class WorkerPool {
       };
       const onMessage = (msg: { kind: string; [k: string]: unknown }) => {
         if (msg.kind === 'ready') {
-          clearTimeout(initTimer);
-          this.initializingWorkers.delete(worker);
+          finishInit();
           slot.ready = true;
-          worker.off('message', onMessage);
-          worker.off('exit', onExit);
           worker.off('error', onError);
           this.attachOngoingHandlers(slot);
           this.attachSlotRpc(slot);
           resolveOk(slot);
         } else if (msg.kind === 'init-error') {
-          clearTimeout(initTimer);
           // This worker is already exiting. Preserve its cooperative grace
           // path instead of racing native teardown with another termination.
-          this.initializingWorkers.delete(worker);
-          worker.off('message', onMessage);
-          worker.off('exit', onExit);
+          finishInit();
           // Keep `onError` attached. An UNHANDLED 'error' on a Worker is
           // re-thrown by Node as an uncaught exception in the host, so a
           // teardown fault after init-error (e.g. a plugin import's
@@ -2600,26 +2650,22 @@ export class WorkerPool {
           // somehow doesn't exit within the grace window. `.unref()` the
           // fallback so it never holds the host's event loop open — a
           // stuck worker dies with the process anyway.
-          const graceTimer = setTimeout(() => {
-            void terminateWorker(worker);
-          }, WORKER_EXIT_GRACE_MS);
-          graceTimer.unref();
-          worker.once('exit', () => {
-            clearTimeout(graceTimer);
-          });
+          armExitGrace();
           reject(new Error(`worker init failed: ${String(msg.message)}`));
         } else {
           // Unexpected pre-ready message — ignore.
         }
       };
       const onError = (err: Error) => {
-        clearTimeout(initTimer);
-        this.initializingWorkers.delete(worker);
-        worker.off('exit', onExit);
+        finishInit();
+        // Arm the same exit grace fallback as `init-error`: if a worker emits
+        // `'error'` during init and fails to exit on its own, `this.workerExits`
+        // would otherwise hang `shutdown()` indefinitely.
+        armExitGrace();
         reject(new Error(`worker error during init: ${err.message}`));
       };
       worker.on('message', onMessage);
-      worker.once('error', onError);
+      worker.on('error', onError);
       worker.once('exit', onExit);
     });
   }
@@ -2638,9 +2684,9 @@ export class WorkerPool {
         const p = slot.inflight.get(taskId);
         if (p) {
           const now = performance.now();
-          // Enforce an elapsed deadline even if the periodic sweep timer has
-          // not fired yet so a late `config-loaded` cannot reset an expired
-          // import deadline into a fresh task deadline.
+          // Enforce an elapsed deadline even if the earliest-deadline sweep
+          // timer has not fired yet so a late `config-loaded` cannot reset an
+          // expired import deadline into a fresh task deadline.
           if (now >= p.deadline) {
             this.handleTaskTimeout(slot, p);
             return;
@@ -2653,6 +2699,7 @@ export class WorkerPool {
             p.timeoutPhase = 'task';
             p.timeoutMs = this.opts.taskTimeoutMs;
             p.deadline = now + this.opts.taskTimeoutMs;
+            this.ensureTimeoutSweep(p.deadline);
           }
         } else if (typeof msg.configKey === 'string') {
           slot.loadedConfigKeys?.add(msg.configKey);
@@ -2674,9 +2721,14 @@ export class WorkerPool {
         // (still-pending) PendingTask or undefined — never some other
         // task that happens to share the id.
         if (!p) return;
+        const result = msg.result as LintFileResult;
         // Enforce an elapsed deadline before accepting a late result that
-        // arrived between periodic sweep ticks.
-        if (performance.now() >= p.deadline) {
+        // arrived between sweep ticks, unless the task was already
+        // cooperatively cancelled and the worker reported that cancellation.
+        if (
+          !(p.cancelled && result.cancelled) &&
+          performance.now() >= p.deadline
+        ) {
           this.handleTaskTimeout(slot, p);
           return;
         }
@@ -2684,7 +2736,6 @@ export class WorkerPool {
         this.onInflightRemoved();
         slot.typeBridge?.resetCancelledTask();
         this.cancelPool.release(p.cancelSlot);
-        const result = msg.result as LintFileResult;
         this.releaseWave(p, !p.cancelled && !result.cancelled);
         p.resolve(result);
         // Worker is now idle — pull the next queued task onto it.
@@ -2947,27 +2998,35 @@ export class WorkerPool {
     });
   }
 
-  private ensureTimeoutSweep(): void {
-    if (this.timeoutSweepTimer !== undefined || this.closed) return;
-    const minTimeoutMs = Math.min(
-      this.opts.taskTimeoutMs,
-      this.opts.workerInitTimeoutMs,
+  private ensureTimeoutSweep(deadline: number): void {
+    if (this.closed) return;
+    if (
+      this.timeoutSweepTimer !== undefined &&
+      deadline >= this.timeoutSweepDeadline
+    ) {
+      return;
+    }
+    if (this.timeoutSweepTimer !== undefined) {
+      clearTimeout(this.timeoutSweepTimer);
+      this.timeoutSweepTimer = undefined;
+    }
+    this.timeoutSweepDeadline = deadline;
+    const delayMs = Math.min(
+      0x7fff_ffff,
+      Math.max(1, Math.ceil(deadline - performance.now())),
     );
-    const intervalMs = Math.min(
-      250,
-      Math.max(10, Math.floor(minTimeoutMs / 4)),
-    );
-    this.timeoutSweepTimer = setInterval(() => {
+    this.timeoutSweepTimer = setTimeout(() => {
       this.sweepTimeouts();
-    }, intervalMs);
+    }, delayMs);
     this.timeoutSweepTimer.unref();
   }
 
   private stopTimeoutSweep(): void {
     if (this.timeoutSweepTimer !== undefined) {
-      clearInterval(this.timeoutSweepTimer);
+      clearTimeout(this.timeoutSweepTimer);
       this.timeoutSweepTimer = undefined;
     }
+    this.timeoutSweepDeadline = Infinity;
   }
 
   private onInflightRemoved(): void {
@@ -2975,37 +3034,53 @@ export class WorkerPool {
       this.inflightCount--;
     }
     // Keep the shared sweep timer armed across back-to-back dequeues so a
-    // single-worker pool doesn't clear and recreate setInterval on every file.
+    // single-worker pool doesn't clear and recreate setTimeout on every file.
     if (this.inflightCount === 0 && this.pendingQueue.length === 0) {
       this.stopTimeoutSweep();
     }
   }
 
-  private sweepTimeouts(): void {
-    if (this.closed) {
-      this.stopTimeoutSweep();
-      return;
-    }
-    const now = performance.now();
+  private scanInflightDeadlines(now?: number): {
+    activeCount: number;
+    minDeadline: number;
+    expired?: Array<{ slot: WorkerSlot; pending: PendingTask }>;
+  } {
     let activeCount = 0;
+    let minDeadline = Infinity;
     let expired: Array<{ slot: WorkerSlot; pending: PendingTask }> | undefined;
     for (const slot of this.workers) {
       if (slot.inflight.size === 0) continue;
       for (const pending of slot.inflight.values()) {
         activeCount++;
-        if (now >= pending.deadline) {
+        if (now !== undefined && now >= pending.deadline) {
           (expired ??= []).push({ slot, pending });
+        } else if (pending.deadline < minDeadline) {
+          minDeadline = pending.deadline;
         }
       }
     }
-    if (expired !== undefined) {
-      for (const { slot, pending } of expired) {
+    return { activeCount, minDeadline, expired };
+  }
+
+  private sweepTimeouts(): void {
+    this.timeoutSweepTimer = undefined;
+    this.timeoutSweepDeadline = Infinity;
+    if (this.closed) return;
+    let scan = this.scanInflightDeadlines(performance.now());
+    if (scan.expired !== undefined) {
+      for (const { slot, pending } of scan.expired) {
         if (this.closed) break;
         this.handleTaskTimeout(slot, pending);
       }
-    } else if (activeCount === 0) {
+      if (this.closed) return;
+      scan = this.scanInflightDeadlines();
+    }
+    if (scan.activeCount === 0) {
       this.inflightCount = 0;
-      this.stopTimeoutSweep();
+      return;
+    }
+    if (scan.minDeadline < Infinity) {
+      this.ensureTimeoutSweep(scan.minDeadline);
     }
   }
 
@@ -3067,7 +3142,7 @@ export class WorkerPool {
       parseError: 'task_timeout',
     });
     // Force termination — exit handler respawns.
-    void terminateWorker(slot.worker);
+    void terminateWorker(slot.worker).catch(() => undefined);
   }
 
   /**
@@ -3078,8 +3153,8 @@ export class WorkerPool {
    *
    * The per-task deadline starts HERE — when the worker actually
    * takes the task off the queue — not at enqueue time. A single shared
-   * periodic sweep checks `slot.inflight` deadlines while tasks are active,
-   * avoiding per-file `setTimeout`/`clearTimeout` churn.
+   * earliest-deadline timer sweeps `slot.inflight` deadlines while tasks are
+   * active, avoiding per-file `setTimeout`/`clearTimeout` churn.
    *
    * Returns `true` when the message was posted to the worker, or `false`
    * when `postMessage` threw synchronously (so `kickQueue` does not reuse
@@ -3127,7 +3202,7 @@ export class WorkerPool {
     };
     slot.inflight.set(taskId, pending);
     this.inflightCount++;
-    this.ensureTimeoutSweep();
+    this.ensureTimeoutSweep(pending.deadline);
 
     // postMessage can throw before the message is dispatched:
     //   - structuredClone failure (unserializable field in `task`)
@@ -3278,7 +3353,7 @@ export class WorkerPool {
           if (slot.crashCount < this.opts.retryCap) {
             slot.respawning = true;
           }
-          void terminateWorker(slot.worker);
+          void terminateWorker(slot.worker).catch(() => undefined);
         }
       }
       resolveOk({

@@ -380,11 +380,6 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
         });
         fs.copyFileSync(corePackage, path.join(root, 'package.json'));
         stageNative(root, true);
-        fs.cpSync(
-          path.dirname(require.resolve('picomatch/package.json')),
-          path.join(root, 'node_modules', 'picomatch'),
-          { recursive: true },
-        );
         const cfgDir = path.join(root, 'cfg');
         fs.mkdirSync(cfgDir);
         fs.copyFileSync(
@@ -496,11 +491,6 @@ try {
           );
         }
         stageNative(root, true);
-        fs.cpSync(
-          path.dirname(require.resolve('picomatch/package.json')),
-          path.join(root, 'node_modules', 'picomatch'),
-          { recursive: true },
-        );
         const cfgDir = path.join(root, 'cfg');
         fs.mkdirSync(cfgDir);
         fs.writeFileSync(path.join(cfgDir, 'local-plugin.mjs'), LOCAL_PLUGIN);

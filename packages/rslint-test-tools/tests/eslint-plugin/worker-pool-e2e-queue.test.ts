@@ -3469,7 +3469,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
       // Pre-refactor every queued task armed its deadline synchronously.
       // The queue model must dispatch only one task per worker and assign each
       // queued task's deadline only when a worker takes it, monitored by one
-      // shared periodic sweep timer that stops when idle.
+      // shared earliest-deadline sweep timer that stops when idle.
       const nonFiringTaskTimeoutMs = 24 * 60 * 60 * 1_000;
       const pool = new WorkerPool({
         configs: [],
@@ -3503,7 +3503,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
       }
       const originalDispatch = internals.dispatchToWorker;
       const sweepTimers: NodeJS.Timeout[] = [];
-      let perTaskSetTimeouts = 0;
+      let setIntervalCalls = 0;
       let dispatchCalls = 0;
       internals.dispatchToWorker = function (...args: unknown[]) {
         dispatchCalls++;
@@ -3514,18 +3514,18 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
           delay?: number,
           ...callbackArgs: any[]
         ) => {
-          if (delay === nonFiringTaskTimeoutMs) perTaskSetTimeouts++;
-          return originalSetTimeout(callback, delay, ...callbackArgs);
+          const handle = originalSetTimeout(callback, delay, ...callbackArgs);
+          handle.unref();
+          sweepTimers.push(handle);
+          return handle;
         }) as typeof setTimeout;
         globalThis.setInterval = ((
           callback: (...callbackArgs: any[]) => void,
           delay?: number,
           ...callbackArgs: any[]
         ) => {
-          const handle = originalSetInterval(callback, delay, ...callbackArgs);
-          handle.unref();
-          sweepTimers.push(handle);
-          return handle;
+          setIntervalCalls++;
+          return originalSetInterval(callback, delay, ...callbackArgs);
         }) as typeof setInterval;
         try {
           return originalDispatch.apply(this, args);
@@ -3538,7 +3538,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
       try {
         const resultsPromise = pool.lintBatch(tasks);
         expect(dispatchCalls).toBe(1);
-        expect(perTaskSetTimeouts).toBe(0);
+        expect(setIntervalCalls).toBe(0);
         expect(sweepTimers).toHaveLength(1);
         expect(internals.pendingQueue).toHaveLength(19);
         expect(slot.inflight.size).toBe(1);
@@ -3573,7 +3573,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
 
         const results = await resultsPromise;
         expect(dispatchCalls).toBe(20);
-        expect(perTaskSetTimeouts).toBe(0);
+        expect(setIntervalCalls).toBe(0);
         expect(sweepTimers).toHaveLength(1);
         expect(internals.timeoutSweepTimer).toBeUndefined();
         expect(
@@ -3590,7 +3590,7 @@ describe.skipIf(SKIP_WIN32_NAPI_TEARDOWN && process.platform === 'win32')(
         }
       } finally {
         internals.dispatchToWorker = originalDispatch;
-        for (const handle of sweepTimers) clearInterval(handle);
+        for (const handle of sweepTimers) clearTimeout(handle);
         await pool.shutdown();
       }
     });
