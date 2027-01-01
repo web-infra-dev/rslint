@@ -547,6 +547,9 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			}
 		}
 	}
+	if h != nil && h.wrapSourceFS != nil {
+		sourceFS = h.wrapSourceFS(sourceFS)
+	}
 	var programSession *loader.Session
 	if req.Fix {
 		programSession = loader.NewOverlaySession(sourceFS)
@@ -554,10 +557,14 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	} else {
 		programSession = loader.NewSession(sourceFS)
 	}
-	defer func() {
-		programSession.ReleaseBuildCache()
-		programSession.InvalidateSourceSnapshots()
-	}()
+	var releaseProgramSessionOnce sync.Once
+	releaseProgramSession := func() {
+		releaseProgramSessionOnce.Do(func() {
+			programSession.ReleaseBuildCache()
+			programSession.InvalidateSourceSnapshots()
+		})
+	}
+	defer releaseProgramSession()
 	// A plain API lint only needs type information when at least one target is
 	// selected. The stable target/config plan is reused while each source
 	// snapshot gets a fresh request-local Program generation.
@@ -809,10 +816,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	provider := &apiGenerationProvider{
 		initial: func(context.Context) (linter.Generation, error) {
 			if !req.Fix {
-				defer func() {
-					programSession.ReleaseBuildCache()
-					programSession.InvalidateSourceSnapshots()
-				}()
+				defer releaseProgramSession()
 			}
 			binding, err := buildBinding(programSession)
 			if err != nil {
@@ -914,7 +918,22 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 					},
 				)
 			}
-			lintLoader.ReleaseSnapshotsWhenComplete(loads, programSession)
+			if len(loads) > 0 {
+				var remaining atomic.Int32
+				remaining.Store(int32(len(loads)))
+				for index := range loads {
+					loadFn := loads[index].Load
+					var finished atomic.Bool
+					loads[index].Load = func() (loader.LoadResult, error) {
+						defer func() {
+							if !finished.Swap(true) && remaining.Add(-1) == 0 {
+								releaseProgramSession()
+							}
+						}()
+						return loadFn()
+					}
+				}
+			}
 			return lintLoader.GenerationLoads(loads, programSession.FS(), generationForBinding), nil
 		}
 	}
@@ -946,8 +965,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		pipelineRequest = linter.NewLintRequest(provider, policy, dispatch)
 	}
 	pipelineResult, err := linter.RunPipeline(ctx, pipelineRequest)
-	programSession.ReleaseBuildCache()
-	programSession.InvalidateSourceSnapshots()
+	releaseProgramSession()
 	for _, pluginRecord := range pipelineResult.PluginOutcomes() {
 		reportEslintPluginDispatchOutcome(linter.EslintPluginDispatchOutcome{
 			Notices:       pluginRecord.Notices,

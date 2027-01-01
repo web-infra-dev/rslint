@@ -3879,6 +3879,194 @@ func TestHandleLint_SingleProjectLocalReconciliationReusesUnchangedASTs(t *testi
 	}
 }
 
+type nextSourceFSCountingVFS struct {
+	vfs.FS
+	renewals *atomic.Int32
+}
+
+var (
+	_ hostfs.SourceView               = (*nextSourceFSCountingVFS)(nil)
+	_ hostfs.SourceSnapshotFSProvider = (*nextSourceFSCountingVFS)(nil)
+	_ utils.BOMSource                 = (*nextSourceFSCountingVFS)(nil)
+)
+
+func (f *nextSourceFSCountingVFS) SourceSnapshotFS() vfs.FS { return f.FS }
+
+func (f *nextSourceFSCountingVFS) ReadSourceBOM(path string) (bool, error) {
+	return utils.ReadSourceBOM(f.FS, path)
+}
+
+func (f *nextSourceFSCountingVFS) InvalidateSourceFS(timestampsOnly bool) {
+	hostfs.InvalidateSourceFS(f.FS, timestampsOnly)
+}
+
+func (f *nextSourceFSCountingVFS) NextSourceFS() vfs.FS {
+	f.renewals.Add(1)
+	return &nextSourceFSCountingVFS{
+		FS:       hostfs.NextSourceFS(f.FS),
+		renewals: f.renewals,
+	}
+}
+
+func TestHandleLint_SingleSourceGenerationRenewalOnCleanup(t *testing.T) {
+	t.Run("lint_two_files_zero_rules", func(t *testing.T) {
+		root := t.TempDir()
+		aPath := filepath.Join(root, "a.ts")
+		bPath := filepath.Join(root, "b.ts")
+		writeProgramTestFiles(t, root, map[string]string{
+			"a.ts": "export const a = 1;\n",
+			"b.ts": "export const b = 2;\n",
+		})
+
+		var renewals atomic.Int32
+		handler := &Handler{
+			wrapSourceFS: func(fs vfs.FS) vfs.FS {
+				return &nextSourceFSCountingVFS{FS: fs, renewals: &renewals}
+			},
+		}
+		resp, err := handler.HandleLintWithContext(t.Context(), api.LintRequest{
+			Files:            []string{aPath, bPath},
+			WorkingDirectory: root,
+			ConfigDirectory:  root,
+			Config:           json.RawMessage(`[{"files":["**/*.ts"]}]`),
+			FileContents: map[string]string{
+				aPath: "export const a = 10;\n",
+				bPath: "export const b = 20;\n",
+			},
+			Fix: false,
+		}, nil)
+		if err != nil {
+			t.Fatalf("HandleLintWithContext: %v", err)
+		}
+		if len(resp.LintedFiles) != 2 || len(resp.Diagnostics) != 0 {
+			t.Fatalf("resp = (files=%v, diags=%d), want 2 files and 0 diagnostics", resp.LintedFiles, len(resp.Diagnostics))
+		}
+		if got := renewals.Load(); got != 1 {
+			t.Fatalf("NextSourceFS renewals = %d, want 1", got)
+		}
+	})
+
+	t.Run("fix_no_edits_two_files_zero_rules", func(t *testing.T) {
+		root := t.TempDir()
+		aPath := filepath.Join(root, "a.ts")
+		bPath := filepath.Join(root, "b.ts")
+		writeProgramTestFiles(t, root, map[string]string{
+			"a.ts": "export const a = 1;\n",
+			"b.ts": "export const b = 2;\n",
+		})
+
+		var renewals atomic.Int32
+		handler := &Handler{
+			wrapSourceFS: func(fs vfs.FS) vfs.FS {
+				return &nextSourceFSCountingVFS{FS: fs, renewals: &renewals}
+			},
+		}
+		resp, err := handler.HandleLintWithContext(t.Context(), api.LintRequest{
+			Files:            []string{aPath, bPath},
+			WorkingDirectory: root,
+			ConfigDirectory:  root,
+			Config:           json.RawMessage(`[{"files":["**/*.ts"]}]`),
+			FileContents: map[string]string{
+				aPath: "export const a = 10;\n",
+				bPath: "export const b = 20;\n",
+			},
+			Fix: true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("HandleLintWithContext: %v", err)
+		}
+		if len(resp.LintedFiles) != 2 || len(resp.Diagnostics) != 0 {
+			t.Fatalf("resp = (files=%v, diags=%d), want 2 files and 0 diagnostics", resp.LintedFiles, len(resp.Diagnostics))
+		}
+		if got := renewals.Load(); got != 1 {
+			t.Fatalf("NextSourceFS renewals = %d, want 1", got)
+		}
+	})
+
+	t.Run("streamed_multi_project_lint_zero_rules", func(t *testing.T) {
+		root := t.TempDir()
+		pFile := filepath.Join(root, "p", "a.ts")
+		qFile := filepath.Join(root, "q", "b.ts")
+		writeProgramTestFiles(t, root, map[string]string{
+			"p/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+			"p/a.ts":          "export const a = 1;\n",
+			"q/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+			"q/b.ts":          "export const b = 2;\n",
+		})
+
+		var renewals atomic.Int32
+		var generationBindings atomic.Int32
+		handler := &Handler{
+			wrapSourceFS: func(fs vfs.FS) vfs.FS {
+				return &nextSourceFSCountingVFS{FS: fs, renewals: &renewals}
+			},
+			onGenerationBinding: func(int) {
+				generationBindings.Add(1)
+			},
+		}
+		resp, err := handler.HandleLintWithContext(t.Context(), api.LintRequest{
+			Files:            []string{pFile, qFile},
+			WorkingDirectory: root,
+			ConfigDirectory:  root,
+			Config: json.RawMessage(`[{
+				"files":["**/*.ts"],
+				"languageOptions":{"parserOptions":{"project":["./p/tsconfig.json","./q/tsconfig.json"]}}
+			}]`),
+			FileContents: map[string]string{
+				pFile: "export const a = 10;\n",
+				qFile: "export const b = 20;\n",
+			},
+			Fix: false,
+		}, nil)
+		if err != nil {
+			t.Fatalf("HandleLintWithContext: %v", err)
+		}
+		if len(resp.LintedFiles) != 2 || len(resp.Diagnostics) != 0 {
+			t.Fatalf("resp = (files=%v, diags=%d), want 2 files and 0 diagnostics", resp.LintedFiles, len(resp.Diagnostics))
+		}
+		if got := generationBindings.Load(); got != 2 {
+			t.Fatalf("onGenerationBinding calls = %d, want 2 (streamed multi-project path)", got)
+		}
+		if got := renewals.Load(); got != 1 {
+			t.Fatalf("NextSourceFS renewals = %d, want 1", got)
+		}
+	})
+
+	t.Run("canceled_context_still_cleans_up_once", func(t *testing.T) {
+		root := t.TempDir()
+		aPath := filepath.Join(root, "a.ts")
+		writeProgramTestFiles(t, root, map[string]string{
+			"a.ts": "export const a = 1;\n",
+		})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		var renewals atomic.Int32
+		handler := &Handler{
+			wrapSourceFS: func(fs vfs.FS) vfs.FS {
+				return &nextSourceFSCountingVFS{FS: fs, renewals: &renewals}
+			},
+		}
+		_, err := handler.HandleLintWithContext(ctx, api.LintRequest{
+			Files:            []string{aPath},
+			WorkingDirectory: root,
+			ConfigDirectory:  root,
+			Config:           json.RawMessage(`[{"files":["**/*.ts"]}]`),
+			FileContents: map[string]string{
+				aPath: "export const a = 10;\n",
+			},
+			Fix: false,
+		}, nil)
+		if err == nil {
+			t.Fatal("expected error for canceled context")
+		}
+		if got := renewals.Load(); got != 1 {
+			t.Fatalf("NextSourceFS renewals on canceled context = %d, want 1", got)
+		}
+	})
+}
+
 func BenchmarkScopedOverrideVFS_FourProjectsLargeOverlay(b *testing.B) {
 	root := tspath.NormalizePath(b.TempDir())
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
