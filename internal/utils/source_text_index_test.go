@@ -1123,7 +1123,7 @@ func TestSourceTextIndex_HotTokensAndTwoByteSyntax(t *testing.T) {
 		}
 	})
 
-	t.Run("pre-filter slot probe saturation and JSX bit packing", func(t *testing.T) {
+	t.Run("pre-filter slot probe saturation and JSX state", func(t *testing.T) {
 		t.Parallel()
 		var nilSlot *rule.FilePreFilterSlot
 		if got := bumpPreFilterProbes(nilSlot, 3); got != 0 {
@@ -1212,17 +1212,46 @@ func TestSourceTextIndex_HotTokensAndTwoByteSyntax(t *testing.T) {
 
 	t.Run("mayOverflowFloat64 parity", func(t *testing.T) {
 		t.Parallel()
-		if mayOverflowFloat64(`foo.eval(); bar.enter();`) {
-			t.Fatal("property accesses like foo.eval() must not trigger float64 overflow candidate")
+		for _, nonOverflow := range []string{
+			`foo.eval(); bar.enter();`,
+			`const a = 0x1e+5;`,
+			`const b = 0x` + strings.Repeat("1", 100) + `z` + strings.Repeat("2", 160) + `;`,
+			`const c = 0x` + strings.Repeat("0", 255) + `;`,
+		} {
+			if mayOverflowFloat64(nonOverflow) {
+				t.Fatalf("mayOverflowFloat64(%q) = true, want false", nonOverflow)
+			}
 		}
 		for _, src := range []string{
 			`1e400`, `1.e+400`, `.5e-400`,
 			`0x` + strings.Repeat("f_", 255) + `f`,
+			`0x` + strings.Repeat("0", 128) + strings.Repeat("a", 128),
 			`2` + strings.Repeat("_0", 308),
 		} {
 			if !mayOverflowFloat64(src) {
 				t.Fatalf("mayOverflowFloat64(%q) = false, want true", src)
 			}
+		}
+
+		// Verify hex mode resets the digit run on 0x and tracks hex digits cleanly.
+		var st floatOverflowState
+		st = st.stepDigit() // '0'
+		if st.digits != 1 || st.inHex {
+			t.Fatalf("after '0': %+v", st)
+		}
+		st = st.stepNonDigitIdent("0x123z", 1, '0') // 'x'
+		if !st.inHex || st.digits != 0 {
+			t.Fatalf("after 'x': %+v", st)
+		}
+		st = st.stepDigit() // '1'
+		st = st.stepDigit() // '2'
+		st = st.stepDigit() // '3'
+		if !st.inHex || st.digits != 3 {
+			t.Fatalf("after hex digits '123': %+v, want inHex=true digits=3", st)
+		}
+		st = st.stepNonDigitIdent("0x123z", 5, '3') // 'z' exits hex mode and clears digits
+		if st.inHex || st.digits != 0 {
+			t.Fatalf("after 'z': %+v, want inHex=false digits=0", st)
 		}
 	})
 }

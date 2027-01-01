@@ -101,8 +101,9 @@ func (ctx RuleContext) FileCache() *FileCache {
 // semantics (index type, probe counters, and memoized flags) decoupled from
 // package rule.
 type FilePreFilterSlot struct {
-	Value any
-	State uint32
+	Value    any
+	Probes   uint16
+	JSXState uint8
 }
 
 // PreFilterSlot returns the inline lexical pre-filter slot on FileCache, or
