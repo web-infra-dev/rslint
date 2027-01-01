@@ -35,3 +35,65 @@ impl<T: napi::bindgen_prelude::ToNapiValue> napi::bindgen_prelude::ToNapiValue f
         }
     }
 }
+
+// cspell:ignore typedarray arraybuffer
+fn typed_array_type_name(ty: napi::sys::napi_typedarray_type) -> &'static str {
+    if ty == napi::sys::TypedarrayType::uint8_array {
+        "Uint8Array"
+    } else if ty == napi::sys::TypedarrayType::int32_array {
+        "Int32Array"
+    } else {
+        "TypedArray"
+    }
+}
+
+/// Extract raw pointer and element count from a TypedArray without constructing
+/// Rust slices over potentially shared (`SharedArrayBuffer`) backing memory.
+///
+/// When `require_array_buffer` is true, rejects `SharedArrayBuffer`-backed
+/// views so the caller can rely on exclusive single-isolate access for the
+/// duration of the synchronous N-API call.
+pub(crate) unsafe fn typed_array_raw(
+    env: napi::sys::napi_env,
+    value: napi::sys::napi_value,
+    expected_type: napi::sys::napi_typedarray_type,
+    require_array_buffer: bool,
+    label: &str,
+) -> napi::Result<(*mut u8, usize)> {
+    let type_name = typed_array_type_name(expected_type);
+    let mut ty = expected_type;
+    let mut len: usize = 0;
+    let mut data = std::ptr::null_mut();
+    let mut ab = std::ptr::null_mut();
+    let mut byte_offset: usize = 0;
+    napi::check_status!(
+        napi::sys::napi_get_typedarray_info(
+            env,
+            value,
+            &mut ty,
+            &mut len,
+            &mut data,
+            &mut ab,
+            &mut byte_offset,
+        ),
+        "expected {type_name} for {label}"
+    )?;
+    if ty != expected_type {
+        return Err(napi::Error::from_reason(format!(
+            "{label} must be a {type_name}"
+        )));
+    }
+    if require_array_buffer {
+        let mut is_ab = false;
+        napi::check_status!(
+            napi::sys::napi_is_arraybuffer(env, ab, &mut is_ab),
+            "failed to inspect backing storage for {label}"
+        )?;
+        if !is_ab {
+            return Err(napi::Error::from_reason(format!(
+                "{label} must be backed by an ArrayBuffer"
+            )));
+        }
+    }
+    Ok((data.cast::<u8>(), len))
+}

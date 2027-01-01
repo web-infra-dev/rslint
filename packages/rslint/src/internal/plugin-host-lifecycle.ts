@@ -1,3 +1,20 @@
+import type { RpcHostChannel } from '../ipc/index.js';
+
+export type RpcChannelProvider =
+  RpcHostChannel | (() => Promise<RpcHostChannel | undefined>);
+
+export interface CreatePluginLintHostOptions {
+  onLog?: (record: {
+    level: string;
+    source: 'plugin' | 'runner';
+    text: string;
+  }) => void;
+  singleThreaded?: boolean;
+  rpcChannel?: RpcChannelProvider;
+  onPrewarmReady?: (prewarm: (expectedFiles: number) => void) => void;
+  signal?: AbortSignal;
+}
+
 export interface ManagedPluginHost {
   shutdown(): Promise<void>;
 }

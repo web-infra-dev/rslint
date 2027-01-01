@@ -13,8 +13,7 @@
  * A `.node` addon is CommonJS-only — ESM cannot `import` it — so we load it via
  * `createRequire(import.meta.url)`. The package name is computed at runtime, so
  * rspack can't statically follow the `require`; the binary stays external
- * (intended — a `.node` can't be bundled). Same `createRequire` pattern the
- * worker already uses for `os.cpus()` in worker-pool.ts.
+ * (intended — a `.node` can't be bundled).
  */
 import { createRequire } from 'node:module';
 

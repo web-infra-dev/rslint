@@ -8,6 +8,7 @@ import {
 } from '../config/config-loader.js';
 import type { IpcAttachment, RpcHostChannel } from '../ipc/index.js';
 import type {
+  CreatePluginLintHostOptions,
   ManagedPluginHost,
   PluginHostLifecycle,
 } from '../internal/plugin-host-lifecycle.js';
@@ -20,13 +21,20 @@ export interface PluginLintHost extends ManagedPluginHost {
     attachments?: readonly IpcAttachment[],
     typeServices?: InternalTypeServiceHostTransport,
   ): Promise<unknown>;
+  prewarm?(expectedFiles: number): void;
 }
 
-type CreatePluginLintHost = (
+export type { CreatePluginLintHostOptions };
+
+export type CreatePluginLintHost = (
   configs: PluginConfigDescriptor[],
-  onLog?: (record: { level: string; source: string; text: string }) => void,
+  options?: CreatePluginLintHostOptions,
+) => Promise<PluginLintHost>;
+
+type PublicCreatePluginLintHost = (
+  configs: PluginConfigDescriptor[],
+  onLog?: CreatePluginLintHostOptions['onLog'],
   singleThreaded?: boolean,
-  rpcChannel?: RpcHostChannel | (() => Promise<RpcHostChannel | undefined>),
 ) => Promise<PluginLintHost>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -34,7 +42,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isPluginHostFactoryModule(value: unknown): value is {
-  createPluginLintHost: CreatePluginLintHost;
+  createPluginLintHost: PublicCreatePluginLintHost;
   createPluginLintHostWithRpc?: CreatePluginLintHost;
 } {
   return isRecord(value) && typeof value.createPluginLintHost === 'function';
@@ -65,10 +73,34 @@ export async function loadPluginHostFactory(): Promise<CreatePluginLintHost> {
         'rslint ESLint-plugin entry does not export createPluginLintHost',
       );
     }
-    return module.createPluginLintHostWithRpc ?? module.createPluginLintHost;
-  })();
-  const factory = await pluginHostFactoryPromise;
-  return factory;
+    if (typeof module.createPluginLintHostWithRpc === 'function') {
+      return module.createPluginLintHostWithRpc;
+    }
+    return async (
+      configs: PluginConfigDescriptor[],
+      options?: CreatePluginLintHostOptions,
+    ) =>
+      module.createPluginLintHost(
+        configs,
+        options?.onLog,
+        options?.singleThreaded,
+      );
+  })().catch((error: unknown) => {
+    pluginHostFactoryPromise = undefined;
+    throw error;
+  });
+  return pluginHostFactoryPromise;
+}
+
+export interface StageNativeConfigActivationOptions {
+  onLog: (record: { level: string; source: string; text: string }) => void;
+  isClosing: () => boolean;
+  lifecycle?: Pick<
+    PluginHostLifecycle<PluginLintHost>,
+    'trackBuild' | 'stage' | 'shutdown'
+  >;
+  getRpcChannel?: () => Promise<RpcHostChannel | undefined>;
+  signal?: AbortSignal;
 }
 
 /**
@@ -82,39 +114,31 @@ export async function stageNativeConfigActivation(
   configHost: ConfigModuleHost,
   request: ActivateConfigsRequest,
   getPluginHostFactory: () => Promise<CreatePluginLintHost>,
-  onLog: (record: { level: string; source: string; text: string }) => void,
-  isClosing: () => boolean,
-  lifecycle?: Pick<
-    PluginHostLifecycle<PluginLintHost>,
-    'trackBuild' | 'stage' | 'shutdown'
-  >,
-  getRpcChannel?: () => Promise<RpcHostChannel | undefined>,
+  options: StageNativeConfigActivationOptions,
 ): Promise<{
   activation: ActivateConfigsResponse;
   pluginHost: PluginLintHost | null;
 }> {
+  const { onLog, isClosing, lifecycle, getRpcChannel, signal } = options;
   let pluginHost: PluginLintHost | null = null;
   try {
     const activation = await configHost.activateConfigs(
       request,
-      undefined,
+      signal,
       async (candidate) => {
         if (candidate.pluginConfigs.length === 0) return;
         if (isClosing()) throw new Error('rslint service is closing');
         const createPluginLintHost = await getPluginHostFactory();
         if (isClosing()) throw new Error('rslint service is closing');
-        const rpcOpener = getRpcChannel
+        const rpcChannel = getRpcChannel
           ? async () => (isClosing() ? undefined : getRpcChannel())
           : undefined;
         const build = (async () => {
-          const host = rpcOpener
-            ? await createPluginLintHost(
-                candidate.pluginConfigs,
-                onLog,
-                undefined,
-                rpcOpener,
-              )
-            : await createPluginLintHost(candidate.pluginConfigs, onLog);
+          const host = await createPluginLintHost(candidate.pluginConfigs, {
+            onLog,
+            rpcChannel,
+            signal,
+          });
           lifecycle?.stage(host);
           return host;
         })();

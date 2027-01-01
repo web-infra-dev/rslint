@@ -50,7 +50,9 @@ function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
  * (excluding pooled `Buffer` slab slices, subarray views, `SharedArrayBuffer`s,
  * and empty views).
  */
-export function isTransferableStandaloneBuffer(buf: Uint8Array): boolean {
+export function isTransferableStandaloneBuffer(
+  buf: Uint8Array,
+): buf is Uint8Array<ArrayBuffer> {
   return (
     buf.byteOffset === 0 &&
     buf.byteLength > 0 &&

@@ -688,36 +688,36 @@ function lintFileBody(
       continue;
     }
     const { rule: ruleAny, config } = slot;
-    const ctx = createRuleContext({
-      ruleName,
-      filePath: fileInput.filePath,
-      cwd: prepared ? context.cwd : context.seed.cwd,
-      userOptions: config.options ?? [],
-      sharedJsonOptions: prepared,
-      plainUserOptions: slot.plainUserOptions,
-      schema: ruleAny.meta?.schema as never,
-      defaultOptions: ruleAny.meta?.defaultOptions,
-      settings: fileInput.settings ?? {},
-      // Forward `languageOptions` as-is. The wire shape mirrors
-      // ESLint v10 exactly — `ecmaVersion` / `sourceType` / `globals`
-      // at the top level, parser-specific `ecmaFeatures` nested under
-      // `parserOptions` — so plugin rules reading
-      // `ctx.languageOptions.ecmaVersion` or
-      // `ctx.languageOptions.parserOptions.ecmaFeatures.jsx` see the
-      // exact same paths they would in ESLint itself (FileContext in
-      // ESLint just stores the reference unchanged).
-      languageOptions,
-      text: sourceText,
-      lsoCache: lso,
-      sourceCode: sharedSourceCode,
-      messages: ruleAny.meta?.messages,
-      collectFixes: fileInput.collectFixes,
-      suggestionsMode: fileInput.suggestionsMode,
-    });
-
+    let ctx: RuleContext;
     let returnedListeners: Record<string, ListenerFn | ListenerFn[]>;
     const createStart = ruleTimes ? performance.now() : 0;
     try {
+      ctx = createRuleContext({
+        ruleName,
+        filePath: fileInput.filePath,
+        cwd: prepared ? context.cwd : context.seed.cwd,
+        userOptions: config.options ?? [],
+        sharedJsonOptions: prepared,
+        plainUserOptions: slot.plainUserOptions,
+        schema: ruleAny.meta?.schema as never,
+        defaultOptions: ruleAny.meta?.defaultOptions,
+        settings: fileInput.settings ?? {},
+        // Forward `languageOptions` as-is. The wire shape mirrors
+        // ESLint v10 exactly — `ecmaVersion` / `sourceType` / `globals`
+        // at the top level, parser-specific `ecmaFeatures` nested under
+        // `parserOptions` — so plugin rules reading
+        // `ctx.languageOptions.ecmaVersion` or
+        // `ctx.languageOptions.parserOptions.ecmaFeatures.jsx` see the
+        // exact same paths they would in ESLint itself (FileContext in
+        // ESLint just stores the reference unchanged).
+        languageOptions,
+        text: sourceText,
+        lsoCache: lso,
+        sourceCode: sharedSourceCode,
+        messages: ruleAny.meta?.messages,
+        collectFixes: fileInput.collectFixes,
+        suggestionsMode: fileInput.suggestionsMode,
+      });
       returnedListeners = ruleAny.create?.(ctx) ?? {};
     } catch (err) {
       if (err instanceof FrameCancelled) throw err;
