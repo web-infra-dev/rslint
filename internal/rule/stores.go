@@ -56,7 +56,7 @@ func (s *CommentStore) InRange(start, end int) []*ast.CommentRange {
 	last := first + sort.Search(len(comments)-first, func(i int) bool {
 		return comments[first+i].Pos() >= end
 	})
-	return comments[first:last]
+	return comments[first:last:last]
 }
 
 // HasInRange reports whether any comment overlaps the half-open source span

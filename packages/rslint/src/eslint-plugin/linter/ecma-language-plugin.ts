@@ -930,11 +930,18 @@ function lintFileBody(
     const toByte = (pos: number): number => mapper.toByte(clamp(pos));
     const convertFix = (fix: DiagnosticFix): DiagnosticFix => {
       const sourceParts = takeFixParts(fix);
-      let start = clamp(fix.range[0]),
+      // Preserve ESLint's `[-1, end]` BOM-removal sentinel (e.g. `[-1, 0]`
+      // from `unicode-bom`) without clamping -1 to 0 or indexing `toByte(-1)`.
+      const isBomRemoval =
+        fix.range[0] === -1 &&
+        Number.isFinite(fix.range[1]) &&
+        fix.range[1] >= 0;
+      let start = isBomRemoval ? 0 : clamp(fix.range[0]),
         end = clamp(fix.range[1]);
       // Byte ranges cannot split a scalar. Carry its retained UTF-16 half
       // in the replacement text and expand the range to the scalar edges.
-      const prefix = mapper.isSplitScalar(start) ? sourceText[--start] : '';
+      const prefix =
+        !isBomRemoval && mapper.isSplitScalar(start) ? sourceText[--start] : '';
       const suffix = mapper.isSplitScalar(end) ? sourceText[end++] : '';
       let parts: FixTextPart[] | undefined;
       if (hasParsedUtf16ToByte && sourceParts) {
@@ -981,7 +988,7 @@ function lintFileBody(
         '\ufffd',
       );
       const range: [number, number] = [
-        mapper.toByte(start),
+        isBomRemoval ? -1 : mapper.toByte(start),
         mapper.toByte(end),
       ];
       // Plugin fixes may be frozen, shared or carry arbitrary metadata.

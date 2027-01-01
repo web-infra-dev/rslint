@@ -1,6 +1,7 @@
 package program_test
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -200,4 +201,68 @@ func programCacheTestProgram(t *testing.T) *compiler.Program {
 		t.Fatalf("CreateProgramFromOptions: %v", err)
 	}
 	return raw
+}
+
+func TestProgramNilContextDiagnosticsNormalization(t *testing.T) {
+	files := map[string]string{
+		"/nil-ctx/index.ts": `export const value: number = "bad";`,
+	}
+	for _, isolatedDecl := range []bool{false, true} {
+		name := "default"
+		if isolatedDecl {
+			name = "isolatedDeclarations"
+		}
+		t.Run(name, func(t *testing.T) {
+			opts := &core.CompilerOptions{
+				SkipLibCheck: core.TSTrue,
+				Declaration:  core.TSTrue,
+			}
+			if isolatedDecl {
+				opts.IsolatedDeclarations = core.TSTrue
+			}
+			fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+			host := hostfs.CreateCompilerHost("/nil-ctx", fs)
+			raw, err := hostfs.CreateProgramFromOptions(true, opts, []string{"/nil-ctx/index.ts"}, host)
+			if err != nil {
+				t.Fatalf("CreateProgramFromOptions: %v", err)
+			}
+			prog := lintprogram.NewFromCompiler(raw)
+			sf := prog.GetSourceFile("/nil-ctx/index.ts")
+			if sf == nil {
+				t.Fatal("source file not found")
+			}
+
+			//nolint:staticcheck // Deliberately testing nil context normalization.
+			noEmit := prog.NoEmitDiagnostics(nil)
+			if len(noEmit) == 0 {
+				t.Fatal("NoEmitDiagnostics(nil) returned 0 diagnostics, want type error")
+			}
+
+			queries := prog.CompilerQueries()
+			for _, kind := range []lintprogram.DiagnosticKind{
+				lintprogram.ConfigFileParsingDiagnostics,
+				lintprogram.OptionsDiagnostics,
+				lintprogram.GlobalDiagnostics,
+				lintprogram.SyntacticDiagnostics,
+				lintprogram.SemanticDiagnostics,
+				lintprogram.DeclarationDiagnostics,
+			} {
+				//nolint:staticcheck // Deliberately testing nil context normalization.
+				_ = queries.Diagnostics(nil, kind, nil)
+				//nolint:staticcheck // Deliberately testing nil context normalization.
+				_ = queries.Diagnostics(nil, kind, sf)
+			}
+			// Also confirm SemanticDiagnostics(nil, ...) returns the expected error.
+			//nolint:staticcheck // Deliberately testing nil context normalization.
+			if diags := queries.Diagnostics(nil, lintprogram.SemanticDiagnostics, nil); len(diags) == 0 {
+				t.Fatal("CompilerQueries().Diagnostics(nil, SemanticDiagnostics, nil) returned 0 diagnostics")
+			}
+			// Canceled context still short-circuits cleanly.
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if diags := prog.NoEmitDiagnostics(ctx); len(diags) != 0 {
+				t.Fatalf("NoEmitDiagnostics(canceled) returned %d diagnostics, want 0", len(diags))
+			}
+		})
+	}
 }

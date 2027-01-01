@@ -141,9 +141,16 @@ func LineTerminatorSequenceAt(text string, pos int) string {
 func SkipLeadingWhitespace(text string, low, high int) int {
 	if low < 0 {
 		low = 0
+	} else if low > len(text) {
+		low = len(text)
 	}
-	if high > len(text) {
+	if high < 0 {
+		high = 0
+	} else if high > len(text) {
 		high = len(text)
+	}
+	if low >= high {
+		return high
 	}
 	p := low
 	for p < high {
@@ -154,7 +161,7 @@ func SkipLeadingWhitespace(text string, low, high int) int {
 			p++
 			continue
 		}
-		r, size := utf8.DecodeRuneInString(text[p:])
+		r, size := utf8.DecodeRuneInString(text[p:high])
 		if size == 0 || r == utf8.RuneError || !IsTriviaWhitespaceRune(r) {
 			return p
 		}
@@ -181,9 +188,16 @@ func SkipLeadingWhitespace(text string, low, high int) int {
 func SkipTrailingWhitespace(text string, low, high int) int {
 	if low < 0 {
 		low = 0
+	} else if low > len(text) {
+		low = len(text)
 	}
-	if high > len(text) {
+	if high < 0 {
+		high = 0
+	} else if high > len(text) {
 		high = len(text)
+	}
+	if low >= high {
+		return low
 	}
 	p := high
 	for p > low {
@@ -196,7 +210,7 @@ func SkipTrailingWhitespace(text string, low, high int) int {
 			continue
 		}
 		// Slow path: decode the previous rune.
-		r, size := utf8.DecodeLastRuneInString(text[:p])
+		r, size := utf8.DecodeLastRuneInString(text[low:p])
 		if size == 0 || r == utf8.RuneError || !IsTriviaWhitespaceRune(r) {
 			return p
 		}

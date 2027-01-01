@@ -82,6 +82,9 @@ export class RSLintService {
     }
 
     return this.enqueue(async () => {
+      if (this.closeRequested) {
+        throw new Error('rslint service is closing');
+      }
       const hasLoadConfigs = Boolean(handlers.loadConfigs);
       const hasActivateConfigs = Boolean(handlers.activateConfigs);
       if (hasLoadConfigs !== hasActivateConfigs) {
@@ -160,6 +163,9 @@ export class RSLintService {
     }
 
     return this.enqueue(async () => {
+      if (this.closeRequested) {
+        throw new Error('rslint service is closing');
+      }
       const response = await this.getAstInfoExclusive(options);
       return response;
     });

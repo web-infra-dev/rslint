@@ -685,7 +685,7 @@ func (g *sourceSnapshotGeneration) lookup(fileName string) (sourceSnapshot, bool
 	if g == nil {
 		return sourceSnapshot{}, false
 	}
-	if g.base != nil && !g.overlay.HasVirtualFile(fileName) {
+	for g.base != nil && !g.overlay.HasVirtualFile(fileName) {
 		g = g.base
 	}
 	if value, ok := g.entries.Load(fileName); ok {
@@ -734,7 +734,7 @@ func (c *ParseCache) acquireSourceSnapshot(
 	path tspath.RootedFilePath,
 ) (sourceSnapshot, bool) {
 	fileName := path.AsString()
-	if generation.base != nil && !generation.overlay.HasVirtualFile(fileName) {
+	for generation.base != nil && !generation.overlay.HasVirtualFile(fileName) {
 		generation = generation.base
 	}
 	for {

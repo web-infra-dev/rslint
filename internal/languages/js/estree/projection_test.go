@@ -295,31 +295,73 @@ func TestProjectionCancellationAndFailure(t *testing.T) {
 	if data, err := builder.Build(ctx, source("/file.ts", "const x = 1"), Options{SourceType: "module"}); data != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled build = %v/%v", data, err)
 	}
-	for _, mode := range []string{"panic", "cancel"} {
+	for _, mode := range []string{"panic", "error", "cancel"} {
 		t.Run("allocator "+mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			data, err := builder.BuildInto(ctx, source("/file.ts", "const text = 'staged string';"), Options{SourceType: "module"}, func(size int) []byte {
-				if mode == "panic" {
-					panic("output allocator failure")
+			allocErr := errors.New("output allocator error")
+			var data []byte
+			var err error
+			var panicked any
+			func() {
+				defer func() { panicked = recover() }()
+				data, err = builder.BuildInto(ctx, source("/file.ts", "const text = 'staged string';"), Options{SourceType: "module"}, func(size int) ([]byte, error) {
+					switch mode {
+					case "panic":
+						panic("output allocator failure")
+					case "error":
+						return nil, allocErr
+					default:
+						cancel()
+						return make([]byte, size), nil
+					}
+				})
+			}()
+			switch mode {
+			case "panic":
+				if panicked != "output allocator failure" {
+					t.Fatalf("allocator panic = %v, want re-panicked sentinel", panicked)
 				}
-				cancel()
-				return make([]byte, size)
-			})
-			if data != nil || err == nil || (mode == "cancel" && !errors.Is(err, context.Canceled)) {
-				t.Fatalf("allocator %s = %v/%v", mode, data, err)
+			case "error":
+				if data != nil || !errors.Is(err, allocErr) {
+					t.Fatalf("allocator error = %v/%v, want %v", data, err, allocErr)
+				}
+			case "cancel":
+				if data != nil || !errors.Is(err, context.Canceled) {
+					t.Fatalf("allocator cancel = %v/%v, want context.Canceled", data, err)
+				}
 			}
 			assertClearedProjectionStrings(t, &builder)
 		})
 	}
+	t.Run("nil context", func(t *testing.T) {
+		// Cover both UTF-16 offset indexing (multi-byte runes) and token scanning (>1024 tokens).
+		code := "const café = '世界😀';\n" + strings.Repeat("const a = 1 + 2;\n", 200)
+		//nolint:staticcheck // Deliberately testing nil context tolerance.
+		data, err := builder.Build(nil, source("/nil-ctx.ts", code), Options{SourceType: "module"})
+		if err != nil || len(data) == 0 {
+			t.Fatalf("Build(nil ctx) = (%d bytes, %v), want valid frame", len(data), err)
+		}
+	})
+	t.Run("unexpected runtime panic propagates", func(t *testing.T) {
+		var panicked any
+		func() {
+			defer func() { panicked = recover() }()
+			_, _ = builder.Build(context.Background(), nil, Options{SourceType: "module"})
+		}()
+		if panicked == nil {
+			t.Fatal("expected nil SourceFile dereference to panic instead of returning a projection error")
+		}
+		assertClearedProjectionStrings(t, &builder)
+	})
 	t.Run("cancel while encoding strings", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		probe := &cancelOnProjectionCheck{Context: ctx, cancel: cancel, remaining: 1 << 30}
 		text := "const text = '" + strings.Repeat(`\u4e16\u754c\uD83D\uDE00`, 8192) + "';"
-		data, err := builder.BuildInto(probe, source("/file.ts", text), Options{SourceType: "module"}, func(size int) []byte {
+		data, err := builder.BuildInto(probe, source("/file.ts", text), Options{SourceType: "module"}, func(size int) ([]byte, error) {
 			probe.remaining = 8
-			return make([]byte, size)
+			return make([]byte, size), nil
 		})
 		if data != nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("string encoding cancellation = %v/%v", data, err)
@@ -782,8 +824,8 @@ func TestProjectionCallerOwnedOutput(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := builder.BuildInto(context.Background(), file, options, func(size int) []byte {
-			return buffer[:size]
+		got, err := builder.BuildInto(context.Background(), file, options, func(size int) ([]byte, error) {
+			return buffer[:size], nil
 		})
 		if err != nil {
 			t.Fatal(err)

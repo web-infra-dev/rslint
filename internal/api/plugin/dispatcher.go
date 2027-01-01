@@ -42,6 +42,7 @@ func (d apiPluginDispatcher) OpenBatch(ctx context.Context) (*linter.EslintPlugi
 	batch := &linter.EslintPluginBatch{Release: func() { _ = output.Close() }}
 	if output.Shared() {
 		batch.Allocate = output.Allocate
+		batch.TryAllocate = output.TryAllocate
 		batch.Discard = output.Discard
 	}
 	batch.Dispatch = func(reqCtx context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {

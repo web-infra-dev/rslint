@@ -65,27 +65,36 @@ func (c *Channel) NewRequestOutput(ctx context.Context) (*RequestOutput, error) 
 // An unavailable mapping keeps the caller's existing owned-buffer allocator.
 func (o *RequestOutput) Shared() bool { return o.pool != nil }
 
-// Allocate returns exactly size writable bytes. No view may be used after Close.
-// A full/fragmented mapping falls back to owned bytes for this allocation.
-func (o *RequestOutput) Allocate(size int) []byte {
-	if err := o.ctx.Err(); err != nil {
-		panic(err)
+// TryAllocate returns exactly size writable bytes, or an error when the context
+// is canceled, the output is closed/published, size is negative, or the channel
+// output is closing. No view may be used after Close. A full/fragmented mapping
+// falls back to owned bytes for this allocation.
+func (o *RequestOutput) TryAllocate(size int) ([]byte, error) {
+	if o.ctx != nil {
+		if err := o.ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	if o.closed || o.published {
-		panic(errors.New("ipc: output is no longer writable"))
+		return nil, errors.New("ipc: output is no longer writable")
 	}
 	if size < 0 {
-		panic(errors.New("ipc: invalid output size"))
+		return nil, errors.New("ipc: invalid output size")
 	}
 	p := o.pool
-	if p == nil || size == 0 || size > MemorySlotCount*MemorySlotSize {
-		return make([]byte, size)
+	if p == nil {
+		return make([]byte, size), nil
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closing {
-		panic(errors.New("ipc: channel output is closed"))
+		p.mu.Unlock()
+		return nil, errors.New("ipc: channel output is closed")
 	}
+	if size == 0 || size > MemorySlotCount*MemorySlotSize {
+		p.mu.Unlock()
+		return make([]byte, size), nil
+	}
+	defer p.mu.Unlock()
 	block := len(o.blocks) - 1
 	if block >= 0 {
 		b := &o.blocks[block]
@@ -112,10 +121,10 @@ func (o *RequestOutput) Allocate(size int) []byte {
 			}
 		}
 		if first < 0 {
-			return make([]byte, size)
+			return make([]byte, size), nil
 		}
 		if !p.reserveOutput(first, count) {
-			return make([]byte, size)
+			return make([]byte, size), nil
 		}
 		o.blocks = append(o.blocks, outputBlock{first: first, slots: count})
 		block++
@@ -126,6 +135,16 @@ func (o *RequestOutput) Allocate(size int) []byte {
 	o.ranges[unsafe.SliceData(data)] = outputRange{block: block, offset: b.used, length: size}
 	o.order = append(o.order, unsafe.SliceData(data))
 	b.used += size
+	return data, nil
+}
+
+// Allocate returns exactly size writable bytes. No view may be used after Close.
+// A full/fragmented mapping falls back to owned bytes for this allocation.
+func (o *RequestOutput) Allocate(size int) []byte {
+	data, err := o.TryAllocate(size)
+	if err != nil {
+		panic(err)
+	}
 	return data
 }
 

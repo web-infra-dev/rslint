@@ -2,7 +2,11 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 )
 
 func TestIsFileIgnored_Negation(t *testing.T) {
@@ -529,4 +533,142 @@ func TestGlobalIgnores_MultipleEntries(t *testing.T) {
 	if config.IsFileIgnored("/repo/src/index.ts", "/repo") {
 		t.Fatal("expected /repo/src/index.ts not to be globally ignored")
 	}
+}
+
+func TestGlobalIgnoreMatcher_BlocksDirectoryNeverBlocksConfigArrayAncestor(t *testing.T) {
+	basePath := "../.."
+	cfg := ConfigWithResolvedBasePaths(RslintConfig{
+		{BasePath: &basePath, Ignores: []string{"workspace", "workspace/repo/blocked/**", "!workspace/repo/keep.js"}},
+		{Files: []string{"**/*.js"}, Rules: Rules{"no-debugger": "error"}},
+	}, "/workspace/repo")
+
+	for _, fileFirst := range []bool{false, true} {
+		name := "dir-first"
+		if fileFirst {
+			name = "file-first"
+		}
+		t.Run(name, func(t *testing.T) {
+			matcher := NewGlobalIgnoreMatcher(cfg, "/workspace/repo", nil)
+			if fileFirst {
+				if !matcher.IgnoresFile(PathIdentity{Path: "/workspace/other.js"}) {
+					t.Fatal("expected /workspace/other.js outside configArrayBase to be globally ignored")
+				}
+			}
+
+			// /workspace is an ancestor of configArrayBase (/workspace/repo):
+			// BlocksDirectory must be false (preserving BlocksDirectory => CanPruneDirectory)
+			// and must not short-circuit MayReopenGitDescendants.
+			if matcher.BlocksDirectory("/workspace", "") {
+				t.Fatal("BlocksDirectory(/workspace) = true, want false for ancestor of configArrayBase")
+			}
+			if matcher.CanPruneDirectory("/workspace", "") {
+				t.Fatal("CanPruneDirectory(/workspace) = true, want false for ancestor of configArrayBase")
+			}
+			if !matcher.MayReopenGitDescendants("/workspace", "") {
+				t.Fatal("MayReopenGitDescendants(/workspace) = false, want true when descendant negation exists")
+			}
+
+			// Descendant blocked directory inside configArrayBase satisfies both
+			// BlocksDirectory and CanPruneDirectory.
+			if !matcher.BlocksDirectory("/workspace/repo/blocked", "") {
+				t.Fatal("BlocksDirectory(/workspace/repo/blocked) = false, want true")
+			}
+			if !matcher.CanPruneDirectory("/workspace/repo/blocked", "") {
+				t.Fatal("CanPruneDirectory(/workspace/repo/blocked) = false, want true")
+			}
+			if matcher.MayReopenGitDescendants("/workspace/repo/blocked", "") {
+				t.Fatal("MayReopenGitDescendants(/workspace/repo/blocked) = true, want false for absolutely blocked dir")
+			}
+
+			// File outside configArrayBase still respects the directory block in both orders.
+			if !matcher.IgnoresFile(PathIdentity{Path: "/workspace/other.js"}) {
+				t.Fatal("expected /workspace/other.js to be globally ignored")
+			}
+			if matcher.IgnoresFile(PathIdentity{Path: "/workspace/repo/keep.js"}) {
+				t.Fatal("expected /workspace/repo/keep.js to remain visible")
+			}
+		})
+	}
+}
+
+func TestGlobalIgnoreMatcher_UnscopedDescendantAuthoredBaseReopensAncestorSubtree(t *testing.T) {
+	// Simulates an unscoped overrideConfig authored from a subdirectory cwd
+	// (/repo/a/b) re-including a file under a parent/Git-ignored subtree (/repo/a).
+	override := ConfigWithAuthoredPathBase(RslintConfig{
+		{Ignores: []string{"!keep.js"}},
+	}, "/repo/a/b")
+	combined := append(RslintConfig{
+		{Ignores: []string{"a/**/*"}},
+	}, override...)
+	combined = append(combined, ConfigEntry{
+		Files: []string{"**/*.js"},
+		Rules: Rules{"no-debugger": "error"},
+	})
+
+	resolver := newConfigTargetResolver(combined, "/repo", nil)
+	if combined.GetConfigForFile("/repo/a/b/keep.js", "/repo") == nil {
+		t.Fatal("expected /repo/a/b/keep.js to be re-included by subdirectory overrideConfig")
+	}
+	if resolver.canPruneDirectory("/repo/a", "") {
+		t.Fatal("canPruneDirectory(/repo/a) = true, want false (ancestor of unscoped descendant authored base with negation)")
+	}
+	if resolver.canPruneDirectory("/repo/a/b", "") {
+		t.Fatal("canPruneDirectory(/repo/a/b) = true, want false (at unscoped authored base with negation)")
+	}
+
+	matcher := NewGlobalIgnoreMatcher(combined, "/repo", nil)
+	if !matcher.MayReopenGitDescendants("/repo/a", "") {
+		t.Fatal("MayReopenGitDescendants(/repo/a) = false, want true for ancestor of unscoped descendant authored base")
+	}
+	if !matcher.MayReopenGitDescendants("/repo/a/b", "") {
+		t.Fatal("MayReopenGitDescendants(/repo/a/b) = false, want true at unscoped authored base")
+	}
+	if matcher.MayReopenGitDescendants("/repo/unrelated", "") {
+		t.Fatal("MayReopenGitDescendants(/repo/unrelated) = true, want false for sibling outside authored base")
+	}
+
+	t.Run("physical alias ancestor contains descendant authored base", func(t *testing.T) {
+		root := t.TempDir()
+		physical := filepath.Join(root, "physical")
+		aliasOne := filepath.Join(root, "alias-one")
+		aliasTwo := filepath.Join(root, "alias-two")
+		if err := os.MkdirAll(filepath.Join(physical, "pkg"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(physical, aliasOne); err != nil {
+			t.Skipf("directory symlinks unavailable: %v", err)
+		}
+		if err := os.Symlink(physical, aliasTwo); err != nil {
+			t.Skipf("directory symlinks unavailable: %v", err)
+		}
+		target := filepath.Join(aliasTwo, "pkg", "keep.js")
+		if err := os.WriteFile(target, []byte("debugger;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		fsys := osvfs.FS()
+		normRoot := tspath.NormalizePath(root)
+		normPhysical := tspath.NormalizePath(fsys.Realpath(tspath.RootedPathFromAbsolute(physical)).AsString())
+		normAliasTwo := tspath.NormalizePath(aliasTwo)
+		normAliasOnePkg := tspath.NormalizePath(filepath.Join(aliasOne, "pkg"))
+
+		cfg := append(RslintConfig{
+			{Ignores: []string{"alias-two/**/*"}},
+		}, ConfigWithAuthoredPathBase(RslintConfig{
+			{Ignores: []string{"!keep.js"}},
+		}, normAliasOnePkg)...)
+		cfg = append(cfg, ConfigEntry{Files: []string{"**/*.js"}, Rules: Rules{"no-debugger": "error"}})
+
+		snapshot := NewPathSpaceSnapshot(map[string]RslintConfig{normRoot: cfg}, fsys)
+		gMatcher, err := NewGlobalIgnoreMatcherWithPathSpaces(cfg, normRoot, fsys, snapshot)
+		if err != nil {
+			t.Fatalf("NewGlobalIgnoreMatcherWithPathSpaces: %v", err)
+		}
+		if gMatcher.CanPruneDirectory(normAliasTwo, normPhysical) {
+			t.Fatal("CanPruneDirectory(aliasTwo, physical) = true, want false")
+		}
+		if !gMatcher.MayReopenGitDescendants(normAliasTwo, normPhysical) {
+			t.Fatal("MayReopenGitDescendants(aliasTwo, physical) = false, want true")
+		}
+	})
 }

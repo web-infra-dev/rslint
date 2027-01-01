@@ -664,3 +664,49 @@ describe('Compact plugin wire capability negotiation & public queryPluginTypes d
     }
   });
 });
+
+describe('RSLintService close rejects queued requests', () => {
+  test('rejects queued lint and getAstInfo calls when close() is requested while an earlier lint is active', async () => {
+    const sentKinds: string[] = [];
+    class TrackingGatedBackend extends GatedReverseLintBackend {
+      override async sendMessage(kind: string, data: any): Promise<any> {
+        sentKinds.push(kind);
+        if (kind === 'getAstInfo') return { node: null };
+        return super.sendMessage(kind, data);
+      }
+    }
+
+    const backend = new TrackingGatedBackend();
+    const service = new RSLintService(backend);
+
+    const firstLint = service.lint(
+      { files: ['first.ts'] },
+      { pluginLint: () => ({ ok: 'first' }) },
+    );
+    await backend.firstLintStarted;
+
+    // Queue both a second lint() and a getAstInfo() while firstLint is in flight.
+    const queuedLint = service.lint(
+      { files: ['second.ts'] },
+      { pluginLint: () => ({ ok: 'second' }) },
+    );
+    const queuedAstInfo = service.getAstInfo({
+      fileContent: 'const x = 1;',
+      sourceFileName: 'a.ts',
+      position: 0,
+    });
+
+    // Request close before firstLint finishes; queued requests must reject on
+    // dequeue instead of issuing late handshake/lint/getAstInfo requests.
+    const closing = service.close();
+    backend.releaseFirstLint();
+
+    await expect(firstLint).resolves.toEqual({ ok: 'first' });
+    await expect(queuedLint).rejects.toThrow('rslint service is closing');
+    await expect(queuedAstInfo).rejects.toThrow('rslint service is closing');
+    await closing;
+
+    expect(sentKinds).toEqual(['handshake', 'lint', 'exit']);
+    expect(backend.lintPayloads).toHaveLength(1);
+  });
+});

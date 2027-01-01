@@ -250,6 +250,42 @@ func TestRenderDefaultCodeFrameRows(t *testing.T) {
 	}
 }
 
+func TestRenderDefaultMultiDigitGutterPadding(t *testing.T) {
+	// Spanning lines 9 (1 digit) to 100 (3 digits) and 9 (1 digit) to 1000 (4 digits)
+	// must pad shorter line numbers with len(lastLineNumber)-len(number) spaces so
+	// every right gutter border aligns.
+	for _, totalLines := range []int{100, 1000} {
+		t.Run(fmt.Sprintf("9-to-%d", totalLines), func(t *testing.T) {
+			var sb strings.Builder
+			lineStarts := make([]int, totalLines)
+			for i := range totalLines {
+				lineStarts[i] = sb.Len()
+				fmt.Fprintf(&sb, "line%d\n", i+1)
+			}
+			text := sb.String()
+			startLine := 8 // 0-based -> displayed line 9 (1 digit)
+			endLine := totalLines - 1
+			rendered := renderDefaultLineBreakFixture(t, text, lineStarts, Diagnostic{
+				Range: TextRange{Start: lineStarts[startLine], End: lineStarts[endLine] + 5},
+				Start: Position{Line: startLine, Column: 0},
+				End:   Position{Line: endLine, Column: 5},
+			}, false)
+
+			width := len(strconv.Itoa(totalLines))
+			wantLine8 := fmt.Sprintf("  │ %*d │  line8\n", width, 8)
+			wantLine9 := fmt.Sprintf("  │ %*d │  line9\n", width, 9)
+			wantFold := fmt.Sprintf("  │ %s │\n", strings.Repeat(".", width))
+			wantPrevLast := fmt.Sprintf("  │ %*d │  line%d\n", width, totalLines-1, totalLines-1)
+			wantLast := fmt.Sprintf("  │ %*d │  line%d\n", width, totalLines, totalLines)
+			for _, want := range []string{wantLine8, wantLine9, wantFold, wantPrevLast, wantLast} {
+				if !strings.Contains(rendered, want) {
+					t.Fatalf("missing aligned gutter row %q in rendered output:\n%s", want, rendered)
+				}
+			}
+		})
+	}
+}
+
 func renderDefaultLineBreakFixture(
 	t *testing.T,
 	text string,

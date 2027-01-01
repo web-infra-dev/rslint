@@ -77,11 +77,14 @@ interface StoredLoadedResult {
 type StoredLoadResult = StoredLoadedResult | FailedConfigModuleResult;
 
 interface ConfigModuleSession {
+  transactionId: string;
   loadMode: ConfigModuleLoadMode;
   singleThreaded: boolean;
   candidatesById: Map<string, StoredCandidate>;
   idByCandidateKey: Map<string, string>;
   operation: Promise<void>;
+  pendingOperations: number;
+  hasLoaded: boolean;
 }
 
 class ConfigSourceChangedError extends Error {
@@ -255,9 +258,11 @@ export class ConfigModuleHost {
     signal?: AbortSignal,
   ): Promise<LoadConfigsResponse> {
     this.#validateRequest(request);
-    // Reject malformed paths before allocating transaction state. Protocol
-    // errors must not leave an unreachable empty session behind.
+    // Reject malformed paths and pre-aborted calls before allocating
+    // transaction state. Protocol errors and aborts must not leave an
+    // unreachable empty session behind.
     const candidates = request.candidates.map(normalizeCandidate);
+    assertNotAborted(signal);
     const session = this.#getOrCreateSession(
       request.transactionId,
       request.loadMode,
@@ -265,6 +270,7 @@ export class ConfigModuleHost {
     );
     return this.#enqueue(session, async () => {
       assertNotAborted(signal);
+      this.#assertSessionActive(request.transactionId, session);
       this.#validateCandidateBatch(session, candidates);
 
       const newCandidates = candidates.filter(
@@ -288,8 +294,10 @@ export class ConfigModuleHost {
         );
       }
       // Module evaluation itself cannot always be interrupted. Do not publish
-      // any of its results into session state after a superseding transaction.
+      // any of its results into session state after a superseding transaction
+      // or after the session has been deleted/replaced.
       assertNotAborted(signal);
+      this.#assertSessionActive(request.transactionId, session);
 
       for (let index = 0; index < newCandidates.length; index++) {
         const candidate = newCandidates[index];
@@ -297,6 +305,7 @@ export class ConfigModuleHost {
         session.candidatesById.set(candidate.id, { candidate, result });
         session.idByCandidateKey.set(candidateKey(candidate), candidate.id);
       }
+      session.hasLoaded = true;
 
       return {
         transactionId: request.transactionId,
@@ -569,11 +578,14 @@ export class ConfigModuleHost {
       return existing;
     }
     const session: ConfigModuleSession = {
+      transactionId,
       loadMode,
       singleThreaded,
       candidatesById: new Map(),
       idByCandidateKey: new Map(),
       operation: Promise.resolve(),
+      pendingOperations: 0,
+      hasLoaded: false,
     };
     this.#sessions.set(transactionId, session);
     return session;
@@ -758,7 +770,23 @@ export class ConfigModuleHost {
     session: ConfigModuleSession,
     operation: () => Promise<T>,
   ): Promise<T> {
-    const result = session.operation.then(operation, operation);
+    session.pendingOperations++;
+    const run = async (): Promise<T> => {
+      try {
+        return await operation();
+      } finally {
+        session.pendingOperations--;
+        if (
+          session.pendingOperations === 0 &&
+          !session.hasLoaded &&
+          session.candidatesById.size === 0 &&
+          this.#sessions.get(session.transactionId) === session
+        ) {
+          this.#sessions.delete(session.transactionId);
+        }
+      }
+    };
+    const result = session.operation.then(run, run);
     session.operation = result.then(
       () => undefined,
       () => undefined,

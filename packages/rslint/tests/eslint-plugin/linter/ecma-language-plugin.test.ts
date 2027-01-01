@@ -2861,4 +2861,82 @@ describe('SHM scratch buffer, readBytesInto fallback, lazy token parity, and fra
     expect(r2.ruleErrors).toBeUndefined();
     expect(r2.diagnostics.map((d) => d.message)).toEqual(['worker-exit-x']);
   });
+
+  test('preserves ESLint [-1, end] BOM-removal sentinel for both fixes and suggestions', () => {
+    const bomRule = {
+      meta: { fixable: 'whitespace', hasSuggestions: true },
+      create(ctx: {
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+          fix?: (f: {
+            replaceTextRange: (r: [number, number], t: string) => unknown;
+          }) => unknown;
+          suggest?: Array<{
+            desc: string;
+            fix: (f: {
+              replaceTextRange: (r: [number, number], t: string) => unknown;
+            }) => unknown;
+          }>;
+        }) => void;
+      }) {
+        return {
+          Program() {
+            ctx.report({
+              loc: { line: 1, column: 0 },
+              message: 'remove-bom',
+              fix: (fixer) => fixer.replaceTextRange([-1, 0], ''),
+              suggest: [
+                {
+                  desc: 'strip-bom-suggestion',
+                  fix: (fixer) => fixer.replaceTextRange([-1, 0], ''),
+                },
+                {
+                  desc: 'replace-bom-and-multibyte',
+                  // Source starts with "éx" (UTF-16 index 1 = UTF-8 byte 2).
+                  fix: (fixer) => fixer.replaceTextRange([-1, 1], 'e'),
+                },
+              ],
+            });
+          },
+        };
+      },
+    };
+    const src = 'éx;\n';
+    const frame = makeMinimalProgramFrame(Buffer.from(src, 'utf8'), src.length);
+    const res = lintFile(
+      {
+        filePath: 'bom.ts',
+        frame,
+        rules: {
+          'test/bom': { options: [] },
+        },
+        collectFixes: true,
+        suggestionsMode: 'eager',
+      },
+      {
+        plugins: [],
+        rules: new Map<string, unknown>([['test/bom', bomRule]]),
+      },
+    );
+    expect(res.parseError).toBeUndefined();
+    expect(res.ruleErrors).toBeUndefined();
+    expect(res.fixes).toEqual([{ range: [-1, 0], text: '' }]);
+    expect(res.diagnostics[0]?.fixes).toEqual([{ range: [-1, 0], text: '' }]);
+    expect(
+      res.diagnostics[0]?.suggestions?.map((s) => ({
+        desc: s.desc,
+        fixes: s.fixes,
+      })),
+    ).toEqual([
+      {
+        desc: 'strip-bom-suggestion',
+        fixes: [{ range: [-1, 0], text: '' }],
+      },
+      {
+        desc: 'replace-bom-and-multibyte',
+        fixes: [{ range: [-1, 2], text: 'e' }],
+      },
+    ]);
+  });
 });

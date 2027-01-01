@@ -52,7 +52,14 @@ type typeCheckRequest struct {
 // consumed before dispatch; diagnostics, not Programs, survive the phase.
 func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiagnostic {
 	defer clear(req.Programs)
+	ctx := req.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	collected := make([][]collectedTypeCheckDiagnostic, len(req.Programs))
+	if ctx.Err() != nil {
+		return collected
+	}
 	var indices []int
 	for i, prog := range req.Programs {
 		if prog != nil && prog.CanProvideProgramDiagnostics() {
@@ -117,15 +124,18 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 				estimates,
 				weights,
 				func(slot int, reservation *programReservation) {
+					if ctx.Err() != nil {
+						return
+					}
 					if checkerBudget > 0 {
-						if err := reservation.acquireCheckerMemory(req.Ctx, checkerBytes[slot], perCheckerBytes[slot]); err != nil {
+						if err := reservation.acquireCheckerMemory(ctx, checkerBytes[slot], perCheckerBytes[slot]); err != nil {
 							return
 						}
 					}
 					progIndex := indices[slot]
 					prog := req.Programs[progIndex]
 					req.Programs[progIndex] = nil
-					collected[progIndex] = runTypeCheckForProgram(prog, req.ProjectSources)
+					collected[progIndex] = runTypeCheckForProgramWithContext(ctx, prog, req.ProjectSources)
 				},
 			)
 			return collected
@@ -133,11 +143,17 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 	}
 	wg := newLintWorkGroup(req.SingleThreaded)
 	for _, progIndex := range indices {
+		if ctx.Err() != nil {
+			break
+		}
 		programIndex := progIndex
 		program := req.Programs[programIndex]
 		req.Programs[programIndex] = nil
 		wg.Queue(func() {
-			collected[programIndex] = runTypeCheckForProgram(program, req.ProjectSources)
+			if ctx.Err() != nil {
+				return
+			}
+			collected[programIndex] = runTypeCheckForProgramWithContext(ctx, program, req.ProjectSources)
 		})
 	}
 	wg.RunAndWait()
@@ -166,7 +182,16 @@ type collectedTypeCheckDiagnostic struct {
 }
 
 func runTypeCheckForProgram(prog *program.Program, projectSources bool) []collectedTypeCheckDiagnostic {
-	ctx := context.Background()
+	return runTypeCheckForProgramWithContext(context.Background(), prog, projectSources)
+}
+
+func runTypeCheckForProgramWithContext(ctx context.Context, prog *program.Program, projectSources bool) []collectedTypeCheckDiagnostic {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	diags := prog.NoEmitDiagnostics(ctx)
 	collected := make([]collectedTypeCheckDiagnostic, 0, len(diags))
 	pathCache := newTypeCheckPathCache(prog)

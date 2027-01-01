@@ -85,13 +85,15 @@ func (matcher GlobalIgnoreMatcher) MayReopenGitDescendants(directory string, can
 				continue
 			}
 		}
-		_, atBase := resolver.configTargetMatchWithinBase(&matches[entry.baseIndex])
+		match := &matches[entry.baseIndex]
+		withinBase, atBase := resolver.configTargetMatchWithinBase(match)
+		containsBase := atBase || (!withinBase && resolver.targetContainsBase(match, entry.baseIndex, target))
 		for _, group := range entry.ignorePatternGroups {
 			// Every negation in this base can reach one of its descendants.
-			if atBase && len(group.negationReach.prefixes) > 0 {
+			if containsBase && len(group.negationReach.prefixes) > 0 {
 				return true
 			}
-			relative, ok := targetPathForPatternGroup(&matches[entry.baseIndex], group.patterns)
+			relative, ok := targetPathForPatternGroup(match, group.patterns)
 			if ok && group.negationReach.overlaps(relative) {
 				return true
 			}

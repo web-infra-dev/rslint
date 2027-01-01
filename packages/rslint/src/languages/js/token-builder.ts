@@ -78,7 +78,25 @@ const CODE_PRIVATE_IDENTIFIER = 9;
 const CODE_JSX_TEXT = 11;
 const CODE_PRIVATE_IDENTIFIER_RAW = 14;
 
-const REGEX_LITERAL_RE = /^\/(.*)\/([a-z]*)$/su;
+function parseRegexLiteral(raw: string): { pattern: string; flags: string } {
+  if (raw.charCodeAt(0) !== 47 /* / */) {
+    return { pattern: '', flags: '' };
+  }
+  const lastSlash = raw.lastIndexOf('/');
+  if (lastSlash <= 0) {
+    return { pattern: '', flags: '' };
+  }
+  for (let i = lastSlash + 1; i < raw.length; i++) {
+    const ch = raw.charCodeAt(i);
+    if (ch < 97 /* a */ || ch > 122 /* z */) {
+      return { pattern: '', flags: '' };
+    }
+  }
+  return {
+    pattern: raw.slice(1, lastSlash),
+    flags: raw.slice(lastSlash + 1),
+  };
+}
 
 /**
  * Rebuild the token array from projected columns. `text` is the Program source
@@ -169,8 +187,7 @@ function materializeToken(
       value = decodeJsxText(raw); // entity decode + CRLF→LF (JSX text only, NOT attr string)
       break;
     case CODE_REGEXP: {
-      const m = REGEX_LITERAL_RE.exec(raw);
-      regex = m ? { pattern: m[1], flags: m[2] } : { pattern: '', flags: '' };
+      regex = parseRegexLiteral(raw);
       break;
     }
     // default (incl. raw JSXText=12 and TSESTree Identifier=13): value is the verbatim slice.
@@ -217,29 +234,36 @@ function decodeOneEscape(
   raw: string,
   i: number,
 ): { codepoint: number; next: number } | null {
-  // \u{ABCDE} variable-length form
+  // \u{HexDigits} variable-length form (ECMAScript allows leading zeros, e.g. \u{00000061})
   if (raw.charCodeAt(i + 2) === 123 /* { */) {
     let j = i + 3;
-    while (j < raw.length && isHexDigit(raw.charCodeAt(j))) j++;
-    if (raw.charCodeAt(j) !== 125 /* } */) return null;
-    const hex = raw.slice(i + 3, j);
-    if (hex.length === 0 || hex.length > 6) return null;
-    const cp = parseInt(hex, 16);
-    if (cp > 0x10ffff) return null;
+    let cp = 0;
+    while (j < raw.length) {
+      const digit = hexDigitValue(raw.charCodeAt(j));
+      if (digit < 0) break;
+      cp = (cp << 4) | digit;
+      if (cp > 0x10ffff) return null;
+      j++;
+    }
+    if (j === i + 3 || raw.charCodeAt(j) !== 125 /* } */) return null;
     return { codepoint: cp, next: j + 1 };
   }
   // \uXXXX fixed 4-hex form
   if (i + 6 > raw.length) return null;
+  let cp = 0;
   for (let k = 0; k < 4; k++) {
-    if (!isHexDigit(raw.charCodeAt(i + 2 + k))) return null;
+    const digit = hexDigitValue(raw.charCodeAt(i + 2 + k));
+    if (digit < 0) return null;
+    cp = (cp << 4) | digit;
   }
-  return { codepoint: parseInt(raw.slice(i + 2, i + 6), 16), next: i + 6 };
+  return { codepoint: cp, next: i + 6 };
 }
 
-function isHexDigit(ch: number): boolean {
-  return (
-    (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
-  );
+function hexDigitValue(ch: number): number {
+  if (ch >= 48 && ch <= 57) return ch - 48;
+  if (ch >= 65 && ch <= 70) return ch - 55;
+  if (ch >= 97 && ch <= 102) return ch - 87;
+  return -1;
 }
 
 /**

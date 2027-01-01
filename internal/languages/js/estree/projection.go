@@ -179,13 +179,14 @@ func (b *Builder) Build(ctx context.Context, file *ast.SourceFile, options Optio
 // A nil allocator gives the frame independent ownership. Caller-provided
 // storage must remain immutable until every consumer has finished; it never
 // aliases the Builder's scratch. allocate is called synchronously at most once.
-func (b *Builder) BuildInto(ctx context.Context, file *ast.SourceFile, options Options, allocate func(int) []byte) (data []byte, err error) {
+func (b *Builder) BuildInto(ctx context.Context, file *ast.SourceFile, options Options, allocate func(int) ([]byte, error)) (data []byte, err error) {
 	return b.build(ctx, file, options, allocate, nil)
 }
 
 // projectionError marks expected projection rejections (unsupported syntax,
-// malformed/incomplete AST recovery nodes, frame encoding limits) so
-// projectTree only catches these and never swallows unexpected Go runtime bugs.
+// malformed/incomplete AST recovery nodes, cancellation, frame encoding limits)
+// so build and projectTree only catch these and never swallow unexpected Go
+// runtime bugs.
 type projectionError struct {
 	err error
 }
@@ -197,21 +198,19 @@ func failProjection(err error) {
 	panic(projectionError{err: err})
 }
 
-func (b *Builder) build(ctx context.Context, file *ast.SourceFile, options Options, allocate func(int) []byte, mapping *originProjection) (data []byte, err error) {
+func (b *Builder) build(ctx context.Context, file *ast.SourceFile, options Options, allocate func(int) ([]byte, error), mapping *originProjection) (data []byte, err error) {
 	if options.SourceType != "module" && options.SourceType != "script" && options.SourceType != "commonjs" {
 		return nil, fmt.Errorf("invalid ESTree sourceType %q", options.SourceType)
 	}
 	defer func() {
 		b.p.clearSource()
 		if failure := recover(); failure != nil {
-			data = nil
 			if pe, ok := failure.(projectionError); ok {
+				data = nil
 				err = pe.err
-			} else if e, ok := failure.(error); ok {
-				err = e
-			} else {
-				err = fmt.Errorf("ESTree projection: %v", failure)
+				return
 			}
+			panic(failure)
 		}
 	}()
 	p := &b.p
@@ -298,7 +297,7 @@ func (b *Builder) build(ctx context.Context, file *ast.SourceFile, options Optio
 func (p *estreeProjector) check() {
 	if p.ctx != nil {
 		if err := p.ctx.Err(); err != nil {
-			panic(err)
+			failProjection(err)
 		}
 	}
 }
@@ -814,8 +813,10 @@ func (o *utf16Offsets) reset(ctx context.Context, text string) {
 	data := unsafe.Slice(unsafe.StringData(text), n)
 	delta := 0
 	for index := 0; index < n; {
-		if err := ctx.Err(); err != nil {
-			panic(err)
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				failProjection(err)
+			}
 		}
 		chunkEnd := min(n, index+4096)
 		chunk := data[:chunkEnd]
@@ -935,7 +936,7 @@ func (p *estreeProjector) encodeUint32Column(dst []byte, src []uint32) {
 	}
 }
 
-func (b *Builder) encode(root uint32, hasBOM bool, allocate func(int) []byte) ([]byte, error) {
+func (b *Builder) encode(root uint32, hasBOM bool, allocate func(int) ([]byte, error)) ([]byte, error) {
 	p := &b.p
 	n := len(p.nodes)
 	types := headerSize
@@ -959,7 +960,11 @@ func (b *Builder) encode(root uint32, hasBOM bool, allocate func(int) []byte) ([
 	if allocate == nil {
 		out = make([]byte, size)
 	} else {
-		out = allocate(size)
+		var err error
+		out, err = allocate(size)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// A reused buffer may contain a previous frame's flags and alignment bytes.
 	clear(out[:headerSize])
