@@ -216,15 +216,17 @@ function cloneUserOptions(
   }
   const fast = walkPlainJson(userOptions, 'try-clone', 0, new Set());
   if (fast !== NOT_PLAIN_JSON) return fast as unknown[];
+  const dense = new Array<unknown>(len);
+  for (let i = 0; i < len; i++) dense[i] = userOptions[i];
   try {
-    return structuredClone(userOptions) as unknown[];
+    return structuredClone(dense);
   } catch {
     if (sharedJsonOptions) {
-      return JSON.parse(JSON.stringify(userOptions)) as unknown[];
+      return JSON.parse(JSON.stringify(dense)) as unknown[];
     }
     const out = new Array<unknown>(len);
     for (let i = 0; i < len; i++) {
-      const v = userOptions[i];
+      const v = dense[i];
       if (v !== null && typeof v === 'object') {
         try {
           out[i] = structuredClone(v);
@@ -392,7 +394,9 @@ function cloneDefaultOptions(defaultOptions: readonly unknown[]): unknown[] {
     true,
   );
   if (fast !== NOT_PLAIN_JSON) return fast as unknown[];
-  const arr = defaultOptions.slice();
+  const len = defaultOptions.length;
+  const arr = new Array<unknown>(len);
+  for (let i = 0; i < len; i++) arr[i] = defaultOptions[i];
   if (!canStructuredCloneDefault(arr)) return arr;
   try {
     return structuredClone(arr);
@@ -472,17 +476,16 @@ function mergeDefault(
 
   try {
     for (const k of Reflect.ownKeys(defVal)) {
-      if (!propEnum.call(defVal, k)) continue;
-      const val = propEnum.call(userVal, k)
-        ? typeof k === 'string'
-          ? mergeDefault(userVal[k], defVal[k], pairSeen)
-          : userVal[k]
-        : defVal[k];
-      setOwnData(result, k, val);
+      if (propEnum.call(defVal, k)) setOwnData(result, k, defVal[k]);
     }
     for (const k of Reflect.ownKeys(userVal)) {
-      if (propEnum.call(userVal, k) && !propEnum.call(defVal, k)) {
-        setOwnData(result, k, userVal[k]);
+      if (propEnum.call(userVal, k)) setOwnData(result, k, userVal[k]);
+    }
+    for (const k of Object.keys(userVal)) {
+      if (propEnum.call(defVal, k)) {
+        const d = defVal[k];
+        const u = userVal[k];
+        setOwnData(result, k, mergeDefault(u, d, pairSeen));
       }
     }
     return result;
@@ -535,7 +538,7 @@ function fillSchemaPropertyDefaults(
   let cloned = false;
   let bySchema: Map<object, ObjRec> | undefined;
 
-  const writeKey = (key: string, value: unknown): boolean => {
+  const writeKey = (key: string, value: unknown, forceCow = false): boolean => {
     if (!plain) return Reflect.set(out, key, value);
     const d = Object.getOwnPropertyDescriptor(out, key);
     const blocked =
@@ -544,7 +547,7 @@ function fillSchemaPropertyDefaults(
         : 'value' in d
           ? !d.writable
           : d.set === undefined;
-    if (blocked && !cloned) {
+    if ((blocked || forceCow) && !cloned) {
       const copy = (
         Object.getPrototypeOf(out) === null ? Object.create(null) : {}
       ) as ObjRec;
@@ -613,7 +616,7 @@ function fillSchemaPropertyDefaults(
       const cur = out[key];
       if (isObj(cur)) {
         const next = fillSchemaPropertyDefaults(cur, propSchema, seen);
-        if (next !== cur) writeKey(key, next);
+        if (next !== cur) writeKey(key, next, true);
       }
     }
   }

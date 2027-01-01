@@ -530,20 +530,70 @@ describe('applyOptionDefaults', () => {
       },
     ];
     for (const userOpts of [[], [{}]]) {
-      const filled = applyOptionDefaults(userOpts, schemaWithNestedDefaults, [
-        Object.freeze({
-          nested: frozenNested,
-          preset: untouchedPreset,
-        }),
-      ]) as Array<{
-        nested: { a: number; b: boolean };
-        preset: { id: string };
-      }>;
-      expect(filled[0].nested).toEqual({ a: 1, b: true });
-      expect(filled[0].nested).not.toBe(frozenNested);
-      expect(frozenNested).toEqual({ a: 1 });
-      expect(filled[0].preset).toBe(untouchedPreset);
+      const frozenParent = Object.freeze({
+        nested: frozenNested,
+        preset: untouchedPreset,
+      });
+      const writableParent = {
+        nested: frozenNested,
+        preset: untouchedPreset,
+      };
+      const writableGrand = { parent: writableParent };
+      const grandSchema = [
+        {
+          type: 'object',
+          properties: { parent: schemaWithNestedDefaults[0] },
+        },
+      ];
+      for (const parent of [frozenParent, writableParent]) {
+        const filled = applyOptionDefaults(userOpts, schemaWithNestedDefaults, [
+          parent,
+        ]) as Array<{
+          nested: { a: number; b: boolean };
+          preset: { id: string };
+        }>;
+        expect(filled[0]).not.toBe(parent);
+        expect(filled[0].nested).toEqual({ a: 1, b: true });
+        expect(filled[0].nested).not.toBe(frozenNested);
+        expect(frozenNested).toEqual({ a: 1 });
+        expect(parent.nested).toBe(frozenNested);
+        expect((parent.nested as Record<string, unknown>).b).toBeUndefined();
+        expect(filled[0].preset).toBe(untouchedPreset);
+      }
+      const [filledGrand] = applyOptionDefaults(userOpts, grandSchema, [
+        writableGrand,
+      ]) as [
+        { parent: { nested: { a: number; b: boolean }; preset: unknown } },
+      ];
+      expect(filledGrand).not.toBe(writableGrand);
+      expect(writableGrand.parent).toBe(writableParent);
+      expect(writableParent.nested).toBe(frozenNested);
+      expect(filledGrand.parent.nested).toEqual({ a: 1, b: true });
     }
+
+    // Writable parent over frozen preset with no missing schema defaults keeps identity.
+    const untouchedParent = { preset: untouchedPreset };
+    const untouchedWm = new WeakMap<object, string>([
+      [untouchedPreset, 'strict'],
+    ]);
+    const [noWriteOut] = applyOptionDefaults(
+      [],
+      [
+        {
+          type: 'object',
+          properties: {
+            preset: {
+              type: 'object',
+              properties: { id: { type: 'string', default: 'ignored' } },
+            },
+          },
+        },
+      ],
+      [untouchedParent],
+    ) as [typeof untouchedParent];
+    expect(noWriteOut).toBe(untouchedParent);
+    expect(noWriteOut.preset).toBe(untouchedPreset);
+    expect(untouchedWm.get(noWriteOut.preset)).toBe('strict');
 
     const pureA: Record<string, unknown> = {};
     const pureB: Record<string, unknown> = { pureA };
@@ -2199,6 +2249,55 @@ describe('applyOptionDefaults', () => {
     expect(errOut.detail).not.toBe(detail);
     expect(errOut.err.cause).toBe(errOut.detail);
     expect(errOut.detail.token).toBe(42);
+
+    // 5. `defaultOptions` carrying a shadowed `slice` property never throws.
+    const shadowedDefault = Object.assign([{ mode: 'default' }], {
+      slice: 'tag',
+    });
+    expect(applyOptionDefaults([], undefined, shadowedDefault)).toEqual([
+      { mode: 'default' },
+    ]);
+
+    // 6. Direct JS `userOptions` with non-enumerable positional slot or sparse hole
+    //    match ESLint v10 positional copy semantics while preserving cross-slot aliases.
+    const nonEnumUser = Object.defineProperty([], 0, {
+      value: { mode: 'user' },
+      enumerable: false,
+    });
+    expect(
+      applyOptionDefaults(nonEnumUser, undefined, [{ mode: 'default' }]),
+    ).toEqual([{ mode: 'user' }]);
+
+    // eslint-disable-next-line no-sparse-arrays
+    const sparseUser = [, 5];
+    const sparseOut = applyOptionDefaults(sparseUser, undefined);
+    expect(Object.hasOwn(sparseOut, 0)).toBe(true);
+    expect(sparseOut).toEqual([undefined, 5]);
+
+    const aliased = { k: 1 };
+    const aliasedNonEnum = Object.defineProperties([], {
+      0: { value: aliased, enumerable: false },
+      1: { value: aliased, enumerable: true },
+    });
+    const aliasedOut = applyOptionDefaults(aliasedNonEnum, undefined) as Array<{
+      k: number;
+    }>;
+    expect(aliasedOut[0]).toBe(aliasedOut[1]);
+    expect(aliasedOut[0]).not.toBe(aliased);
+
+    // 7. `mergeDefault` matches ESLint v10 `deepMergeObjects` getter read order
+    //    (spread first, then revisit overlapping string keys reading default then user).
+    let nestedReads = 0;
+    const getterDefault = {
+      get nested() {
+        return { mode: ++nestedReads === 1 ? 'first' : 'second' };
+      },
+    };
+    expect(
+      applyOptionDefaults([{ nested: { enabled: false } }], undefined, [
+        getterDefault,
+      ]),
+    ).toEqual([{ nested: { mode: 'second', enabled: false } }]);
   });
 });
 
