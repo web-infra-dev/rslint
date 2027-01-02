@@ -1008,41 +1008,18 @@ func (p *reclaimableCheckerPool) PrewarmNoEmitCheckers(ctx context.Context, maxW
 	if len(coldSlots) <= 1 {
 		return
 	}
-	wg := core.NewWorkGroup(0)
-	if limit > 1 && limit < len(coldSlots) {
-		var nextSlot atomic.Int32
-		for range limit {
-			wg.Queue(func() {
-				for {
-					idx := int(nextSlot.Add(1) - 1)
-					if idx >= len(coldSlots) {
-						return
-					}
-					if ctx != nil && ctx.Err() != nil {
-						return
-					}
-					slot := coldSlots[idx]
-					slot.mu.Lock()
-					if p.view.Load() == v && slot.checker == nil {
-						slot.checker, _ = checker.NewChecker(p.program, nil)
-					}
-					slot.mu.Unlock()
-				}
-			})
-		}
-	} else {
-		for _, slot := range coldSlots {
-			wg.Queue(func() {
-				if ctx != nil && ctx.Err() != nil {
-					return
-				}
-				slot.mu.Lock()
-				if p.view.Load() == v && slot.checker == nil {
-					slot.checker, _ = checker.NewChecker(p.program, nil)
-				}
-				slot.mu.Unlock()
-			})
-		}
+	wg := core.NewWorkGroup(max(0, limit))
+	for _, slot := range coldSlots {
+		wg.Queue(func() {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			slot.mu.Lock()
+			if p.view.Load() == v && slot.checker == nil {
+				slot.checker, _ = checker.NewChecker(p.program, nil)
+			}
+			slot.mu.Unlock()
+		})
 	}
 	wg.RunAndWait()
 }
@@ -1115,37 +1092,16 @@ func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 			nonEmpty = append(nonEmpty, group)
 		}
 	}
-	wg := core.NewWorkGroup(0)
-	if limit > 1 && limit < len(nonEmpty) {
-		var nextGroup atomic.Int32
-		for range limit {
-			wg.Queue(func() {
-				for {
-					idx := int(nextGroup.Add(1) - 1)
-					if idx >= len(nonEmpty) {
-						return
-					}
-					for _, item := range nonEmpty[idx] {
-						if ctx != nil && ctx.Err() != nil {
-							return
-						}
-						perFile[item.index] = collect(ctx, item.file)
-					}
+	wg := core.NewWorkGroup(max(0, limit))
+	for _, group := range nonEmpty {
+		wg.Queue(func() {
+			for _, item := range group {
+				if ctx != nil && ctx.Err() != nil {
+					return
 				}
-			})
-		}
-	} else {
-		for _, group := range nonEmpty {
-			bucket := group
-			wg.Queue(func() {
-				for _, item := range bucket {
-					if ctx != nil && ctx.Err() != nil {
-						return
-					}
-					perFile[item.index] = collect(ctx, item.file)
-				}
-			})
-		}
+				perFile[item.index] = collect(ctx, item.file)
+			}
+		})
 	}
 	wg.RunAndWait()
 	if ctx != nil && ctx.Err() != nil {

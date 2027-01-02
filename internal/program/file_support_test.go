@@ -7,7 +7,6 @@ import (
 	"math"
 	"runtime"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1063,11 +1062,19 @@ func TestPrewarmNoEmitCheckers(t *testing.T) {
 
 		// maxWorkers == 2 on a 4-checker pool caps concurrent prewarm workers to 2
 		// while still materializing all 4 checker slots.
+		// PrewarmNoEmitCheckers calls ctx.Err() once on entry and once per cold
+		// slot inside the bounded work group, so counting calls after the entry
+		// check directly observes worker concurrency without matching compiler
+		// closure names.
 		lim2Raw, lim2Pool := buildReclaimable(t, root, false, opts4, files, names)
-		var active, peak atomic.Int32
+		var calls, observed, active, peak atomic.Int32
 		probeCtx := &prewarmWorkerProbeContext{
 			Context: t.Context(),
-			onPrewarm: func() {
+			onErr: func() {
+				if calls.Add(1) == 1 {
+					return
+				}
+				observed.Add(1)
 				cur := active.Add(1)
 				defer active.Add(-1)
 				for {
@@ -1080,8 +1087,11 @@ func TestPrewarmNoEmitCheckers(t *testing.T) {
 			},
 		}
 		lim2Pool.PrewarmNoEmitCheckers(probeCtx, 2)
-		if gotPeak := peak.Load(); gotPeak > 2 {
-			t.Fatalf("PrewarmNoEmitCheckers(limit=2) peak workers = %d, want <= 2", gotPeak)
+		if gotObserved := observed.Load(); gotObserved != 4 {
+			t.Fatalf("PrewarmNoEmitCheckers(limit=2) worker probe invocations = %d, want 4", gotObserved)
+		}
+		if gotPeak := peak.Load(); gotPeak < 1 || gotPeak > 2 {
+			t.Fatalf("PrewarmNoEmitCheckers(limit=2) peak workers = %d, want in [1, 2]", gotPeak)
 		}
 		if gotMat := MaterializedReclaimableCheckerCountForTest(t, lim2Raw); gotMat != 4 {
 			t.Fatalf("PrewarmNoEmitCheckers(limit=2) materialized %d checkers, want 4", gotMat)
@@ -1095,14 +1105,10 @@ func TestPrewarmNoEmitCheckers(t *testing.T) {
 
 type prewarmWorkerProbeContext struct {
 	context.Context
-	onPrewarm func()
+	onErr func()
 }
 
 func (c *prewarmWorkerProbeContext) Err() error {
-	if pc, _, _, ok := runtime.Caller(1); ok {
-		if f := runtime.FuncForPC(pc); f != nil && strings.Contains(f.Name(), ".PrewarmNoEmitCheckers.func") {
-			c.onPrewarm()
-		}
-	}
+	c.onErr()
 	return c.Context.Err()
 }

@@ -2725,7 +2725,11 @@ func TestProgramAdmissionCheckerMemoryBudget(t *testing.T) {
 
 		// Shrinking resA from 4 -> 1 checkers releases 300 MiB (leaving 100 MiB),
 		// immediately waking resB (100 + 200 = 300 MiB <= 512 MiB).
-		resA.downgradeTypedAfterNativeWithReclaimed(1, 0, 300*mib, 300*mib, 100*mib)
+		resA.downgradeTypedAfterNativeWithShrunk(1, 0, []programCheckerShrink{{
+			releasedBytes:     300 * mib,
+			materializedBytes: 300 * mib,
+			anchorBytes:       100 * mib,
+		}})
 		select {
 		case err := <-bAcquired:
 			if err != nil {
@@ -2755,9 +2759,13 @@ func TestProgramAdmissionCheckerMemoryBudget(t *testing.T) {
 		}
 
 		// Shrinking a 4-slot pool to 1 reports 300 MiB dropped, but retaining
-		// minRetainedCheckerBytes=100 MiB must keep resA at 100 MiB instead of dropping
+		// anchorBytes=100 MiB must keep resA at 100 MiB instead of dropping
 		// to 0 and forcing a blocking re-acquire behind resB.
-		resA.downgradeTypedAfterNativeWithReclaimed(1, 0, 300*mib, 100*mib, 100*mib)
+		resA.downgradeTypedAfterNativeWithShrunk(1, 0, []programCheckerShrink{{
+			releasedBytes:     300 * mib,
+			materializedBytes: 100 * mib,
+			anchorBytes:       100 * mib,
+		}})
 		admission.mu.Lock()
 		aBytes := resA.checkerMemBytes
 		used := admission.checkerMemUsed
@@ -2770,7 +2778,7 @@ func TestProgramAdmissionCheckerMemoryBudget(t *testing.T) {
 		}
 
 		// With 2 lazy slots reserved (200 MiB) and 300 MiB dropped, downgrade
-		// releases only the excess 100 MiB above minRetainedCheckerBytes=100 MiB.
+		// releases only the excess 100 MiB above anchorBytes=100 MiB.
 		admission2 := newProgramAdmissionWithCheckerBudget(8, 2, constrainedProgramMemoryBudget, 512*mib)
 		admission2.mu.Lock()
 		resTwo := admission2.reserveLocked(4, 500, false, false)
@@ -2782,7 +2790,11 @@ func TestProgramAdmissionCheckerMemoryBudget(t *testing.T) {
 		if err := resTwo.acquireCheckerMemory(t.Context(), 200*mib, 100*mib); err != nil {
 			t.Fatalf("resTwo acquire: %v", err)
 		}
-		resTwo.downgradeTypedAfterNativeWithReclaimed(1, 0, 300*mib, 200*mib, 100*mib)
+		resTwo.downgradeTypedAfterNativeWithShrunk(1, 0, []programCheckerShrink{{
+			releasedBytes:     300 * mib,
+			materializedBytes: 200 * mib,
+			anchorBytes:       100 * mib,
+		}})
 		admission2.mu.Lock()
 		twoBytes := resTwo.checkerMemBytes
 		twoUsed := admission2.checkerMemUsed
@@ -2793,7 +2805,11 @@ func TestProgramAdmissionCheckerMemoryBudget(t *testing.T) {
 
 		// Pure typed-plugin runs (0 native checker bytes) stay at 0 on downgrade
 		// and acquire the anchor checker normally afterward.
-		resZero.downgradeTypedAfterNativeWithReclaimed(1, 0, 300*mib, 0, 100*mib)
+		resZero.downgradeTypedAfterNativeWithShrunk(1, 0, []programCheckerShrink{{
+			releasedBytes:     300 * mib,
+			materializedBytes: 0,
+			anchorBytes:       100 * mib,
+		}})
 		admission2.mu.Lock()
 		zeroBytes := resZero.checkerMemBytes
 		admission2.mu.Unlock()
@@ -5534,14 +5550,21 @@ func TestShrinkSplitAccountingDoesNotInflateGCReleaseForColdSlots(t *testing.T) 
 		admission.mu.Unlock()
 		defer res.close()
 
-		if err := res.acquireCheckerMemory(t.Context(), 400*mib, 100*mib); err != nil {
-			t.Fatalf("acquireCheckerMemory: %v", err)
+		prog := new(program.Program)
+		if err := res.acquireProgramCheckerMemory(t.Context(), prog, 400*mib, 100*mib); err != nil {
+			t.Fatalf("acquireProgramCheckerMemory: %v", err)
 		}
-		res.downgradeTypedAfterNativeWithReclaimed(1, 300, 300*mib, 0, 100*mib)
+		res.downgradeTypedAfterNativeWithShrunk(1, 300, []programCheckerShrink{{
+			program:           prog,
+			releasedBytes:     300 * mib,
+			materializedBytes: 0,
+			anchorBytes:       100 * mib,
+		}})
 
 		admission.mu.Lock()
 		gotWeight := res.memWeight
 		gotCheckerMem := res.checkerMemBytes
+		gotProgMem := res.programCheckerBytes[prog]
 		gotUsed := admission.checkerMemUsed
 		gotReleasedSinceGC := admission.releasedCheckerBytesSinceGC
 		admission.mu.Unlock()
@@ -5549,8 +5572,8 @@ func TestShrinkSplitAccountingDoesNotInflateGCReleaseForColdSlots(t *testing.T) 
 		if gotWeight != 700 {
 			t.Fatalf("memWeight = %d, want 700", gotWeight)
 		}
-		if gotCheckerMem != 100*mib || gotUsed != 100*mib {
-			t.Fatalf("checkerMemBytes/used = %d/%d, want %d/%d", gotCheckerMem, gotUsed, 100*mib, 100*mib)
+		if gotCheckerMem != 100*mib || gotProgMem != 100*mib || gotUsed != 100*mib {
+			t.Fatalf("checkerMemBytes/prog/used = %d/%d/%d, want %d/%d/%d", gotCheckerMem, gotProgMem, gotUsed, 100*mib, 100*mib, 100*mib)
 		}
 		if gotReleasedSinceGC != 0 {
 			t.Fatalf("releasedCheckerBytesSinceGC = %d, want 0 for cold dropped slots", gotReleasedSinceGC)
@@ -5565,22 +5588,29 @@ func TestShrinkSplitAccountingDoesNotInflateGCReleaseForColdSlots(t *testing.T) 
 		admission.mu.Unlock()
 		defer res.close()
 
-		if err := res.acquireCheckerMemory(t.Context(), 300*mib, 100*mib); err != nil {
-			t.Fatalf("acquireCheckerMemory: %v", err)
+		prog := new(program.Program)
+		if err := res.acquireProgramCheckerMemory(t.Context(), prog, 300*mib, 100*mib); err != nil {
+			t.Fatalf("acquireProgramCheckerMemory: %v", err)
 		}
-		// Dropping 3 slots (300 MiB) with minRetained=0 zeroes res.checkerMemBytes
+		// Dropping 3 slots (300 MiB) with anchorBytes=0 zeroes res.checkerMemBytes
 		// and res.perCheckerBytes while crediting only the 1 materialized checker
 		// (100 MiB, not 0 or 300 MiB).
-		res.releaseReclaimedCheckersRetaining(300*mib, 100*mib, 0)
+		res.releaseReclaimedProgramCheckers([]programCheckerShrink{{
+			program:           prog,
+			releasedBytes:     300 * mib,
+			materializedBytes: 100 * mib,
+			anchorBytes:       0,
+		}})
 
 		admission.mu.Lock()
 		gotCheckerMem := res.checkerMemBytes
 		gotPerChecker := res.perCheckerBytes
+		gotProgEntries := len(res.programCheckerBytes)
 		gotReleasedSinceGC := admission.releasedCheckerBytesSinceGC
 		admission.mu.Unlock()
 
-		if gotCheckerMem != 0 || gotPerChecker != 0 {
-			t.Fatalf("checkerMemBytes/perChecker = %d/%d, want 0/0", gotCheckerMem, gotPerChecker)
+		if gotCheckerMem != 0 || gotPerChecker != 0 || gotProgEntries != 0 {
+			t.Fatalf("checkerMemBytes/perChecker/progEntries = %d/%d/%d, want 0/0/0", gotCheckerMem, gotPerChecker, gotProgEntries)
 		}
 		if gotReleasedSinceGC != 100*mib {
 			t.Fatalf("releasedCheckerBytesSinceGC = %d, want %d", gotReleasedSinceGC, 100*mib)
@@ -5827,13 +5857,17 @@ func TestMultiProgramGenerationLoadWithOuterReservation(t *testing.T) {
 		defer outer.close()
 		outer.retainUntilClose(1)
 
-		if err := outer.acquireCheckerMemory(t.Context(), 100*mib, 0); err != nil {
-			t.Fatalf("outer acquireCheckerMemory: %v", err)
-		}
-
+		progA := new(program.Program)
+		progB := new(program.Program)
 		outer.beginChildPrograms(2)
-		childA := outer.newChildProgram(40*mib, 20*mib)
-		childB := outer.newChildProgram(60*mib, 20*mib)
+		childA, err := outer.acquireChildProgram(t.Context(), progA, 2, 40*mib, 40*mib)
+		if err != nil {
+			t.Fatalf("acquireChildProgram(progA): %v", err)
+		}
+		childB, err := outer.acquireChildProgram(t.Context(), progB, 2, 60*mib, 60*mib)
+		if err != nil {
+			t.Fatalf("acquireChildProgram(progB): %v", err)
+		}
 
 		if granted := childA.claimShards(4); granted != 4 {
 			t.Fatalf("childA.claimShards(4) = %d, want 4", granted)
@@ -5859,20 +5893,28 @@ func TestMultiProgramGenerationLoadWithOuterReservation(t *testing.T) {
 
 		childA.releaseReclaimedChecker()
 		admission.mu.Lock()
-		if outer.checkerMemBytes != 60*mib || admission.checkerMemUsed != 60*mib {
+		if outer.checkerMemBytes != 60*mib || admission.checkerMemUsed != 60*mib ||
+			outer.programCheckerBytes[progA] != 0 || outer.programCheckerBytes[progB] != 60*mib {
 			gotOuter, gotUsed := outer.checkerMemBytes, admission.checkerMemUsed
+			gotA, gotB := outer.programCheckerBytes[progA], outer.programCheckerBytes[progB]
 			admission.mu.Unlock()
-			t.Fatalf("after childA release: outer=%d used=%d, want 60MiB", gotOuter, gotUsed)
+			t.Fatalf("after childA release: outer=%d used=%d progA=%d progB=%d, want 60MiB/60MiB/0/60MiB", gotOuter, gotUsed, gotA, gotB)
 		}
 		admission.mu.Unlock()
 
-		// childB releasing 60MiB must still honor minRetainedChecker = 20MiB.
-		childB.releaseReclaimedChecker()
+		// Shrinking progB by 60MiB with a 20MiB anchor floor keeps progB at 20MiB.
+		outer.releaseReclaimedProgramCheckers([]programCheckerShrink{{
+			program:           progB,
+			releasedBytes:     60 * mib,
+			materializedBytes: 60 * mib,
+			anchorBytes:       20 * mib,
+		}})
 		admission.mu.Lock()
-		if outer.checkerMemBytes != 20*mib || admission.checkerMemUsed != 20*mib {
-			gotOuter, gotUsed := outer.checkerMemBytes, admission.checkerMemUsed
+		if outer.checkerMemBytes != 20*mib || admission.checkerMemUsed != 20*mib ||
+			outer.programCheckerBytes[progB] != 20*mib {
+			gotOuter, gotUsed, gotB := outer.checkerMemBytes, admission.checkerMemUsed, outer.programCheckerBytes[progB]
 			admission.mu.Unlock()
-			t.Fatalf("after childB release with 20MiB floor: outer=%d used=%d, want 20MiB", gotOuter, gotUsed)
+			t.Fatalf("after progB shrink with 20MiB anchor: outer=%d used=%d progB=%d, want 20MiB", gotOuter, gotUsed, gotB)
 		}
 		admission.mu.Unlock()
 
@@ -8606,9 +8648,8 @@ func TestMultiProgramChildSchedulerInvariants(t *testing.T) {
 			watchdog := time.AfterFunc(3*time.Second, start)
 			defer watchdog.Stop()
 
-			var busy, prewarming, linting, prewarmPeak, lintPeak, completed atomic.Int32
-			bothWarm, bothLint := make(chan struct{}), make(chan struct{})
-			finishWarm := sync.OnceFunc(func() { close(bothWarm) })
+			var busy, linting, lintPeak, completed atomic.Int32
+			bothLint := make(chan struct{})
 			finishLint := sync.OnceFunc(func() { close(bothLint) })
 			meet := func(n int32, release func(), ch chan struct{}) {
 				if n >= 2 {
@@ -8619,15 +8660,6 @@ func TestMultiProgramChildSchedulerInvariants(t *testing.T) {
 				case <-time.After(300 * time.Millisecond):
 					release()
 				}
-			}
-			ctx := &prewarmProbeContext{
-				Context: t.Context(),
-				onPrewarm: func() {
-					n := prewarming.Add(1)
-					defer prewarming.Add(-1)
-					updateProgramAdmissionPeak(&prewarmPeak, n+busy.Load())
-					meet(n, finishWarm, bothWarm)
-				},
 			}
 			peer := pipelineTestGeneration(
 				t,
@@ -8694,7 +8726,7 @@ func TestMultiProgramChildSchedulerInvariants(t *testing.T) {
 				},
 			}
 			if _, err := RunPipeline(
-				ctx,
+				t.Context(),
 				NewLintRequest(pipelinePlanProvider{plan: GenerationPlan{Loads: loads}}, ObservationPolicy{ProgramExecution: ProgramPhases}, nil),
 			); err != nil {
 				t.Fatalf("RunPipeline: %v", err)
@@ -8702,11 +8734,8 @@ func TestMultiProgramChildSchedulerInvariants(t *testing.T) {
 			if completed.Load() != 2 {
 				t.Fatalf("completed files in second program = %d, want 2", completed.Load())
 			}
-			if got := prewarmPeak.Load(); got > 2 {
-				t.Fatalf("type-check prewarm peak (+peer) = %d, want <= 2", got)
-			}
-			if got := lintPeak.Load(); got > 2 {
-				t.Fatalf("native lint peak (+peer) = %d, want <= 2", got)
+			if got := lintPeak.Load(); got < 1 || got > 2 {
+				t.Fatalf("native lint peak (+peer) = %d, want in [1, 2]", got)
 			}
 		})
 	}
@@ -8781,22 +8810,62 @@ func TestMultiProgramChildSchedulerInvariants(t *testing.T) {
 	})
 }
 
-type prewarmProbeContext struct {
-	context.Context
-	onPrewarm func()
-}
-
-func (c *prewarmProbeContext) Err() error {
-	if pc, _, _, ok := runtime.Caller(1); ok {
-		if f := runtime.FuncForPC(pc); f != nil && strings.Contains(f.Name(), ".PrewarmNoEmitCheckers.func") {
-			c.onPrewarm()
-		}
-	}
-	return c.Context.Err()
-}
-
 func TestTypeCheckAndRootNativeWorkerGrantsRespectCPUBudget(t *testing.T) {
-	t.Run("prewarm worker grants respect GOMAXPROCS across single load and owner-leased loads", func(t *testing.T) {
+	t.Run("direct scheduler worker grants cap concurrent type-check prewarm within CPU limit", func(t *testing.T) {
+		// Under limit=3, two concurrent 2-checker root loads receive 2 and 1
+		// workers respectively (never 2+2=4) so the second load's 1-worker grant
+		// skips parallel prewarming until the first releases its workers.
+		a := newProgramAdmission(3, 2, defaultProgramMemoryBudget)
+		a.mu.Lock()
+		resA := a.reserveLocked(2, 100, false, false)
+		resB := a.reserveLocked(2, 100, false, false)
+		a.mu.Unlock()
+		defer resA.close()
+		defer resB.close()
+
+		if gA := resA.claimShards(2); gA != 2 {
+			t.Fatalf("resA.claimShards(2) = %d, want 2 (1 idle floor reserved for resB)", gA)
+		}
+		if gB := resB.claimShards(2); gB != 1 {
+			t.Fatalf("resB.claimShards(2) while resA holds 2 = %d, want 1", gB)
+		}
+		a.mu.Lock()
+		gotActive := a.activeWorkers
+		a.mu.Unlock()
+		if gotActive != 3 {
+			t.Fatalf("activeWorkers = %d, want 3", gotActive)
+		}
+		resA.releaseWorkers()
+		if gB := resB.claimShards(2); gB != 2 {
+			t.Fatalf("resB.claimShards(2) after resA.releaseWorkers = %d, want 2", gB)
+		}
+
+		// Under limit=2 with a peer load occupying 1 worker, a multi-Program
+		// load's child requesting 2 workers receives a 1-worker grant.
+		a2 := newProgramAdmission(2, 2, defaultProgramMemoryBudget)
+		a2.mu.Lock()
+		peer := a2.reserveLocked(1, 50, false, true)
+		outer := a2.reserveLocked(2, 100, false, false)
+		a2.mu.Unlock()
+		defer peer.close()
+		defer outer.close()
+
+		if gp := peer.claimShards(1); gp != 1 {
+			t.Fatalf("peer.claimShards(1) = %d, want 1", gp)
+		}
+		outer.beginChildPrograms(1)
+		child, err := outer.acquireChildProgram(t.Context(), new(program.Program), 2, 0, 0)
+		if err != nil {
+			t.Fatalf("acquireChildProgram: %v", err)
+		}
+		defer outer.endChildPrograms()
+		defer child.finishChild()
+		if gc := child.claimShards(2); gc != 1 {
+			t.Fatalf("child.claimShards(2) while peer holds 1 of 2 workers = %d, want 1", gc)
+		}
+	})
+
+	t.Run("type-check pipeline completes cleanly across single load and owner-leased loads", func(t *testing.T) {
 		previous := runtime.GOMAXPROCS(3)
 		defer runtime.GOMAXPROCS(previous)
 		oldMem := hostMemoryLimit
@@ -8814,26 +8883,6 @@ func TestTypeCheckAndRootNativeWorkerGrantsRespectCPUBudget(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				a, _, _ := makeColdReclaimableTypedProgram(t, "/localA-"+tc.name, 2, 2)
 				b, _, _ := makeColdReclaimableTypedProgram(t, "/localB-"+tc.name, 2, 2)
-				var active, peak atomic.Int32
-				release := make(chan struct{})
-				unblock := sync.OnceFunc(func() { close(release) })
-				defer unblock()
-				ctx := &prewarmProbeContext{
-					Context: t.Context(),
-					onPrewarm: func() {
-						n := active.Add(1)
-						defer active.Add(-1)
-						updateProgramAdmissionPeak(&peak, n)
-						if n >= 4 {
-							unblock()
-						}
-						select {
-						case <-release:
-						case <-time.After(300 * time.Millisecond):
-							unblock()
-						}
-					},
-				}
 				var closed atomic.Int32
 				load := func(progs ...*program.Program) GenerationLoad {
 					return GenerationLoad{
@@ -8853,16 +8902,13 @@ func TestTypeCheckAndRootNativeWorkerGrantsRespectCPUBudget(t *testing.T) {
 					loads = []GenerationLoad{load(a), load(b)}
 				}
 				if _, err := RunPipeline(
-					ctx,
+					t.Context(),
 					NewLintRequest(pipelinePlanProvider{plan: GenerationPlan{Loads: loads}}, ObservationPolicy{ProgramExecution: ProgramPhases}, nil),
 				); err != nil {
 					t.Fatalf("RunPipeline: %v", err)
 				}
 				if tc.lease && closed.Load() != 2 {
 					t.Fatalf("closed %d owner leases, want 2", closed.Load())
-				}
-				if got := peak.Load(); got > 3 {
-					t.Fatalf("prewarm peak workers = %d, want <= 3", got)
 				}
 			})
 		}

@@ -1175,7 +1175,6 @@ type programReservation struct {
 	programCheckerBytes   map[*program.Program]uint64  // per-Program live reserved checker bytes on parent, protected by admission.mu
 	activeProgramChildren map[*program.Program]int     // active sibling child count per Program on parent, protected by admission.mu
 	holdingCheckerWaiting    bool                         // whether this reservation (holding checkerMemBytes > 0) is counted in admission.holdingCheckerWaiters
-	minRetainedChecker       uint64                       // minimum checker bytes retained on parent during child shard reclamation
 	priorProgramCheckerBytes uint64                       // parent's pre-existing programCheckerBytes[program] when this child was admitted
 	acquiredCheckerBytes     uint64                       // incremental checker bytes added by this child's acquireChildProgram call
 	needsSlotTighten         bool                         // whether this single-task child should resolve exact slots after admission to release excess upper-bound bytes
@@ -2021,18 +2020,6 @@ func (r *programReservation) canAcquireChildCheckerMemoryLocked(need uint64, add
 		}
 	}
 	return false
-}
-
-func (r *programReservation) newChildProgram(perCheckerBytes uint64, minRetainedChecker uint64) *programReservation {
-	if r == nil {
-		return nil
-	}
-	return &programReservation{
-		admission:          r.admission,
-		parent:             r,
-		perCheckerBytes:    perCheckerBytes,
-		minRetainedChecker: minRetainedChecker,
-	}
 }
 
 // acquireChildProgram gates launching one sibling Program inside a multi-Program
@@ -3054,19 +3041,16 @@ func (r *programReservation) releaseReclaimedChecker() {
 	a.mu.Lock()
 	target := r
 	perChecker := r.perCheckerBytes
-	minRetained := uint64(0)
 	if r.parent != nil {
 		target = r.parent
 		if perChecker == 0 {
 			perChecker = target.perCheckerBytes
 		}
-		minRetained = r.minRetainedChecker
 	}
 	var release uint64
 	if r.parent != nil && r.program != nil && len(target.programCheckerBytes) > 0 {
-		if reserved := target.programCheckerBytes[r.program]; reserved > minRetained {
-			avail := reserved - minRetained
-			release = target.releaseCheckerMemoryBytesDeltaLocked(min(perChecker, avail))
+		if reserved := target.programCheckerBytes[r.program]; reserved > 0 {
+			release = target.releaseCheckerMemoryBytesDeltaLocked(min(perChecker, reserved))
 			if release > 0 {
 				next := satSubUint64(reserved, release)
 				if next == 0 {
@@ -3077,7 +3061,7 @@ func (r *programReservation) releaseReclaimedChecker() {
 			}
 		}
 	} else {
-		release = target.releaseCheckerBytesRetainingDeltaLocked(perChecker, minRetained)
+		release = target.releaseCheckerMemoryBytesDeltaLocked(perChecker)
 		if release > 0 && r.parent == nil && len(target.programCheckerBytes) == 1 {
 			for prog, reserved := range target.programCheckerBytes {
 				next := satSubUint64(reserved, release)
@@ -3152,31 +3136,6 @@ func (r *programReservation) releaseReclaimedProgramCheckers(shrinks []programCh
 	a.mu.Unlock()
 }
 
-func (r *programReservation) releaseReclaimedCheckersRetaining(
-	releasedBytes uint64,
-	materializedBytes uint64,
-	minRetainedCheckerBytes uint64,
-) {
-	if r == nil || releasedBytes == 0 {
-		return
-	}
-	a := r.admission
-	a.mu.Lock()
-	target := r
-	if r.parent != nil {
-		target = r.parent
-		minRetainedCheckerBytes = max(minRetainedCheckerBytes, r.minRetainedChecker)
-	}
-	if release := target.releaseCheckerBytesRetainingDeltaLocked(releasedBytes, minRetainedCheckerBytes); release > 0 {
-		if credit := min(materializedBytes, release); credit > 0 {
-			prevMemUsed := a.memUsedLocked()
-			prevCheckerUsed := a.checkerMemUsed + release
-			a.recordReleasedCheckerBytesLocked(prevMemUsed, prevCheckerUsed, credit)
-		}
-	}
-	a.mu.Unlock()
-}
-
 func (r *programReservation) releaseAllCheckerMemory() {
 	if r == nil {
 		return
@@ -3193,7 +3152,7 @@ func (r *programReservation) releaseAllCheckerMemory() {
 // keeping any sibling syntax-only cache additive, and deducting only the weight
 // of checker instances actually reclaimed.
 func (r *programReservation) downgradeTypedAfterNative(retainedShards int, reclaimedCheckerWeight int) {
-	r.downgradeTypedAfterNativeWithReclaimed(retainedShards, reclaimedCheckerWeight, 0, 0, 0)
+	r.downgradeTypedAfterNativeWithShrunk(retainedShards, reclaimedCheckerWeight, nil)
 }
 
 func (r *programReservation) downgradeTypedAfterNativeWithShrunk(
@@ -3225,42 +3184,6 @@ func (r *programReservation) downgradeTypedAfterNativeWithShrunk(
 		r.memWeight -= deduct
 	}
 	_, credit := r.releaseShrunkProgramsDeltaLocked(shrinks)
-	a.recordReleasedCheckerBytesLocked(prevMemUsed, prevCheckerUsed, credit)
-	a.notify()
-}
-
-func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
-	retainedShards int,
-	reclaimedCheckerWeight int,
-	releasedBytes uint64,
-	materializedBytes uint64,
-	minRetainedCheckerBytes uint64,
-) {
-	if r == nil {
-		return
-	}
-	a := r.admission
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !r.holdsProgram {
-		return
-	}
-	prevMemUsed := a.memUsedLocked()
-	prevCheckerUsed := a.checkerMemUsed
-	r.releaseBuildSlotsLocked()
-	r.releaseProgramSlotLocked()
-	retainedShards = max(0, min(retainedShards, r.remaining))
-	r.setWorkersLocked(0)
-	a.shards -= r.remaining - retainedShards
-	r.remaining = retainedShards
-	r.retained = retainedShards
-	if reclaimedCheckerWeight > 0 {
-		deduct := min(r.memWeight, reclaimedCheckerWeight)
-		a.privateMemUsed -= deduct
-		r.memWeight -= deduct
-	}
-	releasedChecker := r.releaseCheckerBytesRetainingDeltaLocked(releasedBytes, minRetainedCheckerBytes)
-	credit := min(materializedBytes, releasedChecker)
 	a.recordReleasedCheckerBytesLocked(prevMemUsed, prevCheckerUsed, credit)
 	a.notify()
 }
