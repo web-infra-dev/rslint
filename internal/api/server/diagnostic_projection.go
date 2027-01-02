@@ -147,7 +147,7 @@ func projectLintDiagnosticWithCursor(diagnostic rule.RuleDiagnostic, cursor *dia
 // projectLintFixes projects a diagnostic or suggestion's edits into ESLint's
 // single merged flat UTF-16 fix, filling gaps from the exact BOM-free source
 // text that was linted. Ordering and range validation are shared with
-// linter.ApplyRuleFixes via linter.NormalizeRuleFixes so preview and autofix
+// engine.ApplyRuleFixes via linter.NormalizeRuleFixes so preview and autofix
 // agree on tie-breaking and invalid/past-EOF edits.
 func projectLintFixes(text string, fixes []rule.RuleFix) []api.Fix {
 	return projectLintFixesWithCursor(text, fixes, nil)

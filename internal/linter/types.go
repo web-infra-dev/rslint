@@ -21,30 +21,14 @@ type PrepareLintPlanOptions = engine.PrepareLintPlanOptions
 // LintPlan aliases [engine.LintPlan].
 type LintPlan = engine.LintPlan
 
-// LintSingleFileOptions aliases [engine.LintSingleFileOptions].
-type LintSingleFileOptions = engine.LintSingleFileOptions
-
-// LintMessage aliases [engine.LintMessage].
-type LintMessage = engine.LintMessage
-
 // PrepareLintPlan delegates to [engine.PrepareLintPlan].
 func PrepareLintPlan(opts PrepareLintPlanOptions) (*LintPlan, error) {
 	return engine.PrepareLintPlan(opts)
 }
 
-// LintSingleFile delegates to [engine.LintSingleFile].
-func LintSingleFile(opts LintSingleFileOptions) {
-	engine.LintSingleFile(opts)
-}
-
 // NormalizeRuleFixes delegates to [engine.NormalizeRuleFixes].
 func NormalizeRuleFixes(text string, fixes []rule.RuleFix) ([]rule.RuleFix, bool) {
 	return engine.NormalizeRuleFixes(text, fixes)
-}
-
-// ApplyRuleFixes delegates to [engine.ApplyRuleFixes].
-func ApplyRuleFixes[M LintMessage](code string, diagnostics []M) (string, []M, bool) {
-	return engine.ApplyRuleFixes(code, diagnostics)
 }
 
 // StableSortDiagnosticsByFileAndStart delegates to [engine.StableSortDiagnosticsByFileAndStart].
