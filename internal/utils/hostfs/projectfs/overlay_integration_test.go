@@ -38,14 +38,6 @@ func (fs *sharedDirectoryEntriesTestFS) GetAccessibleEntries(tspath.RootedDirect
 
 type completenessForwardingTestFS struct {
 	vfs.FS
-	realpathOverride map[string]string
-}
-
-func (f *completenessForwardingTestFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
-	if override, ok := f.realpathOverride[tspath.NormalizePath(path.AsString())]; ok {
-		return tspath.RootedPathFromAbsolute(override)
-	}
-	return f.FS.Realpath(path)
 }
 
 func (f *completenessForwardingTestFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
@@ -110,30 +102,85 @@ func TestProjectFSOverlayCompletenessIntegration(t *testing.T) {
 
 	t.Run("BundledFS(CachedFS(overlay)) live and snapshot parity", func(t *testing.T) {
 		t.Parallel()
-		virtualFiles := map[string]string{
-			"/repo/a/b/c/deep.ts":         "export const deep = 1;",
-			"/repo/a/sibling.ts":          "export const sibling = 1;",
-			"C:/WinRepo/Src/Upper.ts":     "export const upper = 1;",
-			"//server/share/pkg/index.ts": "export const unc = 1;",
-		}
-		base := &sharedDirectoryEntriesTestFS{
-			sensitivity: tspath.CaseSensitive,
-			dirExists:   map[string]bool{"/repo/disk-only": true},
-			entries:     vfs.Entries{Files: []string{"base.ts"}, Directories: []string{"disk-only"}},
-		}
-		live := hostfs.NewTypedOverlayVFS(base, maps.Clone(virtualFiles))
-		snapshot := hostfs.NewTypedOverlayVFS(base, virtualFiles).Snapshot()
-		wrappedLive := BundledFS(CachedFS(live))
-		wrappedSnapshot := BundledFS(CachedFS(snapshot))
-		for _, dir := range []string{"/", "/repo", "/repo/a", "/repo/a/b/c", "/repo/disk-only", "C:/WinRepo/Src", "//server/share/pkg"} {
-			want := hostfs.VFSGetAccessibleEntriesWithCompleteness(wrappedLive, dir)
-			got := hostfs.VFSGetAccessibleEntriesWithCompleteness(wrappedSnapshot, dir)
-			if got.Complete != want.Complete ||
-				!slices.Equal(got.Files, want.Files) ||
-				!slices.Equal(got.Directories, want.Directories) {
-				t.Errorf("wrapped VFSGetAccessibleEntriesWithCompleteness(%q): snapshot=%+v, live=%+v", dir, got, want)
+		assertWrappedParity := func(t *testing.T, base vfs.FS, virtualFiles map[string]string, dirs []string) {
+			t.Helper()
+			live := hostfs.NewTypedOverlayVFS(base, maps.Clone(virtualFiles))
+			snapshot := hostfs.NewTypedOverlayVFS(base, virtualFiles).Snapshot()
+			wrappedLive := BundledFS(CachedFS(live))
+			wrappedSnapshot := BundledFS(CachedFS(snapshot))
+			for _, dir := range dirs {
+				want := hostfs.VFSGetAccessibleEntriesWithCompleteness(wrappedLive, dir)
+				got := hostfs.VFSGetAccessibleEntriesWithCompleteness(wrappedSnapshot, dir)
+				if got.Complete != want.Complete ||
+					!slices.Equal(got.Files, want.Files) ||
+					!slices.Equal(got.Directories, want.Directories) {
+					t.Errorf("wrapped VFSGetAccessibleEntriesWithCompleteness(%q): snapshot=%+v, live=%+v", dir, got, want)
+				}
 			}
 		}
+
+		t.Run("nested dirs, UNC, and Windows drive case", func(t *testing.T) {
+			t.Parallel()
+			virtualFiles := map[string]string{
+				"/repo/a/b/c/deep.ts":         "export const deep = 1;",
+				"/repo/a/sibling.ts":          "export const sibling = 1;",
+				"C:/WinRepo/Src/Upper.ts":     "export const upper = 1;",
+				"//server/share/pkg/index.ts": "export const unc = 1;",
+			}
+			base := &sharedDirectoryEntriesTestFS{
+				sensitivity: tspath.CaseSensitive,
+				dirExists:   map[string]bool{"/repo/disk-only": true},
+				entries:     vfs.Entries{Files: []string{"base.ts"}, Directories: []string{"disk-only"}},
+			}
+			assertWrappedParity(t, base, virtualFiles, []string{
+				"/", "/repo", "/repo/a", "/repo/a/b/c", "/repo/disk-only", "C:/WinRepo/Src", "//server/share/pkg",
+			})
+		})
+
+		t.Run("case-insensitive and case-sensitive merged entries", func(t *testing.T) {
+			t.Parallel()
+			virtualFiles := map[string]string{
+				"/repo/Entry.ts":   "",
+				"/repo/disk-00.ts": "",
+				"/repo/Src/a.ts":   "",
+				"/repo/Lib/b.ts":   "",
+			}
+			for _, cs := range []tspath.CaseSensitivity{tspath.CaseSensitive, tspath.CaseInsensitive} {
+				base := &sharedDirectoryEntriesTestFS{
+					sensitivity: cs,
+					dirExists:   map[string]bool{"/repo": true, "/repo/src": true},
+					entries: vfs.Entries{
+						Files:       []string{"A.js", "a.d.ts", "disk-00.ts", "entry.ts"},
+						Directories: []string{"src", "lib"},
+					},
+				}
+				assertWrappedParity(t, base, maps.Clone(virtualFiles), []string{
+					"/", "/repo", "/Repo", "/repo/Src", "/repo/src",
+				})
+			}
+		})
+
+		t.Run("encoded dynamic URI paths", func(t *testing.T) {
+			t.Parallel()
+			virtualFiles := map[string]string{
+				"^/~ts-uri~/custom/ts-nul-authority/src/app.ts": "export const value = 1;",
+				"^/tsconfig.json":                               `{"include":["**/*.ts"]}`,
+			}
+			base := &sharedDirectoryEntriesTestFS{sensitivity: tspath.CaseSensitive}
+			assertWrappedParity(t, base, virtualFiles, []string{
+				"^/",
+				"^/~ts-uri~",
+				"^/~ts-uri~/",
+				"^/~ts-uri~/custom",
+				"^/~ts-uri~/custom/",
+				"^/~ts-uri~/custom/ts-nul-authority",
+				"^/~ts-uri~/custom/ts-nul-authority/",
+				"^/~ts-uri~/custom/ts-nul-authority/src",
+				"^/~ts-uri~/custom/ts-nul-authority/src/",
+				"^/~ts-uri~/other",
+				"^/~ts-uri~/custom/other",
+			})
+		})
 	})
 
 	t.Run("overlay over existing empty or unreadable base directory wrapped in BundledFS(CachedFS)", func(t *testing.T) {

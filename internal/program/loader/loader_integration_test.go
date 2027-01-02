@@ -34,10 +34,10 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
+	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
@@ -262,7 +262,7 @@ func verifyProgramGenerationPaths(t *testing.T, disk vfs.FS, serial bool) {
 		"b.json":    `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
 		"a.ts":      `import { value } from "./linked/dep"; export { value };`,
 		"b.ts":      "export const b = 1;",
-		"v1/dep.ts": utils.BOM + "export const value = 1;",
+		"v1/dep.ts": sourcebom.BOM + "export const value = 1;",
 		"v2/dep.ts": "export const value = 2;",
 	})
 	linked := filepath.FromSlash(tspath.ResolvePath(root, "linked"))
@@ -323,9 +323,9 @@ func verifyProgramGenerationPaths(t *testing.T, disk vfs.FS, serial bool) {
 		t.Fatalf("rebuilding Session mutated earlier published Program Realpath from %s to %s", original, got)
 	}
 	rebuiltProgram := rebuilt.Programs()[0]
-	if _, tracked := disk.(utils.BOMSource); tracked {
-		before, oldErr := utils.ReadSourceBOM(program.FS(), ref)
-		after, newErr := utils.ReadSourceBOM(rebuiltProgram.FS(), ref)
+	if _, tracked := disk.(sourcebom.BOMSource); tracked {
+		before, oldErr := sourcebom.ReadSourceBOM(program.FS(), ref)
+		after, newErr := sourcebom.ReadSourceBOM(rebuiltProgram.FS(), ref)
 		if !before || after || oldErr != nil || newErr != nil {
 			t.Fatalf("BOM observations crossed source generations: v1=(%t,%v) v2=(%t,%v)", before, oldErr, after, newErr)
 		}
@@ -3834,11 +3834,11 @@ func TestProgramInputsKeepFrozenDirectoryAcrossGenerations(t *testing.T) {
 				}
 			}
 			assertGeneration(frozen, firstSource)
-			for _, text := range []string{utils.BOM + "export const round = 1;\n", "export const round = 2;\n"} {
+			for _, text := range []string{sourcebom.BOM + "export const round = 1;\n", "export const round = 2;\n"} {
 				overlay := hostfs.NewOverlayVFS(frozen, map[string]string{input.Path: text, input.CanonicalPath: text})
-				assertGeneration(overlay, strings.TrimPrefix(text, utils.BOM))
+				assertGeneration(overlay, strings.TrimPrefix(text, sourcebom.BOM))
 				for _, path := range []string{input.Path, input.CanonicalPath} {
-					if utils.SourceHasBOM(overlay, path) != strings.HasPrefix(text, utils.BOM) {
+					if sourcebom.SourceHasBOM(overlay, path) != strings.HasPrefix(text, sourcebom.BOM) {
 						t.Errorf("generation lost BOM for %q", path)
 					}
 				}
@@ -3921,20 +3921,20 @@ func TestProgramInputsKeepFrozenLeafAndAuthoredLanguage(t *testing.T) {
 					wantName = leaf
 				}
 				source := binding.Programs[0].GetSourceFile(wantName)
-				if source == nil || source.Text() != strings.TrimPrefix(want, utils.BOM) || source.FileName().AsString() != wantName {
+				if source == nil || source.Text() != strings.TrimPrefix(want, sourcebom.BOM) || source.FileName().AsString() != wantName {
 					t.Fatalf("authored .ts root lost its source/name: %v", source)
 				}
 				if diagnostics := binding.Programs[0].SyntacticDiagnostics(context.Background(), source); len(diagnostics) != 0 {
 					t.Fatalf("authored .ts root was parsed using canonical .txt language: %v", diagnostics)
 				}
 				for _, path := range []string{input.Path, leaf, input.CanonicalPath} {
-					if got, ok := session.FS().ReadFile(tspath.RootedFilePathFromAbsolute(path)); !ok || got != source.Text() || utils.SourceHasBOM(session.FS(), path) != strings.HasPrefix(want, utils.BOM) {
+					if got, ok := session.FS().ReadFile(tspath.RootedFilePathFromAbsolute(path)); !ok || got != source.Text() || sourcebom.SourceHasBOM(session.FS(), path) != strings.HasPrefix(want, sourcebom.BOM) {
 						t.Errorf("generation lost frozen leaf text/BOM at %q: text=%q readable=%v", path, got, ok)
 					}
 				}
 			}
 			assertGeneration(frozen, text)
-			for _, fixed := range []string{utils.BOM + "export const value: number = 2;\n", "export const value: number = 3;\n"} {
+			for _, fixed := range []string{sourcebom.BOM + "export const value: number = 2;\n", "export const value: number = 3;\n"} {
 				// The physical project root uses the third, Git-coordinate spelling.
 				// Its overlay lookup must follow the frozen realpath to these keys.
 				assertGeneration(hostfs.NewOverlayVFS(frozen, map[string]string{input.Path: fixed, input.CanonicalPath: fixed}), fixed)
@@ -4280,8 +4280,8 @@ func TestProgramInputsKeepSelfFileIdentityForFixOverlay(t *testing.T) {
 		t.Fatal("self file identity was re-observed after the namespace changed")
 	}
 	const fixed = "export const fixed = 1;\n"
-	overlay := hostfs.NewOverlayVFS(frozen, map[string]string{source: utils.BOM + fixed})
-	if text, ok := overlay.ReadFile(alternate); !ok || text != fixed || !utils.SourceHasBOM(overlay, alternate) {
+	overlay := hostfs.NewOverlayVFS(frozen, map[string]string{source: sourcebom.BOM + fixed})
+	if text, ok := overlay.ReadFile(alternate); !ok || text != fixed || !sourcebom.SourceHasBOM(overlay, alternate) {
 		t.Fatalf("case alias lost the frozen fix overlay: text=%q readable=%v", text, ok)
 	}
 }
@@ -4467,7 +4467,7 @@ func TestProgramInputsIdentityFastPath(t *testing.T) {
 		t.Run(fmt.Sprintf("caseSensitive=%v", caseSensitive), func(t *testing.T) {
 			root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
 			writeProgramTestFiles(t, root, map[string]string{
-				"src/source.ts": utils.BOM + "export const value = 1;\n",
+				"src/source.ts": sourcebom.BOM + "export const value = 1;\n",
 				"src/other.ts":  "export const other = 2;\n",
 			})
 			sourcePath := tspath.ResolvePath(root, "src/source.ts")
@@ -4536,7 +4536,7 @@ func TestProgramInputsIdentityFastPath(t *testing.T) {
 			if text, ok := frozen.ReadFile(tspath.RootedFilePathFromAbsolute(sourcePath)); !ok || text != "export const value = 1;\n" {
 				t.Fatalf("ReadFile(%q) = %q, %v", sourcePath, text, ok)
 			}
-			if !utils.SourceHasBOM(frozen, sourcePath) {
+			if !sourcebom.SourceHasBOM(frozen, sourcePath) {
 				t.Fatalf("ReadSourceBOM lost BOM for %q", sourcePath)
 			}
 			if info := frozen.Stat(tspath.RootedPathFromAbsolute(sourcePath)); info == nil || info.IsDir() {
@@ -4589,7 +4589,7 @@ func TestProgramInputsIdentityFastPath(t *testing.T) {
 
 			// Verify ReadFile and ReadSourceBOM resolve lexical .. identically across an unrecorded symlink.
 			writeProgramTestFiles(t, root, map[string]string{
-				"outside.ts":        utils.BOM + "export const lexical = 1;\n",
+				"outside.ts":        sourcebom.BOM + "export const lexical = 1;\n",
 				"target/outside.ts": "export const physical = 2;\n",
 				"target/sub/keep":   "",
 			})
@@ -4599,7 +4599,7 @@ func TestProgramInputsIdentityFastPath(t *testing.T) {
 				if text, ok := frozen.ReadFile(tspath.RootedFilePath(unnormalized)); !ok || text != "export const lexical = 1;\n" {
 					t.Fatalf("ReadFile(%q) = %q, %v, want lexical sibling", unnormalized, text, ok)
 				}
-				if !utils.SourceHasBOM(frozen, unnormalized) {
+				if !sourcebom.SourceHasBOM(frozen, unnormalized) {
 					t.Fatalf("ReadSourceBOM(%q) diverged from ReadFile on unrecorded symlink .. path", unnormalized)
 				}
 			}
@@ -6300,7 +6300,7 @@ func (f *dirEntriesCountingFS) GetAccessibleEntries(path tspath.RootedDirectoryP
 }
 
 func (f *dirEntriesCountingFS) ReadSourceBOM(path string) (bool, error) {
-	return utils.ReadSourceBOM(f.FS, path)
+	return sourcebom.ReadSourceBOM(f.FS, path)
 }
 
 func (f *dirEntriesCountingFS) count(path string) int {

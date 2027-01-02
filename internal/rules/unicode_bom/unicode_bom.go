@@ -14,7 +14,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 )
 
 //go:embed unicode_bom.schema.json
@@ -51,7 +51,7 @@ var UnicodeBomRule = rule.Rule{
 				Id:          "expected",
 				Description: "Expected Unicode BOM (Byte Order Mark).",
 			}, func() []rule.RuleFix {
-				return []rule.RuleFix{rule.RuleFixReplaceRange(core.NewTextRange(0, 0), utils.BOM)}
+				return []rule.RuleFix{rule.RuleFixReplaceRange(core.NewTextRange(0, 0), sourcebom.BOM)}
 			})
 		case !requireBOM && hasBOM:
 			ctx.ReportRangeWithDeferredFixes(reportRange, rule.RuleMessage{

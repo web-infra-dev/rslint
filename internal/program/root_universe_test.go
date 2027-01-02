@@ -22,10 +22,10 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
+	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 )
 
 type countingReadFS struct {
@@ -991,16 +991,16 @@ func TestRootUniverseSnapshotFSServesDeletedRootsAndDirectories(t *testing.T) {
 
 	// Captured root serves its snapshotted BOM status (including via relative path)
 	// without re-querying rawFS; non-root file forwards to rawFS.
-	if hasBOM, bomErr := utils.ReadSourceBOM(snapFS, leafFile); bomErr != nil || !hasBOM {
-		t.Fatalf("utils.ReadSourceBOM(captured leaf.ts) = (%v, %v), want (true, nil)", hasBOM, bomErr)
+	if hasBOM, bomErr := sourcebom.ReadSourceBOM(snapFS, leafFile); bomErr != nil || !hasBOM {
+		t.Fatalf("sourcebom.ReadSourceBOM(captured leaf.ts) = (%v, %v), want (true, nil)", hasBOM, bomErr)
 	}
-	if hasBOM, bomErr := utils.ReadSourceBOM(snapFS, "sub/nested/leaf.ts"); bomErr != nil || !hasBOM {
-		t.Fatalf("utils.ReadSourceBOM(relative sub/nested/leaf.ts) = (%v, %v), want (true, nil)", hasBOM, bomErr)
+	if hasBOM, bomErr := sourcebom.ReadSourceBOM(snapFS, "sub/nested/leaf.ts"); bomErr != nil || !hasBOM {
+		t.Fatalf("sourcebom.ReadSourceBOM(relative sub/nested/leaf.ts) = (%v, %v), want (true, nil)", hasBOM, bomErr)
 	}
 	if rawFS.bomCalls.Load() != bomCallsAfterCapture {
 		t.Fatalf("captured ReadSourceBOM re-queried underlying FS (%d -> %d)", bomCallsAfterCapture, rawFS.bomCalls.Load())
 	}
-	if hasBOM, bomErr := utils.ReadSourceBOM(snapFS, nonRootFile); bomErr != nil || !hasBOM || rawFS.bomCalls.Load() != bomCallsAfterCapture+1 {
+	if hasBOM, bomErr := sourcebom.ReadSourceBOM(snapFS, nonRootFile); bomErr != nil || !hasBOM || rawFS.bomCalls.Load() != bomCallsAfterCapture+1 {
 		t.Fatalf("non-root ReadSourceBOM = (%v, %v, calls=%d), want (true, nil, %d)", hasBOM, bomErr, rawFS.bomCalls.Load(), bomCallsAfterCapture+1)
 	}
 }
@@ -1059,7 +1059,7 @@ func TestRootUniverseSnapshotFSKindReplacementBOMAndSortParity(t *testing.T) {
 	if err := os.WriteFile(nestedLeaf, []byte(leafText), 0o600); err != nil {
 		t.Fatalf("WriteFile leaf.ts: %v", err)
 	}
-	if err := os.WriteFile(bomRoot, []byte(utils.BOM+bomBody), 0o600); err != nil {
+	if err := os.WriteFile(bomRoot, []byte(sourcebom.BOM+bomBody), 0o600); err != nil {
 		t.Fatalf("WriteFile bom_root.ts: %v", err)
 	}
 
@@ -1086,7 +1086,7 @@ func TestRootUniverseSnapshotFSKindReplacementBOMAndSortParity(t *testing.T) {
 	if err := os.RemoveAll(dirBecomesFile); err != nil {
 		t.Fatalf("RemoveAll was_dir: %v", err)
 	}
-	if err := os.WriteFile(dirBecomesFile, []byte(utils.BOM+"now a file\n"), 0o600); err != nil {
+	if err := os.WriteFile(dirBecomesFile, []byte(sourcebom.BOM+"now a file\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile was_dir as file: %v", err)
 	}
 	if err := os.WriteFile(bomRoot, []byte(bomBody), 0o600); err != nil {
@@ -1133,7 +1133,7 @@ func TestRootUniverseSnapshotFSKindReplacementBOMAndSortParity(t *testing.T) {
 	if info := snapFS.Stat(tspath.RootedPathFromAbsolute(dirBecomesFile)); info == nil || !info.IsDir() {
 		t.Fatalf("Stat(was_dir replaced by file) = %#v, want dir", info)
 	}
-	if hasBOM, bomErr := utils.ReadSourceBOM(snapFS, dirBecomesFile); bomErr != nil || hasBOM {
+	if hasBOM, bomErr := sourcebom.ReadSourceBOM(snapFS, dirBecomesFile); bomErr != nil || hasBOM {
 		t.Fatalf("ReadSourceBOM(was_dir replaced by BOM file) = (%v, %v), want (false, nil)", hasBOM, bomErr)
 	}
 
@@ -1148,13 +1148,13 @@ func TestRootUniverseSnapshotFSKindReplacementBOMAndSortParity(t *testing.T) {
 
 	// Real-disk UTF-8 BOM status was snapshotted before bom_root.ts was overwritten
 	// without BOM (and persists even after bom_root.ts is deleted from disk).
-	if hasBOM, bomErr := utils.ReadSourceBOM(snapFS, bomRoot); bomErr != nil || !hasBOM {
+	if hasBOM, bomErr := sourcebom.ReadSourceBOM(snapFS, bomRoot); bomErr != nil || !hasBOM {
 		t.Fatalf("ReadSourceBOM(bom_root.ts overwritten without BOM) = (%v, %v), want (true, nil)", hasBOM, bomErr)
 	}
 	if err := os.Remove(bomRoot); err != nil {
 		t.Fatalf("Remove bom_root.ts: %v", err)
 	}
-	if hasBOM, bomErr := utils.ReadSourceBOM(snapFS, bomRoot); bomErr != nil || !hasBOM {
+	if hasBOM, bomErr := sourcebom.ReadSourceBOM(snapFS, bomRoot); bomErr != nil || !hasBOM {
 		t.Fatalf("ReadSourceBOM(bom_root.ts deleted) = (%v, %v), want (true, nil)", hasBOM, bomErr)
 	}
 
@@ -1280,7 +1280,7 @@ func TestRootUniverseSnapshotFSHidesMidRunCreatedFilesAndPreservesPreExistingDep
 	createdFile := tspath.ResolvePath(dir, "created.js")
 	createdDir := tspath.ResolvePath(dir, "newdir")
 	createdSubFile := tspath.ResolvePath(createdDir, "inside.js")
-	if err := os.WriteFile(createdFile, []byte(utils.BOM+"export const created = 1;\n"), 0o600); err != nil {
+	if err := os.WriteFile(createdFile, []byte(sourcebom.BOM+"export const created = 1;\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile created.js: %v", err)
 	}
 	if err := os.MkdirAll(createdDir, 0o755); err != nil {
@@ -1319,7 +1319,7 @@ func TestRootUniverseSnapshotFSHidesMidRunCreatedFilesAndPreservesPreExistingDep
 	if got := snapFS.Realpath(tspath.RootedPathFromAbsolute(createdFile)); got != tspath.RootedPathFromAbsolute(createdFile) {
 		t.Fatalf("Realpath(mid-run created.js) = %q, want original path", got)
 	}
-	if hasBOM, bomErr := utils.ReadSourceBOM(snapFS, createdFile); bomErr != nil || hasBOM {
+	if hasBOM, bomErr := sourcebom.ReadSourceBOM(snapFS, createdFile); bomErr != nil || hasBOM {
 		t.Fatalf("ReadSourceBOM(mid-run created.js) = (%v, %v), want (false, nil)", hasBOM, bomErr)
 	}
 
@@ -1524,7 +1524,7 @@ type syntheticAliasFS struct {
 
 var (
 	_ vfs.FS          = (*syntheticAliasFS)(nil)
-	_ utils.BOMSource = (*syntheticAliasFS)(nil)
+	_ sourcebom.BOMSource = (*syntheticAliasFS)(nil)
 )
 
 func newSyntheticAliasFS() *syntheticAliasFS {
@@ -1779,7 +1779,7 @@ func TestRootUniverseSnapshotFSResolvesEquivalentSpellingsAndPreservesDistinctNa
 		if info := snapFS.Stat(tspath.RootedPathFromAbsolute(nfcFile)); info == nil || info.IsDir() || info.Size() != int64(len("export const present = 1;\n")) {
 			t.Fatalf("Stat(%q) = %+v, want frozen file size", nfcFile, info)
 		}
-		if hasBOM, bomErr := utils.ReadSourceBOM(snapFS, nfcFile); bomErr != nil || !hasBOM {
+		if hasBOM, bomErr := sourcebom.ReadSourceBOM(snapFS, nfcFile); bomErr != nil || !hasBOM {
 			t.Fatalf("ReadSourceBOM(%q) = (%v, %v), want (true, nil)", nfcFile, hasBOM, bomErr)
 		}
 		if !snapFS.FileExists(tspath.RootedFilePathFromAbsolute(rootDir + "/pre-" + nfcFileName)) {
@@ -1893,7 +1893,7 @@ func TestRootUniverseSnapshotFSResolvesEquivalentSpellingsAndPreservesDistinctNa
 		if err := os.MkdirAll(filepath.Join(workDir, nfdDirName), 0o755); err != nil {
 			t.Fatalf("mkdir: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(workDir, nfdFileName), []byte(utils.BOM+"export const present = 1;\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(workDir, nfdFileName), []byte(sourcebom.BOM+"export const present = 1;\n"), 0o600); err != nil {
 			t.Fatalf("write nfd file: %v", err)
 		}
 		if err := os.WriteFile(filepath.Join(workDir, nfdDirName, "nested.js"), []byte("export const nested = 2;\n"), 0o600); err != nil {
@@ -1957,7 +1957,7 @@ func TestRootUniverseSnapshotFSResolvesEquivalentSpellingsAndPreservesDistinctNa
 		if got, ok := snapFS.ReadFile(tspath.RootedFilePathFromAbsolute(nfcPath)); !ok || got != "export const present = 1;\n" {
 			t.Fatalf("ReadFile(%q) = (%q, %v), want frozen text", nfcPath, got, ok)
 		}
-		if hasBOM, bomErr := utils.ReadSourceBOM(snapFS, nfcPath); bomErr != nil || !hasBOM {
+		if hasBOM, bomErr := sourcebom.ReadSourceBOM(snapFS, nfcPath); bomErr != nil || !hasBOM {
 			t.Fatalf("ReadSourceBOM(%q) = (%v, %v), want (true, nil)", nfcPath, hasBOM, bomErr)
 		}
 		if !snapFS.DirectoryExists(tspath.RootedDirectoryPathFromAbsolute(nfcDirPath)) {

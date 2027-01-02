@@ -24,8 +24,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
+	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
@@ -127,8 +127,8 @@ type rootUniverseSnapshotFS struct {
 }
 
 var (
-	_ vfs.FS          = (*rootUniverseSnapshotFS)(nil)
-	_ utils.BOMSource = (*rootUniverseSnapshotFS)(nil)
+	_ vfs.FS              = (*rootUniverseSnapshotFS)(nil)
+	_ sourcebom.BOMSource = (*rootUniverseSnapshotFS)(nil)
 )
 
 func isAncestorOrEqual(ancestor, descendant string, cs tspath.CaseSensitivity) bool {
@@ -918,7 +918,7 @@ func (s *rootUniverseSnapshotFS) Realpath(path tspath.RootedPath) tspath.RootedP
 
 func (s *rootUniverseSnapshotFS) ReadSourceBOM(path string) (bool, error) {
 	if path == "" {
-		return utils.ReadSourceBOM(s.FS, path)
+		return sourcebom.ReadSourceBOM(s.FS, path)
 	}
 	rooted := tspath.ToRootedPath(path, s.currentDirectory)
 	key := s.caseSensitivity.PathKey(rooted)
@@ -948,7 +948,7 @@ func (s *rootUniverseSnapshotFS) ReadSourceBOM(path string) (bool, error) {
 			return false, nil
 		}
 	}
-	return utils.ReadSourceBOM(s.FS, path)
+	return sourcebom.ReadSourceBOM(s.FS, path)
 }
 
 func mergeDirectoryEntries(result vfs.Entries, added snapshotDirEntries, cs tspath.CaseSensitivity) vfs.Entries {
@@ -1116,7 +1116,7 @@ func NewRootUniverse(opts RootUniverseOptions) (*RootUniverse, error) {
 		if !ok {
 			return
 		}
-		hasBOM, bomErr := utils.ReadSourceBOM(fs, rootFile.AsString())
+		hasBOM, bomErr := sourcebom.ReadSourceBOM(fs, rootFile.AsString())
 		reads[index] = rootReadResult{
 			text:   text,
 			ok:     true,

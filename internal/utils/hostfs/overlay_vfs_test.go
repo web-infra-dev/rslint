@@ -1,6 +1,7 @@
 package hostfs
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -15,6 +17,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 )
 
 type sharedDirectoryEntriesFS struct {
@@ -1265,4 +1268,176 @@ func TestHasVirtualOverlayEntries(t *testing.T) {
 			t.Fatal("cyclic CachedAccessibleDirectoryEntriesFS must return false")
 		}
 	})
+}
+
+func writeOverlayTestFile(t *testing.T, dir string, name string, contents []byte) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, contents, 0o644); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+	return tspath.NormalizePath(path)
+}
+
+// TestSourceHasBOMFromOverlay locks in that caller-supplied content answers for
+// itself. Consulting the file behind an overlay would report a mark on a buffer
+// that does not have one, and miss a mark on one that does.
+func TestSourceHasBOMFromOverlay(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	markedOnDisk := writeOverlayTestFile(t, dir, "marked.ts", []byte(sourcebom.BOM+"let a = 1;\n"))
+	cleanOnDisk := writeOverlayTestFile(t, dir, "clean.ts", []byte("let a = 1;\n"))
+
+	fs := NewOverlayVFS(osvfs.FS(), map[string]string{
+		markedOnDisk: "let a = 1;\n",
+		cleanOnDisk:  sourcebom.BOM + "let a = 1;\n",
+	})
+
+	if sourcebom.SourceHasBOM(fs, markedOnDisk) {
+		t.Error("a clean overlay over a marked file reports a mark")
+	}
+	if !sourcebom.SourceHasBOM(fs, cleanOnDisk) {
+		t.Error("a marked overlay over a clean file reports no mark")
+	}
+
+	// The text handed to the parser never carries the mark, whichever side it
+	// came from, so offsets measured against it agree across both shapes.
+	if text, _ := fs.ReadFile(tspath.RootedFilePathFromAbsolute(cleanOnDisk)); text != "let a = 1;\n" {
+		t.Errorf("overlay ReadFile = %q, want the text without its mark", text)
+	}
+	if size := fs.Stat(tspath.RootedPathFromAbsolute(cleanOnDisk)).Size(); size != int64(len("let a = 1;\n")) {
+		t.Errorf("overlay Stat size = %d, want the size without the mark", size)
+	}
+
+	t.Run("Windows realpath alias", func(t *testing.T) {
+		t.Parallel()
+		const alias = "C:/Link/source.ts"
+		const canonical = "c:/Physical/source.ts"
+		base := &stubOverlayBaseFS{
+			FS:          osvfs.FS(),
+			sensitivity: tspath.CaseSensitive,
+			realPaths:   map[string]string{alias: "C:/Physical/source.ts"},
+		}
+		files := map[string]string{canonical: sourcebom.BOM + "let value = 1;"}
+		overlay := NewOverlayVFS(base, files)
+		if !sourcebom.SourceHasBOM(overlay, alias) {
+			t.Fatal("realpath drive spelling lost the overlay BOM")
+		}
+		if text, ok := overlay.ReadFile(alias); !ok || text != "let value = 1;" {
+			t.Fatalf("realpath drive spelling lost the overlay text: %q, %v", text, ok)
+		}
+		files[canonical] = "let value = 20;"
+		info := overlay.Stat(alias)
+		if sourcebom.SourceHasBOM(overlay, alias) || info == nil || info.Size() != int64(len(files[canonical])) {
+			t.Fatal("BOM and Stat did not observe the updated caller map")
+		}
+	})
+}
+
+func TestOverlayVFSHasVirtualFile(t *testing.T) {
+	t.Parallel()
+
+	const alias = "C:/Link/source.ts"
+	const canonical = "c:/Physical/source.ts"
+	const baseOnly = "c:/Physical/base.ts"
+	base := &stubOverlayBaseFS{
+		FS:          osvfs.FS(),
+		sensitivity: tspath.CaseSensitive,
+		files: map[string]string{
+			baseOnly: "export const base = 1;",
+		},
+		realPaths: map[string]string{
+			alias: "C:/Physical/source.ts",
+		},
+	}
+
+	overlay, ok := NewOverlayVFS(base, map[string]string{
+		canonical: "export const virtual = 1;",
+	}).(*OverlayVFS)
+	if !ok {
+		t.Fatal("NewOverlayVFS did not return *OverlayVFS")
+	}
+
+	if !overlay.HasVirtualFile(canonical) {
+		t.Errorf("HasVirtualFile(%q) = false, want true", canonical)
+	}
+	if !overlay.HasVirtualFile("C:/Physical/source.ts") {
+		t.Error("HasVirtualFile(alternate drive casing) = false, want true")
+	}
+	if !overlay.HasVirtualFile(alias) {
+		t.Errorf("HasVirtualFile(%q) = false, want true for realpath alias", alias)
+	}
+	if overlay.HasVirtualFile(baseOnly) {
+		t.Errorf("HasVirtualFile(%q) = true, want false for base-only file", baseOnly)
+	}
+	if overlay.HasVirtualFile("c:/Physical/missing.ts") {
+		t.Error("HasVirtualFile(missing) = true, want false")
+	}
+}
+
+type failingBOMSource struct {
+	vfs.FS
+	err error
+}
+
+func (fs failingBOMSource) ReadSourceBOM(string) (bool, error) {
+	return false, fs.err
+}
+
+func TestRestoreSourceBOMForwardsUnderlyingError(t *testing.T) {
+	t.Parallel()
+
+	dir := tspath.NormalizePath(t.TempDir())
+	path := tspath.ResolvePath(dir, "source.ts")
+	base := failingBOMSource{FS: osvfs.FS(), err: &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}}
+	overlayPath := tspath.ResolvePath(dir, "overlay.ts")
+	inner := NewOverlayVFS(base, map[string]string{overlayPath: sourcebom.BOM + "x;"})
+	overlay := NewOverlayVFS(inner, nil)
+	if text, err := sourcebom.RestoreSourceBOM(overlay, path, "x;"); text != "" || !errors.Is(err, syscall.EMFILE) {
+		t.Errorf("unavailable BOM returned (%q, %v)", text, err)
+	}
+	if text, err := sourcebom.RestoreSourceBOM(overlay, overlayPath, "x;"); text != sourcebom.BOM+"x;" || err != nil {
+		t.Errorf("overlay BOM returned (%q, %v)", text, err)
+	}
+}
+
+type realpathCountingTestFS struct {
+	vfs.FS
+	realpathCalls int
+}
+
+func (f *realpathCountingTestFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	f.realpathCalls++
+	return f.FS.Realpath(path)
+}
+
+func TestOverlayVFS_EmptyOverlaySkipsRealpath(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	diskPath := writeOverlayTestFile(t, dir, "disk.ts", []byte("export const x = 1;\n"))
+	rootedFile := tspath.RootedFilePathFromAbsolute(diskPath)
+	counter := &realpathCountingTestFS{FS: osvfs.FS()}
+	files := map[string]string{}
+	overlay := NewOverlayVFS(counter, files)
+
+	if !overlay.FileExists(rootedFile) {
+		t.Fatalf("FileExists(%q) = false, want true", diskPath)
+	}
+	if overlay.Stat(rootedFile.AsPath()) == nil {
+		t.Fatalf("Stat(%q) = nil, want FileInfo", diskPath)
+	}
+	if got, ok := overlay.ReadFile(rootedFile); !ok || got != "export const x = 1;\n" {
+		t.Fatalf("ReadFile(%q) = (%q, %v), want disk content", diskPath, got, ok)
+	}
+	if counter.realpathCalls != 0 {
+		t.Fatalf("empty overlay Realpath calls = %d, want 0", counter.realpathCalls)
+	}
+
+	// Mutating the caller's map after construction must still be observed live.
+	files[diskPath] = "export const x = 2;\n"
+	if got, ok := overlay.ReadFile(rootedFile); !ok || got != "export const x = 2;\n" {
+		t.Fatalf("ReadFile(%q) after live insert = (%q, %v), want virtual content", diskPath, got, ok)
+	}
 }

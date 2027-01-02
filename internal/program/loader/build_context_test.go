@@ -32,9 +32,9 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
+	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 )
 
 type programMetadataTestFS struct {
@@ -624,7 +624,7 @@ func TestBuildContextPreservesBOMSourceThroughVFSWrappers(t *testing.T) {
 	metadata := newProgramMetadataFS(overlay)
 	parallel := metadata.enableParallel()
 
-	for name, fsys := range map[string]utils.BOMSource{
+	for name, fsys := range map[string]sourcebom.BOMSource{
 		"programMetadataFS": metadata,
 		"parallelProgramFS": parallel,
 	} {
@@ -1156,7 +1156,7 @@ func TestChtimesPreservesOverlayByResolvedPath(t *testing.T) {
 			path := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "linked/dep.ts"))
 			first := disk.Realpath(path.AsPath())
 			const buffer = "export const value = 1;"
-			session := NewSession(hostfs.NewOverlayVFS(disk, map[string]string{first.AsString(): utils.BOM + buffer}))
+			session := NewSession(hostfs.NewOverlayVFS(disk, map[string]string{first.AsString(): sourcebom.BOM + buffer}))
 			markerFile := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "marker"))
 			touchOther := func() {
 				t.Helper()
@@ -1179,7 +1179,7 @@ func TestChtimesPreservesOverlayByResolvedPath(t *testing.T) {
 			check := func() {
 				t.Helper()
 				text, ok := view.ReadFile(path)
-				bom, err := utils.ReadSourceBOM(view, path.AsString())
+				bom, err := sourcebom.ReadSourceBOM(view, path.AsString())
 				if got := view.Realpath(path.AsPath()); got != first || !ok || text != buffer || !bom || err != nil {
 					t.Fatalf("overlay path=%s text=%q BOM=%v err=%v", got, text, bom, err)
 				}
@@ -1218,7 +1218,7 @@ func TestRetainedProgramWriteInvalidatesActiveBOM(t *testing.T) {
 
 func verifyRetainedProgramWriteInvalidatesActiveBOM(t *testing.T) {
 	root := tspath.NormalizePath(t.TempDir())
-	writeProgramBuildFixture(t, root, map[string]string{"file.ts": utils.BOM + "export {};"})
+	writeProgramBuildFixture(t, root, map[string]string{"file.ts": sourcebom.BOM + "export {};"})
 	path := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "file.ts"))
 	frozen, err := WithFrozenIO(projectfs.NewCachedDiskFS(), nil, nil)
 	if err != nil {
@@ -1231,13 +1231,13 @@ func verifyRetainedProgramWriteInvalidatesActiveBOM(t *testing.T) {
 	if _, ok := active.ReadFile(path); !ok {
 		t.Fatal("failed to load source")
 	}
-	if has, err := utils.ReadSourceBOM(active, path.AsString()); err != nil || !has {
+	if has, err := sourcebom.ReadSourceBOM(active, path.AsString()); err != nil || !has {
 		t.Fatalf("expected BOM before write, got %v, %v", has, err)
 	}
 	if err := writer.WriteFile(path, "export {};"); err != nil {
 		t.Fatal(err)
 	}
-	if has, err := utils.ReadSourceBOM(active, path.AsString()); err != nil || has {
+	if has, err := sourcebom.ReadSourceBOM(active, path.AsString()); err != nil || has {
 		t.Fatalf("active BOM was stale after retained Program wrote, got %v, %v", has, err)
 	}
 }

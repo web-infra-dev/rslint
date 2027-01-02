@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
 )
 
 // parallelProgramFS adds metadata and single-flight Realpath caching only to
@@ -113,5 +114,5 @@ func (f *parallelProgramFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 	if f.metadata.Load() == nil {
 		return f.programMetadataFS.Realpath(path)
 	}
-	return hostfs.SingleFlightQuery(&f.realpathCache, path, hostfs.CloneRootedPath, f.programMetadataFS.Realpath)
+	return singleflight.Query(&f.realpathCache, path, hostfs.CloneRootedPath, f.programMetadataFS.Realpath)
 }

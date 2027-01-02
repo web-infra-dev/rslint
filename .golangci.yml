@@ -150,11 +150,11 @@ linters:
             - pkg: 'github.com/web-infra-dev/rslint/internal/config'
               desc: 'Rules read RuleContext.Settings/LanguageOptions/Globals, not internal/config.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
-              desc: 'Rules consume ctx.Program(), not program loading.'
+              desc: 'Rules consume program.FromContext(&ctx), not program loading.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/program/checkerpool'
-              desc: 'Rules consume ctx.Program(), not checker-pool orchestration.'
+              desc: 'Rules consume program.FromContext(&ctx), not checker-pool orchestration.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/program/budget'
-              desc: 'Rules consume ctx.Program(), not scheduler memory budgets.'
+              desc: 'Rules consume program.FromContext(&ctx), not scheduler memory budgets.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/api'
               desc: 'Rules must not depend on API transport.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
@@ -205,6 +205,8 @@ linters:
               desc: 'internal/rule must not import program checkerpool.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/program/budget'
               desc: 'internal/rule must not import program budget.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs'
+              desc: 'internal/rule must not import internal/utils/hostfs/projectfs.'
         rule-root-boundary:
           # Root internal/rule is imported by every native rule. Keep heavy
           # runtime stores, schema compilation, program/scope/regexp engines,
@@ -235,7 +237,11 @@ linters:
             - '**/internal/program/*.go'
             - '!**/internal/program/*_test.go'
           allow:
+            - 'github.com/web-infra-dev/rslint/internal/utils/ecmascript$'
             - 'github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver$'
+            - 'github.com/web-infra-dev/rslint/internal/utils/modules$'
+            - 'github.com/web-infra-dev/rslint/internal/utils/singleflight$'
+            - 'github.com/web-infra-dev/rslint/internal/utils/sourcebom$'
           deny:
             - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
               desc: 'internal/program must not import internal/linter.'
@@ -253,38 +259,24 @@ linters:
               desc: 'internal/program must not import internal/output.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
               desc: 'internal/program facade must not import internal/program/loader.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs'
-              desc: 'internal/program facade may only import internal/utils/hostfs/programresolver from hostfs.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils'
+              desc: 'internal/program facade may only import leaf internal/utils subpackages (ecmascript, hostfs/programresolver, modules, singleflight, sourcebom).'
             - pkg: 'github.com/web-infra-dev/rslint/internal/program/checkerpool'
               desc: 'internal/program facade interacts with checkerpool through ReclaimableCheckerPool, not a concrete import.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/program/budget'
               desc: 'internal/program facade must not import scheduler memory budgets.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/sysmem'
-              desc: 'internal/program facade must not probe host memory directly; checker-pool sizing belongs in internal/program/checkerpool and internal/program/budget.'
         program-checkerpool-boundary:
           list-mode: lax
           files:
             - '**/internal/program/checkerpool/**'
             - '!**/internal/program/checkerpool/**_test.go'
+          allow:
+            - 'github.com/web-infra-dev/rslint/internal/program$'
+            - 'github.com/web-infra-dev/rslint/internal/program/budget$'
+            - 'github.com/web-infra-dev/rslint/internal/utils/sysmem$'
           deny:
-            - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
-              desc: 'internal/program/checkerpool must not import internal/linter.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/config'
-              desc: 'internal/program/checkerpool must not import internal/config.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
-              desc: 'internal/program/checkerpool must not import concrete rules.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/plugins'
-              desc: 'internal/program/checkerpool must not import concrete plugins.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/api'
-              desc: 'internal/program/checkerpool must not import internal/api.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
-              desc: 'internal/program/checkerpool must not import internal/lsp.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/output'
-              desc: 'internal/program/checkerpool must not import internal/output.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
-              desc: 'internal/program/checkerpool must not import internal/program/loader.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs'
-              desc: 'internal/program/checkerpool must not import internal/utils/hostfs.'
+            - pkg: 'github.com/web-infra-dev/rslint/'
+              desc: 'internal/program/checkerpool may only import internal/program, internal/program/budget, and internal/utils/sysmem from this module.'
         program-budget-boundary:
           list-mode: strict
           files:
@@ -408,9 +400,9 @@ linters:
             - pkg: 'github.com/web-infra-dev/rslint/'
               desc: 'cmd/tsgo is scoped by detect-changes Rust CI filters; within this module it may only import root internal/utils/hostfs (and internal/utils/sourcebom).'
         rule-tester-hostfs-boundary:
-          # Keep hostfs subpackages (projectfs, exactcase, extendedconfig,
-          # programresolver) out of internal/rule_tester so edits there do not
-          # fan out into every Go rule test.
+          # Keep heavy hostfs subpackages (projectfs, exactcase, extendedconfig)
+          # and higher-level packages out of internal/rule_tester so edits there
+          # do not fan out into every Go rule test.
           list-mode: lax
           files:
             - '**/internal/rule_tester/**'
@@ -418,6 +410,54 @@ linters:
           deny:
             - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs/'
               desc: 'internal/rule_tester may only import root internal/utils/hostfs, not its subpackages.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
+              desc: 'internal/rule_tester must not import program loader.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/checkerpool'
+              desc: 'internal/rule_tester must not import program checkerpool.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config'
+              desc: 'internal/rule_tester must not import internal/config.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
+              desc: 'internal/rule_tester must not import concrete rules.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/plugins'
+              desc: 'internal/rule_tester must not import concrete plugins.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/api'
+              desc: 'internal/rule_tester must not import internal/api.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
+              desc: 'internal/rule_tester must not import internal/lsp.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/output'
+              desc: 'internal/rule_tester must not import internal/output.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/ipc'
+              desc: 'internal/rule_tester must not import internal/ipc.'
+        typeservice-boundary:
+          list-mode: lax
+          files:
+            - '**/internal/typeservice/**'
+            - '!**/internal/typeservice/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs/'
+              desc: 'internal/typeservice may only import root internal/utils/hostfs, not its subpackages.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
+              desc: 'internal/typeservice must not import program loader.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/checkerpool'
+              desc: 'internal/typeservice must not import program checkerpool.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/budget'
+              desc: 'internal/typeservice must not import program budget.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
+              desc: 'internal/typeservice must not import internal/linter.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config'
+              desc: 'internal/typeservice must not import internal/config.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
+              desc: 'internal/typeservice must not import concrete rules.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/plugins'
+              desc: 'internal/typeservice must not import concrete plugins.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/api'
+              desc: 'internal/typeservice must not import internal/api.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
+              desc: 'internal/typeservice must not import internal/lsp.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/output'
+              desc: 'internal/typeservice must not import internal/output.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/ipc'
+              desc: 'internal/typeservice must not import internal/ipc.'
         hostfs-projectfs-consumer-boundary:
           # Keep heavy projectfs (ParseCache, cached/bundled/BOM disk VFS, project
           # discovery, and program factories) out of config, core linter, and
@@ -459,6 +499,8 @@ linters:
               desc: 'ESTree projection operates on SourceFile, not Program.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/ipc'
               desc: 'ESTree projection must not import IPC transport.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs'
+              desc: 'ESTree projection must not import internal/utils/hostfs/projectfs.'
         ipc-layer-boundary:
           list-mode: lax
           files:
@@ -505,6 +547,8 @@ linters:
               desc: 'internal/api must not import plugins.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
               desc: 'internal/api must not import lsp.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs'
+              desc: 'internal/api must not import internal/utils/hostfs/projectfs.'
         js-semantics:
           # Lax so that only the listed dependencies are denied.
           list-mode: lax

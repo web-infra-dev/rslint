@@ -8,8 +8,6 @@ import (
 )
 
 const (
-	gib = uint64(1) << 30
-
 	// constrainedProgramMemoryBudget bounds resident file-equivalent units on
 	// constrained containers (<= 4 GiB or unresolved cgroup limits).
 	constrainedProgramMemoryBudget = 1200
@@ -31,13 +29,14 @@ func effectiveSchedulingLimitsWithCheckerBudget(gomaxprocs int) (memBudget int, 
 // with no hardcoded upper tier.
 func computeProgramSchedulingLimits(limit sysmem.MemoryLimit, gomaxprocs int) (memBudget int, maxPrograms int) {
 	maxProgs := budget.MaxConcurrentProgramsForResources(limit, gomaxprocs)
+	memBytes := budget.EffectiveMemoryBytes(limit)
 	switch {
-	case limit.UnresolvedConstraint || (limit.Known && limit.Bytes <= 4*gib):
+	case memBytes <= budget.ConstrainedMemoryBytes:
 		return constrainedProgramMemoryBudget, maxProgs
-	case !limit.Known || limit.Bytes <= 8*gib:
+	case memBytes <= budget.DefaultMemoryBytes:
 		return defaultProgramMemoryBudget, maxProgs
 	default:
-		scale := math.Sqrt(float64(limit.Bytes) / float64(8*gib))
+		scale := math.Sqrt(float64(memBytes) / float64(budget.DefaultMemoryBytes))
 		return int(float64(defaultProgramMemoryBudget) * scale), maxProgs
 	}
 }

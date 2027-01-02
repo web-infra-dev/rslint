@@ -24,7 +24,6 @@ type ReclaimableCheckerPool interface {
 	compiler.CheckerPool
 	ConfigureBoundTargets(targetCount int, targetPaths []string)
 	CheckerCount() int
-	HasInitializedView() bool
 	CheckerSlotForFile(file *ast.SourceFile) int
 	GetGlobalDiagnostics() []*ast.Diagnostic
 	PrewarmNoEmitCheckers(ctx context.Context, maxWorkers ...int)
@@ -38,12 +37,15 @@ type ReclaimableCheckerPool interface {
 	ShrinkToAnchor(anchor *ast.SourceFile) (slotsDropped int, materializedDropped int)
 	EnableNativeShardReclamation()
 	ReclaimShardChecker(file *ast.SourceFile) bool
-	CachedGraphWeight(files []*ast.SourceFile) int64
+	CachedGraphWeight() int64
 }
 
 // FileSyntaxWeight returns the syntax-weight units used by checker-pool sizing
 // and FENNEL partitioning for file.
 func FileSyntaxWeight(file *ast.SourceFile) int64 {
+	if file == nil {
+		return 0
+	}
 	return int64(max(1, file.NodeCount+len(file.Text())/SyntaxTextWeightDivisor))
 }
 
@@ -84,7 +86,7 @@ func EstimatedCheckerMemoryBytes(p *Program) (perCheckerBytes uint64, checkerCou
 	var graphWeight int64
 	if backend, ok := p.types.(*compilerBackend); ok && backend != nil {
 		if rp, ok := backend.raw.GetCheckerPool().(ReclaimableCheckerPool); ok {
-			graphWeight = rp.CachedGraphWeight(files)
+			graphWeight = rp.CachedGraphWeight()
 		} else {
 			graphWeight = SumFileSyntaxWeight(files)
 		}

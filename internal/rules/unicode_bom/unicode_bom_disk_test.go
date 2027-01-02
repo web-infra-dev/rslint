@@ -19,9 +19,9 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/testutil"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
+	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 	"gotest.tools/v3/assert"
 )
 
@@ -84,7 +84,7 @@ func TestUnicodeBomOnDisk(t *testing.T) {
 
 // TestUnicodeBomUnmarkedDiskFastPath proves that an unchanged, unmarked ASCII
 // disk file on a plain (non-BOM-provider) VFS uses the metadata fast path
-// cleanly, while an explicit utils.BOMSource provider takes precedence over
+// cleanly, while an explicit sourcebom.BOMSource provider takes precedence over
 // the disk size check.
 func TestUnicodeBomUnmarkedDiskFastPath(t *testing.T) {
 	t.Parallel()
@@ -119,7 +119,7 @@ func TestUnicodeBomFastPathDefersToOverlay(t *testing.T) {
 	filePath := writeFixture(t, source)
 	fs := hostfs.NewOverlayVFS(
 		bundled.WrapFS(cachedvfs.From(osvfs.FS())),
-		map[string]string{filePath: utils.BOM + source},
+		map[string]string{filePath: sourcebom.BOM + source},
 	)
 
 	diagnostics := lintFile(t, filePath, fs)
@@ -134,7 +134,7 @@ func TestUnicodeBomFastPathRejectsStaleStat(t *testing.T) {
 	t.Parallel()
 
 	const source = "var a = 123;\n"
-	filePath := writeFixture(t, utils.BOM+source)
+	filePath := writeFixture(t, sourcebom.BOM+source)
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 	assert.Assert(t, fs.Stat(tspath.RootedPathFromAbsolute(filePath)) != nil, "failed to prime the VFS stat cache")
 	assert.NilError(t, os.WriteFile(filePath, []byte(source), 0o644))
@@ -151,12 +151,12 @@ func TestUnicodeBomFixRewritesFile(t *testing.T) {
 	t.Parallel()
 
 	const source = "var a = 123;\n"
-	filePath := writeFixture(t, utils.BOM+source)
+	filePath := writeFixture(t, sourcebom.BOM+source)
 
 	diagnostics := lintOnDisk(t, filePath)
 	assert.Equal(t, 1, len(diagnostics))
 
-	original := utils.BOM + diagnostics[0].SourceFile.Text()
+	original := sourcebom.BOM + diagnostics[0].SourceFile.Text()
 	fixed, _, wasFixed := linter.ApplyRuleFixes(original, diagnostics)
 	assert.Assert(t, wasFixed, "the diagnostic must carry an applicable fix")
 	assert.NilError(t, os.WriteFile(filePath, []byte(fixed), 0o644))
@@ -191,7 +191,7 @@ func TestUnicodeBomDoesNotObserveProgramOrExternalFS(t *testing.T) {
 		},
 		{
 			name:    "bom-source-disk-marked",
-			content: utils.BOM + source,
+			content: sourcebom.BOM + source,
 			makeFS:  func(string) vfs.FS { return projectfs.NewCachedDiskFS() },
 			wantBOM: true,
 		},
@@ -207,7 +207,7 @@ func TestUnicodeBomDoesNotObserveProgramOrExternalFS(t *testing.T) {
 			makeFS: func(filePath string) vfs.FS {
 				return hostfs.NewOverlayVFS(
 					bundled.WrapFS(cachedvfs.From(osvfs.FS())),
-					map[string]string{filePath: utils.BOM + source},
+					map[string]string{filePath: sourcebom.BOM + source},
 				)
 			},
 			wantBOM: true,
@@ -342,7 +342,7 @@ func TestUnicodeBomAllowsAutofixCacheReplay(t *testing.T) {
 			},
 			Target: linter.TargetProjection{
 				ReadText: func(path string, source ast.SourceFileLike) (string, error) {
-					return utils.RestoreSourceBOM(fsys, path, source.Text())
+					return sourcebom.RestoreSourceBOM(fsys, path, source.Text())
 				},
 			},
 		}, nil, nil
@@ -431,7 +431,7 @@ type bomOverrideFS struct {
 	calls  atomic.Int64
 }
 
-var _ utils.BOMSource = (*bomOverrideFS)(nil)
+var _ sourcebom.BOMSource = (*bomOverrideFS)(nil)
 
 func (fs *bomOverrideFS) ReadSourceBOM(string) (bool, error) {
 	fs.calls.Add(1)

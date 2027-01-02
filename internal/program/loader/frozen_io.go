@@ -12,8 +12,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 )
 
 // WithFrozenIO keeps Program filenames in their authored path space while
@@ -284,7 +284,7 @@ func (f *frozenIdentityFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
 }
 
 func (f *frozenIdentityFS) ReadSourceBOM(path string) (bool, error) {
-	return utils.ReadSourceBOM(f.FS, f.ioPath(path))
+	return sourcebom.ReadSourceBOM(f.FS, f.ioPath(path))
 }
 
 func (f *frozenIdentityFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
@@ -706,7 +706,7 @@ func (f *frozenFileSystem) ReadFile(path tspath.RootedFilePath) (string, bool) {
 }
 
 func (f *frozenFileSystem) ReadSourceBOM(path string) (bool, error) {
-	return utils.ReadSourceBOM(f.FS, f.ioPath(path))
+	return sourcebom.ReadSourceBOM(f.FS, f.ioPath(path))
 }
 
 func (f *frozenFileSystem) DirectoryExists(path tspath.RootedDirectoryPath) bool {

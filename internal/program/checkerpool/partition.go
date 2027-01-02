@@ -7,6 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
+	"github.com/web-infra-dev/rslint/internal/program"
 )
 
 // Empirical FENNEL operating points matching tsgo's compiler/checkerpool.go
@@ -200,7 +201,7 @@ func computeBucketVertexWeights(
 	var totalImports int64
 	for _, idx := range indices {
 		sf := files[idx]
-		w := fileSyntaxWeight(sf)
+		w := program.FileSyntaxWeight(sf)
 		if sourceMultiplier != 1 && !sf.IsDeclarationFile {
 			w *= sourceMultiplier
 		}
@@ -232,7 +233,7 @@ func computeBucketVertexWeights(
 func bucketBaseWeightTotals(files []*ast.SourceFile, indices []int) (totalBase, declBase int64) {
 	for _, idx := range indices {
 		sf := files[idx]
-		w := fileSyntaxWeight(sf)
+		w := program.FileSyntaxWeight(sf)
 		totalBase += w
 		if sf.IsDeclarationFile {
 			declBase += w
@@ -481,7 +482,7 @@ func partitionFullProgramFilesWithFENNEL(
 	//   all semantically checked files using one shared unit.
 	declVertexWeights := make([]int64, n)
 	for i, sf := range ordered {
-		declVertexWeights[i] = fileSyntaxWeight(sf)
+		declVertexWeights[i] = program.FileSyntaxWeight(sf)
 	}
 
 	semVertexWeights := make([]int64, n)

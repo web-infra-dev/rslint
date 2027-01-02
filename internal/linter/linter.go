@@ -65,14 +65,13 @@ type programRunOptions struct {
 const (
 	minCheckerFreeFilesPerLintWorker  = 32
 	minCheckerFreeWeightPerLintWorker = 16_000
-	checkerFreeTextWeightDivisor      = 100
 )
 
 func checkerFreeFileSyntaxWeight(file *ast.SourceFile) int64 {
 	if file == nil {
 		return 1
 	}
-	return int64(max(1, file.NodeCount+len(file.Text())/checkerFreeTextWeightDivisor))
+	return int64(max(1, file.NodeCount+len(file.Text())/program.SyntaxTextWeightDivisor))
 }
 
 func checkerFreeLintWorkerCount(fileCount int, maxWorkers int) int {

@@ -17,7 +17,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 )
 
 const (
@@ -50,7 +50,7 @@ func splitsUTF8Rune(text string, offset int) bool {
 // non-inverted, aligned to UTF-8 rune boundaries, and free of intra-list fix
 // overlaps (matching RuleContext and linter.NormalizeRuleFixes).
 func validateDiagnosticRanges(code string, diagnostics []rule.RuleDiagnostic) []string {
-	text := strings.TrimPrefix(code, utils.BOM)
+	text := strings.TrimPrefix(code, sourcebom.BOM)
 	var violations []string
 
 	for i, d := range diagnostics {
@@ -165,7 +165,7 @@ func validateReparseOutput(label string, output string, originalSourceFile *ast.
 	}
 	reparsed := parser.ParseSourceFile(
 		originalSourceFile.ParseOptions(),
-		strings.TrimPrefix(output, utils.BOM),
+		strings.TrimPrefix(output, sourcebom.BOM),
 		originalSourceFile.ScriptKind,
 	)
 	syntaxDiags := collectSourceFileSyntaxDiagnostics(reparsed, compilerOpts)

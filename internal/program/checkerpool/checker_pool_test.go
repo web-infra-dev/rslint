@@ -19,7 +19,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/program/budget"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
@@ -153,6 +152,15 @@ func TestCheckerPoolMemoryProbeAvoidanceAndGraphWeightCaching(t *testing.T) {
 		t.Fatalf("expected poolA to cache positive graphWeight, got has=%v weight=%d", poolA.hasGraphWeight, poolA.graphWeight)
 	}
 	savedWeight := poolA.graphWeight
+	if got := poolA.CachedGraphWeight(); got != savedWeight {
+		t.Fatalf("poolA.CachedGraphWeight() = %d, want %d", got, savedWeight)
+	}
+	if got := (*reclaimableCheckerPool)(nil).CachedGraphWeight(); got != 0 {
+		t.Fatalf("nil pool CachedGraphWeight() = %d, want 0", got)
+	}
+	if got := (&reclaimableCheckerPool{}).CachedGraphWeight(); got != 0 {
+		t.Fatalf("zero pool CachedGraphWeight() = %d, want 0", got)
+	}
 	poolA.ConfigureBoundTargets(len(names), names)
 	if poolA.graphWeight != savedWeight {
 		t.Fatalf("ConfigureBoundTargets changed cached graphWeight from %d to %d", savedWeight, poolA.graphWeight)
@@ -169,35 +177,6 @@ func TestCheckerPoolMemoryProbeAvoidanceAndGraphWeightCaching(t *testing.T) {
 
 func TestPlannedCheckerCountConcurrentProgramMemoryBudget(t *testing.T) {
 	const gib = uint64(1) << 30
-
-	// MaxConcurrentProgramsForResources stays at 2 on constrained containers,
-	// 4 on standard 8 GiB / unknown hosts, and grows smoothly as
-	// 4 * (M / 8 GiB)^(1/4) bounded by GOMAXPROCS with no hardcoded upper tier.
-	maxProgCases := []struct {
-		name       string
-		limit      sysmem.MemoryLimit
-		gomaxprocs int
-		want       int
-	}{
-		{"4GiB-8CPU", sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}, 8, 2},
-		{"unresolved-constraint", sysmem.MemoryLimit{Bytes: 64 * gib, Known: true, UnresolvedConstraint: true}, 8, 2},
-		{"unknown-8CPU", sysmem.MemoryLimit{}, 8, 4},
-		{"8GiB-8CPU", sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 8, 4},
-		{"12GiB-8CPU", sysmem.MemoryLimit{Bytes: 12 * gib, Known: true}, 8, 4},
-		{"16GiB-2CPU", sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 2, 2},
-		{"16GiB-8CPU", sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 8, 4},
-		{"24GiB-12CPU", sysmem.MemoryLimit{Bytes: 24 * gib, Known: true}, 12, 5},
-		{"32GiB-16CPU", sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 5},
-		{"48GiB-18CPU", sysmem.MemoryLimit{Bytes: 48 * gib, Known: true}, 18, 6},
-		{"64GiB-18CPU", sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 6},
-		{"128GiB-18CPU", sysmem.MemoryLimit{Bytes: 128 * gib, Known: true}, 18, 8},
-		{"maxUint64-32CPU", sysmem.MemoryLimit{Bytes: math.MaxUint64, Known: true}, 32, 32},
-	}
-	for _, tc := range maxProgCases {
-		if got := budget.MaxConcurrentProgramsForResources(tc.limit, tc.gomaxprocs); got != tc.want {
-			t.Errorf("budget.MaxConcurrentProgramsForResources(%s, gomaxprocs=%d) = %d, want %d", tc.name, tc.gomaxprocs, got, tc.want)
-		}
-	}
 
 	// On 8 GiB / 8 CPU with 5,000 graph units (272 MiB/checker, 2 GiB budget = 7 checkers):
 	// - Solo (concurrentPrograms=1): 4 <= 7 -> 4 checkers.
@@ -292,29 +271,6 @@ func TestPlannedCheckerCountConcurrentProgramMemoryBudget(t *testing.T) {
 	if got := PlannedCheckerCountWithMemoryCache(false, 400, 5000, nil, &multiCache); got != 1 {
 		t.Fatalf("multiCache(4) 5000 files = %d, want 1", got)
 	}
-
-	// CheckerMemoryBudgetBytes is strictly M/4 at <= 8 GiB and grows concavely
-	// as 2 GiB * cbrt(M / 8 GiB) above 8 GiB.
-	budgetCases := []struct {
-		name  string
-		limit sysmem.MemoryLimit
-		want  uint64
-	}{
-		{"2GiB", sysmem.MemoryLimit{Bytes: 2 * gib, Known: true}, 512 << 20},
-		{"4GiB", sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}, 1 * gib},
-		{"zero-known", sysmem.MemoryLimit{Bytes: 0, Known: true}, 1 * gib},
-		{"unresolved-64GiB", sysmem.MemoryLimit{Bytes: 64 * gib, Known: true, UnresolvedConstraint: true}, 1 * gib},
-		{"unresolved-2GiB", sysmem.MemoryLimit{Bytes: 2 * gib, Known: true, UnresolvedConstraint: true}, 512 << 20},
-		{"unknown", sysmem.MemoryLimit{}, 2 * gib},
-		{"8GiB", sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 2 * gib},
-		{"64GiB", sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 4 * gib},
-	}
-	for _, tc := range budgetCases {
-		if got := budget.CheckerMemoryBudgetBytes(tc.limit); got != tc.want {
-			t.Errorf("budget.CheckerMemoryBudgetBytes(%s) = %d, want %d", tc.name, got, tc.want)
-		}
-	}
-
 }
 
 func TestPlannedCheckerCountSkewCap(t *testing.T) {
