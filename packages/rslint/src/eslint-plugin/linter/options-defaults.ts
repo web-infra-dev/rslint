@@ -259,7 +259,7 @@ function cloneUserOptions(
   }
 }
 
-// ── Primitive 3: Schema property default materialization (Ajv JSON) ──
+// ── Primitive 3: Schema property default compilation & materialization (Ajv JSON) ──
 
 type CachedSchemaDefault =
   | { readonly kind: 'none' }
@@ -268,15 +268,27 @@ type CachedSchemaDefault =
   | { readonly kind: 'json'; readonly json: string | undefined }
   | { readonly kind: 'structured'; readonly snapshot: object };
 
-type RuleSchemaDefaultMap = Map<RuleSchemaEntry, CachedSchemaDefault>;
-
-interface CachedRuleSchema {
-  readonly schema: readonly RuleSchemaEntry[] | RuleSchemaEntry;
-  readonly defaults: RuleSchemaDefaultMap;
+interface CompiledSchemaProp {
+  readonly key: string;
+  readonly def: CachedSchemaDefault;
+  readonly nested?: CompiledSchemaNode;
 }
 
-const ruleSchemaDefaultsCache = new WeakMap<object, CachedRuleSchema>();
+interface CompiledSchemaNode {
+  readonly entries: readonly CompiledSchemaProp[];
+}
+
+type CompiledRuleSchema =
+  | { readonly kind: 'none' }
+  | {
+      readonly kind: 'tuple';
+      readonly slots: readonly (CompiledSchemaNode | undefined)[];
+    }
+  | { readonly kind: 'single'; readonly item: CompiledSchemaNode | undefined };
+
+const ruleSchemaCache = new WeakMap<object, CompiledRuleSchema>();
 const NO_SCHEMA_DEFAULT: CachedSchemaDefault = { kind: 'none' };
+const EMPTY_COMPILED_SCHEMA: CompiledRuleSchema = { kind: 'none' };
 
 function compileSchemaDefault(
   propSchema: RuleSchemaEntry,
@@ -320,59 +332,78 @@ function compileSchemaDefault(
 
 function compileSchemaNode(
   entry: RuleSchemaEntry,
-  cache: RuleSchemaDefaultMap,
-  visited: Set<object>,
-): void {
-  if (visited.has(entry)) return;
-  visited.add(entry);
+  visited: Map<RuleSchemaEntry, CompiledSchemaNode>,
+): CompiledSchemaNode | undefined {
+  const existing = visited.get(entry);
+  if (existing !== undefined) return existing;
   const props = entry.properties;
-  if (props == null || typeof props !== 'object') return;
+  if (props == null || typeof props !== 'object') return undefined;
+
+  const entries: CompiledSchemaProp[] = [];
+  const node: CompiledSchemaNode = { entries };
+  visited.set(entry, node);
+
   for (const key of Object.keys(props)) {
     if (key === '__proto__') continue;
     const propSchema = props[key];
     if (propSchema == null || typeof propSchema !== 'object') continue;
-    if (!cache.has(propSchema)) {
-      cache.set(propSchema, compileSchemaDefault(propSchema));
+    const def = compileSchemaDefault(propSchema);
+    const nested = compileSchemaNode(propSchema, visited);
+    if (def.kind !== 'none' || nested !== undefined) {
+      entries.push(nested !== undefined ? { key, def, nested } : { key, def });
     }
-    compileSchemaNode(propSchema, cache, visited);
   }
+  return entries.length > 0 ? node : undefined;
+}
+
+function compileSchemaTuple(
+  items: readonly RuleSchemaEntry[],
+  visited: Map<RuleSchemaEntry, CompiledSchemaNode>,
+): CompiledRuleSchema {
+  const slots = new Array<CompiledSchemaNode | undefined>(items.length);
+  let any = false;
+  for (let i = 0; i < items.length; i++) {
+    const entry = items[i] as RuleSchemaEntry | undefined;
+    if (entry != null && typeof entry === 'object') {
+      const node = compileSchemaNode(entry, visited);
+      if (node !== undefined) {
+        slots[i] = node;
+        any = true;
+      }
+    }
+  }
+  return any ? { kind: 'tuple', slots } : EMPTY_COMPILED_SCHEMA;
 }
 
 /**
- * Compile and cache every `properties[k].default` for a rule on first
- * validation (matching ESLint's per-rule cached Ajv validator).
+ * Compile a rule's schema into an immutable default-fill snapshot once per rule
+ * (matching ESLint's cached Ajv validator without retaining live schema objects).
  */
-function getOrCompileRuleSchemaDefaults(
+function getOrCompileRuleSchema(
   owner: object,
   schema: readonly RuleSchemaEntry[] | RuleSchemaEntry,
-): CachedRuleSchema {
-  const cached = ruleSchemaDefaultsCache.get(owner);
+): CompiledRuleSchema {
+  const cached = ruleSchemaCache.get(owner);
   if (cached !== undefined) return cached;
-  const defaults: RuleSchemaDefaultMap = new Map();
-  const visited = new Set<object>();
+
+  const visited = new Map<RuleSchemaEntry, CompiledSchemaNode>();
+  let compiled: CompiledRuleSchema;
   if (Array.isArray(schema)) {
-    for (let i = 0; i < schema.length; i++) {
-      const entry = schema[i] as RuleSchemaEntry | undefined;
-      if (entry != null && typeof entry === 'object') {
-        compileSchemaNode(entry, defaults, visited);
-      }
-    }
+    compiled = compileSchemaTuple(schema, visited);
   } else {
     const items = (schema as RuleSchemaEntry).items;
     if (Array.isArray(items)) {
-      for (let i = 0; i < items.length; i++) {
-        const entry = items[i] as RuleSchemaEntry | undefined;
-        if (entry != null && typeof entry === 'object') {
-          compileSchemaNode(entry, defaults, visited);
-        }
-      }
+      compiled = compileSchemaTuple(items, visited);
     } else if (items != null && typeof items === 'object') {
-      compileSchemaNode(items as RuleSchemaEntry, defaults, visited);
+      const item = compileSchemaNode(items as RuleSchemaEntry, visited);
+      compiled =
+        item !== undefined ? { kind: 'single', item } : EMPTY_COMPILED_SCHEMA;
+    } else {
+      compiled = EMPTY_COMPILED_SCHEMA;
     }
   }
-  const entry: CachedRuleSchema = { schema, defaults };
-  ruleSchemaDefaultsCache.set(owner, entry);
-  return entry;
+  ruleSchemaCache.set(owner, compiled);
+  return compiled;
 }
 
 function materializeSchemaDefault(entry: CachedSchemaDefault): unknown {
@@ -728,14 +759,15 @@ export function applyOptionDefaults(
   plainUserOptions = false,
   schemaCacheOwner?: object,
 ): unknown[] {
-  const cachedSchema =
-    schema != null && typeof schema === 'object'
-      ? getOrCompileRuleSchemaDefaults(schemaCacheOwner ?? schema, schema)
-      : undefined;
   const hasDefaults =
     Array.isArray(defaultOptions) && defaultOptions.length > 0;
   const userLen = userOptions ? userOptions.length : 0;
-  if (userLen === 0 && !hasDefaults) return [];
+  if (userLen === 0 && !hasDefaults) {
+    if (schema != null && typeof schema === 'object') {
+      getOrCompileRuleSchema(schemaCacheOwner ?? schema, schema);
+    }
+    return [];
+  }
 
   const ua =
     userLen > 0
@@ -762,19 +794,21 @@ export function applyOptionDefaults(
     }
   }
 
-  if (cachedSchema !== undefined) {
-    const activeSchema =
-      schemaCacheOwner !== undefined ? cachedSchema.schema : schema;
+  const compiled =
+    (schemaCacheOwner !== undefined
+      ? ruleSchemaCache.get(schemaCacheOwner)
+      : undefined) ??
+    (schema != null && typeof schema === 'object'
+      ? getOrCompileRuleSchema(schemaCacheOwner ?? schema, schema)
+      : undefined);
+  if (compiled !== undefined && compiled.kind !== 'none') {
     for (let i = 0; i < ua.length; i++) {
       const slot = ua[i];
       if (isObj(slot)) {
-        const slotSchema = schemaForSlot(activeSchema, i);
-        if (slotSchema) {
-          ua[i] = fillSchemaPropertyDefaults(
-            slot,
-            slotSchema,
-            cachedSchema.defaults,
-          );
+        const slotNode =
+          compiled.kind === 'tuple' ? compiled.slots[i] : compiled.item;
+        if (slotNode !== undefined) {
+          ua[i] = fillSchemaPropertyDefaults(slot, slotNode);
         }
       }
     }
@@ -819,18 +853,6 @@ function mergeDefault(
   }
 }
 
-function schemaForSlot(
-  schema: RuleSchema,
-  i: number,
-): RuleSchemaEntry | undefined {
-  if (schema == null) return undefined;
-  if (Array.isArray(schema)) return schema[i] as RuleSchemaEntry | undefined;
-  const items = (schema as RuleSchemaEntry).items;
-  if (items === undefined) return undefined;
-  return (Array.isArray(items) ? items[i] : items) as
-    RuleSchemaEntry | undefined;
-}
-
 function getInheritedDescriptor(
   obj: object,
   key: string,
@@ -848,13 +870,12 @@ function getInheritedDescriptor(
 
 function fillSchemaPropertyDefaults(
   target: ObjRec,
-  schemaEntry: RuleSchemaEntry,
-  schemaCache: RuleSchemaDefaultMap,
+  schemaNode: CompiledSchemaNode,
   seen?: ObjPairMap,
 ): ObjRec {
-  const props = schemaEntry.properties;
-  if (props == null || typeof props !== 'object') return target;
-  const hit = seen?.get(target)?.get(schemaEntry);
+  const entries = schemaNode.entries;
+  if (entries.length === 0) return target;
+  const hit = seen?.get(target)?.get(schemaNode);
   if (hit !== undefined) return hit;
 
   const plain = isPlainObj(target);
@@ -884,7 +905,7 @@ function fillSchemaPropertyDefaults(
       }
       out = copy;
       cloned = true;
-      bySchema?.set(schemaEntry, out);
+      bySchema?.set(schemaNode, out);
     }
     if (blocked) defineOwnData(out, key, value);
     else setOwnData(out, key, value);
@@ -894,46 +915,39 @@ function fillSchemaPropertyDefaults(
   // Pass 1: apply direct property defaults before recursing so frozen
   // self-cycles establish their CoW copy and sibling setters can update child
   // properties before nested defaults run.
-  let nested: Array<[string, RuleSchemaEntry]> | undefined;
-  for (const key of Object.keys(props)) {
-    if (key === '__proto__') continue;
-    const propSchema = props[key];
-    if (propSchema == null || typeof propSchema !== 'object') continue;
-    let cachedDef = schemaCache.get(propSchema);
-    if (cachedDef === undefined) {
-      cachedDef = compileSchemaDefault(propSchema);
-      schemaCache.set(propSchema, cachedDef);
-    }
-    const hasDef = cachedDef.kind !== 'none';
-    const hasNested =
-      propSchema.properties != null &&
-      typeof propSchema.properties === 'object';
-    if (!hasDef && !hasNested) continue;
-
-    if (hasDef) {
-      const hasOwn = Object.hasOwn(out, key);
-      const inhDesc = hasOwn ? undefined : getInheritedDescriptor(out, key);
-      const hasProxyKey = isProxy && inhDesc === undefined && key in out;
+  let nested: Array<readonly [string, CompiledSchemaNode]> | undefined;
+  for (let i = 0; i < entries.length; i++) {
+    const prop = entries[i];
+    if (prop.def.kind !== 'none') {
+      const hasOwn = Object.hasOwn(out, prop.key);
+      const inhDesc = hasOwn
+        ? undefined
+        : getInheritedDescriptor(out, prop.key);
+      const hasProxyKey = isProxy && inhDesc === undefined && prop.key in out;
       const cur =
-        hasOwn || inhDesc !== undefined || hasProxyKey ? out[key] : undefined;
+        hasOwn || inhDesc !== undefined || hasProxyKey
+          ? out[prop.key]
+          : undefined;
       if (cur === undefined) {
-        writeKey(key, materializeSchemaDefault(cachedDef));
+        writeKey(prop.key, materializeSchemaDefault(prop.def));
       }
     }
-    if (hasNested) (nested ??= []).push([key, propSchema]);
+    if (prop.nested !== undefined) {
+      (nested ??= []).push([prop.key, prop.nested]);
+    }
   }
 
   if (seen !== undefined || nested !== undefined) {
     seen ??= new Map();
     bySchema = seen.get(target);
     if (bySchema === undefined) seen.set(target, (bySchema = new Map()));
-    bySchema.set(schemaEntry, out);
+    bySchema.set(schemaNode, out);
   }
 
   // Pass 2: re-read each nested property fresh after all sibling setters ran.
   if (nested !== undefined) {
     for (let i = 0; i < nested.length; i++) {
-      const [key, propSchema] = nested[i];
+      const [key, nestedNode] = nested[i];
       if (!Object.hasOwn(out, key)) {
         const inhDesc = getInheritedDescriptor(out, key);
         if (
@@ -945,12 +959,7 @@ function fillSchemaPropertyDefaults(
       }
       const cur = out[key];
       if (isObj(cur)) {
-        const next = fillSchemaPropertyDefaults(
-          cur,
-          propSchema,
-          schemaCache,
-          seen,
-        );
+        const next = fillSchemaPropertyDefaults(cur, nestedNode, seen);
         if (next !== cur) writeKey(key, next, true);
       }
     }

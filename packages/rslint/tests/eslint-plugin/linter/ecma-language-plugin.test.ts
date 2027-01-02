@@ -1220,6 +1220,119 @@ describe('Global bindings and prepared rule isolation', () => {
         prepEmptyB,
       ).diagnostics[0]?.message,
     ).toBe('strict');
+
+    // Nested schema property getter returning a fresh field object runs once at
+    // rule compilation and does not change defaults or retain field objects across files.
+    let nestedCurrent = 'strict';
+    let nestedGetterCalls = 0;
+    const nestedGetterRule = {
+      meta: {
+        schema: [
+          {
+            type: 'object',
+            properties: {
+              get mode() {
+                nestedGetterCalls++;
+                return { type: 'string', default: nestedCurrent };
+              },
+            },
+          },
+        ],
+      },
+      create(ctx: {
+        options: Array<{ mode?: string }>;
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+        }) => void;
+      }) {
+        ctx.report({
+          loc: { line: 1, column: 0 },
+          message: String(ctx.options[0]?.mode),
+        });
+        return {};
+      },
+    };
+    const prepNested = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/nested-getter': { options: [{}] } } },
+      {
+        plugins: [],
+        rules: new Map([['test/nested-getter', nestedGetterRule]]),
+      },
+    );
+    const seenModes: Array<string | undefined> = [];
+    for (const file of ['a.js', 'b.js', 'c.js', 'd.js']) {
+      seenModes.push(
+        lintFileWithContext(
+          {
+            filePath: file,
+            frame,
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          prepNested,
+        ).diagnostics[0]?.message,
+      );
+      nestedCurrent = 'loose';
+    }
+    expect(seenModes).toEqual(['strict', 'strict', 'strict', 'strict']);
+    expect(nestedGetterCalls).toBe(1);
+
+    // Schema compilation runs AFTER merging defaultOptions so a getter in
+    // defaultOptions that mutates a schema field takes effect for the rule's lifetime.
+    const mergeOrderField = { type: 'string', default: 'loose' };
+    const mergeOrderRule = {
+      meta: {
+        schema: [{ type: 'object', properties: { mode: mergeOrderField } }],
+        defaultOptions: [
+          {
+            get enabled() {
+              mergeOrderField.default = 'strict';
+              return true;
+            },
+          },
+        ],
+      },
+      create(ctx: {
+        options: Array<{ enabled?: boolean; mode?: string }>;
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+        }) => void;
+      }) {
+        ctx.report({
+          loc: { line: 1, column: 0 },
+          message: `${ctx.options[0]?.enabled}|${ctx.options[0]?.mode}`,
+        });
+        return {};
+      },
+    };
+    const prepMergeOrder = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/merge-order': { options: [{}] } } },
+      { plugins: [], rules: new Map([['test/merge-order', mergeOrderRule]]) },
+    );
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'a.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepMergeOrder,
+      ).diagnostics[0]?.message,
+    ).toBe('true|strict');
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'b.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepMergeOrder,
+      ).diagnostics[0]?.message,
+    ).toBe('true|strict');
   });
 
   test('short-file cancellation inside Program listener discards diagnostics and fixes and sets cancelled: true', () => {

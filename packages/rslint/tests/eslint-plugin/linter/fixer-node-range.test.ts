@@ -2622,6 +2622,72 @@ describe('applyOptionDefaults', () => {
     expect(dyn2.preset.mode).toBe('strict');
     expect(dyn2.preset).not.toBe(dyn1.preset);
 
+    // Nested schema property getter returning fresh field objects compiles once
+    // into an immutable snapshot without re-invoking the getter on later files.
+    let propGetterMode = 'strict';
+    let propGetterCalls = 0;
+    const propGetterSchema = [
+      {
+        type: 'object',
+        properties: {
+          get mode() {
+            propGetterCalls++;
+            return { type: 'string', default: propGetterMode };
+          },
+        },
+      },
+    ];
+    const propGetterOwner = {};
+    const getterResults: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const [out] = applyOptionDefaults(
+        [{}],
+        propGetterSchema,
+        undefined,
+        false,
+        false,
+        propGetterOwner,
+      ) as [{ mode: string }];
+      getterResults.push(out.mode);
+      propGetterMode = 'loose';
+    }
+    expect(getterResults).toEqual(['strict', 'strict', 'strict', 'strict']);
+    expect(propGetterCalls).toBe(1);
+
+    // Schema compilation runs after defaultOptions merge so a merge-time getter
+    // updating schema field defaults is captured on first validation.
+    const lateField = { type: 'string', default: 'loose' };
+    const lateSchema = [{ type: 'object', properties: { mode: lateField } }];
+    const lateDefaults = [
+      {
+        get enabled() {
+          lateField.default = 'strict';
+          return true;
+        },
+      },
+    ];
+    const lateOwner = {};
+    expect(
+      applyOptionDefaults(
+        [{}],
+        lateSchema,
+        lateDefaults,
+        false,
+        false,
+        lateOwner,
+      ),
+    ).toEqual([{ enabled: true, mode: 'strict' }]);
+    expect(
+      applyOptionDefaults(
+        [{}],
+        lateSchema,
+        lateDefaults,
+        false,
+        false,
+        lateOwner,
+      ),
+    ).toEqual([{ enabled: true, mode: 'strict' }]);
+
     // Opaque containers/prototypes/closures in defaultOptions preserve shared
     // object references across slots via index-order passthrough.
     const opaqueSchema = [
