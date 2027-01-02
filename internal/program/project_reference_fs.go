@@ -9,7 +9,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // projectReferenceDtsData snapshots the immutable project-reference output
@@ -41,7 +40,7 @@ type projectReferenceDtsFakingVfs struct {
 var _ vfs.FS = (*projectReferenceDtsFakingVfs)(nil)
 
 func buildProjectReferenceDtsData(raw *compiler.Program) *projectReferenceDtsData {
-	if raw == nil || isNilInterface(raw.Host()) || hostfs.IsNilFS(raw.Host().FS()) {
+	if raw == nil || isNilInterface(raw.Host()) || isNilInterface(raw.Host().FS()) {
 		return nil
 	}
 	if opts := raw.Options(); opts != nil && opts.DisableSourceOfProjectReferenceRedirect.IsTrue() {
@@ -117,7 +116,7 @@ func (b *compilerBackend) resolutionFS() vfs.FS {
 		if host := b.raw.Host(); !isNilInterface(host) {
 			baseFS = host.FS()
 		}
-		if hostfs.IsNilFS(baseFS) {
+		if isNilInterface(baseFS) {
 			return
 		}
 		if data := b.projectReferenceDtsData(); data != nil {
@@ -134,7 +133,7 @@ func (b *compilerBackend) resolutionFS() vfs.FS {
 
 func (s *parsedBackend) resolutionFS() vfs.FS {
 	s.resolutionFSOnce.Do(func() {
-		if hostfs.IsNilFS(s.fs) {
+		if isNilInterface(s.fs) {
 			return
 		}
 		if s.projectRefDts != nil {

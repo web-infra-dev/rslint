@@ -23,6 +23,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 // Rules with required options need an explicit fixture configuration so the
@@ -35,7 +36,7 @@ type ruleCatalogHarness struct {
 	names      []string
 	catalog    map[string]rule.Rule
 	options    map[string][]any
-	parseCache *hostfs.ParseCache
+	parseCache *projectfs.ParseCache
 }
 
 func newRuleCatalogHarness(t *testing.T) *ruleCatalogHarness {
@@ -54,7 +55,7 @@ func newRuleCatalogHarness(t *testing.T) *ruleCatalogHarness {
 		names:      names,
 		catalog:    catalog,
 		options:    options,
-		parseCache: hostfs.NewParseCache(),
+		parseCache: projectfs.NewParseCache(),
 	}
 }
 
@@ -530,7 +531,7 @@ func toCRLF(s string) string {
 
 func buildVirtualProgram(
 	t *testing.T,
-	parseCache *hostfs.ParseCache,
+	parseCache *projectfs.ParseCache,
 	dirRel string,
 	files map[string]string,
 	lenient bool,
@@ -557,7 +558,7 @@ func buildVirtualProgram(
 	fs := hostfs.NewOverlayVFS(root.FS, virtualFiles)
 	host := hostfs.CreateCompilerHost(projectDir, fs)
 	if parseCache != nil {
-		host = hostfs.WithASTCache(host, parseCache)
+		host = projectfs.WithASTCache(host, parseCache)
 	}
 
 	var (

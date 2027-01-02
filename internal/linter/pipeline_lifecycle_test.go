@@ -30,6 +30,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
@@ -1549,7 +1550,7 @@ func TestPipelineSyntaxOnlyPluginDowngradesAndReclaimsProgramBeforePluginComplet
 func createInMemoryCompilerProgramAt(
 	root string,
 	sourceFiles map[string]string,
-	parseCache *hostfs.ParseCache,
+	parseCache *projectfs.ParseCache,
 ) (*compiler.Program, map[string]string, error) {
 	overlay := make(map[string]string, len(sourceFiles))
 	paths := make(map[string]string, len(sourceFiles))
@@ -1564,7 +1565,7 @@ func createInMemoryCompilerProgramAt(
 	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
 	host := hostfs.CreateCompilerHost(root, fs)
 	if parseCache != nil {
-		host = hostfs.WithParseCache(host, parseCache)
+		host = projectfs.WithParseCache(host, parseCache)
 	}
 	cp, err := hostfs.CreateProgramFromOptionsLenient(
 		false,
@@ -2339,7 +2340,7 @@ func TestPipelineLiveSharedASTReferenceCounting(t *testing.T) {
 
 		root := tspath.NormalizePath(t.TempDir())
 		probeRoot := tspath.NormalizePath(t.TempDir())
-		parseCache := hostfs.NewWeakParseCache()
+		parseCache := projectfs.NewWeakParseCache()
 		sharedFiles := make(map[string]string, 960)
 		for i := range 960 {
 			sharedFiles[fmt.Sprintf("shared_%03d.ts", i)] = "export const s = 1;"
@@ -2879,7 +2880,7 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 
 		sharedRoot := tspath.NormalizePath(t.TempDir())
 		thirdRoot := tspath.NormalizePath(t.TempDir())
-		parseCache := hostfs.NewWeakParseCache()
+		parseCache := projectfs.NewWeakParseCache()
 		sharedFiles := make(map[string]string, 1000)
 		for i := range 1000 {
 			sharedFiles[fmt.Sprintf("shared_%04d.ts", i)] = "export const s = 1;"
@@ -3070,7 +3071,7 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 
 		sharedRoot := tspath.NormalizePath(t.TempDir())
 		thirdRoot := tspath.NormalizePath(t.TempDir())
-		parseCache := hostfs.NewWeakParseCache()
+		parseCache := projectfs.NewWeakParseCache()
 		sharedFiles := make(map[string]string, 1000)
 		for i := range 1000 {
 			sharedFiles[fmt.Sprintf("shared_%04d.ts", i)] = "export const s = 1;"
@@ -4922,7 +4923,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 										host := hostfs.CreateCompilerHost(mixedDir, fsys)
 										cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, mixedTargets, host)
 										var poolErr error
-										activeMixed, poolErr = hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+										activeMixed, poolErr = projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 											false,
 											cfg,
 											host,
@@ -5144,7 +5145,7 @@ func TestPipelineReclaimablePoolShrinksTypedPluginCheckersAndUnblocksBudget(t *t
 				host := hostfs.CreateCompilerHost(firstRoot, fsys)
 				fourCheckers := 4
 				cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &fourCheckers}, firstNames, host)
-				cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 					false,
 					cfg,
 					host,
@@ -5357,7 +5358,7 @@ func TestPipelineSingleLoadReclaimablePoolShrinksCheckersBeforeTypedPlugin(t *te
 			host := hostfs.CreateCompilerHost(root, fsys)
 			fourCheckers := 4
 			cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &fourCheckers}, names, host)
-			cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 				false,
 				cfg,
 				host,
@@ -5492,11 +5493,11 @@ func TestPipelineReclaimablePoolSharedASTsPreserveExactTypedPluginReservation(t 
 		roots = append(roots, full)
 	}
 
-	buildSharedOneChecker := func(parseCache *hostfs.ParseCache) (*program.Program, error) {
+	buildSharedOneChecker := func(parseCache *projectfs.ParseCache) (*program.Program, error) {
 		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
-		host := hostfs.WithParseCache(hostfs.CreateCompilerHost(sharedRoot, fsys), parseCache)
+		host := projectfs.WithParseCache(hostfs.CreateCompilerHost(sharedRoot, fsys), parseCache)
 		cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, roots, host)
-		cp, poolErr := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		cp, poolErr := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -5518,7 +5519,7 @@ func TestPipelineReclaimablePoolSharedASTsPreserveExactTypedPluginReservation(t 
 	// - waitingRoots=526 (weight 676: 975 + 676 = 1,651 > 1,650) blocks until P0 closes!
 	t.Run("admits 675-unit waiting project at exact 975-unit shared charge", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			parseCache := hostfs.NewWeakParseCache()
+			parseCache := projectfs.NewWeakParseCache()
 			p0Native := make(chan struct{})
 			markP0Native := sync.OnceFunc(func() { close(p0Native) })
 			p1Native := make(chan struct{})
@@ -5713,7 +5714,7 @@ func TestPipelineReclaimablePoolSharedASTsPreserveExactTypedPluginReservation(t 
 
 	t.Run("blocks 676-unit waiting project until one shared typed plugin closes", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			parseCache := hostfs.NewWeakParseCache()
+			parseCache := projectfs.NewWeakParseCache()
 			p0Plugin := make(chan struct{})
 			p1Plugin := make(chan struct{})
 			releaseP0Plugin := make(chan struct{})
@@ -5922,7 +5923,7 @@ func TestRunLinterFullProgramPoolDistributesNativeRulesAcrossAllCheckers(t *test
 				if useFullProgramPool {
 					factory = program.NewFullProgramReclaimableCheckerPoolFactory(len(names))
 				}
-				raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, factory)
+				raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, factory)
 				if err != nil {
 					t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
 				}
@@ -6076,7 +6077,7 @@ func TestRunLinterFullProgramPoolDistributesNativeRulesAcrossAllCheckers(t *test
 					Checkers:     &fourCheckers,
 				}
 				cfg := testLinterParsedCommandLine(opts, roots, host)
-				raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 					false,
 					cfg,
 					host,
@@ -6187,7 +6188,7 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 			NoLib:            core.TSTrue,
 			Checkers:         &fourCheckers,
 		}, []string{entryPath}, host)
-		cpExt, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
+		cpExt, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
 		if err != nil {
 			t.Fatalf("CreateProgram ext: %v", err)
 		}
@@ -6344,7 +6345,7 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 	t.Run("shared external d.ts ASTs deduplicate in liveASTs while bounding third project", func(t *testing.T) {
 		const extCount = 960
 		sharedRoot := "/shared-ext-dts"
-		parseCache := hostfs.NewWeakParseCache()
+		parseCache := projectfs.NewWeakParseCache()
 		baseFiles := make(map[string]string, extCount+3)
 		var imports strings.Builder
 		for i := range extCount {
@@ -6360,7 +6361,7 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 
 		buildApp := func(entry string) (*program.Program, error) {
 			fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), baseFiles)
-			host := hostfs.WithParseCache(hostfs.CreateCompilerHost(sharedRoot, fsys), parseCache)
+			host := projectfs.WithParseCache(hostfs.CreateCompilerHost(sharedRoot, fsys), parseCache)
 			oneChecker := 1
 			cfg := testLinterParsedCommandLine(&core.CompilerOptions{
 				Module:           core.ModuleKindESNext,
@@ -6368,7 +6369,7 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 				NoLib:            core.TSTrue,
 				Checkers:         &oneChecker,
 			}, []string{entry}, host)
-			cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
+			cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -6575,7 +6576,7 @@ func TestPipelinePureNativeOneShotReclaimsCompletedShardCheckerBeforeSlowShardFi
 			host := hostfs.CreateCompilerHost(root, fsys)
 			four := 4
 			cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}, names, host)
-			cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 				false,
 				cfg,
 				host,
@@ -6836,7 +6837,7 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 						ModuleResolution: core.ModuleResolutionKindBundler,
 						NoLib:            core.TSTrue,
 					}, roots, host)
-					cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+					cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 						false,
 						cfg,
 						host,
@@ -6998,7 +6999,7 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 		}
 
 		sharedRoot := "/checker-budget-shared-5864"
-		parseCache := hostfs.NewWeakParseCache()
+		parseCache := projectfs.NewWeakParseCache()
 		baseFiles := make(map[string]string, declarations+2*roots+1)
 		var imports strings.Builder
 		for i := range declarations {
@@ -7046,13 +7047,13 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 				ThinRoot:      true,
 				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 					fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), baseFiles)
-					host := hostfs.WithParseCache(hostfs.CreateCompilerHost(sharedRoot, fsys), parseCache)
+					host := projectfs.WithParseCache(hostfs.CreateCompilerHost(sharedRoot, fsys), parseCache)
 					cfg := testLinterParsedCommandLine(&core.CompilerOptions{
 						Module:           core.ModuleKindESNext,
 						ModuleResolution: core.ModuleResolutionKindBundler,
 						NoLib:            core.TSTrue,
 					}, pkgRoots, host)
-					cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+					cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 						false,
 						cfg,
 						host,
@@ -7200,7 +7201,7 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 						ModuleResolution: core.ModuleResolutionKindBundler,
 						NoLib:            core.TSTrue,
 					}, rootPaths, host)
-					cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+					cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 						false,
 						cfg,
 						host,
@@ -7289,7 +7290,7 @@ func TestPipelineAutofixReclaimsShardCheckersAndPreservesMultiRoundAndTypeCheck(
 			slowChecker *checker.Checker
 			round0Done  atomic.Int32
 			builds      atomic.Int32
-			parseCache  = hostfs.NewWeakParseCache()
+			parseCache  = projectfs.NewWeakParseCache()
 		)
 		slowFile := names[0]
 
@@ -7303,10 +7304,10 @@ func TestPipelineAutofixReclaimsShardCheckersAndPreservesMultiRoundAndTypeCheck(
 				overlay[f.Path] = f.Text
 			}
 			fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
-			host := hostfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
+			host := projectfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
 			four := 4
 			cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}, names, host)
-			cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 				false,
 				cfg,
 				host,
@@ -7470,7 +7471,7 @@ func TestPipelineAutofixReclaimsShardCheckersAndPreservesMultiRoundAndTypeCheck(
 
 		var builds atomic.Int32
 		var round0Programs []*program.Program
-		parseCache := hostfs.NewWeakParseCache()
+		parseCache := projectfs.NewWeakParseCache()
 		provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
 			round := builds.Add(1)
 			overlay := make(map[string]string, len(baseOverlay))
@@ -7481,7 +7482,7 @@ func TestPipelineAutofixReclaimsShardCheckersAndPreservesMultiRoundAndTypeCheck(
 				overlay[f.Path] = f.Text
 			}
 			fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
-			host := hostfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
+			host := projectfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
 			four := 4
 			cfg := testLinterParsedCommandLine(&core.CompilerOptions{
 				Strict:       core.TSTrue,
@@ -7490,7 +7491,7 @@ func TestPipelineAutofixReclaimsShardCheckersAndPreservesMultiRoundAndTypeCheck(
 				SkipLibCheck: core.TSTrue,
 				Checkers:     &four,
 			}, names, host)
-			cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 				false,
 				cfg,
 				host,
@@ -7611,7 +7612,7 @@ func TestPipelineAutofixReclaimsShardCheckersAndPreservesMultiRoundAndTypeCheck(
 					host := hostfs.CreateCompilerHost(root, fsys)
 					four := 4
 					cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}, names, host)
-					cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+					cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 						false,
 						cfg,
 						host,

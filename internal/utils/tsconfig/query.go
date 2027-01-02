@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/extendedconfig"
 	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
 )
 
@@ -17,7 +17,7 @@ type tsconfigCacheKey struct{}
 type tsconfigCache struct {
 	byFile   singleflight.Map[string, *core.CompilerOptions]
 	byDir    singleflight.Map[string, *core.CompilerOptions]
-	extended hostfs.ExtendedConfigCache
+	extended extendedconfig.ExtendedConfigCache
 }
 
 func newTsconfigCache() *tsconfigCache {

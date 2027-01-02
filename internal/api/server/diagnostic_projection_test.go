@@ -35,6 +35,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 type diagnosticProjectionSource struct{ text string }
@@ -1103,7 +1104,7 @@ func TestHandleLint_UnsavedTargetBasenameDoesNotRewriteUnrelatedSymlinkedImport(
 }
 
 func TestHandleLint_AutofixWildcardCaseAlias(t *testing.T) {
-	if hostfs.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
+	if projectfs.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
 		t.Skip("requires a case-insensitive filesystem")
 	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -1145,7 +1146,7 @@ func TestHandleLint_AutofixWildcardCaseAlias(t *testing.T) {
 }
 
 func TestHandleLint_CaseOnlyPathDifferenceSelectsCallerBuffer(t *testing.T) {
-	if hostfs.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
+	if projectfs.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
 		t.Skip("requires a case-insensitive filesystem")
 	}
 
@@ -1792,7 +1793,7 @@ func TestProgramOverlayApplyOverrides_SkipsRealpathForUnchangedDependencies(t *t
 		direct[depPath] = fmt.Sprintf("export const d = %d;\n", i)
 	}
 
-	diskFS := hostfs.NewCachedDiskFS()
+	diskFS := projectfs.NewCachedDiskFS()
 	overlay := buildProgramOverlay(
 		direct,
 		[]target.File{{Path: targetPath, CanonicalPath: targetPath}},
@@ -2024,7 +2025,7 @@ func TestBuildProgramOverlay_EmptyDirectContentsZeroAllocs(t *testing.T) {
 		p := fmt.Sprintf("/repo/src/file_%04d.ts", i)
 		selected[i] = target.File{Path: p, CanonicalPath: p}
 	}
-	diskFS := hostfs.NewCachedDiskFS()
+	diskFS := projectfs.NewCachedDiskFS()
 	allocs := testing.AllocsPerRun(10, func() {
 		overlay := buildProgramOverlay(nil, selected, diskFS, "/repo", "/repo", nil, false)
 		if len(overlay.files) != 0 || len(overlay.protectedCanonical) != 0 {
@@ -2259,7 +2260,7 @@ func TestProgramOverlay_PlainLintSkipsAutofixMetadataAndRebuildAvoidsDiskReads(t
 		depPath := fmt.Sprintf("%s/dep_%03d.ts", normLinkDir, i)
 		directDeps[depPath] = fmt.Sprintf("export const d = %d;\n", i)
 	}
-	diskFS := hostfs.NewCachedDiskFS()
+	diskFS := projectfs.NewCachedDiskFS()
 	plainOverlay := buildProgramOverlay(
 		directDeps,
 		[]target.File{{Path: targetPath, CanonicalPath: targetPath}},
@@ -2549,7 +2550,7 @@ func TestTrackingOverlayVFS_DiskReadsRecordNoKeys(t *testing.T) {
 	normLink := normRoot + "/link.ts"
 	normConfig := normRoot + "/tsconfig.json"
 
-	baseFS := hostfs.NewCachedDiskFS()
+	baseFS := projectfs.NewCachedDiskFS()
 	overlayFS := hostfs.NewOverlayVFS(baseFS, map[string]string{
 		normConfig: `{"files":[]}`,
 		normReal:   "export let v = 1;\n",
@@ -3144,7 +3145,7 @@ func TestHandleLint_UnrelatedConflictingBuffersKeepIndependentProjectLoads(t *te
 }
 
 func TestHandleLint_AutofixDirectoryAliasAndCaseOverlapSelectsTargetBuffer(t *testing.T) {
-	if hostfs.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
+	if projectfs.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
 		t.Skip("requires a case-insensitive filesystem")
 	}
 
@@ -3238,7 +3239,7 @@ func TestHandleLint_AutofixDirectoryAliasAndCaseOverlapSelectsTargetBuffer(t *te
 }
 
 func TestHandleLint_LibraryCaseAliasReconciliationDoesNotAffectConsumerProject(t *testing.T) {
-	if hostfs.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
+	if projectfs.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
 		t.Skip("requires a case-insensitive filesystem")
 	}
 
@@ -4076,7 +4077,7 @@ func BenchmarkScopedOverrideVFS_FourProjectsLargeOverlay(b *testing.B) {
 	for i := range 10000 {
 		baseFiles[fmt.Sprintf("%s/file_%05d.ts", root, i)] = "export const x = 1;\n"
 	}
-	diskFS := hostfs.NewCachedDiskFS()
+	diskFS := projectfs.NewCachedDiskFS()
 	baseFS, _ := hostfs.NewOverlayVFS(diskFS, baseFiles).(*hostfs.OverlayVFS)
 	corrections := make([]map[string]selectedDirectBuffer, 4)
 	for i := range 4 {
@@ -4248,7 +4249,7 @@ func TestHandleLint_ReconciledSymlinkImportPreservesTypeAndExplicitControl(t *te
 		}
 	})
 
-	if !hostfs.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
+	if !projectfs.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
 		t.Run("patterns_case_variant_and_dir_symlink_unbuffered_third", func(t *testing.T) {
 			root := t.TempDir()
 			if resolved, err := filepath.EvalSymlinks(root); err == nil {
@@ -4580,7 +4581,7 @@ func TestScopedOverrideVFS_NoDuplicateRealpathOnUnrelatedImports(t *testing.T) {
 		chosenPath: "export const x = 2;\n",
 		realPath:   "export const x = 1;\n",
 	}
-	diskFS := hostfs.NewCachedDiskFS()
+	diskFS := projectfs.NewCachedDiskFS()
 	counter := &countingProbeVFS{
 		FS:     diskFS,
 		prefix: tspath.ResolvePath(normRoot, "mods") + "/",
@@ -4727,7 +4728,7 @@ func TestScopedOverrideVFS_StatAllocationsAndBatchParentRealpath(t *testing.T) {
 	}
 	writeProgramTestFiles(t, actualDir, files)
 
-	diskFS := hostfs.NewCachedDiskFS()
+	diskFS := projectfs.NewCachedDiskFS()
 	counter := &parentCountingVFS{
 		FS:           diskFS,
 		targetParent: normWork,
@@ -4756,7 +4757,7 @@ func TestScopedOverrideVFS_StatAllocationsAndBatchParentRealpath(t *testing.T) {
 }
 
 func TestHandleLint_ReconciledExactMatchDoesNotCrossDistinctUnicodeFiles(t *testing.T) {
-	if hostfs.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
+	if projectfs.NewCachedDiskFS().CaseSensitivity().IsCaseSensitive() {
 		t.Skip("case-insensitive volume required")
 	}
 	promiseDecl := "export declare function read(): Promise<void>;\n"
@@ -4830,7 +4831,7 @@ func BenchmarkAddEquivalentFileContentPaths_SingleChangedLargeProtectedMap(b *te
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
 		root = tspath.NormalizePath(resolved)
 	}
-	diskFS := hostfs.NewCachedDiskFS()
+	diskFS := projectfs.NewCachedDiskFS()
 	changedPath := fmt.Sprintf("%s/file_%06d.ts", root, 0)
 	for _, n := range []int{10000, 100000} {
 		b.Run(fmt.Sprintf("protected=%d", n), func(b *testing.B) {
@@ -4863,7 +4864,7 @@ func BenchmarkBuildProgramOverlay_FlatDirectory(b *testing.B) {
 				direct[p] = "export const x = 1;\n"
 			}
 			selected := []target.File{{Path: targetPath, CanonicalPath: targetPath}}
-			diskFS := hostfs.NewCachedDiskFS()
+			diskFS := projectfs.NewCachedDiskFS()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {

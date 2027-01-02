@@ -30,6 +30,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch linter.EslintPluginDispatcher, requester api.Requester) (*api.LintResponse, error) {
@@ -50,7 +51,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	currentDirectory = tspath.NormalizePath(currentDirectory)
 
 	// Create filesystem (shared with CLI and LSP).
-	fs := hostfs.NewCachedDiskFS()
+	fs := projectfs.NewCachedDiskFS()
 	programBaseFS := fs
 	var allowedFiles []string
 	seenAllowedFiles := make(map[string]struct{})

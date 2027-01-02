@@ -1,4 +1,4 @@
-package hostfs
+package projectfs
 
 import (
 	"bytes"
@@ -23,9 +23,9 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/zeebo/xxh3"
-
 	"github.com/web-infra-dev/rslint/internal/api"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/zeebo/xxh3"
 )
 
 type readCountingFS struct {
@@ -278,8 +278,8 @@ func TestASTCacheReadsCurrentHost(t *testing.T) {
 	firstFS := newMemoryReadFS(map[string]string{fileName: original})
 	secondFS := newMemoryReadFS(map[string]string{fileName: original})
 	cache := NewParseCache()
-	firstHost := WithASTCache(CreateCompilerHost("/virtual", firstFS), cache)
-	secondHost := WithASTCache(CreateCompilerHost("/virtual", secondFS), cache)
+	firstHost := WithASTCache(hostfs.CreateCompilerHost("/virtual", firstFS), cache)
+	secondHost := WithASTCache(hostfs.CreateCompilerHost("/virtual", secondFS), cache)
 	opts := testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{})
 	first := firstHost.GetSourceFile(opts)
 	if first == nil || secondHost.GetSourceFile(opts) != first {
@@ -304,7 +304,7 @@ func TestCachingHost_SourceSnapshotSharedAcrossParseOptions(t *testing.T) {
 	fileName := "/virtual/options.ts"
 	fs := newMemoryReadFS(map[string]string{fileName: "const value = 1;\n"})
 	cache := &ParseCache{}
-	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/virtual", fs), cache)
 	if text, ok := cache.ReadSourceText(fs, fileName); !ok || text != "const value = 1;\n" {
 		t.Fatalf("construction preflight returned %q, %v", text, ok)
 	}
@@ -325,7 +325,7 @@ func TestCachingHost_SourceSnapshotSharedAcrossParseOptions(t *testing.T) {
 func TestSourceSnapshotHostSharesTextWithoutSharingAST(t *testing.T) {
 	fileName := "/virtual/standalone.ts"
 	fs := newMemoryReadFS(map[string]string{fileName: "export const value = 1;\n"})
-	host := WithSourceSnapshots(CreateCompilerHost("/virtual", fs), &ParseCache{})
+	host := WithSourceSnapshots(hostfs.CreateCompilerHost("/virtual", fs), &ParseCache{})
 	opts := testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{})
 
 	first := host.GetSourceFile(opts)
@@ -360,8 +360,8 @@ func TestCachingHost_SourceSnapshotReadOnceAcrossPrograms(t *testing.T) {
 	cache := &ParseCache{}
 	build := func() *compiler.Program {
 		t.Helper()
-		host := WithParseCache(CreateCompilerHost(tmpDir, fs), cache)
-		program, err := CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+		host := WithParseCache(hostfs.CreateCompilerHost(tmpDir, fs), cache)
+		program, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
 			NoLib:     core.TSTrue,
 			NoResolve: core.TSTrue,
 		}, []string{fileName}, host)
@@ -401,7 +401,7 @@ func TestCachingHost_ChangedContentRequiresInvalidation(t *testing.T) {
 	newText := "export const value = 2;\n"
 	fs := newMemoryReadFS(map[string]string{fileName: oldText})
 	cache := &ParseCache{}
-	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/virtual", fs), cache)
 	opts := testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{})
 
 	oldSource := host.GetSourceFile(opts)
@@ -439,7 +439,7 @@ func TestCachingHost_EmptySourceIsCached(t *testing.T) {
 	fileName := "/virtual/empty.ts"
 	fs := newMemoryReadFS(map[string]string{fileName: ""})
 	cache := &ParseCache{}
-	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/virtual", fs), cache)
 	opts := testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{})
 
 	first := host.GetSourceFile(opts)
@@ -462,7 +462,7 @@ func TestCachingHost_ExactAliasesAreNotMerged(t *testing.T) {
 	fs.realPaths[aliasPath] = canonicalPath
 	fs.realPaths[canonicalPath] = canonicalPath
 	cache := &ParseCache{}
-	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/virtual", fs), cache)
 
 	alias := host.GetSourceFile(testParseOpts(aliasPath, ast.ExternalModuleIndicatorOptions{}))
 	canonical := host.GetSourceFile(testParseOpts(canonicalPath, ast.ExternalModuleIndicatorOptions{}))
@@ -491,7 +491,7 @@ func TestCachingHost_OverlaySymlinkAliasesWithSharedPathAreNotMerged(t *testing.
 		t.Skipf("symlink unavailable: %v", err)
 	}
 
-	fs := newReadCountingFS(NewOverlayVFS(
+	fs := newReadCountingFS(hostfs.NewOverlayVFS(
 		bundled.WrapFS(osvfs.FS()),
 		map[string]string{
 			canonicalPath: "export const fromCanonicalOverlay = true;\n",
@@ -503,7 +503,7 @@ func TestCachingHost_OverlaySymlinkAliasesWithSharedPathAreNotMerged(t *testing.
 	}
 
 	cache := &ParseCache{}
-	host := WithParseCache(CreateCompilerHost(tmpDir, fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost(tmpDir, fs), cache)
 	canonicalOpts := testParseOpts(canonicalPath, ast.ExternalModuleIndicatorOptions{})
 	aliasOpts := testParseOpts(aliasPath, ast.ExternalModuleIndicatorOptions{})
 	// Exercise the strongest alias collision: compiler identity has already
@@ -531,8 +531,8 @@ func TestCachingHost_DifferentFilesystemViewsBypassSourceSnapshots(t *testing.T)
 	fsA := newMemoryReadFS(map[string]string{fileName: "export const view = 'a';\n"})
 	fsB := newMemoryReadFS(map[string]string{fileName: "export const view = 'b';\n"})
 	cache := &ParseCache{}
-	hostA := WithParseCache(CreateCompilerHost("/virtual", fsA), cache)
-	hostB := WithParseCache(CreateCompilerHost("/virtual", fsB), cache)
+	hostA := WithParseCache(hostfs.CreateCompilerHost("/virtual", fsA), cache)
+	hostB := WithParseCache(hostfs.CreateCompilerHost("/virtual", fsB), cache)
 	opts := testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{})
 
 	a1, a2 := hostA.GetSourceFile(opts), hostA.GetSourceFile(opts)
@@ -553,7 +553,7 @@ func TestCachingHost_DifferentFilesystemViewsBypassSourceSnapshots(t *testing.T)
 	valueBacking := newMemoryReadFS(map[string]string{fileName: "export const view = 'value';\n"})
 	valueFS := valueReadFS{FS: valueBacking.FS, source: valueBacking}
 	valueCache := &ParseCache{}
-	valueHost := WithParseCache(CreateCompilerHost("/virtual", valueFS), valueCache)
+	valueHost := WithParseCache(hostfs.CreateCompilerHost("/virtual", valueFS), valueCache)
 	valueFirst, valueSecond := valueHost.GetSourceFile(opts), valueHost.GetSourceFile(opts)
 	if valueFirst == nil || valueSecond != valueFirst {
 		t.Fatal("non-pointer FS bypass must retain AST-cache correctness")
@@ -584,7 +584,7 @@ func TestParseCache_ConcurrentFilesystemBindingKeepsViewsIsolated(t *testing.T) 
 			if i%2 == 1 {
 				fs, want = fsB, textB
 			}
-			host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+			host := WithParseCache(hostfs.CreateCompilerHost("/virtual", fs), cache)
 			source := host.GetSourceFile(opts)
 			if source == nil || source.Text() != want {
 				errs <- fmt.Errorf("filesystem view %d returned %v, want %q", i%2, source, want)
@@ -647,14 +647,14 @@ func TestParseCache_RetainOnlyKeepsLivePrograms(t *testing.T) {
 	}
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 	cache := &ParseCache{}
-	host := WithParseCache(CreateCompilerHost(tmpDir, fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost(tmpDir, fs), cache)
 
-	progA, err := CreateProgramFromOptions(false, &core.CompilerOptions{},
+	progA, err := hostfs.CreateProgramFromOptions(false, &core.CompilerOptions{},
 		[]string{filepath.Join(tmpDir, "a.ts"), filepath.Join(tmpDir, "shared.ts")}, host)
 	if err != nil {
 		t.Fatal(err)
 	}
-	progB, err := CreateProgramFromOptions(false, &core.CompilerOptions{},
+	progB, err := hostfs.CreateProgramFromOptions(false, &core.CompilerOptions{},
 		[]string{filepath.Join(tmpDir, "b.ts"), filepath.Join(tmpDir, "shared.ts")}, host)
 	if err != nil {
 		t.Fatal(err)
@@ -757,7 +757,7 @@ func TestCachingHost_ConcurrentMissesUseOneWinningSnapshot(t *testing.T) {
 		release:    make(chan struct{}),
 	}
 	cache := &ParseCache{}
-	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/virtual", fs), cache)
 	opts := testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{})
 
 	results := make([]*ast.SourceFile, callers)
@@ -860,7 +860,7 @@ func TestCachingHost_PanicReleasesConcurrentSourceMiss(t *testing.T) {
 		release: make(chan struct{}),
 	}
 	cache := &ParseCache{}
-	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/virtual", fs), cache)
 	opts := testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{})
 	ownerPanic := make(chan any, 1)
 
@@ -910,7 +910,7 @@ func TestCachingHost_LateOldGenerationMissCannotRepopulateNewGeneration(t *testi
 		release: make(chan struct{}),
 	}
 	cache := &ParseCache{}
-	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/virtual", fs), cache)
 	opts := testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{})
 
 	oldResult := make(chan *ast.SourceFile, 1)
@@ -942,7 +942,7 @@ func TestCachingHost_RetainOnlyDoesNotClearSourceSnapshot(t *testing.T) {
 	text := "export const retained = true;\n"
 	fs := newMemoryReadFS(map[string]string{fileName: text})
 	cache := &ParseCache{}
-	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/virtual", fs), cache)
 	opts := testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{})
 
 	first := host.GetSourceFile(opts)
@@ -970,7 +970,7 @@ func TestCachingHost_ConcurrentLookupAndInvalidation(t *testing.T) {
 	text := "export const stable = true;\n"
 	fs := newMemoryReadFS(map[string]string{fileName: text})
 	cache := &ParseCache{}
-	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/virtual", fs), cache)
 	opts := testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{})
 
 	start := make(chan struct{})
@@ -1007,7 +1007,7 @@ func TestCachingHost_ReadFileFailureNotCached(t *testing.T) {
 	tmpDir := t.TempDir()
 	fs := newReadCountingFS(bundled.WrapFS(osvfs.FS())) // no cachedvfs: exists-cache would hide the file's later appearance
 	cache := &ParseCache{}
-	host := WithParseCache(CreateCompilerHost(tmpDir, fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost(tmpDir, fs), cache)
 
 	target := filepath.Join(tmpDir, "late.ts")
 	opts := testParseOpts(tspath.NormalizePath(target), ast.ExternalModuleIndicatorOptions{})
@@ -1034,10 +1034,10 @@ func TestCachingHost_BypassReadFailureNotCached(t *testing.T) {
 		fileName: "export const bound = true;\n",
 	})
 	// Binding happens when the wrapper is created; no read is needed.
-	_ = WithParseCache(CreateCompilerHost("/virtual", boundFS), cache)
+	_ = WithParseCache(hostfs.CreateCompilerHost("/virtual", boundFS), cache)
 
 	bypassFS := newMemoryReadFS(map[string]string{})
-	host := WithParseCache(CreateCompilerHost("/virtual", bypassFS), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/virtual", bypassFS), cache)
 	opts := testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{})
 	if source := host.GetSourceFile(opts); source != nil {
 		t.Fatal("missing file on bypass FS must yield nil")
@@ -1058,7 +1058,7 @@ func TestCachingHost_InvalidSourceEntryFallsBackSafely(t *testing.T) {
 	fs := newMemoryReadFS(map[string]string{fileName: text})
 	cache := &ParseCache{}
 	cache.currentSourceGeneration().entries.Store(fileName, "invalid internal value")
-	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/virtual", fs), cache)
 
 	source := host.GetSourceFile(testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{}))
 	if source == nil || source.Text() != text {
@@ -1105,7 +1105,7 @@ func TestNewParseCache_DisableEnvironmentBypassesBothLayers(t *testing.T) {
 
 	fileName := "/virtual/disabled.ts"
 	fs := newMemoryReadFS(map[string]string{fileName: "export const disabled = true;\n"})
-	baseHost := CreateCompilerHost("/virtual", fs)
+	baseHost := hostfs.CreateCompilerHost("/virtual", fs)
 	host := WithParseCache(baseHost, cache)
 	if host != baseHost {
 		t.Fatal("disabled cache must leave the compiler host unwrapped")
@@ -1123,7 +1123,7 @@ func TestNewParseCache_DisableEnvironmentBypassesBothLayers(t *testing.T) {
 
 func TestWithParseCache_NilPassthrough(t *testing.T) {
 	fs := bundled.WrapFS(osvfs.FS())
-	host := CreateCompilerHost(t.TempDir(), fs)
+	host := hostfs.CreateCompilerHost(t.TempDir(), fs)
 	if WithParseCache(host, nil) != host {
 		t.Fatal("nil cache must return the host unchanged")
 	}
@@ -1133,7 +1133,7 @@ func TestWeakParseCacheReleasesASTAndKeepsSourceSnapshot(t *testing.T) {
 	t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "")
 	cache := NewWeakParseCache()
 	fs := newReadCountingFS(newMemoryReadFS(map[string]string{"/file.ts": "export const value = 1;"}))
-	host := WithParseCache(CreateCompilerHost("/", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/", fs), cache)
 	opts := testParseOpts("/file.ts", ast.ExternalModuleIndicatorOptions{})
 	ref := func() weak.Pointer[ast.SourceFile] {
 		first := host.GetSourceFile(opts)
@@ -1172,7 +1172,7 @@ func TestParseCacheBindsBeforePublishAndHandlesNonTSExtensions(t *testing.T) {
 		"/virtual/helper.js":     "/** @import { dep } './dep' */\nexport const x = 1;\n",
 		"/virtual/script.custom": "export const custom = 1;\n",
 	})
-	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/virtual", fs), cache)
 
 	// Shared cached ASTs must be bound before publication so concurrent
 	// Programs inspecting node.Flags in NewProgram cannot race with binding.
@@ -1195,7 +1195,7 @@ func TestParseCacheBindsBeforePublishAndHandlesNonTSExtensions(t *testing.T) {
 	}
 
 	// WithSourceSnapshots must also default unknown extensions without panicking.
-	snapshotHost := WithSourceSnapshots(CreateCompilerHost("/virtual", fs), &ParseCache{})
+	snapshotHost := WithSourceSnapshots(hostfs.CreateCompilerHost("/virtual", fs), &ParseCache{})
 	standaloneCustom := snapshotHost.GetSourceFile(testParseOpts("/virtual/script.custom", ast.ExternalModuleIndicatorOptions{}))
 	if standaloneCustom == nil || standaloneCustom.ScriptKind != core.ScriptKindTS {
 		t.Fatalf("WithSourceSnapshots script.custom = %v, want ScriptKindTS", standaloneCustom)
@@ -1206,7 +1206,7 @@ func TestOverlayParseCache_ReadersKeepTheirGeneration(t *testing.T) {
 	t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "")
 	const path = "/virtual/entry.ts"
 	base := newMemoryReadFS(map[string]string{path: "disk"})
-	overlay := NewTypedOverlayVFS(base, map[string]string{})
+	overlay := hostfs.NewTypedOverlayVFS(base, map[string]string{})
 	var readers []func(string) (string, bool)
 	var expected []string
 	for _, value := range []string{"", "first", "second", ""} {
@@ -1233,8 +1233,8 @@ func TestOverlayParseCache_DifferentReaderDoesNotPopulateBase(t *testing.T) {
 	const path = "/virtual/entry.ts"
 	disk := newMemoryReadFS(map[string]string{path: "disk"})
 	cache := NewParseCache()
-	first := cache.OverlaySources(NewTypedOverlayVFS(disk, nil))
-	other := NewTypedOverlayVFS(disk, map[string]string{path: "overlay"})
+	first := cache.OverlaySources(hostfs.NewTypedOverlayVFS(disk, nil))
+	other := hostfs.NewTypedOverlayVFS(disk, map[string]string{path: "overlay"})
 	if text, ok := first.ReadSourceText(other, path); !ok || text != "overlay" {
 		t.Fatalf("read = %q, %v", text, ok)
 	}
@@ -1252,7 +1252,7 @@ func TestOverlayParseCache_SharesUnchangedDiskSnapshotsAndEvictsSupersededASTs(t
 	}))
 	cache := NewParseCache()
 
-	host0 := WithParseCache(CreateCompilerHost("/virtual", baseFS), cache)
+	host0 := WithParseCache(hostfs.CreateCompilerHost("/virtual", baseFS), cache)
 	aOpts := testParseOpts("/virtual/a.ts", ast.ExternalModuleIndicatorOptions{})
 	bOpts := testParseOpts("/virtual/b.ts", ast.ExternalModuleIndicatorOptions{})
 	depOpts := testParseOpts("/virtual/dep.d.ts", ast.ExternalModuleIndicatorOptions{})
@@ -1277,11 +1277,11 @@ func TestOverlayParseCache_SharesUnchangedDiskSnapshotsAndEvictsSupersededASTs(t
 	}
 
 	// Round 1: overlay modifies only /virtual/a.ts.
-	overlay1 := NewTypedOverlayVFS(baseFS, map[string]string{
+	overlay1 := hostfs.NewTypedOverlayVFS(baseFS, map[string]string{
 		"/virtual/a.ts": "export const a = 1;\n",
 	})
 	view1 := cache.OverlaySources(overlay1)
-	host1 := WithCompilerCaches(CreateCompilerHost("/virtual", overlay1), cache, view1)
+	host1 := WithCompilerCaches(hostfs.CreateCompilerHost("/virtual", overlay1), cache, view1)
 	a1 := host1.GetSourceFile(aOpts)
 	b1 := host1.GetSourceFile(bOpts)
 	dep1 := host1.GetSourceFile(depOpts)
@@ -1310,7 +1310,7 @@ func TestOverlayParseCache_SharesUnchangedDiskSnapshotsAndEvictsSupersededASTs(t
 
 	// Round 2: overlay modifies /virtual/a.ts again; unchanged disk snapshots
 	// and ASTs still perform zero base FS reads.
-	overlay2 := NewTypedOverlayVFS(baseFS, map[string]string{
+	overlay2 := hostfs.NewTypedOverlayVFS(baseFS, map[string]string{
 		"/virtual/a.ts": "export const a = 42;\n",
 	})
 	view2 := cache.OverlaySources(overlay2)
@@ -1320,7 +1320,7 @@ func TestOverlayParseCache_SharesUnchangedDiskSnapshotsAndEvictsSupersededASTs(t
 	if text, ok := view2.ReadSourceText(overlay2, "/virtual/a.ts"); !ok || text != "export const a = 42;\n" {
 		t.Fatalf("view2.ReadSourceText(a.ts) = (%q, %v)", text, ok)
 	}
-	host2 := WithCompilerCaches(CreateCompilerHost("/virtual", overlay2), cache, view2)
+	host2 := WithCompilerCaches(hostfs.CreateCompilerHost("/virtual", overlay2), cache, view2)
 	if host2.GetSourceFile(bOpts) != b0 || host2.GetSourceFile(depOpts) != dep0 {
 		t.Fatal("round 2 lost shared unchanged AST pointers")
 	}
@@ -1339,7 +1339,7 @@ func TestCachingHost_ReadSourceTextSharesSourceSnapshot(t *testing.T) {
 		fileName: "export const v = 1;\n",
 	})
 	cache := NewParseCache()
-	snapshotHost := WithSourceSnapshots(CreateCompilerHost("/virtual", baseFS), cache)
+	snapshotHost := WithSourceSnapshots(hostfs.CreateCompilerHost("/virtual", baseFS), cache)
 	type sourceTextReader interface {
 		ReadSourceText(path tspath.RootedFilePath) (string, bool)
 	}
@@ -1366,7 +1366,7 @@ func TestCachingHost_ReadSourceTextSharesSourceSnapshot(t *testing.T) {
 	}
 
 	// AST-only host (sources == nil) falls back directly to FS().ReadFile.
-	astOnlyHost := WithASTCache(CreateCompilerHost("/virtual", baseFS), cache)
+	astOnlyHost := WithASTCache(hostfs.CreateCompilerHost("/virtual", baseFS), cache)
 	astReader := astOnlyHost.(sourceTextReader)
 	if got, ok := astReader.ReadSourceText(rooted); !ok || got != "export const v = 2;\n" {
 		t.Fatalf("WithASTCache ReadSourceText = (%q, %v), want updated disk text", got, ok)
@@ -1388,7 +1388,7 @@ func TestWeakParseCachePinsBundledLibsUntilRetainOnly(t *testing.T) {
 
 	fs := bundled.WrapFS(newMemoryReadFS(map[string]string{userPath: userText}))
 	cache := NewWeakParseCache()
-	host := WithParseCache(CreateCompilerHost("/", fs), cache)
+	host := WithParseCache(hostfs.CreateCompilerHost("/", fs), cache)
 
 	userOpts := testParseOpts(userPath, ast.ExternalModuleIndicatorOptions{})
 	libOpts := testParseOpts(libPath, ast.ExternalModuleIndicatorOptions{})
@@ -1452,7 +1452,7 @@ func TestWeakParseCacheCleanupEvictsDeadEntriesAndDoesNotPinCache(t *testing.T) 
 		const text = "export const v = 42;\n"
 		fs := newMemoryReadFS(map[string]string{filePath: text})
 		cache := NewWeakParseCache()
-		host := WithParseCache(CreateCompilerHost("/", fs), cache)
+		host := WithParseCache(hostfs.CreateCompilerHost("/", fs), cache)
 		opts := testParseOpts(filePath, ast.ExternalModuleIndicatorOptions{})
 		key := project.NewParseCacheKey(opts, xxh3.HashString128(text), core.EnsureScriptKindFromFileName(opts.FileName))
 
@@ -1516,7 +1516,7 @@ func TestWeakParseCacheCleanupEvictsDeadEntriesAndDoesNotPinCache(t *testing.T) 
 		func() {
 			fs := newMemoryReadFS(map[string]string{filePath: text})
 			cache := NewWeakParseCache()
-			host := WithParseCache(CreateCompilerHost("/", fs), cache)
+			host := WithParseCache(hostfs.CreateCompilerHost("/", fs), cache)
 			heldAST = host.GetSourceFile(opts)
 			cacheWeak = weak.Make(cache)
 		}()
@@ -1546,7 +1546,7 @@ func TestWeakParseCacheCleanupEvictsDeadEntriesAndDoesNotPinCache(t *testing.T) 
 		}
 		fs := newMemoryReadFS(files)
 		cache := NewWeakParseCache()
-		host := WithParseCache(CreateCompilerHost("/", fs), cache)
+		host := WithParseCache(hostfs.CreateCompilerHost("/", fs), cache)
 
 		var wg sync.WaitGroup
 		for g := range 8 {
@@ -1591,7 +1591,7 @@ func TestParseCacheRetainOnlyKeepingBundled(t *testing.T) {
 		"/virtual/b.ts": userBText,
 	}))
 	cache := NewParseCache()
-	host := WithASTCache(CreateCompilerHost("/", baseFS), cache)
+	host := WithASTCache(hostfs.CreateCompilerHost("/", baseFS), cache)
 
 	libOpts := testParseOpts(libPath, ast.ExternalModuleIndicatorOptions{})
 	userAOpts := testParseOpts("/virtual/a.ts", ast.ExternalModuleIndicatorOptions{})
@@ -1638,7 +1638,7 @@ func TestWithReadThroughASTCacheReadsSharedWithoutMutating(t *testing.T) {
 		specPath:   specTextV1,
 	})
 	shared := NewParseCache()
-	residentHost := WithASTCache(CreateCompilerHost("/", sharedFS), shared)
+	residentHost := WithASTCache(hostfs.CreateCompilerHost("/", sharedFS), shared)
 
 	sharedOpts := testParseOpts(sharedPath, ast.ExternalModuleIndicatorOptions{})
 	specOpts := testParseOpts(specPath, ast.ExternalModuleIndicatorOptions{})
@@ -1666,7 +1666,7 @@ func TestWithReadThroughASTCacheReadsSharedWithoutMutating(t *testing.T) {
 		sharedPath: sharedText,
 		specPath:   specTextV2,
 	})
-	rtHost := WithReadThroughASTCache(CreateCompilerHost("/", specFS), shared, local)
+	rtHost := WithReadThroughASTCache(hostfs.CreateCompilerHost("/", specFS), shared, local)
 	if got := rtHost.GetSourceFile(sharedOpts); got != residentSharedSF {
 		t.Fatal("read-through host did not reuse AST from shared ParseCache")
 	}
@@ -1684,7 +1684,7 @@ func TestWithReadThroughASTCacheReadsSharedWithoutMutating(t *testing.T) {
 
 	// Read-through without a local cache: still hits shared, parses misses fresh,
 	// and leaves shared untouched.
-	noLocalHost := WithReadThroughASTCache(CreateCompilerHost("/", specFS), shared, nil)
+	noLocalHost := WithReadThroughASTCache(hostfs.CreateCompilerHost("/", specFS), shared, nil)
 	if got := noLocalHost.GetSourceFile(sharedOpts); got != residentSharedSF {
 		t.Fatal("read-through host (no local) did not reuse AST from shared ParseCache")
 	}
@@ -1717,7 +1717,7 @@ func TestWithReadThroughCompilerCachesPreservesSnapshotsAndReadOnlyMode(t *testi
 	})
 	shared := NewParseCache()
 	sharedOpts := testParseOpts(sharedPath, ast.ExternalModuleIndicatorOptions{})
-	residentSharedSF := WithASTCache(CreateCompilerHost("/", sharedFS), shared).GetSourceFile(sharedOpts)
+	residentSharedSF := WithASTCache(hostfs.CreateCompilerHost("/", sharedFS), shared).GetSourceFile(sharedOpts)
 	if residentSharedSF == nil {
 		t.Fatal("expected resident shared SourceFile")
 	}
@@ -1729,7 +1729,7 @@ func TestWithReadThroughCompilerCachesPreservesSnapshotsAndReadOnlyMode(t *testi
 	})
 	local := NewParseCache()
 	sources := NewParseCache()
-	rwHost := WithReadThroughCompilerCaches(CreateCompilerHost("/", localFS), shared, local, sources)
+	rwHost := WithReadThroughCompilerCaches(hostfs.CreateCompilerHost("/", localFS), shared, local, sources)
 
 	// ReadSourceText must be exposed and populate sources for GetSourceFile.
 	reader, ok := rwHost.(interface {
@@ -1780,7 +1780,7 @@ func TestWithReadThroughCompilerCachesPreservesSnapshotsAndReadOnlyMode(t *testi
 	// Read-only source mode reuses already-captured snapshots (shared/local),
 	// reads uncaptured misses (miss.ts) live from FS without inserting into
 	// sources, and still never mutates shared AST cache.
-	roHost := WithReadOnlyReadThroughCompilerCaches(CreateCompilerHost("/", localFS), shared, nil, sources)
+	roHost := WithReadOnlyReadThroughCompilerCaches(hostfs.CreateCompilerHost("/", localFS), shared, nil, sources)
 	roReader, ok := roHost.(interface {
 		ReadSourceText(path tspath.RootedFilePath) (string, bool)
 	})
@@ -1827,7 +1827,7 @@ func TestParseCacheRetainOnlySourceSnapshotsAndReadOnlyHost(t *testing.T) {
 		freshPath:   freshV1,
 	})
 	cache := NewParseCache()
-	rwHost := WithSourceSnapshots(CreateCompilerHost("/repo", fs), cache)
+	rwHost := WithSourceSnapshots(hostfs.CreateCompilerHost("/repo", fs), cache)
 
 	// Populate both kept.ts and dropped.ts into cache.
 	if sf := rwHost.GetSourceFile(testParseOpts(keptPath, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != keptV1 {
@@ -1871,7 +1871,7 @@ func TestParseCacheRetainOnlySourceSnapshotsAndReadOnlyHost(t *testing.T) {
 	// Read-only snapshot host serves kept.ts from retained snapshot via both
 	// GetSourceFile and ReadSourceText, while misses (fresh.ts) read live FS
 	// without inserting into cache.
-	roHost := WithReadOnlySourceSnapshots(CreateCompilerHost("/repo", fs), cache)
+	roHost := WithReadOnlySourceSnapshots(hostfs.CreateCompilerHost("/repo", fs), cache)
 	textReader, ok := roHost.(interface {
 		ReadSourceText(path tspath.RootedFilePath) (string, bool)
 	})
@@ -1910,7 +1910,7 @@ func TestParseCacheRetainOnlySourceSnapshotsAndReadOnlyHost(t *testing.T) {
 	if _, ok := baseCache.ReadSourceText(baseFS, droppedPath); !ok {
 		t.Fatalf("base ReadSourceText(dropped) failed")
 	}
-	ov := NewTypedOverlayVFS(baseFS, map[string]string{freshPath: "export const ov = 1;\n"})
+	ov := hostfs.NewTypedOverlayVFS(baseFS, map[string]string{freshPath: "export const ov = 1;\n"})
 	ovCache := baseCache.OverlaySources(ov)
 	if text, ok := ovCache.ReadSourceText(ov, freshPath); !ok || text != "export const ov = 1;\n" {
 		t.Fatalf("overlay ReadSourceText(fresh) = (%q, %v)", text, ok)
@@ -1942,7 +1942,7 @@ func TestParseCacheRetainOnlySourceSnapshotsAndReadOnlyHost(t *testing.T) {
 		delB: "export const b = 2;\n",
 	})
 	delCache := NewParseCache()
-	delHost := WithSourceSnapshots(CreateCompilerHost("/del", delFS), delCache)
+	delHost := WithSourceSnapshots(hostfs.CreateCompilerHost("/del", delFS), delCache)
 	delARef := func() weak.Pointer[byte] {
 		sf := delHost.GetSourceFile(testParseOpts(delA, ast.ExternalModuleIndicatorOptions{}))
 		if sf == nil || len(sf.Text()) < 64*1024 {
@@ -1972,7 +1972,7 @@ func TestParseCacheRetainOnlySourceSnapshotsAndReadOnlyHost(t *testing.T) {
 		runtime.GC()
 		runtime.Gosched()
 	}
-	delRO := WithReadOnlySourceSnapshots(CreateCompilerHost("/del", delFS), delCache)
+	delRO := WithReadOnlySourceSnapshots(hostfs.CreateCompilerHost("/del", delFS), delCache)
 	if sf := delRO.GetSourceFile(testParseOpts(delB, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const b = 2;\n" {
 		t.Fatalf("sibling delB lost after deleting delA: %v", sf)
 	}
@@ -1986,7 +1986,7 @@ func TestParseCacheRetainOnlySourceSnapshotsAndReadOnlyHost(t *testing.T) {
 	if text, ok := ovBaseCache.ReadSourceText(ovBaseFS, delA); !ok || text != "export const baseA = 1;\n" {
 		t.Fatalf("ovBaseCache seed: (%q, %v)", text, ok)
 	}
-	ovChildFS := NewTypedOverlayVFS(ovBaseFS, map[string]string{delB: "export const childB = 1;\n"})
+	ovChildFS := hostfs.NewTypedOverlayVFS(ovBaseFS, map[string]string{delB: "export const childB = 1;\n"})
 	ovChildCache := ovBaseCache.OverlaySources(ovChildFS)
 	if text, ok := ovChildCache.ReadSourceText(ovChildFS, delB); !ok || text != "export const childB = 1;\n" {
 		t.Fatalf("ovChildCache seed: (%q, %v)", text, ok)
@@ -2008,7 +2008,7 @@ func TestParseCacheRetainOnlySourceSnapshotsAndReadOnlyHost(t *testing.T) {
 		delB: "export const pinnedB = 1;\n",
 	})
 	pinCache := NewParseCache()
-	pinHost := WithSourceSnapshots(CreateCompilerHost("/del", pinFS), pinCache)
+	pinHost := WithSourceSnapshots(hostfs.CreateCompilerHost("/del", pinFS), pinCache)
 	if sf := pinHost.GetSourceFile(testParseOpts(delA, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const pinnedA = 1;\n" {
 		t.Fatalf("pin seed delA = %v", sf)
 	}
@@ -2091,7 +2091,7 @@ func TestParseCacheNestedOverlaySourcesChain(t *testing.T) {
 	}
 
 	// Build a 3-level overlay chain: disk -> ov1 -> ov2 -> ov3.
-	ov1 := NewTypedOverlayVFS(disk, map[string]string{
+	ov1 := hostfs.NewTypedOverlayVFS(disk, map[string]string{
 		ov1File: "export const ov1 = 'v1';\n",
 		ov2File: "export const ov2 = 'v1';\n",
 	})
@@ -2100,7 +2100,7 @@ func TestParseCacheNestedOverlaySourcesChain(t *testing.T) {
 		t.Fatalf("seed ov1File = (%q, %v)", text, ok)
 	}
 
-	ov2 := NewTypedOverlayVFS(ov1, map[string]string{
+	ov2 := hostfs.NewTypedOverlayVFS(ov1, map[string]string{
 		ov2File: "export const ov2 = 'v2';\n",
 	})
 	ov2Cache := ov1Cache.OverlaySources(ov2)
@@ -2108,7 +2108,7 @@ func TestParseCacheNestedOverlaySourcesChain(t *testing.T) {
 		t.Fatalf("seed ov2File = (%q, %v)", text, ok)
 	}
 
-	ov3 := NewTypedOverlayVFS(ov2, map[string]string{
+	ov3 := hostfs.NewTypedOverlayVFS(ov2, map[string]string{
 		ov3File: "export const ov3 = 'v3';\n",
 	})
 	ov3Cache := ov2Cache.OverlaySources(ov3)
@@ -2124,7 +2124,7 @@ func TestParseCacheNestedOverlaySourcesChain(t *testing.T) {
 	// Both 2-level (ov2Cache) and 3-level (ov3Cache) views must resolve unchanged
 	// base files from baseCache without re-reading disk.
 	for name, tc := range map[string]struct {
-		fs    *OverlayVFS
+		fs    *hostfs.OverlayVFS
 		cache *ParseCache
 	}{
 		"2-level": {fs: ov2, cache: ov2Cache},
@@ -2175,8 +2175,8 @@ func TestParseCacheNestedOverlaySourcesChain(t *testing.T) {
 
 	// WithReadOnlySourceSnapshots on 2-level and 3-level overlays must hit base
 	// and intermediate overlay snapshots via generation.lookup without reading disk.
-	roHost2 := WithReadOnlySourceSnapshots(CreateCompilerHost("/nested", ov2), ov2Cache)
-	roHost3 := WithReadOnlySourceSnapshots(CreateCompilerHost("/nested", ov3), ov3Cache)
+	roHost2 := WithReadOnlySourceSnapshots(hostfs.CreateCompilerHost("/nested", ov2), ov2Cache)
+	roHost3 := WithReadOnlySourceSnapshots(hostfs.CreateCompilerHost("/nested", ov3), ov3Cache)
 	for _, host := range []compiler.CompilerHost{roHost2, roHost3} {
 		if sf := host.GetSourceFile(testParseOpts(baseOnly, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const base = 1;\n" {
 			t.Fatalf("read-only nested overlay GetSourceFile(baseOnly) = %v, want cached v1", sf)
@@ -2209,7 +2209,7 @@ func TestParseCacheNestedOverlaySourcesChain(t *testing.T) {
 	if len(retained) != 4 {
 		t.Fatalf("ov3 RetainOnlySourceSnapshots retained %v, want all 4 files across chain", retained)
 	}
-	roAfterRetain := WithReadOnlySourceSnapshots(CreateCompilerHost("/nested", ov3), ov3Cache)
+	roAfterRetain := WithReadOnlySourceSnapshots(hostfs.CreateCompilerHost("/nested", ov3), ov3Cache)
 	if sf := roAfterRetain.GetSourceFile(testParseOpts(baseOnly, ast.ExternalModuleIndicatorOptions{})); sf == nil || sf.Text() != "export const base = 1;\n" {
 		t.Fatalf("retained baseOnly = %v, want v1", sf)
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -185,13 +186,13 @@ func TestUnicodeBomDoesNotObserveProgramOrExternalFS(t *testing.T) {
 		{
 			name:    "bom-source-disk-clean",
 			content: source,
-			makeFS:  func(string) vfs.FS { return hostfs.NewCachedDiskFS() },
+			makeFS:  func(string) vfs.FS { return projectfs.NewCachedDiskFS() },
 			wantBOM: false,
 		},
 		{
 			name:    "bom-source-disk-marked",
 			content: utils.BOM + source,
-			makeFS:  func(string) vfs.FS { return hostfs.NewCachedDiskFS() },
+			makeFS:  func(string) vfs.FS { return projectfs.NewCachedDiskFS() },
 			wantBOM: true,
 		},
 		{
@@ -272,7 +273,7 @@ func TestUnicodeBomAllowsAutofixCacheReplay(t *testing.T) {
 	assert.NilError(t, os.WriteFile(cleanPath, []byte("export const clean = 1;\n"), 0o644))
 	assert.NilError(t, os.WriteFile(fixPath, []byte("step0"), 0o644))
 
-	parseCache := hostfs.NewParseCache()
+	parseCache := projectfs.NewParseCache()
 	var cleanRuns atomic.Int32
 	rules := []rule.ConfiguredRule{
 		{
@@ -306,7 +307,7 @@ func TestUnicodeBomAllowsAutofixCacheReplay(t *testing.T) {
 
 	paths := []string{cleanPath, fixPath}
 	provider := linter.GenerationProviderFunc(func(_ context.Context, snapshot linter.SourceSnapshot) (linter.Generation, linter.ReleaseFunc, error) {
-		baseFS := hostfs.NewCachedDiskFS()
+		baseFS := projectfs.NewCachedDiskFS()
 		fsys := baseFS
 		snapshotFiles := snapshot.Files()
 		overrides := make(map[string]string, len(snapshotFiles))
@@ -314,12 +315,12 @@ func TestUnicodeBomAllowsAutofixCacheReplay(t *testing.T) {
 			overrides[tspath.NormalizePath(f.Path)] = f.Text
 		}
 		baseHost := hostfs.CreateCompilerHost(root, fsys)
-		host := hostfs.WithParseCache(baseHost, parseCache)
+		host := projectfs.WithParseCache(baseHost, parseCache)
 		if len(overrides) > 0 {
 			ov := hostfs.NewTypedOverlayVFS(baseFS, overrides)
 			fsys = ov
 			baseHost = hostfs.CreateCompilerHost(root, fsys)
-			host = hostfs.WithCompilerCaches(baseHost, parseCache, parseCache.OverlaySources(ov))
+			host = projectfs.WithCompilerCaches(baseHost, parseCache, parseCache.OverlaySources(ov))
 		}
 		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 			RootFileNames:   paths,

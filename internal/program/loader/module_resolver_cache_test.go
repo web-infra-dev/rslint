@@ -21,6 +21,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
 	moduleRefs "github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -179,7 +180,7 @@ func TestModuleResolverEffectiveDirBoundariesAndParity(t *testing.T) {
 		},
 		TypingsLocation: tspath.RootedDirectoryPathFromAbsolute(root + "/global-typings"),
 	}
-	accel := hostfs.NewProgramModuleResolver(opts)
+	accel := programresolver.NewProgramModuleResolver(opts)
 	plain := module.NewResolver(opts)
 
 	cases := []struct {
@@ -242,7 +243,7 @@ func TestModuleResolverDeepDirectoryDeduplication(t *testing.T) {
 	}
 
 	fs := newModuleResCountingFS(files)
-	resolver := hostfs.NewProgramModuleResolver(module.ResolverOptions{
+	resolver := programresolver.NewProgramModuleResolver(module.ResolverOptions{
 		Host:            &testResolutionHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 		CompilerOptions: &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindBundler},
 	})
@@ -282,7 +283,7 @@ func TestModuleResolverBypassTraceClassicRedirectAndDynamic(t *testing.T) {
 	t.Run("TraceResolution bypass preserves exact containingFile in traces", func(t *testing.T) {
 		t.Parallel()
 		fs := newModuleResCountingFS(files)
-		traceResolver := hostfs.NewProgramModuleResolver(module.ResolverOptions{
+		traceResolver := programresolver.NewProgramModuleResolver(module.ResolverOptions{
 			Host: &testResolutionHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 			CompilerOptions: &core.CompilerOptions{
 				ModuleResolution: core.ModuleResolutionKindBundler,
@@ -313,7 +314,7 @@ func TestModuleResolverBypassTraceClassicRedirectAndDynamic(t *testing.T) {
 	t.Run("ModuleResolutionKindClassic bypass", func(t *testing.T) {
 		t.Parallel()
 		fs := newModuleResCountingFS(files)
-		classicResolver := hostfs.NewProgramModuleResolver(module.ResolverOptions{
+		classicResolver := programresolver.NewProgramModuleResolver(module.ResolverOptions{
 			Host: &testResolutionHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 			CompilerOptions: &core.CompilerOptions{
 				ModuleResolution: core.ModuleResolutionKindClassic,
@@ -327,7 +328,7 @@ func TestModuleResolverBypassTraceClassicRedirectAndDynamic(t *testing.T) {
 	t.Run("typed-nil ParsedCommandLine does not disable canonicalization", func(t *testing.T) {
 		t.Parallel()
 		fs := newModuleResCountingFS(files)
-		resolver := hostfs.NewProgramModuleResolver(module.ResolverOptions{
+		resolver := programresolver.NewProgramModuleResolver(module.ResolverOptions{
 			Host:            &testResolutionHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 			CompilerOptions: &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindBundler},
 		})
@@ -349,7 +350,7 @@ func TestModuleResolverBypassTraceClassicRedirectAndDynamic(t *testing.T) {
 	t.Run("encoded dynamic file paths bypass canonicalization", func(t *testing.T) {
 		t.Parallel()
 		fs := newModuleResCountingFS(files)
-		resolver := hostfs.NewProgramModuleResolver(module.ResolverOptions{
+		resolver := programresolver.NewProgramModuleResolver(module.ResolverOptions{
 			Host:            &testResolutionHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 			CompilerOptions: &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindBundler},
 		})
@@ -379,7 +380,7 @@ func TestModuleResolverSingleFlightDeduplicationUnderConcurrency(t *testing.T) {
 	}
 
 	fs := newModuleResCountingFS(files)
-	resolver := hostfs.NewProgramModuleResolver(module.ResolverOptions{
+	resolver := programresolver.NewProgramModuleResolver(module.ResolverOptions{
 		Host:            &testResolutionHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 		CompilerOptions: &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindBundler},
 	})
@@ -1128,7 +1129,7 @@ func BenchmarkProgramModuleResolverMultiSubdir(b *testing.B) {
 	b.Run("direct-resolve/accelerated", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			r := hostfs.NewProgramModuleResolver(module.ResolverOptions{
+			r := programresolver.NewProgramModuleResolver(module.ResolverOptions{
 				Host:            &testResolutionHost{fs: diskFS, cwd: tspath.RootedDirectoryPathFromAbsolute(root)},
 				CompilerOptions: &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindBundler},
 			})

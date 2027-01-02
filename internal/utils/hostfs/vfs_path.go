@@ -1,10 +1,135 @@
 package hostfs
 
 import (
-	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"reflect"
+	"strings"
+	"sync"
+
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 )
+
+// SourceSnapshotFSProvider unwraps pure query-coalescing VFS views (such as
+// parallel Realpath wrappers) whose ReadFile behavior delegates unchanged to
+// an underlying request-scoped VFS instance.
+type SourceSnapshotFSProvider interface {
+	SourceSnapshotFS() vfs.FS
+}
+
+// SourceSnapshotIdentity unwraps transparent views to the innermost
+// pointer that owns the bytes. A wrapper over a value filesystem can keep
+// its own snapshots but cannot identify other wrappers as the same view.
+func SourceSnapshotIdentity(fs vfs.FS) vfs.FS {
+	var owner vfs.FS
+	for depth := 0; fs != nil && depth < MaxOverlayUnwrapDepth; depth++ {
+		if reflect.TypeOf(fs).Kind() == reflect.Pointer {
+			if reflect.ValueOf(fs).IsNil() {
+				return nil
+			}
+			owner = fs
+		}
+		provider, ok := fs.(SourceSnapshotFSProvider)
+		if !ok {
+			return owner
+		}
+		next := provider.SourceSnapshotFS()
+		if SameComparableFS(next, fs) {
+			return owner
+		}
+		fs = next
+	}
+	return nil
+}
+
+// SourceView owns request-local observations or projects a view that does.
+// Advancing a view preserves earlier readers. Writes also notify the active
+// view when it differs from the one used by the writer.
+type SourceView interface {
+	vfs.FS
+	NextSourceFS() vfs.FS
+	InvalidateSourceFS(timestampsOnly bool)
+}
+
+// NextSourceFS preserves the lifetime and semantics of custom filesystems.
+func NextSourceFS(fsys vfs.FS) vfs.FS {
+	if view, ok := fsys.(SourceView); ok {
+		return view.NextSourceFS()
+	}
+	return fsys
+}
+
+// InvalidateSourceFS marks a write made through a different view.
+func InvalidateSourceFS(fsys vfs.FS, timestampsOnly bool) {
+	if view, ok := fsys.(SourceView); ok {
+		view.InvalidateSourceFS(timestampsOnly)
+	}
+}
+
+// HasCachedMetadata reports whether file and directory metadata are already
+// cached for this view. A content overlay supplies its own observations.
+func HasCachedMetadata(fsys vfs.FS) bool {
+	view, ok := fsys.(interface{ HasCachedMetadata() bool })
+	return ok && view.HasCachedMetadata()
+}
+
+type singleFlightPending struct {
+	wg sync.WaitGroup
+}
+
+// SingleFlightQuery coalesces concurrent lookups for the same key in cache.
+// In-flight entries are stored as an unexported pending flight marker so
+// concurrent callers wait until the owner publishes the final value without
+// colliding with any caller result type (including *sync.WaitGroup), and a
+// panicking query cleans up its flight so waiting callers retry instead of
+// hanging. When cloneKey is non-nil, keys are cloned before storing to avoid
+// pinning caller buffers.
+func SingleFlightQuery[K comparable, V any](cache *sync.Map, key K, cloneKey func(K) K, query func(K) V) V {
+	for {
+		if entry, ok := cache.Load(key); ok {
+			if pending, ok := entry.(*singleFlightPending); ok {
+				pending.wg.Wait()
+				continue
+			}
+			if entry == nil {
+				var zero V
+				return zero
+			}
+			return entry.(V) //nolint:forcetypeassert // Each private map holds only pending flights and its query result type.
+		}
+		clonedKey := key
+		if cloneKey != nil {
+			clonedKey = cloneKey(key)
+		}
+		pending := &singleFlightPending{}
+		pending.wg.Add(1)
+		if _, loaded := cache.LoadOrStore(clonedKey, pending); loaded {
+			continue
+		}
+		completed := false
+		defer func() {
+			if !completed {
+				cache.CompareAndDelete(clonedKey, pending)
+			}
+			pending.wg.Done()
+		}()
+		value := query(clonedKey)
+		cache.CompareAndSwap(clonedKey, pending, value)
+		completed = true
+		return value
+	}
+}
+
+// CloneRootedPath returns an independently allocated copy of p so map keys
+// never pin larger caller string buffers.
+func CloneRootedPath(p tspath.RootedPath) tspath.RootedPath {
+	return tspath.RootedPath(strings.Clone(p.AsString()))
+}
+
+// CloneRootedDirectoryPath returns an independently allocated copy of p so map
+// keys never pin larger caller string buffers.
+func CloneRootedDirectoryPath(p tspath.RootedDirectoryPath) tspath.RootedDirectoryPath {
+	return tspath.RootedDirectoryPath(strings.Clone(p.AsString()))
+}
 
 // CaseSensitivityFromBool converts a boolean flag to tspath.CaseSensitivity.
 func CaseSensitivityFromBool(useCaseSensitive bool) tspath.CaseSensitivity {
@@ -174,8 +299,58 @@ func CachedAccessibleEntriesWithCompleteness(fsys vfs.FS, path tspath.RootedDire
 	return cachedAccessibleEntriesWithCompleteness(fsys, path, 0)
 }
 
+// CachedDirectoryEntriesForwarder is implemented by VFS wrappers (such as
+// bundled library overlays) that forward cached directory-entry lookups to an
+// underlying filesystem without maintaining their own directory cache.
+type CachedDirectoryEntriesForwarder interface {
+	CachedAccessibleDirectoryEntriesFS
+	CachedDirectoryEntriesTarget() vfs.FS
+}
+
+// SupportsCachedDirectoryEntries reports whether fsys (unwrapping empty
+// overlays, forwarding wrappers, and transparent snapshot views) is backed by
+// a [CachedAccessibleDirectoryEntriesFS] that can answer cached directory
+// listings without cold filesystem reads.
+func SupportsCachedDirectoryEntries(fsys vfs.FS) bool {
+	for depth := 0; !IsNilFS(fsys) && depth < MaxOverlayUnwrapDepth; depth++ {
+		if forwarder, ok := fsys.(CachedDirectoryEntriesForwarder); ok {
+			next := forwarder.CachedDirectoryEntriesTarget()
+			if IsNilFS(next) || SameComparableFS(next, fsys) {
+				return false
+			}
+			fsys = next
+			continue
+		}
+		if overlay, ok := fsys.(*OverlayVFS); ok {
+			if len(overlay.VirtualFiles) > 0 {
+				return false
+			}
+			fsys = overlay.fs
+			continue
+		}
+		if _, ok := fsys.(CachedAccessibleDirectoryEntriesFS); ok {
+			return true
+		}
+		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
+			if next := provider.SourceSnapshotFS(); !IsNilFS(next) && !SameComparableFS(next, fsys) {
+				fsys = next
+				continue
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// DirectoryEntriesCompletenessProvider is implemented by VFS wrappers whose
+// directory-entry completeness delegates to an underlying filesystem
+// (delegate == true) or is complete directly for path (delegate == false).
+type DirectoryEntriesCompletenessProvider interface {
+	DirectoryEntriesCompletenessBase(path tspath.RootedDirectoryPath) (vfs.FS, bool)
+}
+
 func cachedAccessibleEntriesWithCompleteness(fsys vfs.FS, path tspath.RootedDirectoryPath, depth int) (AccessibleDirectoryEntries, bool) {
-	for ; !IsNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
+	for ; !IsNilFS(fsys) && depth < MaxOverlayUnwrapDepth; depth++ {
 		if cached, ok := fsys.(CachedAccessibleDirectoryEntriesFS); ok {
 			return cached.CachedAccessibleEntriesWithCompleteness(path, CachedDirectoryEntriesProbe{depth: depth})
 		}
@@ -233,7 +408,7 @@ func DirectoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entr
 }
 
 func getAccessibleEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
-	if fsys == nil {
+	if IsNilFS(fsys) {
 		return AccessibleDirectoryEntries{}
 	}
 	if completer, ok := fsys.(AccessibleDirectoryEntriesFS); ok {
@@ -250,30 +425,25 @@ func directoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entr
 	if !hasDirectoryEntries(entries) {
 		return false
 	}
-	for fsys != nil {
-		switch current := fsys.(type) {
-		case *OverlayVFS:
-			return current.directoryEntriesComplete(path, entries)
-		case *bundledBOMSourceFS:
-			if current == nil {
-				return false
-			}
-			if bundled.IsBundled(path.AsString()) {
+	for depth := 0; fsys != nil; depth++ {
+		if IsNilFS(fsys) {
+			return false
+		}
+		if depth >= MaxOverlayUnwrapDepth {
+			return false
+		}
+		if overlay, ok := fsys.(*OverlayVFS); ok {
+			return overlay.directoryEntriesComplete(path, entries)
+		}
+		if provider, ok := fsys.(DirectoryEntriesCompletenessProvider); ok {
+			next, delegate := provider.DirectoryEntriesCompletenessBase(path)
+			if !delegate {
 				return true
 			}
-			fsys = current.base
-			continue
-		case *cachedBOMSourceFS:
-			if current == nil {
+			if SameComparableFS(next, fsys) {
 				return false
 			}
-			fsys = current.FS
-			continue
-		case *bomTrackingDiskFS:
-			if current == nil {
-				return false
-			}
-			fsys = current.FS
+			fsys = next
 			continue
 		}
 		if checker, ok := fsys.(directoryEntriesCompletenessFS); ok {
@@ -281,7 +451,7 @@ func directoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entr
 		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
 			next := provider.SourceSnapshotFS()
-			if next == nil || next == fsys {
+			if next == nil || SameComparableFS(next, fsys) {
 				return true
 			}
 			fsys = next
@@ -299,30 +469,25 @@ func directoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entr
 }
 
 func mayHavePartialDirectoryEntries(fsys vfs.FS, path tspath.RootedDirectoryPath) bool {
-	for fsys != nil {
-		switch current := fsys.(type) {
-		case *OverlayVFS:
+	for depth := 0; fsys != nil; depth++ {
+		if IsNilFS(fsys) {
+			return false
+		}
+		if depth >= MaxOverlayUnwrapDepth {
 			return true
-		case *bundledBOMSourceFS:
-			if current == nil {
+		}
+		if _, ok := fsys.(*OverlayVFS); ok {
+			return true
+		}
+		if provider, ok := fsys.(DirectoryEntriesCompletenessProvider); ok {
+			next, delegate := provider.DirectoryEntriesCompletenessBase(path)
+			if !delegate {
 				return false
 			}
-			if bundled.IsBundled(path.AsString()) {
-				return false
+			if SameComparableFS(next, fsys) {
+				return true
 			}
-			fsys = current.base
-			continue
-		case *cachedBOMSourceFS:
-			if current == nil {
-				return false
-			}
-			fsys = current.FS
-			continue
-		case *bomTrackingDiskFS:
-			if current == nil {
-				return false
-			}
-			fsys = current.FS
+			fsys = next
 			continue
 		}
 		if _, ok := fsys.(directoryEntriesCompletenessFS); ok {
@@ -330,7 +495,7 @@ func mayHavePartialDirectoryEntries(fsys vfs.FS, path tspath.RootedDirectoryPath
 		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
 			next := provider.SourceSnapshotFS()
-			if next == nil || next == fsys {
+			if next == nil || SameComparableFS(next, fsys) {
 				return false
 			}
 			fsys = next

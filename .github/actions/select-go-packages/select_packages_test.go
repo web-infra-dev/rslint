@@ -730,3 +730,109 @@ func TestDetectChangesActionGoMode(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectChangesActionRustFilter(t *testing.T) {
+	filters, _ := parseDetectChangesAction(t)
+
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	rawAction, err := os.ReadFile(filepath.Join(wd, "..", "detect-changes", "action.yml"))
+	if err != nil {
+		t.Fatalf("read detect-changes action: %v", err)
+	}
+	actionText := string(rawAction)
+
+	if _, exists := filters["rust_utils_root"]; exists {
+		t.Fatal("stale rust_utils_root filter must be removed from detect-changes/action.yml")
+	}
+	if strings.Contains(actionText, "rust_utils_root") {
+		t.Fatal("stale rust_utils_root reference must be removed from detect-changes/action.yml")
+	}
+
+	rustFilterNames := []string{
+		"rust_sources",
+		"rust_hostfs_root",
+		"rust_go_workspace",
+		"rust_workspace",
+		"rust_setup",
+		"rust_typescript_go",
+	}
+	for name := range filters {
+		if strings.HasPrefix(name, "rust_") && !slices.Contains(rustFilterNames, name) {
+			t.Fatalf("untracked rust_* filter %q in detect-changes/action.yml; add it to TestDetectChangesActionRustFilter", name)
+		}
+	}
+	for _, name := range rustFilterNames {
+		pats := filters[name]
+		if len(pats) == 0 {
+			t.Fatalf("missing required Rust filter %q", name)
+		}
+		positive := 0
+		for _, pat := range pats {
+			if !strings.HasPrefix(pat, "!") {
+				positive++
+			}
+		}
+		if positive != 1 {
+			t.Fatalf("filter %q has %d positive patterns (%v), want 1 (predicate-quantifier is every)", name, positive, pats)
+		}
+		if !strings.Contains(actionText, "steps.filter.outputs."+name+" == 'true'") {
+			t.Fatalf("RUST_CHANGED must reference steps.filter.outputs.%s", name)
+		}
+	}
+
+	matchesRust := func(file string) bool {
+		for _, name := range rustFilterNames {
+			if matchFilterEvery(t, filters[name], file) {
+				return true
+			}
+		}
+		return false
+	}
+
+	tests := []struct {
+		file     string
+		wantRust bool
+	}{
+		// Direct Rust / tsgo inputs
+		{file: "crates/rslint-native/src/lib.rs", wantRust: true},
+		{file: "cmd/tsgo/main.go", wantRust: true},
+		{file: "packages/tsgo/package.json", wantRust: true},
+		{file: "shim/ast/shim.go", wantRust: true},
+		{file: "go.mod", wantRust: true},
+		{file: "go.sum", wantRust: true},
+		{file: "go.work", wantRust: true},
+		{file: "Cargo.toml", wantRust: true},
+		{file: "Cargo.lock", wantRust: true},
+		{file: "typescript-go", wantRust: true},
+		{file: ".github/actions/setup-rust/action.yml", wantRust: true},
+		// Doc exclusions within Rust-watched trees
+		{file: "crates/tsgo-client/README.md", wantRust: false},
+		{file: "internal/utils/sourcebom/README.md", wantRust: false},
+		{file: ".github/actions/setup-rust/README.md", wantRust: false},
+		// cmd/tsgo's only rslint Go transitive dependencies
+		{file: "internal/utils/hostfs/overlay_vfs.go", wantRust: true},
+		{file: "internal/utils/hostfs/create_program.go", wantRust: true},
+		{file: "internal/utils/sourcebom/source_bom.go", wantRust: true},
+		// Test-only files in cmd/tsgo deps do not affect cmd/tsgo builds
+		{file: "internal/utils/hostfs/overlay_vfs_test.go", wantRust: false},
+		{file: "internal/utils/sourcebom/source_bom_test.go", wantRust: false},
+		// Decoupled hostfs subpackages and unrelated core Go packages
+		{file: "internal/utils/hostfs/projectfs/parse_cache.go", wantRust: false},
+		{file: "internal/utils/hostfs/exactcase/exact_case.go", wantRust: false},
+		{file: "internal/utils/hostfs/extendedconfig/extended_config.go", wantRust: false},
+		{file: "internal/utils/hostfs/programresolver/module_resolver.go", wantRust: false},
+		{file: "internal/utils/utils.go", wantRust: false},
+		{file: "internal/utils/singleflight/map.go", wantRust: false},
+		{file: "internal/utils/ecmascript/regexp/regexp.go", wantRust: false},
+		{file: "internal/rule/rule.go", wantRust: false},
+	}
+
+	for _, tc := range tests {
+		if got := matchesRust(tc.file); got != tc.wantRust {
+			t.Errorf("matchesRust(%q) = %v, want %v", tc.file, got, tc.wantRust)
+		}
+	}
+}

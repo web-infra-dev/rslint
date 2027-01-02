@@ -22,6 +22,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 func testParallelFS(base vfs.FS) *parallelProgramFS {
@@ -1007,7 +1008,7 @@ func TestParallelProgramFSChtimesDoesNotProbeTheWriteDestination(t *testing.T) {
 	warm := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "warm"))
 	fresh := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "fresh"))
 	var probes atomic.Int32
-	disk := hostfs.NewCachedDiskFS()
+	disk := projectfs.NewCachedDiskFS()
 	base := &parallelProgramTestFS{
 		FS: disk,
 		stat: func(p tspath.RootedPath) vfs.FileInfo {
@@ -1053,7 +1054,7 @@ func TestParallelProgramFSChtimesThroughOverlay(t *testing.T) {
 			if err := link(filepath.FromSlash(path.AsString()), filepath.FromSlash(alias.AsString())); err != nil {
 				t.Skipf("%s unavailable: %v", kind, err)
 			}
-			disk := hostfs.NewCachedDiskFS()
+			disk := projectfs.NewCachedDiskFS()
 			overlay := hostfs.NewOverlayVFS(disk, map[string]string{alias.AsString(): "virtual"})
 			session := NewSession(overlay)
 			session.context.enableConcurrentProgramQueries()
@@ -1266,7 +1267,7 @@ func TestParallelProgramFSMetadataAcrossVFSWrappers(t *testing.T) {
 		writeProgramBuildFixture(t, root, map[string]string{"disk.ts": "export {};"})
 		path := tspath.ResolvePath(root, "disk.ts")
 		alias := tspath.ResolvePath(root, "alias.ts")
-		disk := hostfs.NewCachedDiskFS()
+		disk := projectfs.NewCachedDiskFS()
 		for _, name := range []string{path, alias} {
 			frozen, err := WithFrozenIO(disk, nil, []target.File{{PathIdentity: rslintconfig.PathIdentity{
 				Path: name, CanonicalPath: path, CanonicalParentPath: root,
@@ -1702,7 +1703,7 @@ func BenchmarkParallelProgramFSCachedQueries(b *testing.B) {
 			CanonicalParentPath: srcDir,
 		}},
 	}
-	frozen, err := WithFrozenIO(hostfs.NewCachedDiskFS(), spaces, files)
+	frozen, err := WithFrozenIO(projectfs.NewCachedDiskFS(), spaces, files)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1808,7 +1809,7 @@ func TestParallelProgramFSDelegatesRealpathToCachedFS(t *testing.T) {
 	haveLink := os.Symlink(v1Dir, linkDir) == nil
 	linkFile := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "link/x.ts"))
 
-	disk := hostfs.NewCachedDiskFS()
+	disk := projectfs.NewCachedDiskFS()
 	frozen, err := WithFrozenIO(disk, nil, nil)
 	if err != nil {
 		t.Fatal(err)

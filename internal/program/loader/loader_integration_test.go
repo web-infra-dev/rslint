@@ -35,6 +35,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
@@ -234,17 +235,17 @@ func TestSessionReleaseBuildCachePreservesPublishedProgramRealpath(t *testing.T)
 		verifyProgramGenerationPaths(t, bundled.WrapFS(osvfs.FS()), false)
 	})
 	t.Run("cached disk", func(t *testing.T) {
-		verifyProgramGenerationPaths(t, hostfs.NewCachedDiskFS(), false)
+		verifyProgramGenerationPaths(t, projectfs.NewCachedDiskFS(), false)
 	})
 	t.Run("serial cached disk", func(t *testing.T) {
-		verifyProgramGenerationPaths(t, hostfs.NewCachedDiskFS(), true)
+		verifyProgramGenerationPaths(t, projectfs.NewCachedDiskFS(), true)
 	})
 	t.Run("cached disk without compiler metadata", func(t *testing.T) {
 		t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
-		verifyProgramGenerationPaths(t, hostfs.NewCachedDiskFS(), true)
+		verifyProgramGenerationPaths(t, projectfs.NewCachedDiskFS(), true)
 	})
 	t.Run("overlay and frozen IO", func(t *testing.T) {
-		frozen, err := WithFrozenIO(hostfs.NewCachedDiskFS(), nil, nil)
+		frozen, err := WithFrozenIO(projectfs.NewCachedDiskFS(), nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -5928,7 +5929,7 @@ func TestPureSourceOnlyStreamedBatchesReclaimSourceTextPerBatch(t *testing.T) {
 			name = "after-unrelated-project-build"
 		}
 		t.Run(name, func(t *testing.T) {
-			rawFS := hostfs.NewCachedDiskFS()
+			rawFS := projectfs.NewCachedDiskFS()
 			targets := make([]target.File, 0, totalFiles)
 			policies := make(map[target.File]rslintconfig.ProjectPolicy, totalFiles)
 			for i := range totalFiles {

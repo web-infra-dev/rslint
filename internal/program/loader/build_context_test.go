@@ -34,6 +34,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 type programMetadataTestFS struct {
@@ -375,7 +376,7 @@ func TestBuildContextMetadataDiscoveryPreservesParallelSourceReuse(t *testing.T)
 	results := make(chan buildResult, len(configs))
 	for _, parsed := range configs {
 		go func() {
-			program, err := hostfs.CreateProgramFromParsedConfigLenient(true, parsed, context.newCompilerHostWithCache(root))
+			program, err := projectfs.CreateProgramFromParsedConfigLenient(true, parsed, context.newCompilerHostWithCache(root))
 			results <- buildResult{program: program, err: err}
 		}()
 	}
@@ -634,9 +635,9 @@ func TestBuildContextPreservesBOMSourceThroughVFSWrappers(t *testing.T) {
 	if parallel.SourceSnapshotFS() != metadata {
 		t.Fatal("parallelProgramFS.SourceSnapshotFS did not unwrap to the metadata VFS")
 	}
-	cache := hostfs.NewParseCache()
-	hostA := hostfs.WithParseCache(compiler.NewCompilerHost(metadata, bundled.LibPath(), nil, nil, nil), cache)
-	hostB := hostfs.WithParseCache(compiler.NewCompilerHost(parallel, bundled.LibPath(), nil, nil, nil), cache)
+	cache := projectfs.NewParseCache()
+	hostA := projectfs.WithParseCache(compiler.NewCompilerHost(metadata, bundled.LibPath(), nil, nil, nil), cache)
+	hostB := projectfs.WithParseCache(compiler.NewCompilerHost(parallel, bundled.LibPath(), nil, nil, nil), cache)
 	if hostA == nil || hostB == nil {
 		t.Fatal("expected caching compiler hosts")
 	}
@@ -979,7 +980,7 @@ func TestSessionChtimesPreservesMetadataAndExtendedConfigSnapshots(t *testing.T)
 			})
 			sharedConfig := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "shared.json"))
 			var sharedReads atomic.Int32
-			cachedDisk := hostfs.NewCachedDiskFS()
+			cachedDisk := projectfs.NewCachedDiskFS()
 			base := &parallelProgramTestFS{
 				FS: cachedDisk,
 				readFile: func(p tspath.RootedFilePath) (string, bool) {
@@ -1065,7 +1066,7 @@ func TestProgramFSWriteAcrossSnapshotRotation(t *testing.T) {
 	t.Run("retained overlay writes to the active base", func(t *testing.T) {
 		root := tspath.NormalizePath(t.TempDir())
 		path := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "created.ts"))
-		disk := hostfs.NewCachedDiskFS()
+		disk := projectfs.NewCachedDiskFS()
 		parent := NewSession(disk)
 		writer := parent.WithOverlay(hostfs.NewTypedOverlayVFS(disk, nil)).FS()
 		parent.InvalidateSourceSnapshots()
@@ -1098,7 +1099,7 @@ func TestProgramFSWriteAcrossSnapshotRotation(t *testing.T) {
 					return wrappedOS.WriteFile(path, content)
 				},
 			}
-			session, published := buildTwoProjectSessionForMutationTest(t, root, hostfs.CachedFS(disk))
+			session, published := buildTwoProjectSessionForMutationTest(t, root, projectfs.CachedFS(disk))
 			session.EnableASTReuse()
 			writer := published.FS()
 			if rotateAt == "before-write" {
@@ -1151,7 +1152,7 @@ func TestChtimesPreservesOverlayByResolvedPath(t *testing.T) {
 			if err := os.Symlink("v1", link); err != nil {
 				t.Skipf("symlink unavailable: %v", err)
 			}
-			disk := hostfs.NewCachedDiskFS()
+			disk := projectfs.NewCachedDiskFS()
 			path := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "linked/dep.ts"))
 			first := disk.Realpath(path.AsPath())
 			const buffer = "export const value = 1;"
@@ -1219,7 +1220,7 @@ func verifyRetainedProgramWriteInvalidatesActiveBOM(t *testing.T) {
 	root := tspath.NormalizePath(t.TempDir())
 	writeProgramBuildFixture(t, root, map[string]string{"file.ts": utils.BOM + "export {};"})
 	path := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "file.ts"))
-	frozen, err := WithFrozenIO(hostfs.NewCachedDiskFS(), nil, nil)
+	frozen, err := WithFrozenIO(projectfs.NewCachedDiskFS(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1246,7 +1247,7 @@ func TestSessionChtimesPreservesPublishedRealpath(t *testing.T) {
 		verifyChtimesPreservesPublishedRealpath(t, bundled.WrapFS(osvfs.FS()))
 	})
 	t.Run("default-cached-disk", func(t *testing.T) {
-		verifyChtimesPreservesPublishedRealpath(t, hostfs.NewCachedDiskFS())
+		verifyChtimesPreservesPublishedRealpath(t, projectfs.NewCachedDiskFS())
 	})
 }
 
@@ -1324,7 +1325,7 @@ func TestChtimesKeepsUntouchedDependencyMetadataConsistent(t *testing.T) {
 		newFS func() vfs.FS
 	}{
 		{name: "uncached", newFS: func() vfs.FS { return bundled.WrapFS(osvfs.FS()) }},
-		{name: "default-cached-disk", newFS: hostfs.NewCachedDiskFS},
+		{name: "default-cached-disk", newFS: projectfs.NewCachedDiskFS},
 	}
 	for _, backing := range backings {
 		for _, view := range []string{"active-session", "retained-program"} {
@@ -2237,7 +2238,7 @@ func TestOverlaySessionInvalidateSourceSnapshotsRotatesOverlayAndBaseGenerations
 		root := tspath.NormalizePath(t.TempDir())
 		manifest := tspath.ResolvePath(root, "package.json")
 		writeProgramBuildFixture(t, root, map[string]string{"package.json": "{}"})
-		base := hostfs.NewCachedDiskFS()
+		base := projectfs.NewCachedDiskFS()
 		parent := NewSession(base)
 		child := parent.WithOverlay(hostfs.NewTypedOverlayVFS(parent.FS(), nil))
 		read := child.SnapshotReader()

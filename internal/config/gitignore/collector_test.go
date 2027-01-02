@@ -18,6 +18,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/config/internal/globmatch"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -1198,7 +1199,7 @@ func TestReaderWithEntriesAvoidsFilesystemProbesAndFallsBackWhenEmpty(t *testing
 		t.Cleanup(func() { _ = os.Chmod(pkg, 0o755) })
 
 		_, statErr := os.Stat(marker)
-		fsys := hostfs.NewOverlayVFS(hostfs.NewCachedDiskFS(), map[string]string{input: "debugger;\n"})
+		fsys := hostfs.NewOverlayVFS(projectfs.NewCachedDiskFS(), map[string]string{input: "debugger;\n"})
 		entries := hostfs.VFSGetAccessibleEntriesWithCompleteness(fsys, pkg)
 		if !slices.Contains(entries.Directories, ".git") || !os.IsPermission(statErr) {
 			t.Skip("requires directory listing without search permission")

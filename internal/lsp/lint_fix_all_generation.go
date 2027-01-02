@@ -16,6 +16,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 // speculativeFixSession retains request-local metadata, ASTs, and the previous
@@ -26,7 +28,7 @@ import (
 // ReuseProgram. It is discarded when handleFixAllCodeAction returns and never
 // mutates lintProgramStore or its shared ParseCache.
 type speculativeFixSession struct {
-	localParseCache *hostfs.ParseCache
+	localParseCache *projectfs.ParseCache
 	parsedMetadata  map[lintProgramKey]*lintProjectMetadata
 
 	prevProgram      *compiler.Program
@@ -67,7 +69,7 @@ type speculativeLintEnvironment struct {
 	processCwd       string
 	openFiles        map[string]string
 	aliasesConflict  bool
-	sharedParseCache *hostfs.ParseCache
+	sharedParseCache *projectfs.ParseCache
 	session          *speculativeFixSession
 }
 
@@ -93,7 +95,7 @@ func tryReuseSpeculativeProgram(
 	prevSourceFile *ast.SourceFile,
 	configDir string,
 	overlayFS vfs.FS,
-	sharedParseCache *hostfs.ParseCache,
+	sharedParseCache *projectfs.ParseCache,
 ) (*compiler.Program, *ast.SourceFile, bool) {
 	if prevProgram == nil || prevSourceFile == nil {
 		return nil, nil, false
@@ -101,8 +103,8 @@ func tryReuseSpeculativeProgram(
 	baseHost := hostfs.CreateCompilerHost(configDir, overlayFS)
 	// Keep sharedParseCache strictly read-only and skip local caching for
 	// speculative target revisions so edited buffers never pollute any cache.
-	host := hostfs.WithReadThroughASTCache(baseHost, sharedParseCache, nil)
-	updated, newFile, reused := prevProgram.ReuseProgram(prevSourceFile.PathKey(), host, nil, hostfs.NewProgramModuleResolver)
+	host := projectfs.WithReadThroughASTCache(baseHost, sharedParseCache, nil)
+	updated, newFile, reused := prevProgram.ReuseProgram(prevSourceFile.PathKey(), host, nil, programresolver.NewProgramModuleResolver)
 	if !reused || updated == nil || newFile == nil {
 		return nil, nil, false
 	}
@@ -317,7 +319,7 @@ func (s *Server) newSpeculativeGenerationProvider(
 	environment := s.freezeSpeculativeLintEnvironment(uri, snapshot.target)
 	if environment.session == nil {
 		environment.session = &speculativeFixSession{
-			localParseCache: hostfs.NewParseCache(),
+			localParseCache: projectfs.NewParseCache(),
 		}
 	}
 	return &speculativeGenerationProvider{

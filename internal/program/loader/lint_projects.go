@@ -11,6 +11,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 type parsedServiceConfig struct {
@@ -37,7 +38,7 @@ type serviceDirProbeKey struct {
 }
 
 type serviceDirProbe struct {
-	cursor  hostfs.ConfigProbeCursor
+	cursor  projectfs.ConfigProbeCursor
 	cfgPath string
 	targets []int
 }
@@ -81,7 +82,7 @@ func (s *Session) discoverServiceProjects(
 	// filesystems preserve exact sequential path casing for tsconfigPath,
 	// programCwd, FileNames(), and parse error messages.
 	var preParsed map[string]parsedServiceConfig
-	discovery := hostfs.NewTypeScriptProjectDiscovery(fsys, func(path string) (*tsoptions.ParsedCommandLine, error) {
+	discovery := projectfs.NewTypeScriptProjectDiscovery(fsys, func(path string) (*tsoptions.ParsedCommandLine, error) {
 		if preParsed != nil {
 			if res, ok := preParsed[path]; ok {
 				if res.speculative != nil {
@@ -116,7 +117,7 @@ func (s *Session) discoverServiceProjects(
 			indexes = []int{len(plan.specs)}
 			projects[path] = indexes
 			if s.reuseASTsEnabled() {
-				parsed = hostfs.ProjectServiceConfig(parsed)
+				parsed = projectfs.ProjectServiceConfig(parsed)
 			}
 			plan.specs = append(plan.specs, projectSpec{
 				tsconfigPath: path, programCwd: tspath.GetDirectoryPath(path),
@@ -150,7 +151,7 @@ const maxSpeculativeRefDepth = 8
 // the pre-parsed entry. Single-target reference lookups stay lazy so early
 // matches do not read unused references upfront.
 func (s *Session) preParseServiceConfigs(
-	discovery *hostfs.TypeScriptProjectDiscovery,
+	discovery *projectfs.TypeScriptProjectDiscovery,
 	deps *configDependencies,
 	serviceTargets []serviceTargetEntry,
 	cs tspath.CaseSensitivity,

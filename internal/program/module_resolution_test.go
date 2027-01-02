@@ -28,6 +28,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program/loader"
 	utils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -1538,7 +1539,7 @@ func TestPublishedProgramResolutionIsolatedFromLaterGeneration(t *testing.T) {
 			t.Parallel()
 
 			root := tspath.NormalizePath(t.TempDir())
-			session := loader.NewSession(hostfs.NewCachedDiskFS())
+			session := loader.NewSession(projectfs.NewCachedDiskFS())
 			write := func(name, body string) string {
 				path := tspath.ResolvePath(root, name)
 				if err := session.FS().WriteFile(tspath.RootedFilePathFromAbsolute(path), body); err != nil {
@@ -1685,7 +1686,7 @@ func TestNewFromBoundSourcesConsistentResolveModuleNameAfterDiskWrite(t *testing
 	t.Parallel()
 
 	root := tspath.NormalizePath(t.TempDir())
-	session := loader.NewSession(hostfs.NewCachedDiskFS())
+	session := loader.NewSession(projectfs.NewCachedDiskFS())
 	write := func(rel, body string) string {
 		t.Helper()
 		full := tspath.ResolvePath(root, rel)
@@ -1782,7 +1783,7 @@ func TestNewFromBoundSourcesAmbientPlaceholderReusesSiblingCompilerResolution(t 
 				rawDir = evalDir
 			}
 			root := tspath.NormalizePath(rawDir)
-			session := loader.NewSession(hostfs.NewCachedDiskFS())
+			session := loader.NewSession(projectfs.NewCachedDiskFS())
 			write := func(rel, body string) string {
 				t.Helper()
 				full := tspath.ResolvePath(root, rel)
@@ -1907,7 +1908,7 @@ func TestNewFromBoundSourcesCapturesSourcePhaseImport(t *testing.T) {
 				rawDir = evalDir
 			}
 			root := tspath.NormalizePath(rawDir)
-			session := loader.NewSession(hostfs.NewCachedDiskFS())
+			session := loader.NewSession(projectfs.NewCachedDiskFS())
 			write := func(rel, body string) string {
 				t.Helper()
 				full := tspath.ResolvePath(root, rel)
@@ -1971,7 +1972,7 @@ func TestNewFromBoundSourcesCapturesSourcePhaseImport(t *testing.T) {
 				rawDir = evalDir
 			}
 			root := tspath.NormalizePath(rawDir)
-			session := loader.NewSession(hostfs.NewCachedDiskFS())
+			session := loader.NewSession(projectfs.NewCachedDiskFS())
 			write := func(rel, body string) string {
 				t.Helper()
 				full := tspath.ResolvePath(root, rel)
@@ -2038,7 +2039,7 @@ func TestNewFromBoundSourcesCapturesSourcePhaseImport(t *testing.T) {
 			rawDir = evalDir
 		}
 		root := tspath.NormalizePath(rawDir)
-		session := loader.NewSession(hostfs.NewCachedDiskFS())
+		session := loader.NewSession(projectfs.NewCachedDiskFS())
 		write := func(rel, body string) string {
 			t.Helper()
 			full := tspath.ResolvePath(root, rel)
@@ -2329,11 +2330,11 @@ func TestNewFromRootsSkipBindingInvariantsAndParseCache(t *testing.T) {
 			FS: hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files),
 		}
 		baseHost := hostfs.CreateCompilerHost(root, countingFS)
-		parseCache := hostfs.NewParseCache()
+		parseCache := projectfs.NewParseCache()
 
 		// 1. Source-snapshot-only host with SkipBinding populates raw text
 		// snapshots while leaving the returned SourceFiles unbound.
-		snapHost := hostfs.WithSourceSnapshots(baseHost, parseCache)
+		snapHost := projectfs.WithSourceSnapshots(baseHost, parseCache)
 		unboundProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 			RootFileNames:    roots,
 			Host:             snapHost,
@@ -2354,7 +2355,7 @@ func TestNewFromRootsSkipBindingInvariantsAndParseCache(t *testing.T) {
 		// reuse the cached source text without extra VFS ReadFile calls and
 		// return bound SourceFiles.
 		readsBefore := countingFS.readFile.Load()
-		cachedHost := hostfs.WithParseCache(baseHost, parseCache)
+		cachedHost := projectfs.WithParseCache(baseHost, parseCache)
 		boundProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 			RootFileNames:    roots,
 			Host:             cachedHost,
@@ -2378,8 +2379,8 @@ func TestNewFromRootsSkipBindingInvariantsAndParseCache(t *testing.T) {
 		// 2. Fresh ParseCache shared concurrently between SkipBinding=true and
 		// SkipBinding=false callers via WithParseCache must always serve bound
 		// ASTs cleanly under -race.
-		freshCache := hostfs.NewParseCache()
-		sharedHost := hostfs.WithParseCache(baseHost, freshCache)
+		freshCache := projectfs.NewParseCache()
+		sharedHost := projectfs.WithParseCache(baseHost, freshCache)
 		const workers = 8
 		start := make(chan struct{})
 		errCh := make(chan error, workers)

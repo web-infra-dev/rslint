@@ -29,6 +29,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
@@ -3893,7 +3894,7 @@ func TestLSPProgramMemoryWeightExternalDTS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fsys := hostfs.BundledFS(hostfs.CachedFS(osvfs.FS()))
+	fsys := projectfs.BundledFS(projectfs.CachedFS(osvfs.FS()))
 	host := hostfs.CreateCompilerHost(dir, fsys)
 	prog, err := hostfs.CreateProgram(true, fsys, dir, "tsconfig.json", host)
 	if err != nil {

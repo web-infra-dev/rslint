@@ -159,6 +159,8 @@ linters:
               desc: 'Rules must not depend on CLI output formatting.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/ipc'
               desc: 'Rules must not depend on IPC transport.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs'
+              desc: 'Rules must not depend on internal/utils/hostfs/projectfs.'
         rule-runtime-boundary:
           list-mode: lax
           files:
@@ -220,6 +222,8 @@ linters:
           files:
             - '**/internal/program/*.go'
             - '!**/internal/program/*_test.go'
+          allow:
+            - 'github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver$'
           deny:
             - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
               desc: 'internal/program must not import internal/linter.'
@@ -237,6 +241,8 @@ linters:
               desc: 'internal/program must not import internal/output.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
               desc: 'internal/program facade must not import internal/program/loader.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs'
+              desc: 'internal/program facade may only import internal/utils/hostfs/programresolver from hostfs.'
         utils-layer-boundary:
           list-mode: lax
           files:
@@ -285,6 +291,77 @@ linters:
               desc: 'Root internal/utils must not import staticeval.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/utils/regexputil'
               desc: 'Root internal/utils must not import regexputil.'
+        sourcebom-boundary:
+          # Leaf UTF-8/UTF-16 BOM detection shared by hostfs (including cmd/tsgo)
+          # and internal/utils without pulling internal/utils or internal/rule.
+          list-mode: strict
+          files:
+            - '**/internal/utils/sourcebom/**'
+            - '!**/internal/utils/sourcebom/**_test.go'
+          allow:
+            - '$gostd'
+            - 'github.com/microsoft/TypeScript/tsc/shim/ast$'
+            - 'github.com/microsoft/TypeScript/tsc/shim/tspath$'
+            - 'github.com/microsoft/TypeScript/tsc/shim/vfs$'
+        hostfs-root-boundary:
+          # Root internal/utils/hostfs is imported by cmd/tsgo (tracked by
+          # detect-changes Rust CI filters) and internal/rule_tester. Within
+          # this module it may only import internal/utils/sourcebom so edits to
+          # other packages never silently break Rust CI filters or fan out into
+          # every rule test.
+          list-mode: lax
+          files:
+            - '**/internal/utils/hostfs/*.go'
+            - '!**/internal/utils/hostfs/*_test.go'
+          allow:
+            - 'github.com/web-infra-dev/rslint/internal/utils/sourcebom$'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/'
+              desc: 'Root internal/utils/hostfs is scoped by cmd/tsgo Rust CI filters and rule_tester; within this module it may only import internal/utils/sourcebom.'
+        tsgo-boundary:
+          # cmd/tsgo is a standalone compiler inspection line scoped by
+          # detect-changes Rust CI filters; within this module it may only
+          # import root internal/utils/hostfs (and internal/utils/sourcebom).
+          list-mode: lax
+          files:
+            - '**/cmd/tsgo/**'
+            - '!**/cmd/tsgo/**_test.go'
+          allow:
+            - 'github.com/web-infra-dev/rslint/internal/utils/hostfs$'
+            - 'github.com/web-infra-dev/rslint/internal/utils/sourcebom$'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/'
+              desc: 'cmd/tsgo is scoped by detect-changes Rust CI filters; within this module it may only import root internal/utils/hostfs (and internal/utils/sourcebom).'
+        rule-tester-hostfs-boundary:
+          # Keep hostfs subpackages (projectfs, exactcase, extendedconfig,
+          # programresolver) out of internal/rule_tester so edits there do not
+          # fan out into every Go rule test.
+          list-mode: lax
+          files:
+            - '**/internal/rule_tester/**'
+            - '!**/internal/rule_tester/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs/'
+              desc: 'internal/rule_tester may only import root internal/utils/hostfs, not its subpackages.'
+        hostfs-projectfs-consumer-boundary:
+          # Keep heavy projectfs (ParseCache, cached/bundled/BOM disk VFS, project
+          # discovery, and program factories) out of config, core linter, and
+          # leaf hostfs subpackages so edits to projectfs stay tightly scoped.
+          list-mode: lax
+          files:
+            - '**/internal/config/**'
+            - '**/internal/linter/*.go'
+            - '**/internal/utils/hostfs/exactcase/**'
+            - '**/internal/utils/hostfs/extendedconfig/**'
+            - '**/internal/utils/hostfs/programresolver/**'
+            - '!**/internal/config/**_test.go'
+            - '!**/internal/linter/*_test.go'
+            - '!**/internal/utils/hostfs/exactcase/**_test.go'
+            - '!**/internal/utils/hostfs/extendedconfig/**_test.go'
+            - '!**/internal/utils/hostfs/programresolver/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs'
+              desc: 'Keep internal/utils/hostfs/projectfs out of config, core linter, and leaf hostfs subpackages.'
         estree-projection-boundary:
           list-mode: lax
           files:

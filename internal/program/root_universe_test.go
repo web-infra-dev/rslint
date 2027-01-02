@@ -24,6 +24,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -1914,7 +1915,7 @@ func TestRootUniverseSnapshotFSResolvesEquivalentSpellingsAndPreservesDistinctNa
 		yPath := tspath.ResolvePath(normDir, "y.js")
 		nfcSymPath := tspath.ResolvePath(normDir, "sym-"+nfcFileName)
 
-		diskFS := hostfs.NewCachedDiskFS()
+		diskFS := projectfs.NewCachedDiskFS()
 		universe, err := lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
 			RootFileNames:    []string{nfdPath, nfdNestedPath, yPath},
 			Host:             hostfs.CreateCompilerHost(normDir, diskFS),
@@ -2022,7 +2023,7 @@ func TestRootUniverseSnapshotFSResolvesEquivalentSpellingsAndPreservesDistinctNa
 			queriedPath := tspath.ResolvePath(normPairDir, pair.queried)
 			pairUniverse, err := lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
 				RootFileNames:    []string{storedPath},
-				Host:             hostfs.CreateCompilerHost(normPairDir, hostfs.NewCachedDiskFS()),
+				Host:             hostfs.CreateCompilerHost(normPairDir, projectfs.NewCachedDiskFS()),
 				CurrentDirectory: normPairDir,
 				CompilerOptions:  lintprogram.SourceOnlyCompilerOptions(),
 				SingleThreaded:   true,
@@ -2062,7 +2063,7 @@ func TestRootUniverseSnapshotFSResolvesEquivalentSpellingsAndPreservesDistinctNa
 		yPath := tspath.ResolvePath(normDir, "y.js")
 		zPath := tspath.ResolvePath(normDir, "z.js")
 
-		diskFS := hostfs.NewCachedDiskFS()
+		diskFS := projectfs.NewCachedDiskFS()
 		universe, err := lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
 			RootFileNames:    []string{yPath},
 			Host:             hostfs.CreateCompilerHost(normDir, diskFS),
@@ -2105,7 +2106,7 @@ func TestRootUniverseSnapshotFSResolvesEquivalentSpellingsAndPreservesDistinctNa
 		nfcPath := tspath.ResolvePath(normDir, nfcFileName)
 		u2, err := lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
 			RootFileNames:    []string{nfdPath},
-			Host:             hostfs.CreateCompilerHost(normDir, hostfs.NewCachedDiskFS()),
+			Host:             hostfs.CreateCompilerHost(normDir, projectfs.NewCachedDiskFS()),
 			CurrentDirectory: normDir,
 			CompilerOptions:  lintprogram.SourceOnlyCompilerOptions(),
 			SingleThreaded:   true,
@@ -2401,7 +2402,7 @@ func TestRootUniverseSnapshotFSFoldCandidatesBuildOnceConcurrently(t *testing.T)
 
 		universe, err := lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
 			RootFileNames:    roots,
-			Host:             hostfs.CreateCompilerHost(normDir, hostfs.NewCachedDiskFS()),
+			Host:             hostfs.CreateCompilerHost(normDir, projectfs.NewCachedDiskFS()),
 			CurrentDirectory: normDir,
 			CompilerOptions:  lintprogram.SourceOnlyCompilerOptions(),
 		})
@@ -2568,7 +2569,7 @@ func TestRootUniverseSnapshotFSUnicodeAliasesScaleLinearly(t *testing.T) {
 				batchRoots[i] = entryPath
 			}
 
-			diskFS := hostfs.NewCachedDiskFS()
+			diskFS := projectfs.NewCachedDiskFS()
 			universe, err := lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
 				RootFileNames:    roots,
 				Host:             hostfs.CreateCompilerHost(normDir, diskFS),
@@ -2689,7 +2690,7 @@ func TestRootUniverseSnapshotFSUnicodeAliasesScaleLinearly(t *testing.T) {
 
 		universe, err := lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
 			RootFileNames:    roots,
-			Host:             hostfs.CreateCompilerHost(normDir, hostfs.NewCachedDiskFS()),
+			Host:             hostfs.CreateCompilerHost(normDir, projectfs.NewCachedDiskFS()),
 			CurrentDirectory: normDir,
 			CompilerOptions:  lintprogram.SourceOnlyCompilerOptions(),
 			SingleThreaded:   true,

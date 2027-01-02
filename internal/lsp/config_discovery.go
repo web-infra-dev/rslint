@@ -21,6 +21,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 const (
@@ -422,7 +423,7 @@ func (s *Server) refreshConfig(ctx context.Context) (configRefreshResponse, erro
 	// FileConfigResolvers receive the live uncached s.fs so the walk cache is
 	// immediately GC'd and mid-session ResolveTarget misses never observe frozen
 	// discovery-time stat/symlink state.
-	snapshotFS := newConfigSnapshotFS(hostfs.BundledFS(hostfs.CachedFS(s.fs)))
+	snapshotFS := newConfigSnapshotFS(projectfs.BundledFS(projectfs.CachedFS(s.fs)))
 	loader := &lspConfigModuleLoader{server: s}
 	cwd := tspath.NormalizePath(s.cwd)
 	directories := config.ResolveDirectoryIdentities([]string{cwd}, snapshotFS)

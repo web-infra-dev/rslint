@@ -1,10 +1,11 @@
-package hostfs
+package projectfs
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // ProgramSourceLookup resolves a filesystem target to the exact source file in
@@ -45,7 +46,7 @@ func canonicalSourcePathID(filePath string, fs vfs.FS) string {
 			}
 		}
 	}
-	return ExactPathID(filePath)
+	return hostfs.ExactPathID(filePath)
 }
 
 // SourceFileForCandidate validates a Program lookup against the target's exact
@@ -64,7 +65,7 @@ func (lookup *ProgramSourceLookup) SourceFileForCandidate(candidate string, cano
 	if sourceFile == nil {
 		return nil
 	}
-	if ExactPathID(sourceFile.FileName().AsString()) == ExactPathID(candidate) {
+	if hostfs.ExactPathID(sourceFile.FileName().AsString()) == hostfs.ExactPathID(candidate) {
 		return sourceFile
 	}
 	if canonicalTarget == "" {
@@ -123,14 +124,14 @@ func (lookup *ProgramSourceLookup) SourceFileForTarget(filePath string, canonica
 		return nil
 	}
 	canonicalPath = tspath.NormalizePath(canonicalPath)
-	canonicalID := ExactPathID(canonicalPath)
+	canonicalID := hostfs.ExactPathID(canonicalPath)
 	if rootedFile, ok := tspath.TryRootedFilePathFromAbsolute(filePath); ok {
 		if sourceFile := lookup.program.GetSourceFile(rootedFile); sourceFile != nil &&
 			canonicalSourcePathID(sourceFile.FileName().AsString(), lookup.fs) == canonicalID {
 			return sourceFile
 		}
 	}
-	if ExactPathID(canonicalPath) != ExactPathID(filePath) {
+	if hostfs.ExactPathID(canonicalPath) != hostfs.ExactPathID(filePath) {
 		if rootedCanonical, ok := tspath.TryRootedFilePathFromAbsolute(canonicalPath); ok {
 			if sourceFile := lookup.program.GetSourceFile(rootedCanonical); sourceFile != nil &&
 				canonicalSourcePathID(sourceFile.FileName().AsString(), lookup.fs) == canonicalID {
@@ -165,7 +166,7 @@ func (lookup *ProgramSourceLookup) SourceFileForPath(filePath string, indexFS fu
 	if sourceFile := lookup.SourceFileForCandidate(filePath, canonicalPath); sourceFile != nil {
 		return sourceFile
 	}
-	if ExactPathID(canonicalPath) != ExactPathID(filePath) {
+	if hostfs.ExactPathID(canonicalPath) != hostfs.ExactPathID(filePath) {
 		if sourceFile := lookup.SourceFileForCandidate(canonicalPath, canonicalPath); sourceFile != nil {
 			return sourceFile
 		}

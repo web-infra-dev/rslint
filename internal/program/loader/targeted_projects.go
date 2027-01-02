@@ -13,6 +13,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 type projectTargetBinding struct {
@@ -76,7 +78,7 @@ type targetedProjectSlot struct {
 
 	lookupOnce sync.Once
 	lookupMu   sync.Mutex
-	lookup     *hostfs.ProgramSourceLookup
+	lookup     *projectfs.ProgramSourceLookup
 }
 
 type targetedProjectExecution struct {
@@ -169,14 +171,14 @@ func (c *buildContext) createProjectProgramFromParsedConfigWithPool(
 	sourceReferences bool,
 	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
 ) (*compiler.Program, error) {
-	return hostfs.CreateProgramFromParsedConfigLenientWithFactories(
+	return projectfs.CreateProgramFromParsedConfigLenientWithFactories(
 		singleThreaded,
 		config,
 		c.newCompilerHostWithCache(cwd),
 		sourceReferences,
 		compiler.ProgramFactories{
 			CreateCheckerPool:    createCheckerPool,
-			CreateModuleResolver: hostfs.NewProgramModuleResolver,
+			CreateModuleResolver: programresolver.NewProgramModuleResolver,
 		},
 	)
 }
@@ -252,7 +254,7 @@ func (execution *targetedProjectExecution) containsTarget(
 		return false
 	}
 	slot.lookupOnce.Do(func() {
-		slot.lookup = hostfs.NewProgramSourceLookup(slot.program, execution.session.FS())
+		slot.lookup = projectfs.NewProgramSourceLookup(slot.program, execution.session.FS())
 	})
 	slot.lookupMu.Lock()
 	defer slot.lookupMu.Unlock()

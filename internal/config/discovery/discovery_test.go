@@ -26,6 +26,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 type fakeConfigModuleLoader struct {
@@ -4339,8 +4340,8 @@ func TestConfigDiscoverySyscallReduction(t *testing.T) {
 			name = "single-threaded"
 		}
 		t.Run(name, func(t *testing.T) {
-			counter := &discoverySyscallCountingFS{FS: hostfs.NewDiskFSWithBOM()}
-			fsys := hostfs.BundledFS(hostfs.CachedFS(counter))
+			counter := &discoverySyscallCountingFS{FS: projectfs.NewDiskFSWithBOM()}
+			fsys := projectfs.BundledFS(projectfs.CachedFS(counter))
 			loader := newFixtureConfigLoader()
 			loader.configs[rootConfig] = namedConfig("root")
 			loader.configs[nestedConfig] = namedConfig("pkg-0")
@@ -4790,7 +4791,7 @@ func TestConfigDiscoveryEntriesOptimizationEdgeCases(t *testing.T) {
 			t.Skip("filesystem does not enforce execute-only directories")
 		}
 
-		fsys := hostfs.NewOverlayVFS(hostfs.NewCachedDiskFS(), map[string]string{
+		fsys := hostfs.NewOverlayVFS(projectfs.NewCachedDiskFS(), map[string]string{
 			virtual: "export {};",
 		})
 		loader := newFixtureConfigLoader()
@@ -4909,7 +4910,7 @@ func TestConfigDiscoveryEntriesOptimizationEdgeCases(t *testing.T) {
 					if indexed {
 						overlay = overlay.Snapshot()
 					}
-					fsys := hostfs.BundledFS(hostfs.CachedFS(overlay))
+					fsys := projectfs.BundledFS(projectfs.CachedFS(overlay))
 					loader := newFixtureConfigLoader()
 					loader.configs[rootConfig] = namedConfig("root")
 					loader.configs[child] = namedConfig("pkg")

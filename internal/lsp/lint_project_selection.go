@@ -16,6 +16,9 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/extendedconfig"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 type lintProgramLoader func(
@@ -80,7 +83,7 @@ func parseStandaloneLintProject(
 	parseFS vfs.FS,
 	identityFS vfs.FS,
 ) (*lintProjectMetadata, error) {
-	return parseStandaloneLintProjectWithCache(tsConfigPath, parseFS, identityFS, &hostfs.ExtendedConfigCache{})
+	return parseStandaloneLintProjectWithCache(tsConfigPath, parseFS, identityFS, &extendedconfig.ExtendedConfigCache{})
 }
 
 func parseStandaloneLintProjectWithCache(
@@ -158,7 +161,7 @@ func selectConfiguredLintProject(
 ) (selectedLintProject, bool, error) {
 	if serviceRootDirectory != "" {
 		metadataByConfig := make(map[string]*lintProjectMetadata)
-		discovery := hostfs.NewTypeScriptProjectDiscovery(fs, func(configPath string) (*tsoptions.ParsedCommandLine, error) {
+		discovery := projectfs.NewTypeScriptProjectDiscovery(fs, func(configPath string) (*tsoptions.ParsedCommandLine, error) {
 			metadata, available, err := loaders.metadata(configPath)
 			if err != nil {
 				return nil, err
@@ -230,9 +233,9 @@ type standaloneLintProjectRequest struct {
 	fs               vfs.FS
 	loadFS           func() vfs.FS
 	projects         map[string]*lintProjectMetadata
-	extendedConfigs  hostfs.ExtendedConfigCache
-	sharedParseCache *hostfs.ParseCache
-	localParseCache  *hostfs.ParseCache
+	extendedConfigs  extendedconfig.ExtendedConfigCache
+	sharedParseCache *projectfs.ParseCache
+	localParseCache  *projectfs.ParseCache
 }
 
 func newStandaloneLintProjectRequest(
@@ -286,17 +289,17 @@ func (request *standaloneLintProjectRequest) metadata(
 func (request *standaloneLintProjectRequest) program(
 	metadata *lintProjectMetadata,
 ) (*compiler.Program, *ast.SourceFile, error) {
-	host := hostfs.WithReadThroughASTCache(
+	host := projectfs.WithReadThroughASTCache(
 		hostfs.CreateCompilerHost(tspath.GetDirectoryPath(metadata.configPath), request.filesystem()),
 		request.sharedParseCache,
 		request.localParseCache,
 	)
-	program, err := hostfs.CreateProgramFromParsedConfigLenientWithFactories(
+	program, err := projectfs.CreateProgramFromParsedConfigLenientWithFactories(
 		false,
 		singleCheckerLintCommandLine(metadata.commandLine),
 		newLintProjectReferenceHost(host, request.projects),
 		true,
-		compiler.ProgramFactories{CreateModuleResolver: hostfs.NewProgramModuleResolver},
+		compiler.ProgramFactories{CreateModuleResolver: programresolver.NewProgramModuleResolver},
 	)
 	if err != nil {
 		return nil, nil, err
@@ -397,7 +400,7 @@ func lintProjectSnapshotsEqual(selected, built *tsoptions.ParsedCommandLine, fs 
 }
 
 func sourceFileForPath(program *compiler.Program, filename string, fs vfs.FS) *ast.SourceFile {
-	return hostfs.NewProgramSourceLookup(program, fs).SourceFileForPath(filename, nil)
+	return projectfs.NewProgramSourceLookup(program, fs).SourceFileForPath(filename, nil)
 }
 
 func sourceFileForTarget(
@@ -405,7 +408,7 @@ func sourceFileForTarget(
 	target target.File,
 	fs vfs.FS,
 ) *ast.SourceFile {
-	return hostfs.NewProgramSourceLookup(program, fs).
+	return projectfs.NewProgramSourceLookup(program, fs).
 		SourceFileForTarget(target.Path, target.CanonicalPath)
 }
 
@@ -419,20 +422,20 @@ func createStandaloneFallbackProgram(target target.File, fs vfs.FS) (*compiler.P
 func createStandaloneFallbackProgramWithCache(
 	target target.File,
 	fs vfs.FS,
-	sharedParseCache *hostfs.ParseCache,
-	localParseCache *hostfs.ParseCache,
+	sharedParseCache *projectfs.ParseCache,
+	localParseCache *projectfs.ParseCache,
 ) (*compiler.Program, *ast.SourceFile, error) {
-	host := hostfs.WithReadThroughASTCache(
+	host := projectfs.WithReadThroughASTCache(
 		hostfs.CreateCompilerHost(target.ConfigDirectory, fs),
 		sharedParseCache,
 		localParseCache,
 	)
-	program, err := hostfs.CreateProgramFromOptionsLenientWithFactories(
+	program, err := projectfs.CreateProgramFromOptionsLenientWithFactories(
 		true,
 		lintprogram.SourceOnlyCompilerOptions(),
 		[]string{target.Path},
 		host,
-		compiler.ProgramFactories{CreateModuleResolver: hostfs.NewProgramModuleResolver},
+		compiler.ProgramFactories{CreateModuleResolver: programresolver.NewProgramModuleResolver},
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create fallback lint program: %w", err)

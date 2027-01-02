@@ -18,6 +18,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 // unboundRootBatchSize bounds each streamed source-only Program, keeping peak
@@ -305,9 +306,9 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 									universeHost := s.context.compilerHostForGeneration(g, cwd)
 									switch uMode {
 									case unboundSnapshotsReadWrite:
-										universeHost = hostfs.WithSourceSnapshots(universeHost, g.sources)
+										universeHost = projectfs.WithSourceSnapshots(universeHost, g.sources)
 									case unboundSnapshotsReadOnly:
-										universeHost = hostfs.WithReadOnlySourceSnapshots(universeHost, g.sources)
+										universeHost = projectfs.WithReadOnlySourceSnapshots(universeHost, g.sources)
 									}
 									var built *lintprogram.RootUniverse
 									built, universeErr = lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{

@@ -1,4 +1,4 @@
-package hostfs
+package projectfs
 
 import (
 	"sync/atomic"
@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestCreateProgramLenientWithFactoriesInvokesCustomModuleResolver(t *testing.T) {
@@ -18,14 +19,14 @@ func TestCreateProgramLenientWithFactoriesInvokesCustomModuleResolver(t *testing
 
 	const root = "/factories-test"
 	base := iovfs.From(fstest.MapFS{}, tspath.CaseSensitive)
-	fs := NewOverlayVFS(base, map[string]string{
+	fs := hostfs.NewOverlayVFS(base, map[string]string{
 		root + "/tsconfig.json":                    `{"compilerOptions":{"moduleResolution":"bundler","noLib":true}}`,
 		root + "/src/entry.ts":                     `import { v } from "dep"; export const x = v;`,
 		root + "/node_modules/dep/package.json":    `{"name":"dep","types":"./index.d.ts"}`,
 		root + "/node_modules/dep/index.d.ts":      `export declare const v: number;`,
 		root + "/node_modules/dep/alt-target.d.ts": `export declare const v: string;`,
 	})
-	host := CreateCompilerHost(root, fs)
+	host := hostfs.CreateCompilerHost(root, fs)
 
 	t.Run("parsed config with custom CreateModuleResolver", func(t *testing.T) {
 		t.Parallel()

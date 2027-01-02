@@ -2,6 +2,7 @@ package rule_tester
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"sync"
@@ -9,16 +10,20 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
 	"gotest.tools/v3/assert"
 )
 
@@ -160,13 +165,39 @@ func resolveTestCaseLanguageOptions(t *testing.T, languageOptions rule.LanguageO
 	return languageOptions
 }
 
+// ruleTesterBaseCache shares parsed, bound base files (bundled lib.*.d.ts and
+// static fixture files) across parallel cases of one RunRuleTester invocation
+// without pulling in the full production ParseCache/projectfs stack.
+type ruleTesterBaseCache struct {
+	fs    vfs.FS
+	files singleflight.Map[ast.SourceFileParseOptions, *ast.SourceFile]
+}
+
+func (c *ruleTesterBaseCache) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
+	if cached, ok := c.files.Load(opts); ok {
+		return cached
+	}
+	file, _ := c.files.GetIf(opts, func() (*ast.SourceFile, bool) {
+		text, ok := c.fs.ReadFile(opts.FileName)
+		if !ok {
+			return nil, false
+		}
+		parsed := parser.ParseSourceFile(opts, text, core.EnsureScriptKindFromFileName(opts.FileName))
+		if parsed != nil {
+			binder.BindSourceFile(parsed)
+		}
+		return parsed, parsed != nil
+	})
+	return file
+}
+
 // ruleTesterHost shares parsed base files (bundled lib.*.d.ts and static
 // fixture files) across parallel cases of one RunRuleTester invocation while
 // always parsing the case's overlaid virtual file directly from overlay.
 type ruleTesterHost struct {
 	compiler.CompilerHost
 	overlay *hostfs.OverlayVFS
-	base    compiler.CompilerHost
+	base    *ruleTesterBaseCache
 }
 
 func (h *ruleTesterHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
@@ -192,11 +223,9 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 		t.Fatal("rule test suite must not be empty")
 	}
 
-	var baseHost compiler.CompilerHost
-	if root.FS != nil {
-		if parseCache := hostfs.NewParseCache(); parseCache != nil {
-			baseHost = hostfs.WithParseCache(hostfs.CreateCompilerHost(root.Dir, root.FS), parseCache)
-		}
+	var baseCache *ruleTesterBaseCache
+	if !hostfs.IsNilFS(root.FS) && os.Getenv("RSLINT_DISABLE_PARSE_CACHE") == "" {
+		baseCache = &ruleTesterBaseCache{fs: root.FS}
 	}
 
 	type preparedLintRun struct {
@@ -212,11 +241,11 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 
 		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, fileName): code})
 		host := hostfs.CreateCompilerHost(root.Dir, fs)
-		if overlayFS, ok := fs.(*hostfs.OverlayVFS); ok && baseHost != nil {
+		if overlayFS, ok := fs.(*hostfs.OverlayVFS); ok && baseCache != nil {
 			host = &ruleTesterHost{
 				CompilerHost: host,
 				overlay:      overlayFS,
-				base:         baseHost,
+				base:         baseCache,
 			}
 		}
 

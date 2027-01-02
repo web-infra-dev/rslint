@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 func isURIScheme(scheme string) bool {
@@ -157,13 +158,13 @@ func (fs *frozenLintTargetOverlayFS) CachedAccessibleEntriesWithCompleteness(
 }
 
 func newCachedLintTargetOverlayFS(baseFS vfs.FS, files map[string]string, target target.File) vfs.FS {
-	// Wrap BundledFS outside a single OS-backed hostfs.CachedFS so disk
+	// Wrap BundledFS outside a single OS-backed projectfs.CachedFS so disk
 	// lookups share one unified Stat / hierarchical Realpath cache, and keep
 	// lightweight overlay-aware caching on frozenLintTargetOverlayFS instead of
-	// double-wrapping hostfs.CachedFS.
+	// double-wrapping projectfs.CachedFS.
 	var diskFS vfs.FS
 	if baseFS != nil {
-		diskFS = hostfs.BundledFS(hostfs.CachedFS(baseFS))
+		diskFS = projectfs.BundledFS(projectfs.CachedFS(baseFS))
 	}
 	fs := newFrozenLintTargetOverlayFSWithBase(diskFS, files, target, true)
 	return fs
@@ -171,7 +172,7 @@ func newCachedLintTargetOverlayFS(baseFS vfs.FS, files map[string]string, target
 
 func newFrozenLintTargetOverlayFS(baseFS vfs.FS, files map[string]string, target target.File) *frozenLintTargetOverlayFS {
 	if baseFS != nil {
-		baseFS = hostfs.BundledFS(baseFS)
+		baseFS = projectfs.BundledFS(baseFS)
 	}
 	return newFrozenLintTargetOverlayFSWithBase(baseFS, files, target, false)
 }

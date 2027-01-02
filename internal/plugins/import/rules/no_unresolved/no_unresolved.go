@@ -10,7 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/exactcase"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -138,6 +138,6 @@ func pathHasExactCase(ctx rule.RuleContext, path string, strict bool) bool {
 	if cwd == "" {
 		cwd = p.CurrentDirectory()
 	}
-	verifier := program.CachedByFS(p, exactCaseVerifierKey{}, hostfs.NewExactCaseVerifier)
+	verifier := program.CachedByFS(p, exactCaseVerifierKey{}, exactcase.NewExactCaseVerifier)
 	return verifier.HasExactCase(p.FS(), path, cwd, strict)
 }

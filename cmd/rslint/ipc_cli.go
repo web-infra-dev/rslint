@@ -54,7 +54,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/ipc"
 	"github.com/web-infra-dev/rslint/internal/output"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 // Application-level IPC message kinds for the CLI ⇆ Node engine protocol.
@@ -335,7 +335,7 @@ func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
 	if payload.Runtime.StartTimeMs > 0 {
 		baseArgs.StartTimeMs = payload.Runtime.StartTimeMs
 	}
-	baseArgs.FS = hostfs.NewCachedDiskFS()
+	baseArgs.FS = projectfs.NewCachedDiskFS()
 
 	// Preserve help/init priority, reject an invalid payload-authoritative
 	// format, validate any explicit --config path against the invocation cwd,

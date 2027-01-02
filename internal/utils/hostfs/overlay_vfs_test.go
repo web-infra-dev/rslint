@@ -5,13 +5,11 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -126,8 +124,6 @@ func assertOverlayParity(
 	queries []tspath.RootedDirectoryPath,
 ) {
 	t.Helper()
-	wrappedLive := BundledFS(CachedFS(live))
-	wrappedSnapshot := BundledFS(CachedFS(snapshot))
 	for _, dir := range queries {
 		wantExists := live.DirectoryExists(dir)
 		gotExists := snapshot.DirectoryExists(dir)
@@ -148,13 +144,6 @@ func assertOverlayParity(
 			!slices.Equal(gotComplete.Files, wantComplete.Files) ||
 			!slices.Equal(gotComplete.Directories, wantComplete.Directories) {
 			t.Errorf("VFSGetAccessibleEntriesWithCompleteness(%q): snapshot=%+v, live=%+v", dir, gotComplete, wantComplete)
-		}
-		wantWrapped := VFSGetAccessibleEntriesWithCompleteness(wrappedLive, dir.AsString())
-		gotWrapped := VFSGetAccessibleEntriesWithCompleteness(wrappedSnapshot, dir.AsString())
-		if gotWrapped.Complete != wantWrapped.Complete ||
-			!slices.Equal(gotWrapped.Files, wantWrapped.Files) ||
-			!slices.Equal(gotWrapped.Directories, wantWrapped.Directories) {
-			t.Errorf("wrapped VFSGetAccessibleEntriesWithCompleteness(%q): snapshot=%+v, live=%+v", dir, gotWrapped, wantWrapped)
 		}
 	}
 }
@@ -600,14 +589,10 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 			t.Fatalf("overlay entries = %+v", got.Entries)
 		}
 
-		// Snapshot preserves the same completeness semantics, both directly
-		// and when wrapped by BundledFS(CachedFS(...)).
+		// Snapshot preserves the same completeness semantics.
 		snap := overlay.Snapshot()
 		if gotSnap := VFSGetAccessibleEntriesWithCompleteness(snap, "/repo/pkg"); gotSnap.Complete || gotSnap.IsComplete() {
 			t.Fatalf("snapshot over existing empty base dir must be incomplete: %+v", gotSnap)
-		}
-		if gotSnapWrapped := VFSGetAccessibleEntriesWithCompleteness(BundledFS(CachedFS(snap)), "/repo/pkg"); gotSnapWrapped.IsComplete() {
-			t.Fatalf("BundledFS(CachedFS(snapshot)) over existing empty base dir must be incomplete: %+v", gotSnapWrapped)
 		}
 
 		// Purely virtual directory absent from base FS is complete.
@@ -621,18 +606,7 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 		if gotSnapVirtual := VFSGetAccessibleEntriesWithCompleteness(snap, "/repo/virtual-only"); !gotSnapVirtual.Complete || !gotSnapVirtual.IsComplete() {
 			t.Fatalf("snapshot over purely virtual dir must be complete: %+v", gotSnapVirtual)
 		}
-		if gotSnapVirtualWrapped := VFSGetAccessibleEntriesWithCompleteness(BundledFS(CachedFS(snap)), "/repo/virtual-only"); !gotSnapVirtualWrapped.IsComplete() {
-			t.Fatalf("BundledFS(CachedFS(snapshot)) over purely virtual dir must be complete: %+v", gotSnapVirtualWrapped)
-		}
 
-		// Wrapped in BundledFS(CachedFS(...)) and SourceSnapshotFS wrapper.
-		wrapped := BundledFS(CachedFS(overlay))
-		if gotWrapped := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg"); gotWrapped.IsComplete() {
-			t.Fatalf("BundledFS(CachedFS(overlay)) over existing empty base dir must be incomplete: %+v", gotWrapped)
-		}
-		if gotWrappedVirtual := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/virtual-only"); !gotWrappedVirtual.IsComplete() {
-			t.Fatalf("BundledFS(CachedFS(overlay)) over purely virtual dir must be complete: %+v", gotWrappedVirtual)
-		}
 		embedded := &embeddedOverlaySnapshotFS{OverlayVFS: overlay}
 		if gotEmbedded := VFSGetAccessibleEntriesWithCompleteness(embedded, "/repo/pkg"); gotEmbedded.IsComplete() {
 			t.Fatalf("embedded overlay wrapper over existing empty base dir must be incomplete: %+v", gotEmbedded)
@@ -648,7 +622,7 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 		overlay := NewTypedOverlayVFS(base, map[string]string{
 			"/repo/pkg/virtual.ts": "export {};",
 		})
-		for _, candidate := range []vfs.FS{overlay, overlay.Snapshot(), BundledFS(CachedFS(overlay)), BundledFS(CachedFS(overlay.Snapshot()))} {
+		for _, candidate := range []vfs.FS{overlay, overlay.Snapshot()} {
 			got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/pkg")
 			if !got.IsComplete() || !slices.Equal(got.Files, []string{"disk.ts", "virtual.ts"}) {
 				t.Fatalf("%T readable base + overlay = %+v", candidate, got)
@@ -659,7 +633,7 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 		overwrite := NewTypedOverlayVFS(base, map[string]string{
 			"/repo/pkg/disk.ts": "edited",
 		})
-		for _, candidate := range []vfs.FS{overwrite, overwrite.Snapshot(), BundledFS(CachedFS(overwrite)), BundledFS(CachedFS(overwrite.Snapshot()))} {
+		for _, candidate := range []vfs.FS{overwrite, overwrite.Snapshot()} {
 			if gotOverwrite := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/pkg"); !gotOverwrite.IsComplete() {
 				t.Fatalf("%T overwriting readable base file must stay complete: %+v", candidate, gotOverwrite)
 			}
@@ -673,7 +647,7 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 		}
 		inner := NewTypedOverlayVFS(base, map[string]string{"/repo/pkg/a.ts": ""})
 		outer := NewTypedOverlayVFS(inner, map[string]string{"/repo/pkg/b.ts": ""})
-		for _, candidate := range []vfs.FS{outer, outer.Snapshot(), BundledFS(CachedFS(outer)), BundledFS(CachedFS(outer.Snapshot()))} {
+		for _, candidate := range []vfs.FS{outer, outer.Snapshot()} {
 			got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/pkg")
 			if got.IsComplete() {
 				t.Fatalf("%T nested overlay over existing empty base must be incomplete: %+v", candidate, got)
@@ -686,7 +660,7 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 		// Purely virtual nested overlays stay complete.
 		virtualInner := NewTypedOverlayVFS(base, map[string]string{"/repo/virtual/a.ts": ""})
 		virtualOuter := NewTypedOverlayVFS(virtualInner, map[string]string{"/repo/virtual/b.ts": ""})
-		for _, candidate := range []vfs.FS{virtualOuter, virtualOuter.Snapshot(), BundledFS(CachedFS(virtualOuter)), BundledFS(CachedFS(virtualOuter.Snapshot()))} {
+		for _, candidate := range []vfs.FS{virtualOuter, virtualOuter.Snapshot()} {
 			got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/virtual")
 			if !got.IsComplete() {
 				t.Fatalf("%T nested purely virtual overlay must be complete: %+v", candidate, got)
@@ -738,11 +712,8 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 			})
 			for _, candidate := range []vfs.FS{
 				forwarded,
-				BundledFS(CachedFS(forwarded)),
 				outer,
 				outer.Snapshot(),
-				BundledFS(CachedFS(outer)),
-				BundledFS(CachedFS(outer.Snapshot())),
 			} {
 				if got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/pkg"); got.IsComplete() {
 					t.Fatalf("%T over existing empty base dir must be incomplete: %+v", candidate, got)
@@ -761,161 +732,197 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 			"/repo/pkg/virtual.ts": "export {};",
 		})
 		forwardedReadable := &completenessForwardingFS{FS: readableOverlay}
-		for _, candidate := range []vfs.FS{forwardedReadable, BundledFS(CachedFS(forwardedReadable))} {
-			got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/pkg")
-			if !got.IsComplete() || !slices.Equal(got.Files, []string{"disk.ts", "virtual.ts"}) {
-				t.Fatalf("%T over readable base + overlay = %+v", candidate, got)
-			}
+		got := VFSGetAccessibleEntriesWithCompleteness(forwardedReadable, "/repo/pkg")
+		if !got.IsComplete() || !slices.Equal(got.Files, []string{"disk.ts", "virtual.ts"}) {
+			t.Fatalf("%T over readable base + overlay = %+v", forwardedReadable, got)
 		}
 	})
 
-	t.Run("real execute-only directory with overlay reports incomplete", func(t *testing.T) {
+	t.Run("DirectoryEntriesComplete never re-reads overlay or AccessibleDirectoryEntriesFS", func(t *testing.T) {
 		t.Parallel()
-		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-			t.Skip("execute-only directory test requires non-root Unix")
-		}
-		root := t.TempDir()
-		pkgDir := filepath.Join(root, "pkg")
-		if err := os.MkdirAll(pkgDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(pkgDir, "disk.ts"), []byte("export {};"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(pkgDir, 0o111); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(pkgDir, 0o755) })
-		if _, err := os.ReadDir(pkgDir); !os.IsPermission(err) {
-			t.Skip("filesystem does not enforce execute-only directories")
-		}
-
-		normPkg := tspath.NormalizePath(pkgDir)
-		overlay := NewTypedOverlayVFS(NewCachedDiskFS(), map[string]string{
-			tspath.CombinePaths(normPkg, "virtual.ts"): "export {};",
-		})
-		for _, candidate := range []vfs.FS{overlay, overlay.Snapshot()} {
-			got := VFSGetAccessibleEntriesWithCompleteness(candidate, normPkg)
-			if got.IsComplete() {
-				t.Fatalf("%T execute-only disk dir with overlay must be incomplete: %+v", candidate, got)
-			}
-			if !slices.Equal(got.Files, []string{"virtual.ts"}) {
-				t.Fatalf("%T execute-only disk dir overlay files = %v, want [virtual.ts]", candidate, got.Files)
-			}
-		}
-	})
-
-	t.Run("cached overlay binds entries and completeness to one observation without retrying", func(t *testing.T) {
-		t.Parallel()
-
 		for _, indexed := range []bool{false, true} {
-			for _, restore := range []bool{false, true} {
-				for _, entriesFirst := range []bool{false, true} {
-					name := fmt.Sprintf("indexed=%v/restore=%v/entriesFirst=%v", indexed, restore, entriesFirst)
-					t.Run(name, func(t *testing.T) {
-						t.Parallel()
-						base := &transitioningDirectoryEntriesFS{
-							dir:          "/repo/pkg",
-							restore:      restore,
-							laterEntries: vfs.Entries{Files: []string{"disk.ts", ".gitignore"}},
-							dirExists:    true,
-						}
-						overlay := NewTypedOverlayVFS(base, map[string]string{
-							"/repo/pkg/virtual.ts": "export {};",
-						})
-						if indexed {
-							overlay = overlay.Snapshot()
-						}
-						wrapped := BundledFS(CachedFS(overlay))
-
-						if entriesFirst {
-							raw := VFSGetAccessibleEntries(wrapped, "/repo/pkg")
-							if !slices.Equal(raw.Files, []string{"virtual.ts"}) {
-								t.Fatalf("initial GetAccessibleEntries = %+v, want [virtual.ts]", raw)
-							}
-						}
-
-						got := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg")
-						if got.Complete || got.IsComplete() {
-							t.Fatalf("first observation over unreadable base must stay incomplete: %+v", got)
-						}
-						if !slices.Equal(got.Files, []string{"virtual.ts"}) {
-							t.Fatalf("files = %v, want [virtual.ts]", got.Files)
-						}
-						if reads := base.reads.Load(); reads != 1 {
-							t.Fatalf("underlying reads after first listing = %d, want 1", reads)
-						}
-
-						// Repeated reads through both entrypoints hit the same cached observation.
-						again := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg")
-						rawAgain := VFSGetAccessibleEntries(wrapped, "/repo/pkg")
-						if again.Complete || !slices.Equal(again.Files, []string{"virtual.ts"}) || !slices.Equal(rawAgain.Files, []string{"virtual.ts"}) {
-							t.Fatalf("cached repeat mismatch: withCompleteness=%+v raw=%+v", again, rawAgain)
-						}
-						if reads := base.reads.Load(); reads != 1 {
-							t.Fatalf("underlying reads after cached repeats = %d, want 1", reads)
-						}
-
-						// DirectoryEntriesComplete never re-reads the base or wrapper.
-						rootedDir := tspath.RootedDirectoryPathFromAbsolute("/repo/pkg")
-						if DirectoryEntriesComplete(overlay, rootedDir, got.Entries) {
-							t.Fatal("DirectoryEntriesComplete must not re-read overlay base to mark stale entries complete")
-						}
-						if DirectoryEntriesComplete(&completenessForwardingFS{FS: overlay}, rootedDir, got.Entries) {
-							t.Fatal("DirectoryEntriesComplete must not re-read AccessibleDirectoryEntriesFS")
-						}
-						if reads := base.reads.Load(); reads != 1 {
-							t.Fatalf("DirectoryEntriesComplete caused extra base reads: %d, want 1", reads)
-						}
-
-						// Invalidating or advancing the cached view observes the new state cleanly.
-						next := NextSourceFS(wrapped)
-						nextGot := VFSGetAccessibleEntriesWithCompleteness(next, "/repo/pkg")
-						if restore {
-							if !nextGot.IsComplete() || !slices.Equal(nextGot.Files, []string{".gitignore", "disk.ts", "virtual.ts"}) {
-								t.Fatalf("NextSourceFS after restore = %+v", nextGot)
-							}
-						} else if nextGot.IsComplete() || !slices.Equal(nextGot.Files, []string{"virtual.ts"}) {
-							t.Fatalf("NextSourceFS without restore = %+v", nextGot)
-						}
-						if reads := base.reads.Load(); reads != 2 {
-							t.Fatalf("reads after NextSourceFS = %d, want 2", reads)
-						}
-
-						InvalidateSourceFS(wrapped, false)
-						refreshed := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg")
-						if restore && !refreshed.IsComplete() {
-							t.Fatalf("InvalidateSourceFS did not refresh completeness: %+v", refreshed)
-						}
-						if reads := base.reads.Load(); reads != 3 {
-							t.Fatalf("reads after InvalidateSourceFS = %d, want 3", reads)
-						}
-					})
-				}
+			base := &transitioningDirectoryEntriesFS{
+				dir:          "/repo/pkg",
+				restore:      true,
+				laterEntries: vfs.Entries{Files: []string{"disk.ts", ".gitignore"}},
+				dirExists:    true,
+			}
+			overlay := NewTypedOverlayVFS(base, map[string]string{
+				"/repo/pkg/virtual.ts": "export {};",
+			})
+			if indexed {
+				overlay = overlay.Snapshot()
+			}
+			got := VFSGetAccessibleEntriesWithCompleteness(overlay, "/repo/pkg")
+			if got.Complete || got.IsComplete() {
+				t.Fatalf("indexed=%v: first observation must be incomplete: %+v", indexed, got)
+			}
+			rootedDir := tspath.RootedDirectoryPathFromAbsolute("/repo/pkg")
+			if DirectoryEntriesComplete(overlay, rootedDir, got.Entries) {
+				t.Fatalf("indexed=%v: DirectoryEntriesComplete must not re-read overlay base", indexed)
+			}
+			if DirectoryEntriesComplete(&completenessForwardingFS{FS: overlay}, rootedDir, got.Entries) {
+				t.Fatalf("indexed=%v: DirectoryEntriesComplete must not re-read AccessibleDirectoryEntriesFS", indexed)
+			}
+			if reads := base.reads.Load(); reads != 1 {
+				t.Fatalf("indexed=%v: DirectoryEntriesComplete caused extra base reads: %d, want 1", indexed, reads)
 			}
 		}
 	})
 
-	t.Run("bundled paths report completeness without consulting base", func(t *testing.T) {
+	t.Run("DirectoryEntriesCompletenessProvider and SupportsCachedDirectoryEntries edge cases", func(t *testing.T) {
 		t.Parallel()
-		if !bundled.Embedded {
-			t.Skip("requires embedded bundled libs")
-		}
-		base := &transitioningDirectoryEntriesFS{dir: "/repo/pkg"}
-		fsys := BundledFS(CachedFS(base))
+		var nilOverlay *OverlayVFS
+		rootedDir := tspath.RootedDirectoryPathFromAbsolute("/repo/pkg")
+		sampleEntries := vfs.Entries{Files: []string{"a.ts"}}
 
-		libs := VFSGetAccessibleEntriesWithCompleteness(fsys, bundled.LibPath().AsString())
-		if !libs.IsComplete() || len(libs.Files) == 0 {
-			t.Fatalf("bundled libs completeness = %+v", libs)
+		if DirectoryEntriesComplete(nilOverlay, rootedDir, sampleEntries) {
+			t.Fatal("typed-nil *OverlayVFS must report incomplete")
 		}
-		missing := VFSGetAccessibleEntriesWithCompleteness(fsys, "bundled:///nonexistent")
-		if missing.Complete || missing.IsComplete() || len(missing.Files) != 0 || len(missing.Directories) != 0 {
-			t.Fatalf("bundled nonexistent completeness = %+v", missing)
+		if mayHavePartialDirectoryEntries(nilOverlay, rootedDir) {
+			t.Fatal("typed-nil *OverlayVFS must report non-partial")
 		}
-		if reads := base.reads.Load(); reads != 0 {
-			t.Fatalf("bundled queries consulted base %d times, want 0", reads)
+
+		// Direct completeness (delegate == false) reports complete and non-partial.
+		direct := &completenessProviderTestFS{FS: osvfs.FS(), delegate: false}
+		if !DirectoryEntriesComplete(direct, rootedDir, sampleEntries) {
+			t.Fatal("non-delegating DirectoryEntriesCompletenessProvider must report complete")
+		}
+		if mayHavePartialDirectoryEntries(direct, rootedDir) {
+			t.Fatal("non-delegating DirectoryEntriesCompletenessProvider must report non-partial")
+		}
+
+		// Self-cyclic, 2-hop cyclic, dynamically non-comparable, and deep provider
+		// chains fail conservatively without panicking or looping.
+		selfProvider := &completenessProviderTestFS{FS: osvfs.FS(), delegate: true}
+		selfProvider.next = selfProvider
+		if DirectoryEntriesComplete(selfProvider, rootedDir, sampleEntries) {
+			t.Fatal("self-cyclic DirectoryEntriesCompletenessProvider must report incomplete")
+		}
+		if !mayHavePartialDirectoryEntries(selfProvider, rootedDir) {
+			t.Fatal("self-cyclic DirectoryEntriesCompletenessProvider must conservatively report mayHavePartial")
+		}
+
+		cycleProviderA := &completenessProviderTestFS{FS: osvfs.FS(), delegate: true}
+		cycleProviderB := &completenessProviderTestFS{FS: osvfs.FS(), next: cycleProviderA, delegate: true}
+		cycleProviderA.next = cycleProviderB
+		if DirectoryEntriesComplete(cycleProviderA, rootedDir, sampleEntries) {
+			t.Fatal("2-hop cyclic DirectoryEntriesCompletenessProvider must report incomplete")
+		}
+		if !mayHavePartialDirectoryEntries(cycleProviderA, rootedDir) {
+			t.Fatal("2-hop cyclic DirectoryEntriesCompletenessProvider must conservatively report mayHavePartial")
+		}
+
+		nonCompProvider := nonComparableCompletenessProviderTestFS{
+			FS:   osvfs.FS(),
+			tags: []string{"non-comparable"},
+		}
+		if !DirectoryEntriesComplete(nonCompProvider, rootedDir, sampleEntries) {
+			t.Fatal("non-comparable DirectoryEntriesCompletenessProvider delegating to osvfs must report complete")
+		}
+		if mayHavePartialDirectoryEntries(nonCompProvider, rootedDir) {
+			t.Fatal("non-comparable DirectoryEntriesCompletenessProvider delegating to osvfs must report non-partial")
+		}
+
+		// SourceSnapshotIdentity terminates safely on self-returning and deep chains.
+		selfSnap := &selfReturningSnapshotFS{FS: osvfs.FS()}
+		if got := SourceSnapshotIdentity(selfSnap); got != selfSnap {
+			t.Fatalf("SourceSnapshotIdentity(selfSnap) = %T, want selfSnap", got)
+		}
+		deepSnap := osvfs.FS()
+		for range MaxOverlayUnwrapDepth {
+			deepSnap = &snapshotProviderFS{FS: osvfs.FS(), inner: deepSnap}
+		}
+		if got := SourceSnapshotIdentity(deepSnap); got != nil {
+			t.Fatalf("SourceSnapshotIdentity(deepSnap) = %T, want nil beyond MaxOverlayUnwrapDepth", got)
+		}
+
+		deepProvider := osvfs.FS()
+		for range MaxOverlayUnwrapDepth {
+			deepProvider = &completenessProviderTestFS{FS: osvfs.FS(), next: deepProvider, delegate: true}
+		}
+		if DirectoryEntriesComplete(deepProvider, rootedDir, sampleEntries) {
+			t.Fatal("deep DirectoryEntriesCompletenessProvider chain beyond MaxOverlayUnwrapDepth must report incomplete")
+		}
+		if !mayHavePartialDirectoryEntries(deepProvider, rootedDir) {
+			t.Fatal("deep DirectoryEntriesCompletenessProvider chain beyond MaxOverlayUnwrapDepth must report mayHavePartial")
+		}
+
+		// SupportsCachedDirectoryEntries unwraps forwarders, empty overlays, and snapshot views,
+		// while rejecting non-empty overlays, uncached targets, typed-nils, and cycles.
+		cachedLeaf := &cyclicCachedEntriesFS{FS: osvfs.FS()}
+		if !SupportsCachedDirectoryEntries(cachedLeaf) {
+			t.Fatal("CachedAccessibleDirectoryEntriesFS leaf must support cached directory entries")
+		}
+		if !SupportsCachedDirectoryEntries(&cachedForwarderTestFS{FS: osvfs.FS(), target: cachedLeaf}) {
+			t.Fatal("forwarder over cached leaf must support cached directory entries")
+		}
+		if SupportsCachedDirectoryEntries(&cachedForwarderTestFS{FS: osvfs.FS(), target: osvfs.FS()}) {
+			t.Fatal("forwarder over uncached FS must not report cached directory entries")
+		}
+		if !SupportsCachedDirectoryEntries(NewTypedOverlayVFS(cachedLeaf, nil)) {
+			t.Fatal("empty OverlayVFS over cached leaf must support cached directory entries")
+		}
+		if SupportsCachedDirectoryEntries(NewTypedOverlayVFS(cachedLeaf, map[string]string{"/repo/a.ts": ""})) {
+			t.Fatal("non-empty OverlayVFS must not support cached directory entries")
+		}
+		var nilForwarder *cachedForwarderTestFS
+		if SupportsCachedDirectoryEntries(nilForwarder) {
+			t.Fatal("typed-nil forwarder must return false")
+		}
+		selfForwarder := &cachedForwarderTestFS{FS: osvfs.FS()}
+		selfForwarder.target = selfForwarder
+		if SupportsCachedDirectoryEntries(selfForwarder) {
+			t.Fatal("self-cyclic forwarder must return false")
 		}
 	})
+}
+
+type completenessProviderTestFS struct {
+	vfs.FS
+	next     vfs.FS
+	delegate bool
+}
+
+var _ DirectoryEntriesCompletenessProvider = (*completenessProviderTestFS)(nil)
+
+func (f *completenessProviderTestFS) DirectoryEntriesCompletenessBase(_ tspath.RootedDirectoryPath) (vfs.FS, bool) {
+	return f.next, f.delegate
+}
+
+type nonComparableCompletenessProviderTestFS struct {
+	vfs.FS
+	tags []string
+}
+
+var _ DirectoryEntriesCompletenessProvider = nonComparableCompletenessProviderTestFS{}
+
+func (f nonComparableCompletenessProviderTestFS) DirectoryEntriesCompletenessBase(_ tspath.RootedDirectoryPath) (vfs.FS, bool) {
+	return f.FS, true
+}
+
+type cachedForwarderTestFS struct {
+	vfs.FS
+	target vfs.FS
+}
+
+var _ CachedDirectoryEntriesForwarder = (*cachedForwarderTestFS)(nil)
+
+func (f *cachedForwarderTestFS) CachedAccessibleEntriesWithCompleteness(
+	path tspath.RootedDirectoryPath,
+	probe CachedDirectoryEntriesProbe,
+) (AccessibleDirectoryEntries, bool) {
+	if f == nil {
+		return AccessibleDirectoryEntries{}, false
+	}
+	return probe.Lookup(f.target, path)
+}
+
+func (f *cachedForwarderTestFS) CachedDirectoryEntriesTarget() vfs.FS {
+	if f == nil {
+		return nil
+	}
+	return f.target
 }
 
 type baseOnlyFS struct {
@@ -991,20 +998,11 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 
 	t.Run("nil and plain filesystems", func(t *testing.T) {
 		t.Parallel()
-		var (
-			nilOverlay *OverlayVFS
-			nilCached  *cachedBOMSourceFS
-			nilBundled *bundledBOMSourceFS
-			nilBOM     *bomTrackingDiskFS
-		)
+		var nilOverlay *OverlayVFS
 		for _, candidate := range []vfs.FS{
 			nil,
 			nilOverlay,
-			nilCached,
-			nilBundled,
-			nilBOM,
 			osvfs.FS(),
-			NewCachedDiskFS(),
 			&embeddedOverlayWithoutSnapshotFS{},
 		} {
 			if HasOverlayPackageJSON(candidate) {
@@ -1041,14 +1039,10 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 					fs    vfs.FS
 				}{
 					{"overlay", overlay},
-					{"cached", CachedFS(overlay)},
-					{"bundled", BundledFS(overlay)},
-					{"bundled_cached", BundledFS(CachedFS(overlay))},
-					{"bom_tracking", newBOMTrackingDiskFS(overlay, nil)},
 					{"embedded_overlay", &embeddedOverlayWithoutSnapshotFS{OverlayVFS: overlay}},
-					{"snapshot_provider", &snapshotProviderFS{FS: osvfs.FS(), inner: CachedFS(overlay)}},
-					{"base_provider", &baseOnlyFS{FS: osvfs.FS(), base: BundledFS(overlay)}},
-					{"custom_checker", &customManifestCheckFS{FS: osvfs.FS(), inner: BundledFS(CachedFS(overlay))}},
+					{"snapshot_provider", &snapshotProviderFS{FS: osvfs.FS(), inner: overlay}},
+					{"base_provider", &baseOnlyFS{FS: osvfs.FS(), base: overlay}},
+					{"custom_checker", &customManifestCheckFS{FS: osvfs.FS(), inner: overlay}},
 				}
 				for _, candidate := range candidates {
 					if got := HasOverlayPackageJSON(candidate.fs); got != tc.want {
@@ -1059,23 +1053,15 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 		}
 	})
 
-	t.Run("nested overlay recurses into base and keeps SourceSnapshotIdentity separate", func(t *testing.T) {
+	t.Run("nested overlay recurses into base", func(t *testing.T) {
 		t.Parallel()
 		inner := NewTypedOverlayVFS(osvfs.FS(), map[string]string{
 			"/repo/src/Pkg/package.json": `{"name":"upper"}`,
 		})
-		cachedInner := CachedFS(inner)
-		bundledInner := BundledFS(inner)
-		if SourceSnapshotIdentity(cachedInner) == inner {
-			t.Fatal("CachedFS must not expose underlying OverlayVFS through SourceSnapshotIdentity")
-		}
-		if SourceSnapshotIdentity(bundledInner) == inner {
-			t.Fatal("BundledFS must not expose underlying OverlayVFS through SourceSnapshotIdentity")
-		}
-		outer := NewTypedOverlayVFS(BundledFS(CachedFS(inner)), map[string]string{
+		outer := NewTypedOverlayVFS(inner, map[string]string{
 			"/repo/src/a.ts": "export {};",
 		})
-		for _, candidate := range []vfs.FS{outer, outer.Snapshot(), BundledFS(CachedFS(outer.Snapshot()))} {
+		for _, candidate := range []vfs.FS{outer, outer.Snapshot()} {
 			if !HasOverlayPackageJSON(candidate) {
 				t.Fatalf("nested HasOverlayPackageJSON(%T) = false, want true", candidate)
 			}
@@ -1118,7 +1104,7 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 		var deep vfs.FS = NewTypedOverlayVFS(osvfs.FS(), map[string]string{
 			"/repo/package.json": "{}",
 		})
-		for range maxOverlayUnwrapDepth {
+		for range MaxOverlayUnwrapDepth {
 			deep = &customManifestCheckFS{FS: osvfs.FS(), inner: deep}
 		}
 		if HasOverlayPackageJSON(deep) {
@@ -1165,7 +1151,7 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 		// - longPath reaches sharedWrapper at depth 31 (so pkgOverlay hits depth 32 cutoff).
 		// - shortPath reaches sharedWrapper at depth 3 (so pkgOverlay is at depth 4).
 		longPath := sharedWrapper
-		for range maxOverlayUnwrapDepth - 2 {
+		for range MaxOverlayUnwrapDepth - 2 {
 			longPath = &customManifestCheckFS{FS: osvfs.FS(), inner: longPath}
 		}
 		shortPath := sharedWrapper
@@ -1209,21 +1195,12 @@ func TestHasVirtualOverlayEntries(t *testing.T) {
 
 	t.Run("nil, plain, and empty overlays return false", func(t *testing.T) {
 		t.Parallel()
-		var (
-			nilOverlay *OverlayVFS
-			nilCached  *cachedBOMSourceFS
-			nilBundled *bundledBOMSourceFS
-			nilBOM     *bomTrackingDiskFS
-		)
+		var nilOverlay *OverlayVFS
 		emptyOverlay := NewTypedOverlayVFS(osvfs.FS(), nil)
 		for _, candidate := range []vfs.FS{
 			nil,
 			nilOverlay,
-			nilCached,
-			nilBundled,
-			nilBOM,
 			osvfs.FS(),
-			NewCachedDiskFS(),
 			emptyOverlay,
 			emptyOverlay.Snapshot(),
 			&customManifestCheckFS{FS: osvfs.FS(), inner: emptyOverlay},
@@ -1242,8 +1219,6 @@ func TestHasVirtualOverlayEntries(t *testing.T) {
 		for _, candidate := range []vfs.FS{
 			plainOverlay,
 			plainOverlay.Snapshot(),
-			CachedFS(plainOverlay),
-			BundledFS(CachedFS(plainOverlay.Snapshot())),
 			&customManifestCheckFS{FS: osvfs.FS(), inner: plainOverlay},
 			&branchingManifestCheckFS{FS: osvfs.FS(), left: osvfs.FS(), right: plainOverlay},
 			&embeddedOverlayWithoutSnapshotFS{OverlayVFS: plainOverlay},
@@ -1261,7 +1236,7 @@ func TestHasVirtualOverlayEntries(t *testing.T) {
 		}
 
 		var deep vfs.FS = plainOverlay
-		for range maxOverlayUnwrapDepth {
+		for range MaxOverlayUnwrapDepth {
 			deep = &customManifestCheckFS{FS: osvfs.FS(), inner: deep}
 		}
 		if HasVirtualOverlayEntries(deep) {

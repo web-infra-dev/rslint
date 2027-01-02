@@ -1,4 +1,4 @@
-package hostfs
+package programresolver
 
 import (
 	"testing"
@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type moduleResTestHost struct {
@@ -31,7 +32,7 @@ func TestProgramModuleResolverBypassAndPackageScope(t *testing.T) {
 		root + "/node_modules/dep/index.d.ts":   `export declare const x: number;`,
 		root + "/src/a/f1.ts":                   `import { x } from "dep"; export const a = x;`,
 	}
-	fs := NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+	fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
 	host := &moduleResTestHost{fs: fs, cwd: tspath.RootedDirectoryPathFromAbsolute(root)}
 
 	t.Run("TraceResolution bypass", func(t *testing.T) {
@@ -142,7 +143,7 @@ func TestNewProgramModuleResolverHandlesTypedNilHost(t *testing.T) {
 func TestWrapProgramModuleResolverNilInputs(t *testing.T) {
 	t.Parallel()
 
-	fs := NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), nil)
+	fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), nil)
 	opts := &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindBundler}
 
 	if got := WrapProgramModuleResolver(nil, fs, opts, ""); got != nil {
@@ -157,7 +158,7 @@ func TestWrapProgramModuleResolverNilInputs(t *testing.T) {
 		Host:            host,
 		CompilerOptions: opts,
 	})
-	var typedNilFS *OverlayVFS
+	var typedNilFS *hostfs.OverlayVFS
 	for _, nilFS := range []vfs.FS{nil, typedNilFS} {
 		if got := WrapProgramModuleResolver(inner, nilFS, opts, ""); got != inner {
 			t.Fatalf("WrapProgramModuleResolver(inner, %T, opts, \"\") = %T, want original inner resolver", nilFS, got)

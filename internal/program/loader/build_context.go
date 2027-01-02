@@ -18,6 +18,9 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/extendedconfig"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 // buildContext owns the services shared by every TypeScript Program
@@ -37,8 +40,8 @@ import (
 // or concurrent-query coalescing, and tsconfig extends parsing uses the upstream
 // no-cache path. ParseCache keeps its own independent escape hatch.
 type buildContext struct {
-	parseCache       *hostfs.ParseCache
-	sharedParseCache *hostfs.ParseCache
+	parseCache       *projectfs.ParseCache
+	sharedParseCache *projectfs.ParseCache
 	current          atomic.Pointer[sourceGeneration]
 	request          *requestSources
 }
@@ -56,8 +59,8 @@ type requestSources struct {
 type sourceGeneration struct {
 	*programSourceFS
 	input               vfs.FS
-	baseSources         *hostfs.ParseCache
-	sources             *hostfs.ParseCache
+	baseSources         *projectfs.ParseCache
+	sources             *projectfs.ParseCache
 	readMu              sync.Mutex
 	read                atomic.Pointer[func(string) (string, bool)]
 	probe               *overlayProbe
@@ -219,7 +222,7 @@ func (g *sourceGeneration) baseFS() vfs.FS {
 	return g.FS
 }
 
-func newReadThroughBuildContext(fs vfs.FS, sharedParseCache *hostfs.ParseCache) *buildContext {
+func newReadThroughBuildContext(fs vfs.FS, sharedParseCache *projectfs.ParseCache) *buildContext {
 	c := newBuildContext(fs)
 	c.sharedParseCache = sharedParseCache
 	return c
@@ -229,7 +232,7 @@ func newOverlayBuildContext(fs vfs.FS, overlay *hostfs.OverlayVFS, parent *build
 	c := &buildContext{}
 	var previous *sourceGeneration
 	if parent == nil {
-		c.parseCache = hostfs.NewParseCache()
+		c.parseCache = projectfs.NewParseCache()
 		c.request = &requestSources{root: &c.current}
 	} else {
 		c.parseCache = parent.parseCache
@@ -260,7 +263,7 @@ func (c *buildContext) newGeneration(fs vfs.FS, cacheMetadata bool, overlay *hos
 		probe: newOverlayProbe(overlay),
 	}
 	if parent == nil {
-		g.baseSources = hostfs.NewParseCache()
+		g.baseSources = projectfs.NewParseCache()
 	} else {
 		g.root = c.request.root
 		g.baseSources = parent.baseSources
@@ -390,10 +393,10 @@ func (c *buildContext) compilerFS() vfs.FS {
 
 func (c *buildContext) newCompilerHostWithCache(cwd string) compiler.CompilerHost {
 	host, sources := c.compilerHost(cwd)
-	return hostfs.WithReadThroughCompilerCaches(host, c.sharedParseCache, c.parseCache, sources)
+	return projectfs.WithReadThroughCompilerCaches(host, c.sharedParseCache, c.parseCache, sources)
 }
 
-func (c *buildContext) compilerHost(cwd string) (compiler.CompilerHost, *hostfs.ParseCache) {
+func (c *buildContext) compilerHost(cwd string) (compiler.CompilerHost, *projectfs.ParseCache) {
 	g := c.current.Load()
 	return c.compilerHostForGeneration(g, cwd), g.sources
 }
@@ -482,13 +485,13 @@ func (c *buildContext) createProjectProgram(singleThreaded bool, cwd string, tsc
 	if err != nil {
 		return nil, err
 	}
-	return hostfs.CreateProgramFromParsedConfigLenientWithFactories(
+	return projectfs.CreateProgramFromParsedConfigLenientWithFactories(
 		singleThreaded,
 		config,
 		c.newCompilerHostWithCache(cwd),
 		false,
 		compiler.ProgramFactories{
-			CreateModuleResolver: hostfs.NewProgramModuleResolver,
+			CreateModuleResolver: programresolver.NewProgramModuleResolver,
 		},
 	)
 }
@@ -648,19 +651,19 @@ func (c *buildContext) createCompatibilityProgramWithSnapshots(
 	host, sources := c.compilerHost(cwd)
 	switch snapshotMode {
 	case unboundSnapshotsReadWrite:
-		host = hostfs.WithReadThroughCompilerCaches(host, c.sharedParseCache, c.parseCache, sources)
+		host = projectfs.WithReadThroughCompilerCaches(host, c.sharedParseCache, c.parseCache, sources)
 	case unboundSnapshotsReadOnly:
-		host = hostfs.WithReadOnlyReadThroughCompilerCaches(host, c.sharedParseCache, c.parseCache, sources)
+		host = projectfs.WithReadOnlyReadThroughCompilerCaches(host, c.sharedParseCache, c.parseCache, sources)
 	default:
-		host = hostfs.WithReadThroughASTCache(host, c.sharedParseCache, c.parseCache)
+		host = projectfs.WithReadThroughASTCache(host, c.sharedParseCache, c.parseCache)
 	}
-	return hostfs.CreateProgramFromOptionsLenientWithFactories(
+	return projectfs.CreateProgramFromOptionsLenientWithFactories(
 		singleThreaded,
 		compilerOptions,
 		rootFileNames,
 		host,
 		compiler.ProgramFactories{
-			CreateModuleResolver: hostfs.NewProgramModuleResolver,
+			CreateModuleResolver: programresolver.NewProgramModuleResolver,
 		},
 	)
 }
@@ -957,7 +960,7 @@ func (c *programExtendedConfigCache) GetExtendedConfig(
 		entries = tracker.extendedConfigEntries()
 	}
 	c.metadataFS.registerTSConfig(fileName.AsString())
-	return hostfs.GetExtendedConfig(entries, fileName, path, resolutionStack, fs, c)
+	return extendedconfig.GetExtendedConfig(entries, fileName, path, resolutionStack, fs, c)
 }
 
 // programMetadataFS snapshots only successful reads of package.json and

@@ -16,7 +16,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
@@ -687,7 +687,7 @@ func newNoPathsResolver(fsys vfs.FS, currentDirectory string, options *core.Comp
 	cloned.PathsBasePath = ""
 	cloned.RootDirs = nil
 	cloned.TraceResolution = core.TSFalse
-	return hostfs.NewProgramModuleResolver(module.ResolverOptions{
+	return programresolver.NewProgramModuleResolver(module.ResolverOptions{
 		Host:            resolutionHost{fs: fsys, currentDirectory: rootedDirectoryPath(currentDirectory)},
 		CompilerOptions: cloned,
 		ContentMappers:  contentMappers,
@@ -739,7 +739,7 @@ func tsModuleResolverWithFS(p *program.Program, fsys vfs.FS) module.Resolver {
 			cloned = &core.CompilerOptions{}
 		}
 		cloned.TraceResolution = core.TSFalse
-		return hostfs.NewProgramModuleResolver(module.ResolverOptions{
+		return programresolver.NewProgramModuleResolver(module.ResolverOptions{
 			Host:            resolutionHost{fs: tsResolutionFS(p, fsys), currentDirectory: rootedDirectoryPath(p.CurrentDirectory())},
 			CompilerOptions: cloned,
 			ContentMappers:  p.ContentMapperResolutionFor(nil),

@@ -21,6 +21,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rules/unicode_bom"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -514,7 +515,7 @@ func TestNoLeadingEmptyLinesDiskBOM(t *testing.T) {
 	assert.NilError(t, os.WriteFile(diskFile, []byte(initial), 0o644))
 
 	lintDisk := func() ([]rule.RuleDiagnostic, string) {
-		fs := hostfs.NewCachedDiskFS()
+		fs := projectfs.NewCachedDiskFS()
 		host := hostfs.CreateCompilerHost(dir, fs)
 		prog, err := hostfs.CreateProgram(true, fs, dir, "tsconfig.json", host)
 		assert.NilError(t, err)
