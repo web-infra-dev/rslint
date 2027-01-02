@@ -10,10 +10,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	tsparser "github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -23,7 +25,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
+	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
 )
 
 // Rules with required options need an explicit fixture configuration so the
@@ -32,11 +34,51 @@ var compatibilityFixtureOptions = map[string]any{
 	"import/enforce-node-protocol-usage": []any{"always"},
 }
 
+type baseASTCache struct {
+	fs    vfs.FS
+	files singleflight.Map[ast.SourceFileParseOptions, *ast.SourceFile]
+}
+
+func (c *baseASTCache) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
+	if cached, ok := c.files.Load(opts); ok {
+		return cached
+	}
+	file, _ := c.files.GetIf(opts, func() (*ast.SourceFile, bool) {
+		text, ok := c.fs.ReadFile(opts.FileName)
+		if !ok {
+			return nil, false
+		}
+		parsed := tsparser.ParseSourceFile(opts, text, core.EnsureScriptKindFromFileName(opts.FileName))
+		if parsed != nil {
+			binder.BindSourceFile(parsed)
+		}
+		return parsed, parsed != nil
+	})
+	return file
+}
+
+type baseASTCacheHost struct {
+	compiler.CompilerHost
+	overlay *hostfs.OverlayVFS
+	base    *baseASTCache
+}
+
+func (h *baseASTCacheHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
+	return hostfs.HostCurrentDirectory(h.CompilerHost)
+}
+
+func (h *baseASTCacheHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
+	if h.base != nil && h.overlay != nil && !h.overlay.HasVirtualFile(opts.FileName.AsString()) {
+		return h.base.GetSourceFile(opts)
+	}
+	return h.CompilerHost.GetSourceFile(opts)
+}
+
 type ruleCatalogHarness struct {
 	names      []string
 	catalog    map[string]rule.Rule
 	options    map[string][]any
-	parseCache *projectfs.ParseCache
+	parseCache *baseASTCache
 }
 
 func newRuleCatalogHarness(t *testing.T) *ruleCatalogHarness {
@@ -55,7 +97,7 @@ func newRuleCatalogHarness(t *testing.T) *ruleCatalogHarness {
 		names:      names,
 		catalog:    catalog,
 		options:    options,
-		parseCache: projectfs.NewParseCache(),
+		parseCache: &baseASTCache{fs: fixtures.GetRootDir().FS},
 	}
 }
 
@@ -531,7 +573,7 @@ func toCRLF(s string) string {
 
 func buildVirtualProgram(
 	t *testing.T,
-	parseCache *projectfs.ParseCache,
+	parseCache *baseASTCache,
 	dirRel string,
 	files map[string]string,
 	lenient bool,
@@ -555,10 +597,14 @@ func buildVirtualProgram(
 		}
 	}
 
-	fs := hostfs.NewOverlayVFS(root.FS, virtualFiles)
+	fs := hostfs.NewTypedOverlayVFS(root.FS, virtualFiles)
 	host := hostfs.CreateCompilerHost(projectDir, fs)
 	if parseCache != nil {
-		host = projectfs.WithASTCache(host, parseCache)
+		host = &baseASTCacheHost{
+			CompilerHost: host,
+			overlay:      fs,
+			base:         parseCache,
+		}
 	}
 
 	var (

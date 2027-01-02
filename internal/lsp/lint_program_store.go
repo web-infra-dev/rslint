@@ -20,6 +20,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/program/budget"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/extendedconfig"
@@ -72,17 +73,18 @@ var (
 )
 
 func computeLSPResidentMemoryBudget(limit sysmem.MemoryLimit) int {
+	memBytes := budget.EffectiveMemoryBytes(limit)
 	switch {
-	case limit.UnresolvedConstraint || (limit.Known && limit.Bytes <= 4*lspMemoryGiB):
+	case memBytes <= budget.ConstrainedMemoryBytes:
 		return constrainedLSPMemoryBudget
-	case !limit.Known || limit.Bytes <= 8*lspMemoryGiB:
+	case memBytes <= budget.DefaultMemoryBytes:
 		return defaultLSPMemoryBudget
-	case limit.Bytes <= 16*lspMemoryGiB:
+	case memBytes <= 16*lspMemoryGiB:
 		span := standardLSPMemoryBudget - defaultLSPMemoryBudget
-		return defaultLSPMemoryBudget + int((limit.Bytes-8*lspMemoryGiB)*uint64(span)/(8*lspMemoryGiB))
-	case limit.Bytes < 48*lspMemoryGiB:
+		return defaultLSPMemoryBudget + int((memBytes-budget.DefaultMemoryBytes)*uint64(span)/(16*lspMemoryGiB-budget.DefaultMemoryBytes))
+	case memBytes < 48*lspMemoryGiB:
 		span := maxLSPMemoryBudget - standardLSPMemoryBudget
-		return standardLSPMemoryBudget + int((limit.Bytes-16*lspMemoryGiB)*uint64(span)/(32*lspMemoryGiB))
+		return standardLSPMemoryBudget + int((memBytes-16*lspMemoryGiB)*uint64(span)/(32*lspMemoryGiB))
 	default:
 		return maxLSPMemoryBudget
 	}

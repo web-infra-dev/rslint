@@ -41,13 +41,14 @@ func EffectiveMemoryBytes(limit sysmem.MemoryLimit) uint64 {
 // redundant small Program ASTs in memory.
 func MaxConcurrentProgramsForResources(limit sysmem.MemoryLimit, gomaxprocs int) int {
 	cpuCap := max(1, gomaxprocs)
-	if limit.UnresolvedConstraint || (limit.Known && limit.Bytes <= ConstrainedMemoryBytes) {
+	memBytes := EffectiveMemoryBytes(limit)
+	if memBytes <= ConstrainedMemoryBytes {
 		return min(cpuCap, ConstrainedMaxConcurrentPrograms)
 	}
-	if !limit.Known || limit.Bytes <= DefaultMemoryBytes {
+	if memBytes <= DefaultMemoryBytes {
 		return min(cpuCap, DefaultMaxConcurrentPrograms)
 	}
-	scale := math.Sqrt(math.Sqrt(float64(limit.Bytes) / float64(DefaultMemoryBytes)))
+	scale := math.Sqrt(math.Sqrt(float64(memBytes) / float64(DefaultMemoryBytes)))
 	slots := int(float64(DefaultMaxConcurrentPrograms) * scale)
 	return min(cpuCap, max(DefaultMaxConcurrentPrograms, slots))
 }

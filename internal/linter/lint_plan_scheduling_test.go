@@ -1979,6 +1979,8 @@ func BenchmarkWeightedProgramAdmissionSlotsFull(b *testing.B) {
 	}
 }
 
+const gib = uint64(1) << 30
+
 func pinStandardTestMemoryBudget(t *testing.T) {
 	t.Helper()
 	prev := hostMemoryLimit

@@ -24,6 +24,23 @@ func parseMemoryWeightTestFile(fileName, text string, isDeclaration bool) *ast.S
 	return sf
 }
 
+func TestFileSyntaxWeight(t *testing.T) {
+	t.Parallel()
+
+	if got := FileSyntaxWeight(nil); got != 0 {
+		t.Fatalf("FileSyntaxWeight(nil) = %d, want 0", got)
+	}
+	sf := parseMemoryWeightTestFile("/repo/src/index.ts", strings.Repeat(" ", 500), false)
+	sf.NodeCount = 12
+	want := int64(12 + 500/SyntaxTextWeightDivisor)
+	if got := FileSyntaxWeight(sf); got != want {
+		t.Fatalf("FileSyntaxWeight(sf) = %d, want %d", got, want)
+	}
+	if got := SumFileSyntaxWeight([]*ast.SourceFile{nil, sf, nil}); got != want {
+		t.Fatalf("SumFileSyntaxWeight([nil, sf, nil]) = %d, want %d", got, want)
+	}
+}
+
 func TestExternalDeclarationWeightEighths(t *testing.T) {
 	t.Parallel()
 

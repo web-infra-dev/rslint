@@ -41,94 +41,6 @@ func writeTestFile(t *testing.T, dir string, name string, contents []byte) strin
 	return tspath.NormalizePath(path)
 }
 
-// TestSourceHasBOMFromOverlay locks in that caller-supplied content answers for
-// itself. Consulting the file behind an overlay would report a mark on a buffer
-// that does not have one, and miss a mark on one that does.
-func TestSourceHasBOMFromOverlay(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	markedOnDisk := writeTestFile(t, dir, "marked.ts", []byte(sourcebom.BOM+"let a = 1;\n"))
-	cleanOnDisk := writeTestFile(t, dir, "clean.ts", []byte("let a = 1;\n"))
-
-	fs := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
-		markedOnDisk: "let a = 1;\n",
-		cleanOnDisk:  sourcebom.BOM + "let a = 1;\n",
-	})
-
-	if sourcebom.SourceHasBOM(fs, markedOnDisk) {
-		t.Error("a clean overlay over a marked file reports a mark")
-	}
-	if !sourcebom.SourceHasBOM(fs, cleanOnDisk) {
-		t.Error("a marked overlay over a clean file reports no mark")
-	}
-
-	// The text handed to the parser never carries the mark, whichever side it
-	// came from, so offsets measured against it agree across both shapes.
-	if text, _ := fs.ReadFile(tspath.RootedFilePathFromAbsolute(cleanOnDisk)); text != "let a = 1;\n" {
-		t.Errorf("overlay ReadFile = %q, want the text without its mark", text)
-	}
-	if size := fs.Stat(tspath.RootedPathFromAbsolute(cleanOnDisk)).Size(); size != int64(len("let a = 1;\n")) {
-		t.Errorf("overlay Stat size = %d, want the size without the mark", size)
-	}
-
-	t.Run("Windows realpath alias", func(t *testing.T) {
-		t.Parallel()
-		const alias = "C:/Link/source.ts"
-		const canonical = "c:/Physical/source.ts"
-		base := newMemoryReadFS(nil)
-		base.realPaths[alias] = "C:/Physical/source.ts"
-		files := map[string]string{canonical: sourcebom.BOM + "let value = 1;"}
-		overlay := hostfs.NewOverlayVFS(base, files)
-		if !sourcebom.SourceHasBOM(overlay, alias) {
-			t.Fatal("realpath drive spelling lost the overlay sourcebom.BOM")
-		}
-		if text, ok := overlay.ReadFile(alias); !ok || text != "let value = 1;" {
-			t.Fatalf("realpath drive spelling lost the overlay text: %q, %v", text, ok)
-		}
-		files[canonical] = "let value = 20;"
-		info := overlay.Stat(alias)
-		if sourcebom.SourceHasBOM(overlay, alias) || info == nil || info.Size() != int64(len(files[canonical])) {
-			t.Fatal("sourcebom.BOM and Stat did not observe the updated caller map")
-		}
-	})
-}
-
-func TestOverlayVFSHasVirtualFile(t *testing.T) {
-	t.Parallel()
-
-	const alias = "C:/Link/source.ts"
-	const canonical = "c:/Physical/source.ts"
-	const baseOnly = "c:/Physical/base.ts"
-	base := newMemoryReadFS(map[string]string{
-		baseOnly: "export const base = 1;",
-	})
-	base.realPaths[alias] = "C:/Physical/source.ts"
-
-	overlay, ok := hostfs.NewOverlayVFS(base, map[string]string{
-		canonical: "export const virtual = 1;",
-	}).(*hostfs.OverlayVFS)
-	if !ok {
-		t.Fatal("NewOverlayVFS did not return *OverlayVFS")
-	}
-
-	if !overlay.HasVirtualFile(canonical) {
-		t.Errorf("HasVirtualFile(%q) = false, want true", canonical)
-	}
-	if !overlay.HasVirtualFile("C:/Physical/source.ts") {
-		t.Error("HasVirtualFile(alternate drive casing) = false, want true")
-	}
-	if !overlay.HasVirtualFile(alias) {
-		t.Errorf("HasVirtualFile(%q) = false, want true for realpath alias", alias)
-	}
-	if overlay.HasVirtualFile(baseOnly) {
-		t.Errorf("HasVirtualFile(%q) = true, want false for base-only file", baseOnly)
-	}
-	if overlay.HasVirtualFile("c:/Physical/missing.ts") {
-		t.Error("HasVirtualFile(missing) = true, want false")
-	}
-}
-
 type failingBOMSource struct {
 	vfs.FS
 	err error
@@ -136,23 +48,6 @@ type failingBOMSource struct {
 
 func (fs failingBOMSource) ReadSourceBOM(string) (bool, error) {
 	return false, fs.err
-}
-
-func TestRestoreSourceBOMForwardsUnderlyingError(t *testing.T) {
-	t.Parallel()
-
-	dir := tspath.NormalizePath(t.TempDir())
-	path := tspath.ResolvePath(dir, "source.ts")
-	base := failingBOMSource{FS: osvfs.FS(), err: &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}}
-	overlayPath := tspath.ResolvePath(dir, "overlay.ts")
-	inner := hostfs.NewOverlayVFS(base, map[string]string{overlayPath: sourcebom.BOM + "x;"})
-	overlay := hostfs.NewOverlayVFS(inner, nil)
-	if text, err := sourcebom.RestoreSourceBOM(overlay, path, "x;"); text != "" || !errors.Is(err, syscall.EMFILE) {
-		t.Errorf("unavailable sourcebom.BOM returned (%q, %v)", text, err)
-	}
-	if text, err := sourcebom.RestoreSourceBOM(overlay, overlayPath, "x;"); text != sourcebom.BOM+"x;" || err != nil {
-		t.Errorf("overlay sourcebom.BOM returned (%q, %v)", text, err)
-	}
 }
 
 type countingBOMSource struct {
@@ -190,63 +85,63 @@ func TestBOMTrackingDiskFSParityAndZeroReopen(t *testing.T) {
 		wantBOM  bool
 	}{
 		{
-			name:     "utf-8 sourcebom.BOM",
+			name:     "utf-8 BOM",
 			fileName: "utf8-bom.ts",
 			raw:      []byte(sourcebom.BOM + "#!/usr/bin/env node\nlet a = 1;\n"),
 			wantText: "#!/usr/bin/env node\nlet a = 1;\n",
 			wantBOM:  true,
 		},
 		{
-			name:     "utf-8 sourcebom.BOM only",
+			name:     "utf-8 BOM only",
 			fileName: "utf8-bom-only.ts",
 			raw:      []byte(sourcebom.BOM),
 			wantText: "",
 			wantBOM:  true,
 		},
 		{
-			name:     "double utf-8 sourcebom.BOM",
+			name:     "double utf-8 BOM",
 			fileName: "double-bom.ts",
 			raw:      []byte(sourcebom.BOM + sourcebom.BOM + "let a = 1;\n"),
 			wantText: sourcebom.BOM + "let a = 1;\n",
 			wantBOM:  true,
 		},
 		{
-			name:     "utf-16le sourcebom.BOM",
+			name:     "utf-16le BOM",
 			fileName: "utf16le.ts",
 			raw:      append([]byte{0xFF, 0xFE}, encodeTestUTF16("const s = '日本😀';\n", binary.LittleEndian)...),
 			wantText: "const s = '日本😀';\n",
 			wantBOM:  true,
 		},
 		{
-			name:     "utf-16le sourcebom.BOM only",
+			name:     "utf-16le BOM only",
 			fileName: "utf16le-only.ts",
 			raw:      []byte{0xFF, 0xFE},
 			wantText: "",
 			wantBOM:  true,
 		},
 		{
-			name:     "utf-16le sourcebom.BOM odd trailing byte",
+			name:     "utf-16le BOM odd trailing byte",
 			fileName: "utf16le-odd.ts",
 			raw:      []byte{0xFF, 0xFE, 'a', 0x00, 'x'},
 			wantText: "a",
 			wantBOM:  true,
 		},
 		{
-			name:     "utf-16be sourcebom.BOM",
+			name:     "utf-16be BOM",
 			fileName: "utf16be.ts",
 			raw:      append([]byte{0xFE, 0xFF}, encodeTestUTF16("const s = '日本';\n", binary.BigEndian)...),
 			wantText: "const s = '日本';\n",
 			wantBOM:  true,
 		},
 		{
-			name:     "utf-16be sourcebom.BOM only",
+			name:     "utf-16be BOM only",
 			fileName: "utf16be-only.ts",
 			raw:      []byte{0xFE, 0xFF},
 			wantText: "",
 			wantBOM:  true,
 		},
 		{
-			name:     "no sourcebom.BOM",
+			name:     "no BOM",
 			fileName: "clean.ts",
 			raw:      []byte("const 日本 = 1;\n"),
 			wantText: "const 日本 = 1;\n",
@@ -267,7 +162,7 @@ func TestBOMTrackingDiskFSParityAndZeroReopen(t *testing.T) {
 			wantBOM:  false,
 		},
 		{
-			name:     "truncated utf-8 sourcebom.BOM",
+			name:     "truncated utf-8 BOM",
 			fileName: "truncated-bom.ts",
 			raw:      []byte{0xEF, 0xBB},
 			wantText: "\xEF\xBB",
@@ -299,7 +194,7 @@ func TestBOMTrackingDiskFSParityAndZeroReopen(t *testing.T) {
 			t.Fatalf("%s: ReadFile = (%q, %v), want (%q, true) and osvfs %q", tc.name, gotText, gotOK, tc.wantText, wantFile)
 		}
 		if tc.wantBOM != wantDiskBOM {
-			t.Fatalf("%s: test expectation sourcebom.BOM=%v disagrees with osvfs sourcebom.BOM=%v", tc.name, tc.wantBOM, wantDiskBOM)
+			t.Fatalf("%s: test expectation BOM=%v disagrees with osvfs BOM=%v", tc.name, tc.wantBOM, wantDiskBOM)
 		}
 
 		records[i] = readRecord{path: path, text: gotText}
@@ -412,7 +307,7 @@ func TestBOMTrackingDiskFSUnreadFallbackAndErrors(t *testing.T) {
 			t.Fatalf("post-failure RestoreSourceBOM = (%q, %v), want EMFILE", text, err)
 		}
 
-		// Successful ReadFile caches sourcebom.BOM; a later failed ReadFile invalidates it.
+		// Successful ReadFile caches BOM; a later failed ReadFile invalidates it.
 		failNext = false
 		if text, ok := wrapped.ReadFile(tspath.RootedFilePathFromAbsolute(marked)); !ok || text != "let x = 1;\n" {
 			t.Fatalf("ReadFile = (%q, %v), want success", text, ok)
@@ -547,7 +442,7 @@ func TestBOMTrackingDiskFSInvalidationAndFixGenerations(t *testing.T) {
 		t.Fatalf("sourcebom.ReadSourceBOM(fileB) after trailing-slash read = (%v, %v) calls=%d, want (true, nil) calls=0", has, err, fallback.calls.Load())
 	}
 
-	// WriteFile invalidates cached sourcebom.BOM in both directions.
+	// WriteFile invalidates cached BOM in both directions.
 	if _, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(fileA)); !ok {
 		t.Fatal("ReadFile(fileA) failed")
 	}
@@ -567,7 +462,7 @@ func TestBOMTrackingDiskFSInvalidationAndFixGenerations(t *testing.T) {
 		t.Fatalf("post-WriteFile marked sourcebom.ReadSourceBOM(fileA) = (%v, %v), want (true, nil)", has, err)
 	}
 
-	// AppendFile invalidates cached sourcebom.BOM (empty file gaining a sourcebom.BOM).
+	// AppendFile invalidates cached BOM (empty file gaining a BOM).
 	if _, ok := fsys.ReadFile(tspath.RootedFilePathFromAbsolute(emptyFile)); !ok {
 		t.Fatal("ReadFile(emptyFile) failed")
 	}
@@ -595,7 +490,7 @@ func TestBOMTrackingDiskFSInvalidationAndFixGenerations(t *testing.T) {
 		t.Fatalf("post-Remove sourcebom.ReadSourceBOM(nestedFile) = (%v, %v), want (false, nil)", has, err)
 	}
 
-	// Multi-pass --fix: in-memory overlay supersedes pass 1's cached disk sourcebom.BOM
+	// Multi-pass --fix: in-memory overlay supersedes pass 1's cached disk BOM
 	// for edited files while preserving pass 1's snapshot for unedited siblings,
 	// and a fresh generation observes newly written disk contents.
 	gen1 := NewCachedDiskFS()
@@ -1029,31 +924,31 @@ func TestReadDiskFileWithBOM(t *testing.T) {
 		want     string
 	}{
 		{
-			name:     "utf-8 sourcebom.BOM",
+			name:     "utf-8 BOM",
 			fileName: "utf8-bom.ts",
 			raw:      []byte(sourcebom.BOM + "let a = 1;\n"),
 			want:     sourcebom.BOM + "let a = 1;\n",
 		},
 		{
-			name:     "utf-8 sourcebom.BOM only",
+			name:     "utf-8 BOM only",
 			fileName: "utf8-bom-only.ts",
 			raw:      []byte(sourcebom.BOM),
 			want:     sourcebom.BOM,
 		},
 		{
-			name:     "double utf-8 sourcebom.BOM",
+			name:     "double utf-8 BOM",
 			fileName: "double-bom.ts",
 			raw:      []byte(sourcebom.BOM + sourcebom.BOM + "let a = 1;\n"),
 			want:     sourcebom.BOM + sourcebom.BOM + "let a = 1;\n",
 		},
 		{
-			name:     "utf-16le sourcebom.BOM",
+			name:     "utf-16le BOM",
 			fileName: "utf16le.ts",
 			raw:      append([]byte{0xFF, 0xFE}, encodeTestUTF16("const s = '日本😀';\n", binary.LittleEndian)...),
 			want:     sourcebom.BOM + "const s = '日本😀';\n",
 		},
 		{
-			name:     "utf-16be sourcebom.BOM",
+			name:     "utf-16be BOM",
 			fileName: "utf16be.ts",
 			raw:      append([]byte{0xFE, 0xFF}, encodeTestUTF16("const s = '日本';\n", binary.BigEndian)...),
 			want:     sourcebom.BOM + "const s = '日本';\n",
@@ -1107,46 +1002,6 @@ func TestReadDiskFileWithBOM(t *testing.T) {
 		}()
 		ReadDiskFileWithBOM("relative/file.ts")
 	})
-}
-
-type realpathCountingTestFS struct {
-	vfs.FS
-	realpathCalls int
-}
-
-func (f *realpathCountingTestFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
-	f.realpathCalls++
-	return f.FS.Realpath(path)
-}
-
-func TestOverlayVFS_EmptyOverlaySkipsRealpath(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	diskPath := writeTestFile(t, dir, "disk.ts", []byte("export const x = 1;\n"))
-	rootedFile := tspath.RootedFilePathFromAbsolute(diskPath)
-	counter := &realpathCountingTestFS{FS: osvfs.FS()}
-	files := map[string]string{}
-	overlay := hostfs.NewOverlayVFS(counter, files)
-
-	if !overlay.FileExists(rootedFile) {
-		t.Fatalf("FileExists(%q) = false, want true", diskPath)
-	}
-	if overlay.Stat(rootedFile.AsPath()) == nil {
-		t.Fatalf("Stat(%q) = nil, want FileInfo", diskPath)
-	}
-	if got, ok := overlay.ReadFile(rootedFile); !ok || got != "export const x = 1;\n" {
-		t.Fatalf("ReadFile(%q) = (%q, %v), want disk content", diskPath, got, ok)
-	}
-	if counter.realpathCalls != 0 {
-		t.Fatalf("empty overlay Realpath calls = %d, want 0", counter.realpathCalls)
-	}
-
-	// Mutating the caller's map after construction must still be observed live.
-	files[diskPath] = "export const x = 2;\n"
-	if got, ok := overlay.ReadFile(rootedFile); !ok || got != "export const x = 2;\n" {
-		t.Fatalf("ReadFile(%q) after live insert = (%q, %v), want virtual content", diskPath, got, ok)
-	}
 }
 
 func TestBOMTrackingDiskFSConcurrentShardedReadsAndInvalidation(t *testing.T) {
@@ -2768,117 +2623,138 @@ func TestBundledFSShortCircuitsDoubleWrap(t *testing.T) {
 	}
 }
 
-func TestSingleFlightQueryNilInterfaceAndWaitGroupResult(t *testing.T) {
+func TestZeroValueCachedAndBundledBOMSourceFSNilSafety(t *testing.T) {
 	t.Parallel()
 
-	t.Run("nil error interface first cached and concurrent", func(t *testing.T) {
+	dir := t.TempDir()
+	diskFile := writeTestFile(t, dir, "file.ts", []byte("export const x = 1;\n"))
+	markedFile := writeTestFile(t, dir, "marked.ts", []byte(sourcebom.BOM+"export const y = 2;\n"))
+	rootedDir := tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(dir))
+	rootedFile := tspath.RootedFilePathFromAbsolute(diskFile)
+	rootedPath := rootedFile.AsPath()
+
+	t.Run("typed-nil and zero-value cachedBOMSourceFS", func(t *testing.T) {
 		t.Parallel()
-
-		var cache sync.Map
-		var calls atomic.Int32
-		entered := make(chan struct{})
-		release := make(chan struct{})
-
-		query := func(k string) error {
-			if calls.Add(1) == 1 {
-				close(entered)
-				<-release
-			}
-			return nil
-		}
-
-		const workers = 8
-		errs := make([]error, workers)
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs[0] = hostfs.SingleFlightQuery(&cache, "nil-err", strings.Clone, query)
-		}()
-		<-entered
-
-		for i := 1; i < workers; i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				errs[idx] = hostfs.SingleFlightQuery(&cache, "nil-err", strings.Clone, query)
-			}(i)
-		}
-		close(release)
-		wg.Wait()
-
-		for i, err := range errs {
-			if err != nil {
-				t.Fatalf("concurrent worker %d got %v, want nil", i, err)
-			}
-		}
-		// Cached fast-path hit returning nil interface must not panic.
-		if err := hostfs.SingleFlightQuery(&cache, "nil-err", strings.Clone, query); err != nil {
-			t.Fatalf("cached nil error lookup got %v, want nil", err)
-		}
-		if got := calls.Load(); got != 1 {
-			t.Fatalf("nil error query calls = %d, want 1", got)
-		}
-
-		// Non-nil interface value also round-trips cleanly.
-		sentinel := errors.New("sentinel")
-		var errCalls atomic.Int32
-		for range 2 {
-			got := hostfs.SingleFlightQuery(&cache, "non-nil-err", strings.Clone, func(string) error {
-				errCalls.Add(1)
-				return sentinel
+		for _, tc := range []struct {
+			name string
+			fs   *cachedBOMSourceFS
+		}{
+			{name: "typed-nil", fs: (*cachedBOMSourceFS)(nil)},
+			{name: "zero-value", fs: &cachedBOMSourceFS{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if got := tc.fs.Realpath(rootedPath); got != rootedPath {
+					t.Fatalf("%s.Realpath(%q) = %q, want %q", tc.name, rootedPath, got, rootedPath)
+				}
+				if got := tc.fs.Stat(rootedPath); got != nil {
+					t.Fatalf("%s.Stat(%q) = %v, want nil", tc.name, rootedPath, got)
+				}
+				if tc.fs.FileExists(rootedFile) {
+					t.Fatalf("%s.FileExists(%q) = true, want false", tc.name, rootedFile)
+				}
+				if tc.fs.DirectoryExists(rootedDir) {
+					t.Fatalf("%s.DirectoryExists(%q) = true, want false", tc.name, rootedDir)
+				}
+				if entries := tc.fs.GetAccessibleEntriesWithCompleteness(rootedDir); entries.Complete || len(entries.Files) != 0 || len(entries.Directories) != 0 {
+					t.Fatalf("%s.GetAccessibleEntriesWithCompleteness = %+v, want empty", tc.name, entries)
+				}
+				if _, ok := tc.fs.CachedAccessibleEntriesWithCompleteness(rootedDir, hostfs.CachedDirectoryEntriesProbe{}); ok {
+					t.Fatalf("%s.CachedAccessibleEntriesWithCompleteness = hit, want miss", tc.name)
+				}
+				// BOM-marked disk file proves ReadSourceBOM does not fall through to os.Open.
+				if has, err := tc.fs.ReadSourceBOM(markedFile); has || err != nil {
+					t.Fatalf("%s.ReadSourceBOM(markedFile) = (%v, %v), want (false, nil)", tc.name, has, err)
+				}
 			})
-			if !errors.Is(got, sentinel) {
-				t.Fatalf("non-nil error lookup = %v, want %v", got, sentinel)
-			}
-		}
-		if got := errCalls.Load(); got != 1 {
-			t.Fatalf("non-nil error query calls = %d, want 1", got)
 		}
 	})
 
-	t.Run("*sync.WaitGroup result does not collide with pending flight", func(t *testing.T) {
+	t.Run("uninitialized generations with backing FS", func(t *testing.T) {
 		t.Parallel()
-
-		var cache sync.Map
-		var calls atomic.Int32
-		// Keep count > 0 on the returned WaitGroup so mistaking it for an
-		// in-flight marker and calling Wait() would deadlock immediately.
-		returnedWG := new(sync.WaitGroup)
-		returnedWG.Add(1)
-		defer returnedWG.Done()
-
-		first := hostfs.SingleFlightQuery(&cache, "wg-key", strings.Clone, func(string) *sync.WaitGroup {
-			calls.Add(1)
-			return returnedWG
-		})
-		if first != returnedWG {
-			t.Fatalf("first *sync.WaitGroup lookup = %p, want %p", first, returnedWG)
-		}
-		second := hostfs.SingleFlightQuery(&cache, "wg-key", strings.Clone, func(string) *sync.WaitGroup {
-			calls.Add(1)
-			return new(sync.WaitGroup)
-		})
-		if second != returnedWG {
-			t.Fatalf("cached *sync.WaitGroup lookup = %p, want %p", second, returnedWG)
-		}
-		if got := calls.Load(); got != 1 {
-			t.Fatalf("*sync.WaitGroup query calls = %d, want 1", got)
-		}
-
-		// Typed-nil *sync.WaitGroup also caches without panicking or colliding.
-		var nilWGCalls atomic.Int32
-		for range 2 {
-			got := hostfs.SingleFlightQuery(&cache, "nil-wg-key", strings.Clone, func(string) *sync.WaitGroup {
-				nilWGCalls.Add(1)
-				return nil
+		for _, tc := range []struct {
+			name                 string
+			unifyStat            bool
+			hierarchicalRealpath bool
+		}{
+			{name: "unifyStat-hierarchical", unifyStat: true, hierarchicalRealpath: true},
+			{name: "non-unifyStat", unifyStat: false, hierarchicalRealpath: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				f := &cachedBOMSourceFS{
+					FS:                   osvfs.FS(),
+					unifyStat:            tc.unifyStat,
+					hierarchicalRealpath: tc.hierarchicalRealpath,
+				}
+				if got := f.Realpath(rootedPath); got == "" {
+					t.Fatal("Realpath returned empty path")
+				}
+				if info := f.Stat(rootedPath); info == nil || info.IsDir() {
+					t.Fatalf("Stat(%q) = %v, want non-dir FileInfo", rootedPath, info)
+				}
+				if !f.FileExists(rootedFile) {
+					t.Fatalf("FileExists(%q) = false, want true", rootedFile)
+				}
+				if !f.DirectoryExists(rootedDir) {
+					t.Fatalf("DirectoryExists(%q) = false, want true", rootedDir)
+				}
+				entries := f.GetAccessibleEntriesWithCompleteness(rootedDir)
+				if !entries.IsComplete() || !slices.Contains(entries.Files, "file.ts") {
+					t.Fatalf("GetAccessibleEntriesWithCompleteness = %+v, want complete listing containing file.ts", entries)
+				}
+				if _, ok := f.CachedAccessibleEntriesWithCompleteness(rootedDir, hostfs.CachedDirectoryEntriesProbe{}); ok {
+					t.Fatal("CachedAccessibleEntriesWithCompleteness = hit before reset, want miss")
+				}
 			})
-			if got != nil {
-				t.Fatalf("nil *sync.WaitGroup lookup = %p, want nil", got)
-			}
 		}
-		if got := nilWGCalls.Load(); got != 1 {
-			t.Fatalf("nil *sync.WaitGroup query calls = %d, want 1", got)
+
+		// Direct nil receiver guards on generation helpers.
+		var nilPaths *cachedPathGeneration
+		if got, ok := nilPaths.loadCompleted(rootedPath); ok || got != "" {
+			t.Fatalf("nilPaths.loadCompleted = (%q, %v), want (\"\", false)", got, ok)
+		}
+		if got := nilPaths.query(rootedPath, nil); got != rootedPath {
+			t.Fatalf("nilPaths.query(nil fn) = %q, want %q", got, rootedPath)
+		}
+		var nilMeta *cachedMetadataGeneration
+		if got := nilMeta.stat(nil, rootedPath); got != nil {
+			t.Fatalf("nilMeta.stat(nil base) = %v, want nil", got)
+		}
+		if got := nilMeta.stat(osvfs.FS(), rootedPath); got == nil {
+			t.Fatal("nilMeta.stat(osvfs) = nil, want FileInfo")
+		}
+		if entries, ok := nilMeta.loadCompletedEntries(rootedDir); ok || entries.Complete {
+			t.Fatalf("nilMeta.loadCompletedEntries = (%+v, %v), want empty false", entries, ok)
+		}
+	})
+
+	t.Run("typed-nil and zero-value bundledBOMSourceFS", func(t *testing.T) {
+		t.Parallel()
+		bundledDir := bundled.LibPath()
+		for _, tc := range []struct {
+			name string
+			fs   *bundledBOMSourceFS
+		}{
+			{name: "typed-nil", fs: (*bundledBOMSourceFS)(nil)},
+			{name: "zero-value", fs: &bundledBOMSourceFS{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if entries := tc.fs.GetAccessibleEntriesWithCompleteness(bundledDir); entries.Complete || len(entries.Files) != 0 || len(entries.Directories) != 0 {
+					t.Fatalf("%s.GetAccessibleEntriesWithCompleteness(bundled) = %+v, want empty", tc.name, entries)
+				}
+				if entries := tc.fs.GetAccessibleEntriesWithCompleteness(rootedDir); entries.Complete || len(entries.Files) != 0 || len(entries.Directories) != 0 {
+					t.Fatalf("%s.GetAccessibleEntriesWithCompleteness(disk) = %+v, want empty", tc.name, entries)
+				}
+				if has, err := tc.fs.ReadSourceBOM(bundledDir.AsString()); has || err != nil {
+					t.Fatalf("%s.ReadSourceBOM(bundled) = (%v, %v), want (false, nil)", tc.name, has, err)
+				}
+				// BOM-marked disk file proves ReadSourceBOM does not fall through to os.Open.
+				if has, err := tc.fs.ReadSourceBOM(markedFile); has || err != nil {
+					t.Fatalf("%s.ReadSourceBOM(markedFile) = (%v, %v), want (false, nil)", tc.name, has, err)
+				}
+			})
 		}
 	})
 }

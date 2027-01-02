@@ -800,7 +800,7 @@ func (fi *overlayVFSFileInfo) Type() fs.FileMode {
 }
 
 // NewVirtualFileInfo constructs a vfs.FileInfo for a resolved virtual file
-// whose raw contents (including any leading UTF-8 sourcebom.BOM) are already known.
+// whose raw contents (including any leading UTF-8 BOM) are already known.
 func NewVirtualFileInfo(path string, rawContent string) vfs.FileInfo {
 	return &overlayVFSFileInfo{
 		name: path,

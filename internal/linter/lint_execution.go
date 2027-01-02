@@ -828,7 +828,7 @@ func programCheckerHint(source *program.Program) int {
 			return hint
 		}
 	}
-	checkers := 4
+	checkers := program.DefaultMaxCheckers
 	if configured := source.Options().Checkers; configured != nil {
 		checkers = max(1, *configured)
 	}
@@ -840,7 +840,7 @@ const (
 	// 8 GiB / unknown-memory hosts. computeProgramSchedulingLimits delegates to
 	// budget.MaxConcurrentProgramsForResources to scale down to 2 on constrained
 	// containers (<= 4 GiB) and grow smoothly on higher-RAM multi-core hosts.
-	maxAdmittedPrograms = 4
+	maxAdmittedPrograms = budget.DefaultMaxConcurrentPrograms
 
 	// thinRootBuildHeadroomUnit estimates the unmeasured transitive graph
 	// expansion headroom (in file-equivalent memory units) required per

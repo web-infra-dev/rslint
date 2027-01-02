@@ -436,7 +436,7 @@ func NewRightSizedCheckerPoolFactoryWithMemoryCache(
 		// the checker count is already predetermined (single-threaded, explicit
 		// Checkers override, GOMAXPROCS<=1, or <=1 target file).
 		if !raw.SingleThreaded() && (opts == nil || opts.Checkers == nil) && gomaxprocs > 1 && targetCount > 1 && len(files) > 1 {
-			graphWeight = sumFileSyntaxWeight(files)
+			graphWeight = program.SumFileSyntaxWeight(files)
 			hasGraphWeight = true
 			targetWeight, targetStats = collectDirectTargetSyntaxWeight(raw, transferred, targetCount)
 		}
@@ -507,7 +507,7 @@ func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 				if sf == nil {
 					continue
 				}
-				w := fileSyntaxWeight(sf)
+				w := program.FileSyntaxWeight(sf)
 				graphWeight += w
 				if raw.IsSourceFileDefaultLibrary(sf.PathKey()) {
 					if !raw.SkipTypeChecking(sf, false) {
@@ -618,10 +618,11 @@ func newReclaimableCheckerPool(
 }
 
 // CachedGraphWeight returns the memoized program syntax-graph weight, computing
-// and storing sumFileSyntaxWeight(files) outside initMu if not yet cached.
-func (p *reclaimableCheckerPool) CachedGraphWeight(files []*ast.SourceFile) int64 {
-	if p == nil {
-		return sumFileSyntaxWeight(files)
+// and storing program.SumFileSyntaxWeight(p.program.SourceFiles()) outside
+// initMu if not yet cached.
+func (p *reclaimableCheckerPool) CachedGraphWeight() int64 {
+	if p == nil || p.program == nil {
+		return 0
 	}
 	p.initMu.Lock()
 	if p.hasGraphWeight {
@@ -631,7 +632,7 @@ func (p *reclaimableCheckerPool) CachedGraphWeight(files []*ast.SourceFile) int6
 	}
 	p.initMu.Unlock()
 
-	weight := sumFileSyntaxWeight(files)
+	weight := program.SumFileSyntaxWeight(p.program.SourceFiles())
 	p.initMu.Lock()
 	if !p.hasGraphWeight {
 		p.graphWeight = weight
@@ -657,7 +658,7 @@ func (p *reclaimableCheckerPool) ConfigureBoundTargets(targetCount int, targetPa
 	if !p.program.SingleThreaded() && (opts == nil || opts.Checkers == nil) && gomaxprocs > 1 && len(files) > 1 {
 		needGraphWeight := targetCount > 1 || (p.fullProgram && p.minDemand > 1)
 		if needGraphWeight && !p.hasGraphWeight {
-			p.graphWeight = sumFileSyntaxWeight(files)
+			p.graphWeight = program.SumFileSyntaxWeight(files)
 			p.hasGraphWeight = true
 		}
 		if targetCount > 1 {
@@ -1232,14 +1233,6 @@ func resolveTargetSourceFiles(raw *compiler.Program, files []*ast.SourceFile, ta
 	return targetFiles
 }
 
-func fileSyntaxWeight(file *ast.SourceFile) int64 {
-	return program.FileSyntaxWeight(file)
-}
-
-func sumFileSyntaxWeight(files []*ast.SourceFile) int64 {
-	return program.SumFileSyntaxWeight(files)
-}
-
 // collectDirectTargetSyntaxWeight sums syntax weight and tracks the top
 // skewCapTopK weights for targetPaths using only direct SourceFile path
 // lookups, avoiding canonical Realpath scans over unselected program
@@ -1285,7 +1278,7 @@ func collectDirectTargetSyntaxWeight(raw *compiler.Program, targetPaths []string
 			}
 			seen[sf] = struct{}{}
 		}
-		w := fileSyntaxWeight(sf)
+		w := program.FileSyntaxWeight(sf)
 		total += w
 		stats.add(w)
 	}

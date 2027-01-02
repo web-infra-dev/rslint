@@ -21,7 +21,6 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
 	"gotest.tools/v3/assert"
@@ -143,13 +142,13 @@ func ResolveTestCaseOptions(t *testing.T, r *rule.Rule, rawOptions any) []any {
 
 // resolveTestCaseGlobals normalizes a test case's ESLint-authored globals the
 // way the config loader normalizes `languageOptions.globals`.
-func resolveTestCaseGlobals(t *testing.T, rawGlobals map[string]any) map[string]utils.GlobalAccess {
+func resolveTestCaseGlobals(t *testing.T, rawGlobals map[string]any) map[string]rule.GlobalAccess {
 	if len(rawGlobals) == 0 {
 		return nil
 	}
-	globals := make(map[string]utils.GlobalAccess, len(rawGlobals))
+	globals := make(map[string]rule.GlobalAccess, len(rawGlobals))
 	for name, value := range rawGlobals {
-		access, ok := utils.NormalizeGlobalAccess(value)
+		access, ok := rule.NormalizeGlobalAccess(value)
 		if !ok {
 			t.Fatalf("test case global %q has invalid access %#v; expected \"readonly\", \"writable\", or \"off\"", name, value)
 		}

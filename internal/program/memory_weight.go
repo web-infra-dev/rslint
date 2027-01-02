@@ -9,7 +9,6 @@ const (
 	SourceFileWeightUnitEighths = 8
 
 	declarationSyntaxWeightPerEighth = 500
-	declarationTextWeightDivisor     = 100
 )
 
 // ExternalDeclarationWeightEighths returns the fixed-point memory weight (in
@@ -24,7 +23,7 @@ func ExternalDeclarationWeightEighths(sf *ast.SourceFile) int {
 	if !sf.IsDeclarationFile {
 		return SourceFileWeightUnitEighths
 	}
-	syntaxWeight := max(0, sf.NodeCount) + len(sf.Text())/declarationTextWeightDivisor
+	syntaxWeight := max(0, sf.NodeCount) + len(sf.Text())/SyntaxTextWeightDivisor
 	return 1 + (syntaxWeight+declarationSyntaxWeightPerEighth/2)/declarationSyntaxWeightPerEighth
 }
 

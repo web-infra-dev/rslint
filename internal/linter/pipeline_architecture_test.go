@@ -116,6 +116,7 @@ func prohibitedPipelineDependency(importPath string) bool {
 		importPath == "github.com/web-infra-dev/rslint/internal/output" ||
 		importPath == "github.com/web-infra-dev/rslint/internal/program/checkerpool" ||
 		importPath == "github.com/web-infra-dev/rslint/internal/program/loader" ||
+		importPath == "github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs" ||
 		importPath == "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis" ||
 		importPath == "github.com/web-infra-dev/rslint/internal/utils/cfg" ||
 		importPath == "github.com/web-infra-dev/rslint/internal/utils/identifiersafety" ||

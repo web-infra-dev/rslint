@@ -16,11 +16,12 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/extendedconfig"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
+	"github.com/web-infra-dev/rslint/internal/utils/singleflight"
+	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 )
 
 // buildContext owns the services shared by every TypeScript Program
@@ -201,7 +202,7 @@ func (p *overlayProbe) hasVirtualFile(path string) bool {
 	if !p.hasEntries() || path == "" {
 		return false
 	}
-	return hostfs.SingleFlightQuery(&p.touchedPaths, path, strings.Clone, p.overlay.HasVirtualFile)
+	return singleflight.Query(&p.touchedPaths, path, strings.Clone, p.overlay.HasVirtualFile)
 }
 
 func (p *overlayProbe) reset() {
@@ -1211,10 +1212,10 @@ func (f *programMetadataState) read(fileName tspath.RootedFilePath) (string, boo
 }
 
 // ReadSourceBOM forwards to the wrapped VFS. Embedding vfs.FS promotes only
-// that interface's methods, so this layer has to pass [BOMSource] through by
+// that interface's methods, so this layer has to pass [sourcebom.BOMSource] through by
 // hand or every overlay identity below it becomes invisible.
 func (f *programSourceFS) ReadSourceBOM(path string) (bool, error) {
-	return utils.ReadSourceBOM(f.FS, path)
+	return sourcebom.ReadSourceBOM(f.FS, path)
 }
 
 func completedProgramMetadataRead(value any) (string, bool) {

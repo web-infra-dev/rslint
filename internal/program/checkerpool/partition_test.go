@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
@@ -144,8 +145,8 @@ func TestComputeBucketImportFanoutWeights(t *testing.T) {
 			idxD = i
 		}
 	}
-	if out[idxA] != fileSyntaxWeight(files[idxA]) {
-		t.Fatalf("zero-import file weight = %d, want base syntax weight %d", out[idxA], fileSyntaxWeight(files[idxA]))
+	if out[idxA] != program.FileSyntaxWeight(files[idxA]) {
+		t.Fatalf("zero-import file weight = %d, want base syntax weight %d", out[idxA], program.FileSyntaxWeight(files[idxA]))
 	}
 	if out[idxC] <= out[idxB] || out[idxB] <= out[idxA] {
 		t.Fatalf("expected import-fanout weights c(%d) > b(%d) > a(%d)", out[idxC], out[idxB], out[idxA])
@@ -156,7 +157,7 @@ func TestComputeBucketImportFanoutWeights(t *testing.T) {
 	outSyntaxOnly := make([]int64, len(files))
 	computeBucketVertexWeights(files, indices, 2, 1, false, outSyntaxOnly)
 	for i, sf := range files {
-		if want := fileSyntaxWeight(sf); outSyntaxOnly[i] != want {
+		if want := program.FileSyntaxWeight(sf); outSyntaxOnly[i] != want {
 			t.Fatalf("syntax-only weight[%d] = %d, want %d", i, outSyntaxOnly[i], want)
 		}
 	}
@@ -164,11 +165,11 @@ func TestComputeBucketImportFanoutWeights(t *testing.T) {
 	// Verify sourceMultiplier applies to non-declaration files before import normalization.
 	outScaled := make([]int64, len(files))
 	computeBucketVertexWeights(files, indices, 2, fennelSourceFileWeightMultiplier, true, outScaled)
-	if outScaled[idxD] != fileSyntaxWeight(files[idxD]) {
-		t.Fatalf("declaration file weight should not be multiplied: got %d, want %d", outScaled[idxD], fileSyntaxWeight(files[idxD]))
+	if outScaled[idxD] != program.FileSyntaxWeight(files[idxD]) {
+		t.Fatalf("declaration file weight should not be multiplied: got %d, want %d", outScaled[idxD], program.FileSyntaxWeight(files[idxD]))
 	}
-	if outScaled[idxA] != fileSyntaxWeight(files[idxA])*fennelSourceFileWeightMultiplier {
-		t.Fatalf("source file weight = %d, want %dx base %d", outScaled[idxA], fennelSourceFileWeightMultiplier, fileSyntaxWeight(files[idxA])*fennelSourceFileWeightMultiplier)
+	if outScaled[idxA] != program.FileSyntaxWeight(files[idxA])*fennelSourceFileWeightMultiplier {
+		t.Fatalf("source file weight = %d, want %dx base %d", outScaled[idxA], fennelSourceFileWeightMultiplier, program.FileSyntaxWeight(files[idxA])*fennelSourceFileWeightMultiplier)
 	}
 	if outScaled[idxC] <= out[idxC] {
 		t.Fatalf("expected sourceMultiplier to increase normalized import weight for c: %d <= %d", outScaled[idxC], out[idxC])
