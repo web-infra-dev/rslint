@@ -734,65 +734,103 @@ func TestDetectChangesActionGoMode(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			goFiles := []string{}
-			externalInputs := false
-			for _, file := range tc.files {
-				if matchFilterEvery(t, filters["go"], file) {
-					goFiles = append(goFiles, file)
-				}
-				if matchFilterEvery(t, filters["go_test_protocol"], file) ||
-					matchFilterEvery(t, filters["go_test_fixtures"], file) {
-					externalInputs = true
-				}
-			}
-			goFilesJSON, err := json.Marshal(goFiles)
-			if err != nil {
-				t.Fatalf("marshal go_files: %v", err)
-			}
-
-			tmp := t.TempDir()
-			ghOut := filepath.Join(tmp, "github_output")
-			rendered := strings.ReplaceAll(
-				script,
-				"${{ steps.filter.outputs.go_files || 'null' }}",
-				string(goFilesJSON),
-			)
-			// cspell:ignore pipefail
-			cmd := exec.Command("bash", "-euo", "pipefail", "-c", rendered)
-			cmd.Env = append(os.Environ(),
-				"RUNNER_TEMP="+tmp,
-				"GITHUB_OUTPUT="+ghOut,
-				"GITHUB_EVENT_NAME="+tc.event,
-				"GITHUB_REF="+tc.ref,
-				"GITHUB_HEAD_REF="+tc.headRef,
-				"GITHUB_REF_NAME="+tc.refName,
-				"PUSH_BEFORE="+tc.pushBefore,
-				"CHANGED=true",
-				"FILE_COUNT="+strconv.Itoa(len(tc.files)),
-				"UNSUPPORTED_FILE_COUNT=0",
-				"GO_EXTERNAL_INPUTS_CHANGED="+strconv.FormatBool(externalInputs),
-				"RUST_CHANGED=false",
-			)
-			output, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("classify script failed: %v\n%s", err, output)
-			}
-
-			outBytes, err := os.ReadFile(ghOut)
-			if err != nil {
-				t.Fatalf("read GITHUB_OUTPUT: %v", err)
-			}
-			var gotMode string
-			for _, line := range strings.Split(string(outBytes), "\n") {
-				if val, ok := strings.CutPrefix(line, "mode="); ok {
-					gotMode = val
-				}
-			}
-			if gotMode != tc.wantMode {
-				t.Fatalf("mode = %q, want %q\nscript output:\n%s", gotMode, tc.wantMode, output)
+			res := runDetectChangesClassify(t, filters, script, detectChangesClassifyInput{
+				event:      tc.event,
+				ref:        tc.ref,
+				headRef:    tc.headRef,
+				refName:    tc.refName,
+				pushBefore: tc.pushBefore,
+				changed:    true,
+				files:      tc.files,
+			})
+			if res.mode != tc.wantMode {
+				t.Fatalf("mode = %q, want %q\nscript output:\n%s", res.mode, tc.wantMode, res.output)
 			}
 		})
 	}
+}
+
+type detectChangesClassifyInput struct {
+	event       string
+	ref         string
+	headRef     string
+	refName     string
+	pushBefore  string
+	changed     bool
+	rustChanged bool
+	files       []string
+}
+
+type detectChangesClassifyResult struct {
+	mode   string
+	rust   string
+	output string
+}
+
+func runDetectChangesClassify(
+	t *testing.T,
+	filters map[string][]string,
+	script string,
+	in detectChangesClassifyInput,
+) detectChangesClassifyResult {
+	t.Helper()
+	goFiles := []string{}
+	externalInputs := false
+	for _, file := range in.files {
+		if matchFilterEvery(t, filters["go"], file) {
+			goFiles = append(goFiles, file)
+		}
+		if matchFilterEvery(t, filters["go_test_protocol"], file) ||
+			matchFilterEvery(t, filters["go_test_fixtures"], file) {
+			externalInputs = true
+		}
+	}
+	goFilesJSON, err := json.Marshal(goFiles)
+	if err != nil {
+		t.Fatalf("marshal go_files: %v", err)
+	}
+
+	tmp := t.TempDir()
+	ghOut := filepath.Join(tmp, "github_output")
+	rendered := strings.ReplaceAll(
+		script,
+		"${{ steps.filter.outputs.go_files || 'null' }}",
+		string(goFilesJSON),
+	)
+	// cspell:ignore pipefail
+	cmd := exec.Command("bash", "-euo", "pipefail", "-c", rendered)
+	cmd.Env = append(os.Environ(),
+		"RUNNER_TEMP="+tmp,
+		"GITHUB_OUTPUT="+ghOut,
+		"GITHUB_EVENT_NAME="+in.event,
+		"GITHUB_REF="+in.ref,
+		"GITHUB_HEAD_REF="+in.headRef,
+		"GITHUB_REF_NAME="+in.refName,
+		"PUSH_BEFORE="+in.pushBefore,
+		"CHANGED="+strconv.FormatBool(in.changed),
+		"FILE_COUNT="+strconv.Itoa(len(in.files)),
+		"UNSUPPORTED_FILE_COUNT=0",
+		"GO_EXTERNAL_INPUTS_CHANGED="+strconv.FormatBool(externalInputs),
+		"RUST_CHANGED="+strconv.FormatBool(in.rustChanged),
+	)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("classify script failed: %v\n%s", err, output)
+	}
+
+	outBytes, err := os.ReadFile(ghOut)
+	if err != nil {
+		t.Fatalf("read GITHUB_OUTPUT: %v", err)
+	}
+	res := detectChangesClassifyResult{output: string(output)}
+	for _, line := range strings.Split(string(outBytes), "\n") {
+		if val, ok := strings.CutPrefix(line, "mode="); ok {
+			res.mode = val
+		} else if val, ok := strings.CutPrefix(line, "rust="); ok {
+			res.rust = val
+		}
+	}
+	return res
 }
 
 func TestDetectChangesActionRustFilter(t *testing.T) {
@@ -821,6 +859,8 @@ func TestDetectChangesActionRustFilter(t *testing.T) {
 		"rust_go_workspace",
 		"rust_workspace",
 		"rust_setup",
+		"rust_workflow",
+		"rust_node_workspace",
 		"rust_typescript_go",
 	}
 	for name := range filters {
@@ -871,11 +911,25 @@ func TestDetectChangesActionRustFilter(t *testing.T) {
 		{file: "Cargo.toml", wantRust: true},
 		{file: "Cargo.lock", wantRust: true},
 		{file: "typescript-go", wantRust: true},
+		// CI workflow, actions, and Node workspace manifests executed by test-rust
+		{file: ".github/workflows/ci.yml", wantRust: true},
 		{file: ".github/actions/setup-rust/action.yml", wantRust: true},
+		{file: ".github/actions/detect-changes/action.yml", wantRust: true},
+		{file: ".github/actions/checkout-typescript-go/action.yml", wantRust: true},
+		{file: ".github/actions/setup-go/action.yml", wantRust: true},
+		{file: ".github/actions/setup-node/action.yml", wantRust: true},
+		{file: "package.json", wantRust: true},
+		{file: "pnpm-lock.yaml", wantRust: true},
+		{file: "pnpm-workspace.yaml", wantRust: true},
+		{file: ".node-version", wantRust: true},
 		// Doc exclusions within Rust-watched trees
 		{file: "crates/tsgo-client/README.md", wantRust: false},
 		{file: "internal/utils/sourcebom/README.md", wantRust: false},
 		{file: ".github/actions/setup-rust/README.md", wantRust: false},
+		{file: ".github/actions/setup-go/README.md", wantRust: false},
+		// Unrelated workflows/actions not executed by test-rust
+		{file: ".github/workflows/release.yml", wantRust: false},
+		{file: ".github/actions/test-go/action.yml", wantRust: false},
 		// cmd/tsgo's only rslint Go transitive dependencies
 		{file: "internal/utils/hostfs/overlay_vfs.go", wantRust: true},
 		{file: "internal/utils/hostfs/create_program.go", wantRust: true},
@@ -898,5 +952,207 @@ func TestDetectChangesActionRustFilter(t *testing.T) {
 		if got := matchesRust(tc.file); got != tc.wantRust {
 			t.Errorf("matchesRust(%q) = %v, want %v", tc.file, got, tc.wantRust)
 		}
+	}
+}
+
+func TestDetectChangesActionChangedAndRustOutput(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available")
+	}
+
+	filters, script := parseDetectChangesAction(t)
+	var rustFilterNames []string
+	for name := range filters {
+		if strings.HasPrefix(name, "rust_") {
+			rustFilterNames = append(rustFilterNames, name)
+		}
+	}
+	slices.Sort(rustFilterNames)
+
+	changedFilterCases := []struct {
+		file        string
+		wantChanged bool
+	}{
+		// Website code and JSON imported by Node tests or linted in Dogfooding
+		{file: "website/plugin-rule-manifest.ts", wantChanged: true},
+		{file: "website/theme/plugin-registry.ts", wantChanged: true},
+		{file: "website/releases.ts", wantChanged: true},
+		{file: "website/releases.json", wantChanged: true},
+		{file: "website/theme/components/Hero.tsx", wantChanged: true},
+		{file: "website/rstack.config.ts", wantChanged: true},
+		{file: "website/postcss.config.js", wantChanged: true},
+		// Website docs, nav, translations, styles, and static assets stay excluded
+		{file: "website/docs/en/guide/getting-started.md", wantChanged: false},
+		{file: "website/docs/en/rules/eslint/no-var.mdx", wantChanged: false},
+		{file: "website/docs/en/guide/_meta.json", wantChanged: false},
+		{file: "website/docs/en/_nav.json", wantChanged: false},
+		{file: "website/i18n.json", wantChanged: false},
+		{file: "website/styles/index.css", wantChanged: false},
+		{file: "website/theme/index.scss", wantChanged: false},
+		{file: "website/public/logo.svg", wantChanged: false},
+		{file: "website/docs/public/banner.png", wantChanged: false},
+		// .agents/skills scripts are linted by Dogfooding; skill docs stay excluded
+		{file: ".agents/skills/port-rule/scripts/search_rule.mjs", wantChanged: true},
+		{file: ".agents/skills/port-rule/SKILL.md", wantChanged: false},
+		{file: "README.md", wantChanged: false},
+		{file: "cspell/dictionary.txt", wantChanged: false},
+	}
+	for _, tc := range changedFilterCases {
+		if got := matchFilterEvery(t, filters["changed"], tc.file); got != tc.wantChanged {
+			t.Errorf("changed filter(%q) = %v, want %v", tc.file, got, tc.wantChanged)
+		}
+	}
+
+	const validBefore = "1111111111111111111111111111111111111111"
+	e2eTests := []struct {
+		name        string
+		event       string
+		ref         string
+		headRef     string
+		refName     string
+		pushBefore  string
+		files       []string
+		wantChanged bool
+		wantMode    string
+		wantRust    string
+	}{
+		{
+			name:        "PR editing website TS code sets changed=true, skips Go and Rust",
+			event:       "pull_request",
+			ref:         "refs/pull/1/merge",
+			headRef:     "fix/website-manifest",
+			files:       []string{"website/plugin-rule-manifest.ts"},
+			wantChanged: true,
+			wantMode:    "skip",
+			wantRust:    "false",
+		},
+		{
+			name:        "PR editing website releases.json sets changed=true, skips Go and Rust",
+			event:       "pull_request",
+			ref:         "refs/pull/1/merge",
+			headRef:     "chore/releases-json",
+			files:       []string{"website/releases.json"},
+			wantChanged: true,
+			wantMode:    "skip",
+			wantRust:    "false",
+		},
+		{
+			name:        "PR editing .agents/skills script sets changed=true, skips Go and Rust",
+			event:       "pull_request",
+			ref:         "refs/pull/1/merge",
+			headRef:     "fix/skill-script",
+			files:       []string{".agents/skills/port-rule/scripts/search_rule.mjs"},
+			wantChanged: true,
+			wantMode:    "skip",
+			wantRust:    "false",
+		},
+		{
+			name:        "PR editing only website docs and SKILL.md sets changed=false, skips Go and Rust",
+			event:       "pull_request",
+			ref:         "refs/pull/1/merge",
+			headRef:     "docs/update",
+			files:       []string{"website/docs/en/guide/start.md", ".agents/skills/port-rule/SKILL.md"},
+			wantChanged: false,
+			wantMode:    "skip",
+			wantRust:    "false",
+		},
+		{
+			name:        "PR editing ci.yml enables Rust and full Go",
+			event:       "pull_request",
+			ref:         "refs/pull/1/merge",
+			headRef:     "ci/update",
+			files:       []string{".github/workflows/ci.yml"},
+			wantChanged: true,
+			wantMode:    "full",
+			wantRust:    "true",
+		},
+		{
+			name:        "PR editing setup-go action enables Rust and full Go",
+			event:       "pull_request",
+			ref:         "refs/pull/1/merge",
+			headRef:     "ci/setup-go",
+			files:       []string{".github/actions/setup-go/action.yml"},
+			wantChanged: true,
+			wantMode:    "full",
+			wantRust:    "true",
+		},
+		{
+			name:        "PR editing pnpm-lock.yaml enables Rust and full Go",
+			event:       "pull_request",
+			ref:         "refs/pull/1/merge",
+			headRef:     "chore/deps",
+			files:       []string{"pnpm-lock.yaml"},
+			wantChanged: true,
+			wantMode:    "full",
+			wantRust:    "true",
+		},
+		{
+			name:        "PR editing unrelated JS package file skips Rust",
+			event:       "pull_request",
+			ref:         "refs/pull/1/merge",
+			headRef:     "fix/cli",
+			files:       []string{"packages/rslint/src/cli.ts"},
+			wantChanged: true,
+			wantMode:    "skip",
+			wantRust:    "false",
+		},
+		{
+			name:        "main push editing website releases.json sets changed=true and rust=true",
+			event:       "push",
+			ref:         "refs/heads/main",
+			refName:     "main",
+			pushBefore:  validBefore,
+			files:       []string{"website/releases.json"},
+			wantChanged: true,
+			wantMode:    "skip",
+			wantRust:    "true",
+		},
+		{
+			name:        "main push editing only docs keeps changed=false and rust=false",
+			event:       "push",
+			ref:         "refs/heads/main",
+			refName:     "main",
+			pushBefore:  validBefore,
+			files:       []string{"website/docs/en/guide/start.md", ".agents/skills/port-rule/SKILL.md"},
+			wantChanged: false,
+			wantMode:    "skip",
+			wantRust:    "false",
+		},
+	}
+
+	for _, tc := range e2eTests {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := false
+			rustChanged := false
+			for _, file := range tc.files {
+				if matchFilterEvery(t, filters["changed"], file) {
+					changed = true
+				}
+				for _, name := range rustFilterNames {
+					if matchFilterEvery(t, filters[name], file) {
+						rustChanged = true
+					}
+				}
+			}
+			if changed != tc.wantChanged {
+				t.Fatalf("changed = %v, want %v (files=%v)", changed, tc.wantChanged, tc.files)
+			}
+			res := runDetectChangesClassify(t, filters, script, detectChangesClassifyInput{
+				event:       tc.event,
+				ref:         tc.ref,
+				headRef:     tc.headRef,
+				refName:     tc.refName,
+				pushBefore:  tc.pushBefore,
+				changed:     changed,
+				rustChanged: rustChanged,
+				files:       tc.files,
+			})
+			if res.mode != tc.wantMode || res.rust != tc.wantRust {
+				t.Fatalf("mode=%q rust=%q, want mode=%q rust=%q\nscript output:\n%s", res.mode, res.rust, tc.wantMode, tc.wantRust, res.output)
+			}
+		})
 	}
 }

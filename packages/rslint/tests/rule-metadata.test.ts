@@ -6,7 +6,10 @@ import { execFileSync } from 'node:child_process';
 import ts from 'typescript';
 import { compileRuleOptionTypes } from '../plugins/generate-rule-option-types.js';
 import { writeRuleDocsToDir } from '../../../website/plugin-rule-manifest.js';
-import { buildManifest } from '../../../scripts/gen-rule-manifest.js';
+import {
+  buildManifest,
+  getObjectSkipCases,
+} from '../../../scripts/gen-rule-manifest.js';
 import {
   getCurrentRuleIds,
   getRuleIdsAtRef,
@@ -307,5 +310,104 @@ const invalid: RulesRecord = {
     expect(compareVersions('7.1', '7.0.2')).toBeGreaterThan(0);
     expect(compareVersions('7.1', '7.1.0')).toBe(0);
     expect(compareVersions('7.1', '7.1.1')).toBeLessThan(0);
+  });
+
+  test('gen-rule-manifest detects boolean and string-reason skip properties without matching fixtures or comments', () => {
+    const content = [
+      '// skip: "commented out"',
+      '/* skip: true */',
+      'const cases = [',
+      '  {',
+      '    code: "const obj = { skip: \'inside string\', flag: true };",',
+      '    skip: true,',
+      '  },',
+      '  {',
+      "    code: `const x = { skip: 'inside template' };`,",
+      "    skip: 'TypeScript-Go doesn\\'t support Flow syntax.',",
+      '  },',
+      '  {',
+      '    code: "export foo from \'bar\';",',
+      '    skip: "TypeScript-Go does not support Babel\'s \\"export-default-from\\" proposal.",',
+      '  },',
+      '  {',
+      '    code: "a();",',
+      "    skip: `Template \\`backtick\\` and skip: 'nested' reason`,",
+      '  },',
+      '  {',
+      '    code: "b();",',
+      '    skip: `Dynamic ${reason} skip`,',
+      '  },',
+      '  {',
+      '    code: "b2();",',
+      "    skip: `Outer ${`inner`} with skip: 'ignored'`,",
+      '  },',
+      '  { code: "c();", skip: \'\' },',
+      '  { code: "d();", skip: "   " },',
+      '  { code: "e();", skip: false },',
+      '  { code: "f();", skip: dynamicFlag },',
+      '  { code: "foo()", settings: { skip: "tests" } },',
+      '  { code: "bar()", options: [{ skip: "option-value" }] },',
+      '  { code: "fn()", options: (root) => [{ skip: "tests" }] },',
+      '  { code: "baz()", languageOptions: { globals: { skip: true } } },',
+      '  { code: cond ? obj.skip : "not a skip prop" },',
+      '];',
+      'const one = { code: "foo()", skip: true };',
+      'ruleTester.run("sample", {',
+      '  valid: [...cases, one],',
+      '  invalid: [],',
+      '});',
+      'const suites = {',
+      '  js: {',
+      '    valid: [{ code: "foo()", skip: true }],',
+      '    invalid: [],',
+      '  },',
+      '};',
+      'const skippedInvalidCases = [{ code: "x()", skip: "loop skip reason" }];',
+      'for (const item of skippedInvalidCases) {',
+      '  checkSkip(item);',
+      '  test.skip(`${item.skip}`, () => {});',
+      '}',
+    ].join('\n');
+
+    expect(
+      getObjectSkipCases(content, 'packages/rslint-test-tools/tests/sample.ts'),
+    ).toEqual([
+      {
+        name: 'Skipped test case at line 6',
+        url: 'packages/rslint-test-tools/tests/sample.ts#L6',
+      },
+      {
+        name: "TypeScript-Go doesn't support Flow syntax.",
+        url: 'packages/rslint-test-tools/tests/sample.ts#L10',
+      },
+      {
+        name: 'TypeScript-Go does not support Babel\'s "export-default-from" proposal.',
+        url: 'packages/rslint-test-tools/tests/sample.ts#L14',
+      },
+      {
+        name: "Template `backtick` and skip: 'nested' reason",
+        url: 'packages/rslint-test-tools/tests/sample.ts#L18',
+      },
+      {
+        name: 'Skipped test case at line 22',
+        url: 'packages/rslint-test-tools/tests/sample.ts#L22',
+      },
+      {
+        name: 'Skipped test case at line 26',
+        url: 'packages/rslint-test-tools/tests/sample.ts#L26',
+      },
+      {
+        name: 'Skipped test case at line 38',
+        url: 'packages/rslint-test-tools/tests/sample.ts#L38',
+      },
+      {
+        name: 'Skipped test case at line 45',
+        url: 'packages/rslint-test-tools/tests/sample.ts#L45',
+      },
+      {
+        name: 'loop skip reason',
+        url: 'packages/rslint-test-tools/tests/sample.ts#L49',
+      },
+    ]);
   });
 });

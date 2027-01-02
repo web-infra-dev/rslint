@@ -67,8 +67,12 @@ jobs:
           cache-name: tsgo-server-${{ matrix.node_os }}-${{ matrix.node_arch }}
 
       - name: Build tsgo server
+        # Match release.yml (CGO_ENABLED=0, -trimpath, -dwarf=false) so Linux
+        # binaries stay static and DWARF is skipped before -ldflags="-s -w".
+        env:
+          CGO_ENABLED: '0'
         run: |
-          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -ldflags="-s -w" -o ${{ matrix.node_os }}-${{ matrix.node_arch }}-tsgo-server ./cmd/tsgo
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath -gcflags=all=-dwarf=false -ldflags="-s -w" -o ${{ matrix.node_os }}-${{ matrix.node_arch }}-tsgo-server ./cmd/tsgo
 
       - name: Upload tsgo server artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

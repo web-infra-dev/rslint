@@ -423,7 +423,11 @@ export function buildDiagnostic(args: BuildDiagnosticArgs): Diagnostic | null {
             `context.report() called with a suggest option with a messageId '${messageId}', but no messages were present in the rule metadata.`,
           );
         }
-        if (!messages[messageId]) {
+        const suggestionTemplate: unknown = messages[messageId];
+        if (
+          typeof suggestionTemplate !== 'string' ||
+          suggestionTemplate.length === 0
+        ) {
           throw new TypeError(
             `context.report() called with a suggest option with a messageId '${messageId}' which is not present in the 'messages' config: ${JSON.stringify(messages, null, 2)}`,
           );

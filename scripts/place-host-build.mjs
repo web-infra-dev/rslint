@@ -9,7 +9,7 @@
  * In prod the same files arrive via `npm install` (one platform package, filtered
  * by os/cpu/libc) / CI's move-artifacts. Here we just fill the host one.
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,9 +28,14 @@ function isMusl() {
     // fall through to the ldd --version check below
   }
   try {
-    return execFileSync('ldd', ['--version'], { encoding: 'utf8' }).includes(
-      'musl',
-    );
+    // musl's `ldd --version` prints to stderr and exits with status 1, so pipe
+    // both streams via spawnSync instead of execFileSync (which throws on exit 1).
+    const result = spawnSync('ldd', ['--version'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
+    return output.includes('musl');
   } catch {
     return false;
   }

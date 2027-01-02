@@ -45,4 +45,13 @@ describe('decodeJsxText unit edges', () => {
   test('fast path returns the same content for entity-free input', () => {
     expect(decodeJsxText('plain text')).toBe('plain text');
   });
+
+  test('Object.prototype keys are not treated as named entities', () => {
+    expect(decodeJsxText('&toString;')).toBe('&toString;');
+    expect(decodeJsxText('&valueOf;')).toBe('&valueOf;');
+    expect(decodeJsxText('&__proto__;')).toBe('&__proto__;');
+    expect(decodeJsxText('a &toString; &amp; &valueOf; b')).toBe(
+      'a &toString; & &valueOf; b',
+    );
+  });
 });

@@ -33,12 +33,14 @@ runs:
           unsupported:
             - '(*([\s\S])[\r\n\u2028\u2029]*([\s\S]))'
           changed:
-            - '!website/**'
             - '!**/*.md'
             - '!**/*.mdx'
             - '!**/_meta.json'
             - '!**/dictionary.txt'
-            - '!.agents/skills/**'
+            - '!website/docs/**/_nav.json'
+            - '!website/i18n.json'
+            - '!website/**/*.{css,scss}'
+            - '!website/**/public/**'
           go:
             - '!{website,scripts,npm,crates,packages,.agents,.rstack,.vscode,tests}/**'
           # Non-Go files under excluded directories that Go tests read directly
@@ -52,9 +54,10 @@ runs:
           # `test-rust` builds/tests `crates/rslint-native`, `crates/tsgo-client`,
           # and `cmd/tsgo` (`@rslint/tsgo-server`), which imports only the root
           # `internal/utils/hostfs` package and transitively
-          # `internal/utils/sourcebom`, plus root Go workspace files. Keep each
-          # positive matcher in its own single-pattern filter because
-          # predicate-quantifier is 'every'.
+          # `internal/utils/sourcebom`, plus root Go/Node workspace files and
+          # the CI workflow/actions executed by `test-rust`. Keep each positive
+          # matcher in its own single-pattern filter because predicate-quantifier
+          # is 'every'.
           rust_sources:
             - '{crates,cmd/tsgo,packages/tsgo,shim,internal/utils/sourcebom}/**'
             - '!**/*.md'
@@ -70,9 +73,13 @@ runs:
           rust_workspace:
             - 'Cargo.{toml,lock}'
           rust_setup:
-            - '.github/actions/setup-rust/**'
+            - '.github/actions/{setup-rust,detect-changes,checkout-typescript-go,setup-go,setup-node}/**'
             - '!**/*.md'
             - '!**/*.mdx'
+          rust_workflow:
+            - '.github/workflows/ci.yml'
+          rust_node_workspace:
+            - '{package.json,pnpm-lock.yaml,pnpm-workspace.yaml,.node-version}'
           rust_typescript_go:
             - 'typescript-go'
     - name: Classify changes
@@ -84,7 +91,7 @@ runs:
         UNSUPPORTED_FILE_COUNT: ${{ steps.filter.outputs.unsupported_count }}
         PUSH_BEFORE: ${{ github.event.before }}
         GO_EXTERNAL_INPUTS_CHANGED: ${{ steps.filter.outputs.go_test_protocol == 'true' || steps.filter.outputs.go_test_fixtures == 'true' }}
-        RUST_CHANGED: ${{ steps.filter.outputs.rust_sources == 'true' || steps.filter.outputs.rust_hostfs_root == 'true' || steps.filter.outputs.rust_go_workspace == 'true' || steps.filter.outputs.rust_workspace == 'true' || steps.filter.outputs.rust_setup == 'true' || steps.filter.outputs.rust_typescript_go == 'true' }}
+        RUST_CHANGED: ${{ steps.filter.outputs.rust_sources == 'true' || steps.filter.outputs.rust_hostfs_root == 'true' || steps.filter.outputs.rust_go_workspace == 'true' || steps.filter.outputs.rust_workspace == 'true' || steps.filter.outputs.rust_setup == 'true' || steps.filter.outputs.rust_workflow == 'true' || steps.filter.outputs.rust_node_workspace == 'true' || steps.filter.outputs.rust_typescript_go == 'true' }}
       run: |
         # paths-filter emits one JSON line; the quoted block preserves file names
         # without putting a potentially large list in the process environment.

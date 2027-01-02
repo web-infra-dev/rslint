@@ -4,7 +4,7 @@
 // `<dir>/node_modules/aria-query`).
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 const upstream = resolve(process.argv[2] ?? '');
@@ -60,4 +60,4 @@ const dataFile = new URL(
   import.meta.url,
 );
 await writeFile(dataFile, output);
-execFileSync('gofmt', ['-w', dataFile.pathname]);
+execFileSync('gofmt', ['-w', fileURLToPath(dataFile)]);

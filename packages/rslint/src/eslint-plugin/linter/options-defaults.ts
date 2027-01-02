@@ -306,12 +306,15 @@ function compileSchemaDefault(
 
 function compileSchemaNode(
   entry: RuleSchemaEntry,
-  visited: Map<RuleSchemaEntry, CompiledSchemaNode>,
+  visited: Map<RuleSchemaEntry, CompiledSchemaNode | null>,
 ): CompiledSchemaNode | undefined {
   const existing = visited.get(entry);
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) return existing ?? undefined;
   const props = entry.properties;
-  if (props == null || typeof props !== 'object') return undefined;
+  if (props == null || typeof props !== 'object') {
+    visited.set(entry, null);
+    return undefined;
+  }
 
   const entries: CompiledSchemaProp[] = [];
   const node: CompiledSchemaNode = { entries };
@@ -327,12 +330,16 @@ function compileSchemaNode(
       entries.push(nested !== undefined ? { key, def, nested } : { key, def });
     }
   }
-  return entries.length > 0 ? node : undefined;
+  if (entries.length === 0) {
+    visited.set(entry, null);
+    return undefined;
+  }
+  return node;
 }
 
 function compileSchemaTuple(
   items: readonly RuleSchemaEntry[],
-  visited: Map<RuleSchemaEntry, CompiledSchemaNode>,
+  visited: Map<RuleSchemaEntry, CompiledSchemaNode | null>,
 ): CompiledRuleSchema {
   const slots = new Array<CompiledSchemaNode | undefined>(items.length);
   let any = false;
@@ -360,7 +367,7 @@ function getOrCompileRuleSchema(
   const cached = ruleSchemaCache.get(owner);
   if (cached !== undefined) return cached;
 
-  const visited = new Map<RuleSchemaEntry, CompiledSchemaNode>();
+  const visited = new Map<RuleSchemaEntry, CompiledSchemaNode | null>();
   let compiled: CompiledRuleSchema;
   if (Array.isArray(schema)) {
     compiled = compileSchemaTuple(schema, visited);
@@ -992,13 +999,10 @@ function fillSchemaPropertyDefaults(
   for (let i = 0; i < entries.length; i++) {
     const prop = entries[i];
     if (prop.def.kind !== 'none') {
-      const hasOwn = Object.hasOwn(out, prop.key);
-      const inhDesc = hasOwn
-        ? undefined
-        : getInheritedDescriptor(out, prop.key);
-      const hasProxyKey = isProxy && inhDesc === undefined && prop.key in out;
       const cur =
-        hasOwn || inhDesc !== undefined || hasProxyKey
+        isProxy ||
+        Object.hasOwn(out, prop.key) ||
+        getInheritedDescriptor(out, prop.key) !== undefined
           ? out[prop.key]
           : undefined;
       if (cur === undefined) {
@@ -1021,20 +1025,31 @@ function fillSchemaPropertyDefaults(
   if (nested !== undefined) {
     for (let i = 0; i < nested.length; i++) {
       const [key, nestedNode] = nested[i];
-      if (!Object.hasOwn(out, key)) {
-        const inhDesc = getInheritedDescriptor(out, key);
-        if (
-          inhDesc?.get === undefined &&
-          !(isProxy && inhDesc === undefined && key in out)
-        ) {
-          continue;
+      let cur: unknown;
+      if (isProxy) {
+        cur = out[key];
+        if (!isObj(cur)) continue;
+        if (!Object.hasOwn(out, key)) {
+          const inhDesc = getInheritedDescriptor(out, key);
+          if (
+            inhDesc !== undefined &&
+            inhDesc.get === undefined &&
+            'value' in inhDesc &&
+            Object.is(cur, inhDesc.value)
+          ) {
+            continue;
+          }
         }
+      } else {
+        if (!Object.hasOwn(out, key)) {
+          const inhDesc = getInheritedDescriptor(out, key);
+          if (inhDesc?.get === undefined) continue;
+        }
+        cur = out[key];
+        if (!isObj(cur)) continue;
       }
-      const cur = out[key];
-      if (isObj(cur)) {
-        const next = fillSchemaPropertyDefaults(cur, nestedNode, seen);
-        if (next !== cur) writeKey(key, next, true);
-      }
+      const next = fillSchemaPropertyDefaults(cur, nestedNode, seen);
+      if (next !== cur) writeKey(key, next, true);
     }
   }
   return out;

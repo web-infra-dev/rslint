@@ -8,13 +8,12 @@
  *   node scripts/binary-size.mjs comment <report.md>
  *
  * The measurement itself is produced inside the existing `Test npm packages`
- * job, which has already built the host N-API addon and compiled every package
- * behind ./cmd/rslint. The release relink it measures is therefore a link-only
- * action off a warm Go build cache rather than a second build. Each run stores
- * its number as a workflow artifact; a pull request reads back the artifact of
- * the run that measured the commit its build was merged onto. That keeps the
- * whole system on the built-in GITHUB_TOKEN: no data branch, no personal
- * access token, no repository writes.
+ * job, which builds the host N-API addon and the stripped release `./cmd/rslint`
+ * binary once and reuses both artifacts for measurement and testing without a
+ * second build or relink. Each run stores its number as a workflow artifact; a
+ * pull request reads back the artifact of the run that measured the commit its
+ * build was merged onto. That keeps the whole system on the built-in
+ * GITHUB_TOKEN: no data branch, no personal access token, no repository writes.
  */
 import fs from 'node:fs';
 import path from 'node:path';

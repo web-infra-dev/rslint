@@ -81,7 +81,7 @@ runs:
         GOCACHEPROG: ${{ steps.nocache.outputs.path }}
       run: |
         go test '-gcflags=all=-dwarf=false -N -l' '-ldflags=-s -w' -vet=off -count=1 ./internal/rules \
-          -run '^(TestAllContainsEveryGoRuleExactlyOnce|TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST|TestBundledPluginDeclarationsCoverCatalogNamespaces|TestRuleSourceTreeMatchesCatalog|TestRuleStaticInvariants|TestRuleTestFileLayout|TestVFSAndTsgoPathsNormalized)$'
+          -run '^(TestAllContainsEveryGoRuleExactlyOnce|TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST|TestAllRules_NilTypeCheckerEarlyReturnImpliesRequiresTypeInfo|TestAllRules_SchemaEmptyOptionsContract|TestBundledPluginDeclarationsCoverCatalogNamespaces|TestRuleSourceTreeMatchesCatalog|TestRuleStaticInvariants|TestRuleTestFileLayout|TestVFSAndTsgoPathsNormalized)$'
 
     - name: Unit Test (Linux / Darwin)
       if: runner.os != 'Windows' && steps.selection.outputs.mode != 'skip'
