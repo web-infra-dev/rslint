@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_for_each"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -234,7 +234,7 @@ func TestNoForEachSharesScopeGraphAcrossMultipleAutofixes(t *testing.T) {
 
 	var capturedCtx rule.RuleContext
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     lintprogram.NewFromCompiler(program),
 		File:        sourceFile.FileName().AsString(),
 		HasTypeInfo: true,
@@ -273,7 +273,7 @@ func TestNoForEachSharesScopeGraphAcrossMultipleAutofixes(t *testing.T) {
 
 func lintNoForEachWithDemand(program *compiler.Program, sourceFile *ast.SourceFile, demand rule.EditDemand) []rule.RuleDiagnostic {
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     lintprogram.NewFromCompiler(program),
 		File:        sourceFile.FileName().AsString(),
 		HasTypeInfo: true,

@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/rules/valid_expect_in_promise"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -785,7 +785,7 @@ test("four", () => { promise.then(shared); });
 
 	for iter := range 50 {
 		var got []diagPos
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     prog,
 			File:        filePath,
 			HasTypeInfo: true,
@@ -844,7 +844,7 @@ test("safe", async () => { await promise.then(checkFn); await promise.then(check
 	}
 
 	var lines []int
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     prog,
 		File:        filePath,
 		HasTypeInfo: false,

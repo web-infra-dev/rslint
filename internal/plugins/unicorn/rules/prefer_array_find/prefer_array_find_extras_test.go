@@ -6,7 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_array_find"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -514,7 +514,7 @@ func TestPreferArrayFindCrossFileScriptVar(t *testing.T) {
 			t.Fatalf("expected app.ts in program")
 		}
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     prog,
 			File:        appFile,
 			HasTypeInfo: true,
@@ -801,7 +801,7 @@ func TestPreferArrayFindSourceOnlyBehavior(t *testing.T) {
 				t.Fatal(err)
 			}
 			var diagnostics []rule.RuleDiagnostic
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program: prog,
 				File:    file,
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -849,7 +849,7 @@ func TestPreferArrayFindPreES2023Lib(t *testing.T) {
 		t.Fatal(err)
 	}
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     program.NewFromCompiler(rawProg),
 		File:        appFile,
 		HasTypeInfo: true,
@@ -926,7 +926,7 @@ func assertEditDemand(t *testing.T, prog *program.Program, file string, wantCoun
 	var all []rule.RuleDiagnostic
 	for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: prog,
 			File:    file,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

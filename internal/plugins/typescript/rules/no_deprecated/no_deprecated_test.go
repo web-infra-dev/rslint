@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -246,7 +246,7 @@ func runNoDeprecatedDiagnosticsForFiles(t *testing.T, files map[string]string, e
 	diagnostics := []rule.RuleDiagnostic{}
 	var diagnosticsMu sync.Mutex
 	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         programs,
 		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -263,9 +263,7 @@ func runNoDeprecatedDiagnosticsForFiles(t *testing.T, files map[string]string, e
 	if err != nil {
 		t.Fatalf("PrepareLintPlan: %v", err)
 	}
-	_, err = linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{
 			Report: func(diagnostic rule.RuleDiagnostic) {
 				diagnosticsMu.Lock()

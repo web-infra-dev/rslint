@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_redundant_comparison"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -37,7 +37,7 @@ func TestNoRedundantComparisonTemplateBoundsProgramModes(t *testing.T) {
 			}
 			var diagnostics []rule.RuleDiagnostic
 			var hasChecker bool
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program: sourceProgram, File: source.FileName().AsString(),
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{Name: no_redundant_comparison.NoRedundantComparisonRule.Name, Severity: rule.SeverityError,
@@ -90,7 +90,7 @@ func TestNoRedundantComparisonEditsFollowDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: source.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: no_redundant_comparison.NoRedundantComparisonRule.Name, Severity: rule.SeverityError,
@@ -116,7 +116,7 @@ func TestNoRedundantComparisonEditsFollowDemand(t *testing.T) {
 					if diagnostic.FixesPtr == nil || len(*diagnostic.FixesPtr) != 1 || !reflect.DeepEqual(diagnostic.FixesPtr, all.FixesPtr) {
 						t.Fatalf("demand %d: inconsistent autofixes", demand)
 					}
-					output, _, fixed := linter.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{diagnostic})
+					output, _, fixed := engine.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{diagnostic})
 					if !fixed || output != test.output {
 						t.Errorf("demand %d: unexpected autofix %q", demand, output)
 					}
@@ -137,7 +137,7 @@ func TestNoRedundantComparisonEditsFollowDemand(t *testing.T) {
 				if suggestion.Message.Id != "no-redundant-comparison/suggestion" || suggestion.Message.Description != "Remove this redundant comparison." {
 					t.Errorf("demand %d: wrong suggestion message", demand)
 				}
-				output, _, fixed := linter.ApplyRuleFixes(test.code, []rule.RuleSuggestion{suggestion})
+				output, _, fixed := engine.ApplyRuleFixes(test.code, []rule.RuleSuggestion{suggestion})
 				if !fixed || output != test.output {
 					t.Errorf("demand %d: unexpected suggestion %q", demand, output)
 				}

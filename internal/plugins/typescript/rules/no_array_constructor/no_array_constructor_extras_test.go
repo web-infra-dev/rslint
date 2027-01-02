@@ -11,7 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -363,7 +363,7 @@ func TestNoArrayConstructorEditDemand(t *testing.T) {
 		t.Helper()
 
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     lintprogram.NewFromCompiler(program),
 			File:        sourceFile.FileName().AsString(),
 			HasTypeInfo: true,
@@ -455,7 +455,7 @@ func TestNoArrayConstructorEditDemand(t *testing.T) {
 		t.Fatalf("fallback replaces %q, want %q", got, "new Array")
 	}
 
-	fixed, unapplied, changed := linter.ApplyRuleFixes(source, allEdits)
+	fixed, unapplied, changed := engine.ApplyRuleFixes(source, allEdits)
 	if !changed || len(unapplied) != 0 {
 		t.Fatalf("ApplyRuleFixes changed=%v unapplied=%d", changed, len(unapplied))
 	}

@@ -1,9 +1,7 @@
 package linter
 
 import (
-	"context"
 	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -135,32 +133,6 @@ func TestLintPlanPublishesSyntacticStateAfterParallelPreparation(t *testing.T) {
 	}
 }
 
-func TestLintPlanKeepsCleanSyntacticProjectionSparse(t *testing.T) {
-	previousProcs := runtime.GOMAXPROCS(2)
-	defer runtime.GOMAXPROCS(previousProcs)
-
-	directory := t.TempDir()
-	writeTestFiles(t, directory, map[string]string{
-		"first.ts":  "const first = 1;\n",
-		"second.ts": "const second = 2;\n",
-	})
-	firstPath := norm(directory, "first.ts")
-	secondPath := norm(directory, "second.ts")
-	plan, err := PrepareLintPlan(PrepareLintPlanOptions{
-		Programs:         wrapTestPrograms(gapProgram(t, directory, []string{firstPath, secondPath})),
-		TargetsByProgram: [][]string{{firstPath, secondPath}},
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if plan.syntacticDiagnosticGroups != nil || plan.HasSyntacticDiagnostics() {
-		t.Fatalf("clean syntax projection = %+v, want nil", plan.syntacticDiagnosticGroups)
-	}
-}
-
 func TestLintPlanParallelSyntacticDiagnosticsPreserveTargetOrder(t *testing.T) {
 	previousProcs := runtime.GOMAXPROCS(2)
 	defer runtime.GOMAXPROCS(previousProcs)
@@ -240,34 +212,5 @@ func TestLintPlanParallelSyntacticDiagnosticsPreserveTargetOrder(t *testing.T) {
 		diagnostics[0].FilePath != earlyBroken ||
 		diagnostics[1].FilePath != lateBroken {
 		t.Fatalf("parallel syntax diagnostic order = %+v, want %q then %q", diagnostics, earlyBroken, lateBroken)
-	}
-}
-
-func TestCollectFileSyntacticDiagnosticsProjectsTypeScriptFields(t *testing.T) {
-	compilerProgram, targetPath := syntaxDiagnosticTestProgram(t)
-	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(targetPath))
-	if sourceFile == nil {
-		t.Fatalf("compiler Program does not contain %q", targetPath)
-	}
-	program := lintprogram.NewFromCompiler(compilerProgram)
-	raw := program.SyntacticDiagnostics(context.Background(), sourceFile)
-	diagnostics := CollectFileSyntacticDiagnostics(context.Background(), program, sourceFile)
-	if len(raw) == 0 || len(diagnostics) != len(raw) {
-		t.Fatalf("projected diagnostics = %d, raw diagnostics = %d", len(diagnostics), len(raw))
-	}
-
-	got := diagnostics[0]
-	want := raw[0]
-	if got.SourceFile != sourceFile || got.FilePath != targetPath {
-		t.Fatalf("source identity = (%T, %q), want source file and %q", got.SourceFile, got.FilePath, targetPath)
-	}
-	if got.Range.Pos() != want.Loc().Pos() || got.Range.End() != want.Loc().End() {
-		t.Fatalf("range = [%d,%d), want [%d,%d)", got.Range.Pos(), got.Range.End(), want.Loc().Pos(), want.Loc().End())
-	}
-	if !strings.HasPrefix(got.RuleName, "TypeScript(TS") || got.Message.Description != want.String() {
-		t.Fatalf("identity/message = (%q, %q), want TypeScript code and %q", got.RuleName, got.Message.Description, want.String())
-	}
-	if got.Severity != rule.SeverityError || got.Origin != rule.DiagnosticOriginTypeScript || !got.PreFormatted {
-		t.Fatalf("severity/origin/preformatted = (%v, %v, %v)", got.Severity, got.Origin, got.PreFormatted)
 	}
 }

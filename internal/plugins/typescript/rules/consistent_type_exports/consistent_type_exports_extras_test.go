@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
@@ -864,7 +864,7 @@ func TestConsistentTypeExportsEditDemandAndDirectives(t *testing.T) {
 			var identity []rule.RuleDiagnostic
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandSuggestion, rule.EditDemandAutofix, rule.EditDemandAll} {
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: program, File: file.FileName().AsString(), HasTypeInfo: true,
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: "@typescript-eslint/consistent-type-exports", Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners { return ConsistentTypeExportsRule.Run(ctx, options) }}}
@@ -886,7 +886,7 @@ func TestConsistentTypeExportsEditDemandAndDirectives(t *testing.T) {
 					}
 				}
 				if demand&rule.EditDemandAutofix != 0 && tc.count != 0 {
-					output, _, fixed := linter.ApplyRuleFixes(tc.code, diagnostics)
+					output, _, fixed := engine.ApplyRuleFixes(tc.code, diagnostics)
 					if !fixed || output != tc.output {
 						t.Fatalf("demand %d: unexpected output %q", demand, output)
 					}
@@ -1424,7 +1424,7 @@ func TestConsistentTypeExportsSyntaxRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     lintprogram.NewFromCompiler(compilerProg),
 		File:        filePath,
 		HasTypeInfo: true,

@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -363,7 +363,7 @@ console.log(usedGlobal);
 			// 1. Compiler-backed Program (with real TypeChecker).
 			compilerProg, compilerSF := createNoUnusedVarsProgram(t, tc.fileName, tc.code)
 			var withTCDiags []rule.RuleDiagnostic
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program:         lintprogram.NewFromCompiler(compilerProg),
 				File:            compilerSF.FileName().AsString(),
 				HasTypeInfo:     true,
@@ -389,7 +389,7 @@ console.log(usedGlobal);
 				t.Fatalf("create source-only program: %v", err)
 			}
 			var withoutTCDiags []rule.RuleDiagnostic
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program:         sourceOnlyProg,
 				File:            filePath,
 				HasTypeInfo:     false,
@@ -1609,7 +1609,7 @@ func TestNoUnusedVarsIndependentJsxFactoryAndFragment(t *testing.T) {
 		}
 		prog := lintprogram.NewFromCompiler(cp)
 		var diags []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: prog,
 			File:    fileName,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -1919,7 +1919,7 @@ export const root = <><div />{label}</>;
 func fixSyntaxOnlyTSX(t *testing.T, code string) string {
 	t.Helper()
 	for range 10 {
-		fixed, _, ok := linter.ApplyRuleFixes(code, lintSyntaxOnlyTSX(t, code))
+		fixed, _, ok := engine.ApplyRuleFixes(code, lintSyntaxOnlyTSX(t, code))
 		if !ok {
 			break
 		}
@@ -1950,7 +1950,7 @@ func lintSyntaxOnlyTSXWithSettings(t *testing.T, code string, settings map[strin
 		t.Fatalf("NewFromRoots: %v", err)
 	}
 	var diags []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: prog,
 		File:    fileName,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_spread"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -2334,7 +2334,7 @@ func TestPreferSpreadSyntaxOnlyTS(t *testing.T) {
 			t.Fatal(err)
 		}
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewSourceOnlyFromCompiler(rawProgram),
 			File:    file.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

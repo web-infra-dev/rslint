@@ -1,36 +1,39 @@
 package linter
 
 import (
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
-// RuleHandler returns immutable configured rules. The returned slice and its
-// entries must remain read-only while a prepared plan can still be consumed;
-// planning may share derived rule views across files with the same input slice.
-type RuleHandler = func(sourceFile *ast.SourceFile) []rule.ConfiguredRule
+// RuleHandler aliases [engine.RuleHandler].
+type RuleHandler = engine.RuleHandler
+
+// DiagnosticHandler receives reported rule diagnostics.
 type DiagnosticHandler = func(diagnostic rule.RuleDiagnostic)
 
-// LintResult holds the outcome of a RunLinter invocation.
-type LintResult struct {
-	LintedFileCount int32
-	ExecutedRules   map[string]struct{}
+// LintResult aliases [engine.LintResult].
+type LintResult = engine.LintResult
+
+// PrepareLintPlanOptions aliases [engine.PrepareLintPlanOptions].
+type PrepareLintPlanOptions = engine.PrepareLintPlanOptions
+
+// LintPlan aliases [engine.LintPlan].
+type LintPlan = engine.LintPlan
+
+// PrepareLintPlan delegates to [engine.PrepareLintPlan].
+func PrepareLintPlan(opts PrepareLintPlanOptions) (*LintPlan, error) {
+	return engine.PrepareLintPlan(opts)
 }
 
-// PrepareLintPlanOptions configures exact lint-plan construction for an ordered
-// Program sequence. TargetsByProgram must have one entry per Program; an empty
-// entry means that Program has no lint targets. Planning never scans a Program
-// to infer targets.
-//
-// GetRulesForFile is called once for every selected file without syntax errors.
-// It may be called concurrently unless SingleThreaded is set.
-type PrepareLintPlanOptions struct {
-	Programs                 []*program.Program
-	TargetsByProgram         [][]string
-	SingleThreaded           bool
-	GetRulesForFile          RuleHandler
-	collectSkippedErrorRules bool
+// NormalizeRuleFixes delegates to [engine.NormalizeRuleFixes].
+func NormalizeRuleFixes(text string, fixes []rule.RuleFix) ([]rule.RuleFix, bool) {
+	return engine.NormalizeRuleFixes(text, fixes)
+}
+
+// StableSortDiagnosticsByFileAndStart delegates to [engine.StableSortDiagnosticsByFileAndStart].
+func StableSortDiagnosticsByFileAndStart(diagnostics []rule.RuleDiagnostic) {
+	engine.StableSortDiagnosticsByFileAndStart(diagnostics)
 }
 
 // RunLinterOptions configures execution of a prepared lint plan and an optional
@@ -42,9 +45,10 @@ type PrepareLintPlanOptions struct {
 //   - TypeCheckOnlyPrograms    → used only when LintPlan is nil and
 //     TypeCheck is true; entries must be non-nil Programs created by
 //     internal/program
-//   - Syntax/type capabilities → derived from each Program. Syntax
-//     errors suppress rules for that file; source-only Programs filter rules
-//     requiring type information and never participate in type-check.
+//   - Syntax/type capabilities → derived from each Program when preparing
+//     LintPlan (syntax errors suppress rules for that file; source-only
+//     Programs filter rules requiring type information and never participate
+//     in type-check). Callers own LintPlan.SyntacticDiagnostics.
 //   - TypeCheck=false          → skip the type-check phase
 //   - Consumer=zero            → diagnostics are dropped and no
 //     optional native edit artifacts are materialized
@@ -84,23 +88,4 @@ type RunLinterOptions struct {
 	TypeCheck bool
 
 	Timing *TimingCollector
-}
-
-// LintSingleFileOptions configures a single-file, single-program rule pass.
-// The caller must handle syntactic diagnostics before invoking it.
-type LintSingleFileOptions struct {
-	// Program is the exact rslint source generation containing File.
-	Program *program.Program
-	// File is the exact source-file name exposed by Program.
-	File string
-	// HasTypeInfo controls whether rules marked RequiresTypeInfo are eligible.
-	// Non-type-aware rules may still use the Program's checker for local analysis.
-	HasTypeInfo bool
-	// GetRulesForFile resolves the selected file's configured rules. nil keeps
-	// the historical no-op behavior and does not validate Program or File.
-	GetRulesForFile RuleHandler
-	// Cwd has the same meaning as RunLinterOptions.Cwd.
-	Cwd string
-	// Consumer has the same native-only semantics as RunLinterOptions.Consumer.
-	Consumer rule.DiagnosticConsumer
 }

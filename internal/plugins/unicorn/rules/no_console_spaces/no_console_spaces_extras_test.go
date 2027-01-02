@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_console_spaces"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -92,7 +92,7 @@ func TestNoConsoleSpacesEditDemand(t *testing.T) {
 			var baseline []rule.RuleDiagnostic
 			for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: r.Name, Severity: rule.SeverityError,
@@ -126,7 +126,7 @@ func TestNoConsoleSpacesEditDemand(t *testing.T) {
 				if wantFix {
 					wantOutput = testCase.output
 				}
-				output, _, fixed := linter.ApplyRuleFixes(testCase.source, diagnostics)
+				output, _, fixed := engine.ApplyRuleFixes(testCase.source, diagnostics)
 				if output != wantOutput || fixed != wantFix {
 					t.Errorf("demand %d: unexpected autofix %q", demand, output)
 				}

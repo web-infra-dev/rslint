@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_misrefactored_assignment"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -103,7 +103,7 @@ func TestNoMisrefactoredAssignmentEditDemand(t *testing.T) {
 	native := no_misrefactored_assignment.NoMisrefactoredAssignmentRule
 	lint := func(demand rule.EditDemand) []rule.RuleDiagnostic {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: sourceProgram,
 			File:    file.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

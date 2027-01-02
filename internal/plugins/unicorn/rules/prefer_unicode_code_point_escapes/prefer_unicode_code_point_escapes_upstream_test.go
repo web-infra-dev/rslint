@@ -6,7 +6,7 @@ package prefer_unicode_code_point_escapes_test
 import (
 	"testing"
 
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_unicode_code_point_escapes"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -112,7 +112,7 @@ func TestPreferUnicodeCodePointEscapesLegacyScripts(t *testing.T) {
 					t.Fatalf("unexpected diagnostic: %#v", d)
 				}
 			}
-			output, _, fixed := linter.ApplyRuleFixes(test.code, diagnostics)
+			output, _, fixed := engine.ApplyRuleFixes(test.code, diagnostics)
 			if output != test.output || fixed != (wantCount != 0) {
 				t.Fatalf("fixed = %t, output = %q; want %q", fixed, output, test.output)
 			}

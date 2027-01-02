@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -2211,7 +2211,7 @@ func TestRegExpEscapeCacheLinear(t *testing.T) {
 
 	var h *ruleHelper
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     lintprogram.NewFromCompiler(prog),
 		File:        sourceFile.FileName().AsString(),
 		HasTypeInfo: true,
@@ -2265,7 +2265,7 @@ func TestPrecedingStatementCacheLinear(t *testing.T) {
 
 	var h *ruleHelper
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     lintprogram.NewFromCompiler(prog),
 		File:        sourceFile.FileName().AsString(),
 		HasTypeInfo: true,

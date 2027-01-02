@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/rules/prefer_node_protocol"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -24,7 +24,7 @@ func TestPreferNodeProtocolEditDemand(t *testing.T) {
 	r := prefer_node_protocol.PreferNodeProtocolRule
 	run := func(demand rule.EditDemand) []rule.RuleDiagnostic {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program), File: file.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{Name: r.Name, Severity: rule.SeverityError,

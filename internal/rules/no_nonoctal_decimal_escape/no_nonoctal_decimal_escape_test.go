@@ -16,7 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -1292,7 +1292,7 @@ func TestNoNonoctalDecimalEscapeDiagnostics(t *testing.T) {
 					if sug.Message.Id != want.Suggestions[j].MessageId {
 						t.Errorf("diag %d sug %d: messageId %q, want %q", i, j, sug.Message.Id, want.Suggestions[j].MessageId)
 					}
-					gotOutput, _, _ := linter.ApplyRuleFixes(tt.code, []rule.RuleSuggestion{sug})
+					gotOutput, _, _ := engine.ApplyRuleFixes(tt.code, []rule.RuleSuggestion{sug})
 					if gotOutput != want.Suggestions[j].Output {
 						t.Errorf("diag %d sug %d: output %q, want %q", i, j, gotOutput, want.Suggestions[j].Output)
 					}

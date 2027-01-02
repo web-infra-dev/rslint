@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_query_selector"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -407,7 +407,7 @@ func TestPreferQuerySelectorArtifactsFollowDemand(t *testing.T) {
 			diagnostics := make([]rule.RuleDiagnostic, len(demands))
 			for index, demand := range demands {
 				var found []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: prefer_query_selector.PreferQuerySelectorRule.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
@@ -445,7 +445,7 @@ func TestPreferQuerySelectorArtifactsFollowDemand(t *testing.T) {
 				if wantFix {
 					expected = test.output
 				}
-				output, _, fixed := linter.ApplyRuleFixes(test.code, diagnostics[index:index+1])
+				output, _, fixed := engine.ApplyRuleFixes(test.code, diagnostics[index:index+1])
 				if output != expected || fixed != wantFix {
 					t.Errorf("demand %d: output = %q, want %q", demand, output, expected)
 				}

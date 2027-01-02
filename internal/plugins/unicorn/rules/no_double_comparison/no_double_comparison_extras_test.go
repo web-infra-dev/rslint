@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_double_comparison"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -191,7 +191,7 @@ func TestNoDoubleComparisonCrossFileRegExp(t *testing.T) {
 					}
 					var diagnostics []rule.RuleDiagnostic
 					var hasChecker bool
-					linter.LintSingleFile(linter.LintSingleFileOptions{
+					engine.LintSingleFile(engine.LintSingleFileOptions{
 						Program: sourceProgram, File: path,
 						GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 							return []rule.ConfiguredRule{{Name: no_double_comparison.NoDoubleComparisonRule.Name, Severity: rule.SeverityError,
@@ -225,7 +225,7 @@ func TestNoDoubleComparisonCrossFileRegExp(t *testing.T) {
 					if diagnostic.Suggestions == nil || len(*diagnostic.Suggestions) != 1 || (*diagnostic.Suggestions)[0].Message.Id != "no-double-comparison/suggestion" {
 						t.Fatalf("unexpected suggestions: %+v", diagnostic.Suggestions)
 					}
-					output, _, fixed := linter.ApplyRuleFixes(code, (*diagnostic.Suggestions)[:1])
+					output, _, fixed := engine.ApplyRuleFixes(code, (*diagnostic.Suggestions)[:1])
 					if !fixed || output != code[:start]+"re <= x"+code[end:] {
 						t.Fatalf("unexpected suggestion output: %q", output)
 					}
@@ -252,7 +252,7 @@ func TestNoDoubleComparisonSuggestionsFollowDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: no_double_comparison.NoDoubleComparisonRule.Name, Severity: rule.SeverityError,
@@ -290,7 +290,7 @@ func TestNoDoubleComparisonSuggestionsFollowDemand(t *testing.T) {
 				if suggestion.Message.Id != "no-double-comparison/suggestion" || suggestion.Message.Description != "Replace with `"+test.replacement+"`." {
 					t.Errorf("demand %d: wrong suggestion message", demand)
 				}
-				output, _, fixed := linter.ApplyRuleFixes(test.code, (*diagnostic.Suggestions)[:1])
+				output, _, fixed := engine.ApplyRuleFixes(test.code, (*diagnostic.Suggestions)[:1])
 				if !fixed || output != test.output {
 					t.Errorf("demand %d: unexpected suggestion %q", demand, output)
 				}

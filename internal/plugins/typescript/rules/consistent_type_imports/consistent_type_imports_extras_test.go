@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -468,7 +468,7 @@ func TestConsistentTypeImportsEditDemand(t *testing.T) {
 	run := func(demand rule.EditDemand) []rule.RuleDiagnostic {
 		t.Helper()
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program),
 			File:    sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -543,7 +543,7 @@ func TestConsistentTypeImportsSyntaxOnlyReactSettings(t *testing.T) {
 	}
 
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: prog,
 		File:    fileName,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -580,7 +580,7 @@ func TestConsistentTypeImportsSyntaxOnlyReactSettings(t *testing.T) {
 		t.Fatalf("NewFromRoots (fragment): %v", err)
 	}
 	var fragDiags []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: fragProg,
 		File:    fragFileName,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -618,7 +618,7 @@ func TestConsistentTypeImportsSyntaxOnlyReactSettings(t *testing.T) {
 		t.Fatalf("NewFromRoots (interface JSX): %v", err)
 	}
 	var ifaceDiags []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: ifaceProg,
 		File:    ifaceFileName,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

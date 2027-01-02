@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_while_loop_condition"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -471,7 +471,7 @@ func TestPreferWhileLoopConditionEditDemand(t *testing.T) {
 			var autofixes []rule.RuleFix
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: ruleName, Severity: rule.SeverityError,
@@ -518,7 +518,7 @@ func TestPreferWhileLoopConditionEditDemand(t *testing.T) {
 				if wantFix {
 					wantOutput = test.output
 				}
-				output, _, fixed := linter.ApplyRuleFixes(test.code, diagnostics)
+				output, _, fixed := engine.ApplyRuleFixes(test.code, diagnostics)
 				if output != wantOutput || fixed != wantFix {
 					t.Fatalf("demand %d: got %q (%t), want %q (%t)", demand, output, fixed, wantOutput, wantFix)
 				}

@@ -6,7 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
 	impl "github.com/web-infra-dev/rslint/internal/plugins/rstest/rules/prefer_expect_resolves"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -31,7 +31,7 @@ func TestRstestResolvesSourceOnlyAndEditDemand(t *testing.T) {
 	}
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: program, File: filename,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{Name: impl.PreferExpectResolvesRule.Name, Run: func(ctx rule.RuleContext) rule.RuleListeners { return impl.PreferExpectResolvesRule.Run(ctx, nil) }}}

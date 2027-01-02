@@ -20,7 +20,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/order"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
@@ -474,7 +474,7 @@ func TestOrderEditDemand(t *testing.T) {
 			if autofix == nil || all == nil || !reflect.DeepEqual(*autofix, *all) {
 				t.Fatal("autofix artifacts differ between autofix and all demand")
 			}
-			if output, _, _ := linter.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{diagnostics[rule.EditDemandAll]}); output != test.fixed {
+			if output, _, _ := engine.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{diagnostics[rule.EditDemandAll]}); output != test.fixed {
 				t.Fatalf("fixed output = %q, want %q", output, test.fixed)
 			}
 		})
@@ -540,7 +540,7 @@ func TestOrderCommonJSControlFlowFixRoots(t *testing.T) {
 			if len(diagnostics) != 1 {
 				t.Fatalf("got %d diagnostics, want 1", len(diagnostics))
 			}
-			output, _, fixed := linter.ApplyRuleFixes(test.code, diagnostics)
+			output, _, fixed := engine.ApplyRuleFixes(test.code, diagnostics)
 			if !fixed {
 				t.Fatal("expected a fix")
 			}
@@ -557,7 +557,7 @@ func alphabetizeOptionsForDemand() []any {
 
 func lintOrderWithDemand(program *compiler.Program, sourceFile *ast.SourceFile, demand rule.EditDemand, options []any) []rule.RuleDiagnostic {
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(), HasTypeInfo: true,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{
@@ -1827,7 +1827,7 @@ func TestOrderSelfReferenceSymlink(t *testing.T) {
 				lintProg := lintprogram.NewFromCompiler(prog)
 				lintFile := func(fileName string) []rule.RuleDiagnostic {
 					var diags []rule.RuleDiagnostic
-					linter.LintSingleFile(linter.LintSingleFileOptions{
+					engine.LintSingleFile(engine.LintSingleFileOptions{
 						Program: lintProg, File: fileName, HasTypeInfo: true,
 						GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 							return []rule.ConfiguredRule{{
@@ -1988,7 +1988,7 @@ func TestOrderSelfReferenceSymlink(t *testing.T) {
 		lintProg := lintprogram.NewFromCompiler(prog)
 		lintFile := func(fileName string) {
 			var diags []rule.RuleDiagnostic
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program: lintProg, File: fileName, HasTypeInfo: true,
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{

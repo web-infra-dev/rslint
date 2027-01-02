@@ -10,7 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -275,7 +275,7 @@ func TestNoUnnecessaryAssertionIsFilteredFromSourceOnlyPrograms(t *testing.T) {
 		t.Fatal(err)
 	}
 	ruleRan := false
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{program},
 		TargetsByProgram: [][]string{{fileName}},
 		SingleThreaded:   true,
@@ -294,10 +294,8 @@ func TestNoUnnecessaryAssertionIsFilteredFromSourceOnlyPrograms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
-		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+	result, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
+		Consumer: rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
 	})
 	if err != nil {
 		t.Fatal(err)

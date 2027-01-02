@@ -15,6 +15,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/program/budget"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -25,7 +26,7 @@ import (
 // Closing a task drops our references without modifying its Program or ASTs.
 type lintExecution struct {
 	ctx                      context.Context
-	programs                 []*programLintPlan
+	programs                 []*engine.ProgramPlan
 	typeCheckPrograms        []*program.Program
 	autofixRecorder          *autofixObservationRecorder
 	options                  programRunOptions
@@ -48,7 +49,7 @@ func prepareLintExecutionWithAutofix(
 	targetPath func(string) string,
 ) (*lintExecution, error) {
 	if !opts.Consumer.Demand.IsValid() {
-		return nil, errors.New("linter: invalid native edit demand")
+		return nil, engine.ErrInvalidEditDemand
 	}
 	if opts.LintPlan != nil && opts.TypeCheckOnlyPrograms != nil {
 		return nil, errTypeCheckOnlyProgramsWithPlan
@@ -58,10 +59,9 @@ func prepareLintExecutionWithAutofix(
 		typeCheck:               opts.TypeCheck,
 		projectTypeCheckSources: projectTypeCheckSources,
 		options: programRunOptions{
-			Cwd:                  opts.Cwd,
-			CollectExecutedRules: true,
-			SingleThreaded:       opts.SingleThreaded,
-			Timing:               opts.Timing,
+			Cwd:            opts.Cwd,
+			SingleThreaded: opts.SingleThreaded,
+			Timing:         opts.Timing,
 		},
 	}
 	if opts.LintPlan != nil {
@@ -78,17 +78,18 @@ func prepareLintExecutionWithAutofix(
 			)
 		}
 		recorder := execution.autofixRecorder
-		execution.programs = make([]*programLintPlan, 0, len(opts.LintPlan.programs))
-		for progIdx, plan := range opts.LintPlan.programs {
+		planPrograms := opts.LintPlan.Programs()
+		execution.programs = make([]*engine.ProgramPlan, 0, len(planPrograms))
+		for progIdx, plan := range planPrograms {
 			var slot *autofixProgramSlot
 			if recorder != nil && recorder.programs[progIdx].record != nil {
 				slot = &recorder.programs[progIdx]
 			}
-			if opts.TypeCheck && !execution.completePrograms && plan.program.CanProvideProgramDiagnostics() {
+			if opts.TypeCheck && !execution.completePrograms && plan.Program.CanProvideProgramDiagnostics() {
 				if slot != nil && slot.reuseProject {
 					execution.typeCheckPrograms = append(execution.typeCheckPrograms, nil)
 				} else {
-					execution.typeCheckPrograms = append(execution.typeCheckPrograms, plan.program)
+					execution.typeCheckPrograms = append(execution.typeCheckPrograms, plan.Program)
 				}
 				if recorder != nil {
 					recorder.typeCheckProgramSlots = append(recorder.typeCheckProgramSlots, slot)
@@ -97,7 +98,7 @@ func prepareLintExecutionWithAutofix(
 			// Zero-target Programs need a native task slot only in ProgramComplete
 			// when that slot also owns their program diagnostics. Skipping them
 			// otherwise lets phased type-check release zero-target Programs early.
-			if len(plan.files) == 0 && execution.typeCheckWork(plan.program) == 0 {
+			if len(plan.Files) == 0 && execution.typeCheckWork(plan.Program) == 0 {
 				continue
 			}
 			// Only the task container is private. Its files and rules remain
@@ -109,10 +110,10 @@ func prepareLintExecutionWithAutofix(
 			}
 		}
 	} else if opts.TypeCheck {
-		if err := validatePrograms(opts.TypeCheckOnlyPrograms); err != nil {
-			return nil, err
-		}
 		for _, sourceProgram := range opts.TypeCheckOnlyPrograms {
+			if err := engine.ValidateProgram(sourceProgram); err != nil {
+				return nil, err
+			}
 			if sourceProgram.CanProvideProgramDiagnostics() {
 				execution.typeCheckPrograms = append(execution.typeCheckPrograms, sourceProgram)
 			}
@@ -122,8 +123,8 @@ func prepareLintExecutionWithAutofix(
 }
 
 func validateProgramsInPlan(plan *LintPlan) error {
-	for _, task := range plan.programs {
-		if err := validateProgram(task.program); err != nil {
+	for _, task := range plan.Programs() {
+		if err := engine.ValidateProgram(task.Program); err != nil {
 			return err
 		}
 	}
@@ -156,7 +157,7 @@ func (e *lintExecution) typeCheckWork(source *program.Program) int {
 func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]collectedTypeCheckDiagnostic) {
 	defer e.close()
 	result := &LintResult{ExecutedRules: make(map[string]struct{})}
-	programResults := make([]programLintResult, len(e.programs))
+	programResults := make([]engine.LintResult, len(e.programs))
 	var typeResults [][]collectedTypeCheckDiagnostic
 	// Phased execution collects program-wide TypeScript diagnostics before
 	// native lint rules so shared checker caches observe source-order checks
@@ -187,13 +188,13 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			if !retainsAllPrograms && (len(e.programs) > 0 || len(e.retainedPluginPrograms) > 0) {
 				retained := make(map[*program.Program]struct{}, len(e.programs)+len(e.retainedPluginPrograms))
 				for index, task := range e.programs {
-					if task == nil || task.program == nil {
+					if task == nil || task.Program == nil {
 						continue
 					}
 					if index < len(programSlots) && programSlots[index] != nil && programSlots[index].reuseProject {
 						continue
 					}
-					retained[task.program] = struct{}{}
+					retained[task.Program] = struct{}{}
 				}
 				for _, prog := range e.retainedPluginPrograms {
 					if prog != nil {
@@ -237,46 +238,46 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				slot = programSlots[index]
 				programSlots[index] = nil
 			}
-			defer func() { *task = programLintPlan{} }()
+			defer func() { *task = engine.ProgramPlan{} }()
 			if slot != nil && slot.reuseProject {
 				reservation.ready(0)
 				if e.options.diagnosticCollector != nil {
 					buf := shardDiagnosticBuffer{collector: e.options.diagnosticCollector}
-					for fileIdx := range task.files {
-						currFile := task.files[fileIdx].file
+					for fileIdx := range task.Files {
+						currFile := task.Files[fileIdx].File
 						for _, cached := range slot.record.files[fileIdx].diagnostics {
 							buf.add(cached.materialize(currFile))
 						}
 					}
 					buf.flush()
 				} else {
-					for fileIdx := range task.files {
-						currFile := task.files[fileIdx].file
+					for fileIdx := range task.Files {
+						currFile := task.Files[fileIdx].File
 						for _, cached := range slot.record.files[fileIdx].diagnostics {
 							consumer.Report(cached.materialize(currFile))
 						}
 					}
 				}
-				programResults[index] = programLintResult{
-					lintedFileCount: int32(len(task.files)),
-					executedRules:   cloneExecutedRuleSet(slot.record.executedRules),
+				programResults[index] = engine.LintResult{
+					LintedFileCount: int32(len(task.Files)),
+					ExecutedRules:   cloneExecutedRuleSet(slot.record.executedRules),
 				}
 				return
 			}
 			// Reserve process checker memory before instantiating lazy TypeScript
 			// checkers so concurrent Programs sharing external .d.ts ASTs still
 			// stay within the process checker memory budget.
-			preceding := e.typeCheckWork(task.program)
+			preceding := e.typeCheckWork(task.Program)
 			if reservation != nil {
 				if reservation.parent == nil {
-					perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(task.program)
+					perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(task.Program)
 					reserveCount := configuredCount
 					if preceding == 0 {
 						reserveCount = planActiveCheckerSlotCount(task, slot, configuredCount)
 					}
 					if reserveCount > 0 && perChecker > 0 {
 						reserveBytes := cappedMulUint64(reserveCount, perChecker, math.MaxUint64)
-						if err := reservation.acquireProgramCheckerMemory(e.ctx, task.program, reserveBytes, perChecker); err != nil {
+						if err := reservation.acquireProgramCheckerMemory(e.ctx, task.Program, reserveBytes, perChecker); err != nil {
 							return
 						}
 					}
@@ -285,7 +286,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					// the checker pool. Now that this Program is admitted, resolve
 					// its exact active slots and release any excess upper-bound
 					// reservation before materializing checkers.
-					perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(task.program)
+					perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(task.Program)
 					if perChecker > 0 && configuredCount > 1 {
 						exactSlots := planActiveCheckerSlotCount(task, slot, configuredCount)
 						exactBytes := cappedMulUint64(exactSlots, perChecker, math.MaxUint64)
@@ -315,7 +316,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 							}
 						}()
 					}
-					typeResults[index] = runTypeCheckForProgramWithWorkers(e.ctx, task.program, e.projectTypeCheckSources, tcWorkers)
+					typeResults[index] = runTypeCheckForProgramWithWorkers(e.ctx, task.Program, e.projectTypeCheckSources, tcWorkers)
 					completed = true
 				}()
 			}
@@ -323,7 +324,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			options.reservation = reservation
 			programResults[index] = runLintRulesInProgramWithAutofix(task, options, consumer, slot)
 			if slot != nil {
-				slot.finishProgram(task.program, programResults[index].executedRules)
+				slot.finishProgram(task.Program, programResults[index].ExecutedRules)
 			}
 		}
 		if len(e.programs) == 1 && len(programs) <= 1 && e.options.reservation != nil {
@@ -335,7 +336,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			// after Phase 1 released its child shards.
 			var singleProg *program.Program
 			if e.programs[0] != nil {
-				singleProg = e.programs[0].program
+				singleProg = e.programs[0].Program
 			}
 			releaseSingleAfterNative := !e.retainProgramsUntilClose &&
 				len(e.retainedPluginPrograms) > 0 &&
@@ -386,7 +387,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				e.retainedPluginPrograms = nil
 				stateByProg := make(map[*program.Program]*childProgramState, len(e.programs))
 				for index, task := range e.programs {
-					if task == nil || task.program == nil {
+					if task == nil || task.Program == nil {
 						childPlans[index].reused = true
 						continue
 					}
@@ -398,7 +399,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 						childPlans[index].reused = true
 						continue
 					}
-					prog := task.program
+					prog := task.Program
 					perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(prog)
 					state := stateByProg[prog]
 					if state == nil {
@@ -412,8 +413,8 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					preceding := e.typeCheckWork(prog)
 					hasNativeWork := preceding > 0
 					if !hasNativeWork {
-						for fileIdx := range task.files {
-							if task.files[fileIdx].rules != nil && len(task.files[fileIdx].rules.native) > 0 {
+						for fileIdx := range task.Files {
+							if task.Files[fileIdx].Rules != nil && len(task.Files[fileIdx].Rules.Native) > 0 {
 								hasNativeWork = true
 								break
 							}
@@ -454,7 +455,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			admitChild := func(index int, plan childProgramPlan) (*programReservation, error) {
 				var prog *program.Program
 				if !plan.reused && e.programs[index] != nil {
-					prog = e.programs[index].program
+					prog = e.programs[index].Program
 				}
 				var slot *autofixProgramSlot
 				if index < len(programSlots) {
@@ -514,9 +515,9 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					childPlans[idx] = childProgramPlan{}
 					task := tasks[idx]
 					tasks[idx] = nil
-					if !plan.reused && !plan.retainAfterNative && task != nil && task.program != nil &&
+					if !plan.reused && !plan.retainAfterNative && task != nil && task.Program != nil &&
 						plan.state != nil && plan.state.remaining.Add(-1) == 0 {
-						outer.releaseProgramCheckerMemory(task.program)
+						outer.releaseProgramCheckerMemory(task.Program)
 					}
 				}
 			}
@@ -604,7 +605,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				untypedCount := 0
 				var totalCheckerBytes uint64
 				for index, task := range e.programs {
-					isUntyped := !task.program.CanProvideProgramDiagnostics()
+					isUntyped := !task.Program.CanProvideProgramDiagnostics()
 					untypedPrograms[index] = isUntyped
 					var slot *autofixProgramSlot
 					if index < len(programSlots) {
@@ -616,13 +617,13 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					if isUntyped {
 						untypedCount++
 					}
-					preceding := e.typeCheckWork(task.program)
+					preceding := e.typeCheckWork(task.Program)
 					estimates[index] = max(estimateProgramLintShards(task, budget), preceding)
 					weights[index] = e.estimateProgramMemoryWeight(task)
 					totalShards += estimates[index]
 					totalWeight += weights[index]
 					if checkerBudget > 0 {
-						perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(task.program)
+						perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(task.Program)
 						reserveCount := configuredCount
 						if preceding == 0 {
 							reserveCount = planActiveTypedFileUpperBound(task, slot, configuredCount)
@@ -684,8 +685,8 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 		}
 	}
 	for _, programResult := range programResults {
-		result.LintedFileCount += programResult.lintedFileCount
-		for name := range programResult.executedRules {
+		result.LintedFileCount += programResult.LintedFileCount
+		for name := range programResult.ExecutedRules {
 			result.ExecutedRules[name] = struct{}{}
 		}
 	}
@@ -696,19 +697,19 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 
 // planActiveTypedFileUpperBound returns an upper bound in [0, maxCount] on the
 // number of checker slots plan can use without initializing or partitioning
-// plan.program's checker pool. Used by the serial pre-admission check so queued
+// plan.Program's checker pool. Used by the serial pre-admission check so queued
 // cold projects defer FENNEL graph partitioning until they are admitted, while
 // non-reclaimable default compiler pools (which eagerly initialize all maxCount
 // checkers on the first eligible file) conservatively return maxCount.
-func planActiveTypedFileUpperBound(plan *programLintPlan, slot *autofixProgramSlot, maxCount int) int {
-	if plan == nil || !plan.program.CanProvideProgramDiagnostics() || maxCount <= 0 {
+func planActiveTypedFileUpperBound(plan *engine.ProgramPlan, slot *autofixProgramSlot, maxCount int) int {
+	if plan == nil || !plan.Program.CanProvideProgramDiagnostics() || maxCount <= 0 {
 		return 0
 	}
-	lazyPool := plan.program.HasReclaimableCheckerPool()
+	lazyPool := plan.Program.HasReclaimableCheckerPool()
 	activeFiles := 0
-	for fileIndex := range plan.files {
-		filePlan := &plan.files[fileIndex]
-		if !filePlan.hasTypeChecker || filePlan.rules == nil || len(filePlan.rules.native) == 0 {
+	for fileIndex := range plan.Files {
+		filePlan := &plan.Files[fileIndex]
+		if !filePlan.HasTypeChecker || filePlan.Rules == nil || len(filePlan.Rules.Native) == 0 {
 			continue
 		}
 		if slot != nil && fileIndex < len(slot.reusableFiles) && slot.reusableFiles[fileIndex] != nil {
@@ -732,19 +733,19 @@ type activeCheckerSlotSet struct {
 	maxCount  int
 }
 
-func (s *activeCheckerSlotSet) addPlan(plan *programLintPlan, slot *autofixProgramSlot) {
-	if s.active >= s.maxCount || plan == nil || !plan.program.CanProvideProgramDiagnostics() || s.maxCount <= 0 {
+func (s *activeCheckerSlotSet) addPlan(plan *engine.ProgramPlan, slot *autofixProgramSlot) {
+	if s.active >= s.maxCount || plan == nil || !plan.Program.CanProvideProgramDiagnostics() || s.maxCount <= 0 {
 		return
 	}
-	for fileIndex := range plan.files {
-		filePlan := &plan.files[fileIndex]
-		if !filePlan.hasTypeChecker || filePlan.rules == nil || len(filePlan.rules.native) == 0 {
+	for fileIndex := range plan.Files {
+		filePlan := &plan.Files[fileIndex]
+		if !filePlan.HasTypeChecker || filePlan.Rules == nil || len(filePlan.Rules.Native) == 0 {
 			continue
 		}
 		if slot != nil && fileIndex < len(slot.reusableFiles) && slot.reusableFiles[fileIndex] != nil {
 			continue
 		}
-		slotIdx, ok := plan.program.CheckerSlotForFile(filePlan.file)
+		slotIdx, ok := plan.Program.CheckerSlotForFile(filePlan.File)
 		if !ok {
 			s.active = s.maxCount
 			return
@@ -775,7 +776,7 @@ func (s *activeCheckerSlotSet) addPlan(plan *programLintPlan, slot *autofixProgr
 	}
 }
 
-func planActiveCheckerSlotCount(plan *programLintPlan, slot *autofixProgramSlot, maxCount int) int {
+func planActiveCheckerSlotCount(plan *engine.ProgramPlan, slot *autofixProgramSlot, maxCount int) int {
 	slots := activeCheckerSlotSet{maxCount: maxCount}
 	slots.addPlan(plan, slot)
 	return slots.active
@@ -805,24 +806,24 @@ func cappedAddUint64(a, b, limit uint64) uint64 {
 // estimateProgramLintShards reads only the frozen native file projection. It
 // must not acquire a checker: admission precedes binding/checker creation.
 // The executor corrects this hint after discovering the actual associations.
-func estimateProgramLintShards(plan *programLintPlan, maxWorkers int) int {
+func estimateProgramLintShards(plan *engine.ProgramPlan, maxWorkers int) int {
 	capable, plain := 0, 0
 	var plainWeight int64
-	for _, file := range plan.files {
-		if file.rules == nil || len(file.rules.native) == 0 {
+	for _, file := range plan.Files {
+		if file.Rules == nil || len(file.Rules.Native) == 0 {
 			continue
 		}
-		if file.hasTypeChecker {
+		if file.HasTypeChecker {
 			capable++
 		} else {
 			plain++
-			plainWeight += checkerFreeFileSyntaxWeight(file.file)
+			plainWeight += checkerFreeFileSyntaxWeight(file.File)
 		}
 	}
 	if capable == 0 {
 		return max(1, checkerFreeLintWorkerCountByWeight(plain, plainWeight, maxWorkers))
 	}
-	shards := min(capable, programCheckerHint(plan.program))
+	shards := min(capable, programCheckerHint(plan.Program))
 	if plain > 0 {
 		shards++
 	}
@@ -876,7 +877,7 @@ const (
 	typedProgramBaseWeight  = 150 // bundled lib.d.ts, @types/*, and first checker
 	maxExtraCheckerWeight   = 80  // per additional checker in a medium/large Program
 	minExtraCheckerWeight   = 35  // per additional checker in a small Program
-	untypedProgramMinWeight = 60 // minimum floor for checker-free AST batches
+	untypedProgramMinWeight = 60  // minimum floor for checker-free AST batches
 )
 
 // packProgramWeightASTs encodes full-weight ASTs and external declaration ASTs
@@ -1015,13 +1016,13 @@ func estimateProgramMemoryWeight(typed bool, rootFileCount, targetCount, checker
 	return typedProgramBaseWeight + files + extraCheckers*extraCheckerMemoryWeight(files)
 }
 
-func (e *lintExecution) estimateProgramMemoryWeight(plan *programLintPlan) int {
-	typed := plan.program.CanProvideProgramDiagnostics()
+func (e *lintExecution) estimateProgramMemoryWeight(plan *engine.ProgramPlan) int {
+	typed := plan.Program.CanProvideProgramDiagnostics()
 	checkers := 0
 	if typed {
-		checkers = programCheckerHint(plan.program)
+		checkers = programCheckerHint(plan.Program)
 	}
-	return estimateProgramMemoryWeight(typed, program.WeightedSourceFileUnits(plan.program), len(plan.files), checkers)
+	return estimateProgramMemoryWeight(typed, program.WeightedSourceFileUnits(plan.Program), len(plan.Files), checkers)
 }
 
 type scheduledProgramTask struct {
@@ -1162,42 +1163,42 @@ type programAdmission struct {
 }
 
 type programReservation struct {
-	admission               *programAdmission
-	parent                  *programReservation          // non-nil for sibling program views sharing an outer load reservation
-	program                 *program.Program             // Program associated with this child view (nil on parent)
-	remaining               int                          // protected by admission.mu
-	retained                int                          // minimum capacity until close, protected by admission.mu
-	workers                 int                          // active CPU workers currently granted to this reservation, protected by admission.mu
-	childWorkers            int                          // sum of active child views' workers on parent, protected by admission.mu
-	countedIdleFloor        bool                         // whether this root reservation is counted in admission.idleProgramFloor, protected by admission.mu
-	childShards             int                          // sum of active child views' remaining shards, protected by admission.mu
-	pendingChildren         int                          // sibling child views not yet admitted, protected by admission.mu
-	activeChildren          int                          // sibling child views currently executing with shards > 0, protected by admission.mu
-	countedActiveChild    bool                         // whether this child view incremented parent.activeChildren, protected by admission.mu
-	countedActiveProgram  bool                         // whether this child view incremented parent.activeProgramChildren[program], protected by admission.mu
-	childFinished         bool                         // whether finishChildReleasing has already run for this child, protected by admission.mu
-	memWeight             int                          // private Program or base plugin weight, protected by admission.mu
-	syntaxWeight          int                          // independent detached syntax-session AST weight, protected by admission.mu
-	pluginBaseWeight      int                          // active post-native syntax-plugin floor, protected by admission.mu
-	syntaxParsedASTs      int                          // detached ASTs parsed in syntaxSessionData, protected by admission.mu
-	checkerMemBytes       uint64                       // currently reserved checker memory bytes, protected by admission.mu
-	perCheckerBytes       uint64                       // per-checker byte cost for single-program shard reclamation, protected by admission.mu
-	programCheckerBytes   map[*program.Program]uint64  // per-Program live reserved checker bytes on parent, protected by admission.mu
-	activeProgramChildren map[*program.Program]int     // active sibling child count per Program on parent, protected by admission.mu
+	admission                *programAdmission
+	parent                   *programReservation          // non-nil for sibling program views sharing an outer load reservation
+	program                  *program.Program             // Program associated with this child view (nil on parent)
+	remaining                int                          // protected by admission.mu
+	retained                 int                          // minimum capacity until close, protected by admission.mu
+	workers                  int                          // active CPU workers currently granted to this reservation, protected by admission.mu
+	childWorkers             int                          // sum of active child views' workers on parent, protected by admission.mu
+	countedIdleFloor         bool                         // whether this root reservation is counted in admission.idleProgramFloor, protected by admission.mu
+	childShards              int                          // sum of active child views' remaining shards, protected by admission.mu
+	pendingChildren          int                          // sibling child views not yet admitted, protected by admission.mu
+	activeChildren           int                          // sibling child views currently executing with shards > 0, protected by admission.mu
+	countedActiveChild       bool                         // whether this child view incremented parent.activeChildren, protected by admission.mu
+	countedActiveProgram     bool                         // whether this child view incremented parent.activeProgramChildren[program], protected by admission.mu
+	childFinished            bool                         // whether finishChildReleasing has already run for this child, protected by admission.mu
+	memWeight                int                          // private Program or base plugin weight, protected by admission.mu
+	syntaxWeight             int                          // independent detached syntax-session AST weight, protected by admission.mu
+	pluginBaseWeight         int                          // active post-native syntax-plugin floor, protected by admission.mu
+	syntaxParsedASTs         int                          // detached ASTs parsed in syntaxSessionData, protected by admission.mu
+	checkerMemBytes          uint64                       // currently reserved checker memory bytes, protected by admission.mu
+	perCheckerBytes          uint64                       // per-checker byte cost for single-program shard reclamation, protected by admission.mu
+	programCheckerBytes      map[*program.Program]uint64  // per-Program live reserved checker bytes on parent, protected by admission.mu
+	activeProgramChildren    map[*program.Program]int     // active sibling child count per Program on parent, protected by admission.mu
 	holdingCheckerWaiting    bool                         // whether this reservation (holding checkerMemBytes > 0) is counted in admission.holdingCheckerWaiters
 	priorProgramCheckerBytes uint64                       // parent's pre-existing programCheckerBytes[program] when this child was admitted
 	acquiredCheckerBytes     uint64                       // incremental checker bytes added by this child's acquireChildProgram call
 	needsSlotTighten         bool                         // whether this single-task child should resolve exact slots after admission to release excess upper-bound bytes
-	programASTs             []*ast.SourceFile            // packed full-weight [+ nil + external .d.ts] ASTs while held, protected by admission.mu
-	pluginASTs              map[*ast.SourceFile]struct{} // pending plugin input ASTs, protected by admission.mu
-	retainedASTs            []*ast.SourceFile            // post-native response ASTs retained until close, protected by admission.mu
-	pluginASTsPooled        bool                         // whether pluginASTs are registered in liveASTs, protected by admission.mu
-	syntaxSessionClosed     bool                         // protected by admission.mu
-	holdsProgram            bool                         // protected by admission.mu
-	untyped                 bool                         // protected by admission.mu
-	building                bool                         // protected by admission.mu
-	activeBuilding          bool                         // protected by admission.mu
-	typedBuilding           bool                         // protected by admission.mu
+	programASTs              []*ast.SourceFile            // packed full-weight [+ nil + external .d.ts] ASTs while held, protected by admission.mu
+	pluginASTs               map[*ast.SourceFile]struct{} // pending plugin input ASTs, protected by admission.mu
+	retainedASTs             []*ast.SourceFile            // post-native response ASTs retained until close, protected by admission.mu
+	pluginASTsPooled         bool                         // whether pluginASTs are registered in liveASTs, protected by admission.mu
+	syntaxSessionClosed      bool                         // protected by admission.mu
+	holdsProgram             bool                         // protected by admission.mu
+	untyped                  bool                         // protected by admission.mu
+	building                 bool                         // protected by admission.mu
+	activeBuilding           bool                         // protected by admission.mu
+	typedBuilding            bool                         // protected by admission.mu
 }
 
 func (a *programAdmission) memUsedLocked() int {

@@ -6,7 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_unnecessary_await"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -41,7 +41,7 @@ func TestNoUnnecessaryAwaitEditDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program),
 					File:    source.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -75,7 +75,7 @@ func TestNoUnnecessaryAwaitEditDemand(t *testing.T) {
 				t.Fatal("autofix and all demand produced different edits")
 			}
 			if test.output != "" {
-				output, _, fixed := linter.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{diagnostics[rule.EditDemandAll]})
+				output, _, fixed := engine.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{diagnostics[rule.EditDemandAll]})
 				if !fixed || output != test.output {
 					t.Fatalf("got %q, want %q", output, test.output)
 				}

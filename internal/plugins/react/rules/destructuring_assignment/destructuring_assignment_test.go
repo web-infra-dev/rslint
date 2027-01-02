@@ -6,7 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -2340,7 +2340,7 @@ func TestDestructuringAssignmentEditDemand(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			var diagnostics []rule.RuleDiagnostic
 			programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
-			lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+			lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 				Programs:         programs,
 				TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 				SingleThreaded:   true,
@@ -2357,9 +2357,7 @@ func TestDestructuringAssignmentEditDemand(t *testing.T) {
 			if err != nil {
 				t.Fatalf("PrepareLintPlan: %v", err)
 			}
-			_, err = linter.RunLinter(linter.RunLinterOptions{
-				SingleThreaded: true,
-				LintPlan:       lintPlan,
+			_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 				Consumer: rule.DiagnosticConsumer{
 					Demand: testCase.demand,
 					Report: func(diagnostic rule.RuleDiagnostic) {
@@ -2396,7 +2394,7 @@ func TestDestructuringAssignmentEditDemand(t *testing.T) {
 			if len(fixes) != 2 {
 				t.Fatalf("fixes = %#v, want two", fixes)
 			}
-			fixed, _, applied := linter.ApplyRuleFixes(source, diagnostics)
+			fixed, _, applied := engine.ApplyRuleFixes(source, diagnostics)
 			if !applied {
 				t.Fatal("autofix demand did not materialize the signature fix")
 			}

@@ -400,35 +400,117 @@ linters:
           deny:
             - pkg: 'github.com/web-infra-dev/rslint/'
               desc: 'cmd/tsgo is scoped by detect-changes Rust CI filters; within this module it may only import root internal/utils/hostfs (and internal/utils/sourcebom).'
-        rule-tester-hostfs-boundary:
-          # Keep heavy hostfs subpackages (projectfs, exactcase, extendedconfig)
-          # and higher-level packages out of internal/rule_tester so edits there
-          # do not fan out into every Go rule test.
+        linter-engine-boundary:
+          # Low-level native lint engine, plan preparation, and source fixer
+          # shared by internal/linter, internal/rule_tester, internal/testutil,
+          # and rule tests. Keep multi-project orchestration, memory budgets,
+          # JS plugin transport (estree, typeservice, pluginscope), and hostfs
+          # out of this package so edits there do not fan out into rule tests.
+          list-mode: lax
+          files:
+            - '**/internal/linter/engine/**'
+            - '!**/internal/linter/engine/**_test.go'
+          allow:
+            - 'github.com/web-infra-dev/rslint/internal/program$'
+            - 'github.com/web-infra-dev/rslint/internal/rule$'
+            - 'github.com/web-infra-dev/rslint/internal/rule/ruleruntime$'
+            - 'github.com/web-infra-dev/rslint/internal/utils$'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/'
+              desc: 'internal/linter/engine may only import internal/program, internal/rule, internal/rule/ruleruntime, and root internal/utils from this module.'
+        rule-tester-boundary:
+          # Keep root internal/linter, heavy hostfs subpackages (projectfs,
+          # exactcase, extendedconfig), JS plugin layers, and higher-level
+          # packages out of internal/rule_tester so edits there do not fan out
+          # into every Go rule test.
           list-mode: lax
           files:
             - '**/internal/rule_tester/**'
             - '!**/internal/rule_tester/**_test.go'
+          allow:
+            - 'github.com/web-infra-dev/rslint/internal/linter/engine$'
+            - 'github.com/web-infra-dev/rslint/internal/program$'
+            - 'github.com/web-infra-dev/rslint/internal/rule$'
+            - 'github.com/web-infra-dev/rslint/internal/rule/schema$'
+            - 'github.com/web-infra-dev/rslint/internal/testutil/embedfs$'
+            - 'github.com/web-infra-dev/rslint/internal/utils/hostfs$'
+            - 'github.com/web-infra-dev/rslint/internal/utils/singleflight$'
+            - 'github.com/web-infra-dev/rslint/internal/utils/sourcebom$'
           deny:
-            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs/'
-              desc: 'internal/rule_tester may only import root internal/utils/hostfs, not its subpackages.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
-              desc: 'internal/rule_tester must not import program loader.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/program/checkerpool'
-              desc: 'internal/rule_tester must not import program checkerpool.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/config'
-              desc: 'internal/rule_tester must not import internal/config.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
-              desc: 'internal/rule_tester must not import concrete rules.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/plugins'
-              desc: 'internal/rule_tester must not import concrete plugins.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/api'
-              desc: 'internal/rule_tester must not import internal/api.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
-              desc: 'internal/rule_tester must not import internal/lsp.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/output'
-              desc: 'internal/rule_tester must not import internal/output.'
-            - pkg: 'github.com/web-infra-dev/rslint/internal/ipc'
-              desc: 'internal/rule_tester must not import internal/ipc.'
+            - pkg: 'github.com/web-infra-dev/rslint/'
+              desc: 'internal/rule_tester may only import its narrow allowlisted support packages (including internal/linter/engine, never root internal/linter).'
+        product-integration-engine-boundary:
+          # Enforce the product integration boundary at PR lint-go time:
+          # CLI, API, LSP, and linter/loader must enter through root
+          # internal/linter (RunPipeline) rather than importing low-level
+          # internal/linter/engine directly.
+          list-mode: lax
+          files:
+            - '**/cmd/rslint/**'
+            - '**/internal/api/plugin/**'
+            - '**/internal/api/server/**'
+            - '**/internal/linter/loader/**'
+            - '**/internal/lsp/**'
+            - '!**/cmd/rslint/**_test.go'
+            - '!**/internal/api/plugin/**_test.go'
+            - '!**/internal/api/server/**_test.go'
+            - '!**/internal/linter/loader/**_test.go'
+            - '!**/internal/lsp/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/linter/engine'
+              desc: 'Product integrations must enter through root internal/linter (RunPipeline), never import internal/linter/engine directly.'
+        testutil-root-boundary:
+          # Shared Go test utilities are imported by internal/rules, rule tests,
+          # and internal/rule_tester (embedfs). Keep root internal/linter and
+          # higher-level packages out of internal/testutil.
+          list-mode: lax
+          files:
+            - '**/internal/testutil/*.go'
+            - '!**/internal/testutil/*_test.go'
+          allow:
+            - 'github.com/web-infra-dev/rslint/internal/linter/engine$'
+            - 'github.com/web-infra-dev/rslint/internal/program$'
+            - 'github.com/web-infra-dev/rslint/internal/rule$'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/'
+              desc: 'Root internal/testutil may only import internal/linter/engine, internal/program, and internal/rule from this module.'
+        testutil-leaf-boundary:
+          # Leaf internal/testutil subpackages (embedfs, estree, txtarfs) are
+          # imported by rule_tester, config/target, and ruleruntime tests; keep
+          # them free of internal rslint module dependencies.
+          list-mode: lax
+          files:
+            - '**/internal/testutil/*/**'
+            - '!**/internal/testutil/*/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/'
+              desc: 'Leaf internal/testutil subpackages must not import rslint internal packages.'
+        rule-test-linter-boundary:
+          # Fail-closed test boundary: non-product internal/ and cmd/tsgo tests
+          # must use internal/linter/engine so edits to multi-project
+          # scheduling, typecheck, or JS plugin dispatch in root internal/linter
+          # do not invalidate lower-layer or rule test packages. Only the 6
+          # product/loader test hosts and 4 RunPipeline/TypeCheck rule tests
+          # below may import root internal/linter.
+          list-mode: lax
+          files:
+            - '**/internal/**_test.go'
+            - '**/cmd/tsgo/**_test.go'
+            - '!**/internal/linter/*_test.go'
+            - '!**/internal/linter/loader/**_test.go'
+            - '!**/internal/api/plugin/**_test.go'
+            - '!**/internal/api/server/**_test.go'
+            - '!**/internal/lsp/**_test.go'
+            - '!**/internal/program/loader/**_test.go'
+            - '!**/internal/rules/unicode_bom/unicode_bom_disk_test.go'
+            - '!**/internal/plugins/typescript/rules/dot_notation/dot_notation_extras_test.go'
+            - '!**/internal/plugins/typescript/rules/no_unsafe_argument/no_unsafe_argument_extras_test.go'
+            - '!**/internal/plugins/typescript/rules/no_unsafe_return/no_unsafe_return_extras_test.go'
+          allow:
+            - 'github.com/web-infra-dev/rslint/internal/linter/engine$'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
+              desc: 'Use internal/linter/engine in non-product tests instead of root internal/linter (reserve root internal/linter for RunPipeline or TypeCheck integration tests).'
         typeservice-boundary:
           list-mode: lax
           files:

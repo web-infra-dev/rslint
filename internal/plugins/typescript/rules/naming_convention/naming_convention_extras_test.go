@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -147,7 +147,7 @@ func BenchmarkNamingConventionOptionsReuse(b *testing.B) {
 	})
 }
 
-func prepareNamingConventionLintPlan(tb testing.TB, fileName string, code string, options []any) *linter.LintPlan {
+func prepareNamingConventionLintPlan(tb testing.TB, fileName string, code string, options []any) *engine.LintPlan {
 	tb.Helper()
 	root := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(root.Dir, fileName)
@@ -162,7 +162,7 @@ func prepareNamingConventionLintPlan(tb testing.TB, fileName string, code string
 		tb.Fatalf("source file %q not loaded", filePath)
 	}
 	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         programs,
 		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -248,9 +248,7 @@ func runNamingConventionBenchmark(b *testing.B, fileName string, code string, op
 	b.Helper()
 	lintPlan := prepareNamingConventionLintPlan(b, fileName, code, options)
 	gotDiagnostics := 0
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{
 			Demand: rule.EditDemandNone,
 			Report: func(_ rule.RuleDiagnostic) { gotDiagnostics++ },
@@ -265,9 +263,7 @@ func runNamingConventionBenchmark(b *testing.B, fileName string, code string, op
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Demand: rule.EditDemandNone,
 				Report: func(_ rule.RuleDiagnostic) {},

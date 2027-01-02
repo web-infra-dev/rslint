@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/numeric_separators_style"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -126,7 +126,7 @@ func TestNumericSeparatorsStyleEditDemand(t *testing.T) {
 			t.Fatalf("unexpected suggestions: %#v", diagnostic.Suggestions)
 		}
 	}
-	output, unapplied, fixed := linter.ApplyRuleFixes(source, all)
+	output, unapplied, fixed := engine.ApplyRuleFixes(source, all)
 	if !fixed || len(unapplied) != 0 || output != expected {
 		t.Fatalf("fix result = %q, unapplied = %d, fixed = %v; want %q", output, len(unapplied), fixed, expected)
 	}

@@ -10,7 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/rules/no_focused_tests"
 	noImportNode "github.com/web-infra-dev/rslint/internal/plugins/rstest/rules/no_import_node_test"
@@ -180,7 +180,7 @@ func lintDeferredEdits(t *testing.T, test deferredEditCase, program *lintprogram
 	t.Helper()
 	var diagnostics []rule.RuleDiagnostic
 	options := rule_tester.ResolveTestCaseOptions(t, &test.rule, test.options)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: program, File: sourceFile.FileName().AsString(), HasTypeInfo: typed,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{Name: test.rule.Name, Severity: rule.SeverityWarning,
@@ -214,7 +214,7 @@ func TestRstestDeferredEditDemand(t *testing.T) {
 						t.Fatalf("diagnostic %d suggestions = %d, want %d", index, len(suggestions), len(want))
 					}
 					for i, suggestion := range suggestions {
-						output, _, applied := linter.ApplyRuleFixes(test.code, []rule.RuleSuggestion{suggestion})
+						output, _, applied := engine.ApplyRuleFixes(test.code, []rule.RuleSuggestion{suggestion})
 						if !applied || output != want[i] {
 							t.Fatalf("suggestion %d output:\n%s\nwant:\n%s", i, output, want[i])
 						}
@@ -245,7 +245,7 @@ func TestRstestDeferredEditDemand(t *testing.T) {
 						program, sourceFile = deferredEditProgram(t, code, typed)
 						diagnostics = lintDeferredEdits(t, test, program, sourceFile, typed, rule.EditDemandAutofix)
 					}
-					output, _, applied := linter.ApplyRuleFixes(code, diagnostics)
+					output, _, applied := engine.ApplyRuleFixes(code, diagnostics)
 					if !applied {
 						break
 					}

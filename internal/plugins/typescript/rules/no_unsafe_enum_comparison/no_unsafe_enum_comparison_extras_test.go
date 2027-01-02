@@ -9,7 +9,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -414,7 +414,7 @@ func lintNoUnsafeEnumComparisonFilesWithConfig(t testing.TB, tsconfig string, fi
 	}
 
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     lintprogram.NewFromCompiler(compilerProgram),
 		File:        sourceFile.FileName().AsString(),
 		HasTypeInfo: true,
@@ -462,7 +462,7 @@ export function exercise(s: string, n: number): number {
 		b.Fatal(err)
 	}
 	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)},
 		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -484,10 +484,8 @@ export function exercise(s: string, n: number): number {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
-			Consumer:       rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(rule.RuleDiagnostic) {}},
+		if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
+			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(rule.RuleDiagnostic) {}},
 		}); err != nil {
 			b.Fatal(err)
 		}

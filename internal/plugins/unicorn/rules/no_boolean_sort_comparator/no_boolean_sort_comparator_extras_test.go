@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_boolean_sort_comparator"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -97,7 +97,7 @@ func TestNoBooleanSortComparatorEditDemand(t *testing.T) {
 	var baseline []rule.RuleDiagnostic
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: sourceProgram, File: file.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{
@@ -138,7 +138,7 @@ func TestNoBooleanSortComparatorEditDemand(t *testing.T) {
 			if !reflect.DeepEqual(suggestion.Message, expectedMessage) {
 				t.Errorf("demand %d: unexpected suggestion message %#v", demand, suggestion.Message)
 			}
-			output, _, fixed := linter.ApplyRuleFixes(code, []rule.RuleSuggestion{suggestion})
+			output, _, fixed := engine.ApplyRuleFixes(code, []rule.RuleSuggestion{suggestion})
 			if !fixed || output != "rows.sort((a, b) => a - b); rows.sort((a, b) => a === b);" {
 				t.Errorf("demand %d: unexpected suggestion output %q", demand, output)
 			}

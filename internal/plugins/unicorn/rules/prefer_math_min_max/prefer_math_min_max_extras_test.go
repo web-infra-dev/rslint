@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_math_min_max"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -296,7 +296,7 @@ uncertain > 0 ? uncertain : 0;
 	target := prefer_math_min_max.PreferMathMinMaxRule
 	results := make(map[rule.EditDemand][]rule.RuleDiagnostic)
 	for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: sourceProgram, File: fileName,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{
@@ -341,7 +341,7 @@ uncertain > 0 ? uncertain : 0;
 		if diagnostic.Suggestions == nil || len(*diagnostic.Suggestions) != 1 {
 			t.Fatalf("expected one suggestion for %q", comparisons[i])
 		}
-		output, _, _ := linter.ApplyRuleFixes(code, *diagnostic.Suggestions)
+		output, _, _ := engine.ApplyRuleFixes(code, *diagnostic.Suggestions)
 		if want := strings.Replace(code, comparisons[i], replacement, 1); output != want {
 			t.Errorf("suggestion for %q produced %q, want %q", comparisons[i], output, want)
 		}

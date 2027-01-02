@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -2380,7 +2380,7 @@ func TestNoRestrictedSyntaxTypedJSDialect(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+			lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 				Programs:         []*lintprogram.Program{tc.program},
 				TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 				SingleThreaded:   true,
@@ -2399,9 +2399,7 @@ func TestNoRestrictedSyntaxTypedJSDialect(t *testing.T) {
 				t.Fatalf("PrepareLintPlan: %v", err)
 			}
 			reports := 0
-			if _, err := linter.RunLinter(linter.RunLinterOptions{
-				SingleThreaded: true,
-				LintPlan:       lintPlan,
+			if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 				Consumer: rule.DiagnosticConsumer{
 					Demand: rule.EditDemandNone,
 					Report: func(rule.RuleDiagnostic) { reports++ },

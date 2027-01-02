@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -676,7 +676,7 @@ func TestPreferObjectSpreadEditDemand(t *testing.T) {
 		t.Helper()
 
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     lintprogram.NewFromCompiler(program),
 			File:        sourceFile.FileName().AsString(),
 			HasTypeInfo: true,
@@ -762,7 +762,7 @@ func TestPreferObjectSpreadSourceOnlyComputedKeys(t *testing.T) {
 
 		var sawRuleRun bool
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     prog,
 			File:        filePath,
 			HasTypeInfo: false,
@@ -1086,7 +1086,7 @@ const copy = Object[(undefined)?.m ?? 'assign']({}, source);
 			if diagnostics[0].FixesPtr == nil || len(*diagnostics[0].FixesPtr) == 0 {
 				t.Fatal("expected autofix for pure literal computed key")
 			}
-			fixed, _, applied := linter.ApplyRuleFixes(tc.code, diagnostics)
+			fixed, _, applied := engine.ApplyRuleFixes(tc.code, diagnostics)
 			if !applied || fixed != tc.wantFixed {
 				t.Errorf("fixed = (%q, applied=%v), want (%q, applied=true)", fixed, applied, tc.wantFixed)
 			}

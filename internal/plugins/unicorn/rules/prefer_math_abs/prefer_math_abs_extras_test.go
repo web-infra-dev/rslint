@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_math_abs"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -146,7 +146,7 @@ func TestPreferMathAbsSourceOnlyBigInt(t *testing.T) {
 				t.Errorf("reported %q, want %q", got, expression)
 			}
 			want := strings.Replace(test.code, expression, "Math.abs(value)", 1)
-			if got, _, applied := linter.ApplyRuleFixes(test.code, *diagnostic.Suggestions); !applied || got != want {
+			if got, _, applied := engine.ApplyRuleFixes(test.code, *diagnostic.Suggestions); !applied || got != want {
 				t.Errorf("suggestion produced %q, want %q", got, want)
 			}
 		})
@@ -180,7 +180,7 @@ function beyond(value, limit) { return Math.abs(value) > limit; }
 		}
 		suggestions = append(suggestions, suggestion)
 	}
-	if output, _, applied := linter.ApplyRuleFixes(code, suggestions); !applied || output != expected {
+	if output, _, applied := engine.ApplyRuleFixes(code, suggestions); !applied || output != expected {
 		t.Fatalf("suggestions produced %q, want %q", output, expected)
 	}
 	if got := lint(rule.EditDemandSuggestion); !reflect.DeepEqual(got, all) {
@@ -213,7 +213,7 @@ func sourceOnlyLint(t *testing.T, name, code string) func(rule.EditDemand) []rul
 	r := prefer_math_abs.PreferMathAbsRule
 	return func(demand rule.EditDemand) []rule.RuleDiagnostic {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: sourceProgram,
 			File:    filename,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

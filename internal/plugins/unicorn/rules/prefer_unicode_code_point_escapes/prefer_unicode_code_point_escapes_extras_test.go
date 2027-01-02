@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_unicode_code_point_escapes"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -154,11 +154,11 @@ func TestPreferUnicodeCodePointEscapesEditDemand(t *testing.T) {
 	if suggestion.Message.Id != "prefer-unicode-code-point-escapes/add-unicode-flag" || suggestion.Message.Description != "Use Unicode code point escapes and add the `u` flag." {
 		t.Fatalf("unexpected suggestion message: %#v", suggestion.Message)
 	}
-	fixed, _, applied := linter.ApplyRuleFixes(source, all)
+	fixed, _, applied := engine.ApplyRuleFixes(source, all)
 	if !applied || fixed != "const a = '\\u{61}'; const b = /\\u{61}/u; const c = /\\x62/; const d = /\\x61\\_/; const e = `\\u{63}`;" {
 		t.Fatalf("unexpected autofix: %q", fixed)
 	}
-	suggested, _, applied := linter.ApplyRuleFixes(source, []rule.RuleSuggestion{suggestion})
+	suggested, _, applied := engine.ApplyRuleFixes(source, []rule.RuleSuggestion{suggestion})
 	if !applied || suggested != "const a = '\\x61'; const b = /\\u0061/u; const c = /\\u{62}/u; const d = /\\x61\\_/; const e = `\\u0063`;" {
 		t.Fatalf("unexpected suggestion: %q", suggested)
 	}

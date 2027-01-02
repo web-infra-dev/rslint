@@ -8,7 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/explicit_length_check"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -252,7 +252,7 @@ func TestExplicitLengthCheckArtifactsFollowDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: explicit_length_check.ExplicitLengthCheckRule.Name, Severity: rule.SeverityError,
@@ -285,7 +285,7 @@ func TestExplicitLengthCheckArtifactsFollowDemand(t *testing.T) {
 				if wantFix {
 					expectedOutput = testCase.output
 				}
-				output, _, fixed := linter.ApplyRuleFixes(testCase.source, []rule.RuleDiagnostic{diagnostic})
+				output, _, fixed := engine.ApplyRuleFixes(testCase.source, []rule.RuleDiagnostic{diagnostic})
 				if output != expectedOutput || fixed != wantFix {
 					t.Errorf("demand %d: unexpected autofix %q", demand, output)
 				}
@@ -304,7 +304,7 @@ func TestExplicitLengthCheckArtifactsFollowDemand(t *testing.T) {
 					if suggestion.Message.Id != expected.messageID || suggestion.Message.Description != expected.description {
 						t.Errorf("demand %d: wrong suggestion message", demand)
 					}
-					output, _, fixed := linter.ApplyRuleFixes(testCase.source, (*diagnostic.Suggestions)[index:index+1])
+					output, _, fixed := engine.ApplyRuleFixes(testCase.source, (*diagnostic.Suggestions)[index:index+1])
 					if !fixed || output != expected.output {
 						t.Errorf("demand %d: unexpected suggestion %q", demand, output)
 					}
@@ -605,7 +605,7 @@ if (ext.length) ran = true;
 	sourceB := prog.GetSourceFile(fileB).Text()
 
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: prog,
 		File:    fileB,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -681,7 +681,7 @@ if (ext.length) ran = true;
 			t.Fatal(err)
 		}
 		var nonStrictDiags []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(nonStrictProg),
 			File:    nonStrictB,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -796,7 +796,7 @@ if (getItems(configWithForeignSibling.params).length) ran = true;
 		progJS := lintprogram.NewFromCompiler(jsProg)
 		sourceJSB := progJS.GetSourceFile(jsB).Text()
 		var jsDiags []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: progJS,
 			File:    jsB,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

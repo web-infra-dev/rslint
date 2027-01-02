@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_export_from"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -813,7 +813,7 @@ func TestPreferExportFromEditDemand(t *testing.T) {
 			var selectedEdits []rule.RuleFix
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: program.NewFromCompiler(compilerProgram), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{
@@ -849,7 +849,7 @@ func TestPreferExportFromEditDemand(t *testing.T) {
 						t.Fatal("requesting all edits changed the result")
 					}
 					selectedEdits = append([]rule.RuleFix(nil), edits...)
-					output, _, fixed := linter.ApplyRuleFixes(test.code, []rule.RuleSuggestion{{FixesArr: edits}})
+					output, _, fixed := engine.ApplyRuleFixes(test.code, []rule.RuleSuggestion{{FixesArr: edits}})
 					if !fixed || output != test.output {
 						t.Fatalf("demand %d: got %q, want %q", demand, output, test.output)
 					}
@@ -895,7 +895,7 @@ func TestPreferExportFromEditDemand(t *testing.T) {
 			options := rule_tester.ResolveTestCaseOptions(t, lintRule, test.options)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAll} {
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: program.NewFromCompiler(compilerProgram), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{
@@ -1012,7 +1012,7 @@ func TestPreferExportFromJSDocNoUnusedLocals(t *testing.T) {
 			lintRule := &prefer_export_from.PreferExportFromRule
 			options := rule_tester.ResolveTestCaseOptions(t, lintRule, tc.options)
 			var diagnostics []rule.RuleDiagnostic
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program: prog,
 				File:    sf.FileName().AsString(),
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -1031,7 +1031,7 @@ func TestPreferExportFromJSDocNoUnusedLocals(t *testing.T) {
 				t.Fatal("expected at least one prefer-export-from diagnostic")
 			}
 
-			output, _, fixed := linter.ApplyRuleFixes(tc.code, diagnostics)
+			output, _, fixed := engine.ApplyRuleFixes(tc.code, diagnostics)
 			if fixed != tc.wantFixed {
 				t.Fatalf("fixed = %v, want %v; output:\n%s", fixed, tc.wantFixed, output)
 			}
@@ -1118,7 +1118,7 @@ func TestPreferExportFromSyntaxOnlyReactSettings(t *testing.T) {
 			lintRule := &prefer_export_from.PreferExportFromRule
 			options := rule_tester.ResolveTestCaseOptions(t, lintRule, tc.options)
 			var diagnostics []rule.RuleDiagnostic
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program: prog,
 				File:    fileName,
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

@@ -21,6 +21,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -79,7 +80,7 @@ func TestBuildEslintPluginFileInput_EffectiveLanguageOptions(t *testing.T) {
 		Environment:        &rule.RuleEnvironment{},
 	}}
 
-	input := buildEslintPluginFileInput("/repo/file.cjs", "/repo", prepareRuleSet(rules, true), raw, nil, nil, nil)
+	input := buildEslintPluginFileInput("/repo/file.cjs", "/repo", engine.PrepareRuleSet(rules, true), raw, nil, nil, nil)
 	if got := input.LanguageOptions["sourceType"]; got != "commonjs" {
 		t.Errorf(".cjs sourceType = %v, want commonjs", got)
 	}
@@ -100,7 +101,7 @@ func TestBuildEslintPluginFileInput_EffectiveLanguageOptions(t *testing.T) {
 		ECMAVersion: 2020,
 		SourceType:  "script",
 	}}
-	input = buildEslintPluginFileInput("/repo/file.unknown", "/repo", prepareRuleSet(rules, true), raw, nil, nil, nil)
+	input = buildEslintPluginFileInput("/repo/file.unknown", "/repo", engine.PrepareRuleSet(rules, true), raw, nil, nil, nil)
 	if got := input.LanguageOptions["sourceType"]; got != "script" {
 		t.Errorf("authored sourceType = %v, want script", got)
 	}
@@ -775,7 +776,7 @@ func TestDispatchEslintPlugin_FrameReuseOverlayAndNoFrame(t *testing.T) {
 	}
 	// End-to-end: applying the fix to the with-BOM overlay must replace the 'x'
 	// and PRESERVE the BOM \u2014 no off-by-3 corruption.
-	if fixed, _, ok := ApplyRuleFixes(bomText, diags2); !ok || fixed != "\ufeff"+"const y = 1;" {
+	if fixed, _, ok := engine.ApplyRuleFixes(bomText, diags2); !ok || fixed != "\ufeff"+"const y = 1;" {
 		t.Errorf("fixAll on a BOM file must preserve the BOM + replace x\u2192y, got %q", fixed)
 	}
 
@@ -1149,7 +1150,7 @@ func TestDispatchEslintPlugin_FixAndSuggestionsRebuilt(t *testing.T) {
 		if len(fixes) != 1 || fixes[0].Range.Pos() != 0 || fixes[0].Range.End() != len(source) {
 			t.Fatalf("merged fix lost its atomic range: %+v", fixes)
 		}
-		if output, unapplied, fixed := ApplyRuleFixes(source, diagnostics); output != want || len(unapplied) != 0 || !fixed {
+		if output, unapplied, fixed := engine.ApplyRuleFixes(source, diagnostics); output != want || len(unapplied) != 0 || !fixed {
 			t.Fatalf("fixed = %q, unapplied = %d, applied = %v; want %q", output, len(unapplied), fixed, want)
 		}
 		if diagnostic.Suggestions == nil || len(*diagnostic.Suggestions) != 1 {
@@ -1159,7 +1160,7 @@ func TestDispatchEslintPlugin_FixAndSuggestionsRebuilt(t *testing.T) {
 		if !reflect.DeepEqual(suggestion.Fixes(), fixes) {
 			t.Fatalf("suggestion fix = %+v, want %+v", suggestion.Fixes(), fixes)
 		}
-		if output, _, fixed := ApplyRuleFixes(source, []rule.RuleSuggestion{suggestion}); output != want || !fixed {
+		if output, _, fixed := engine.ApplyRuleFixes(source, []rule.RuleSuggestion{suggestion}); output != want || !fixed {
 			t.Fatalf("suggestion output = %q, applied = %v; want %q", output, fixed, want)
 		}
 	}
@@ -1265,10 +1266,10 @@ func TestBuildEslintPluginFileInputsUsesPreparedPlan(t *testing.T) {
 	}
 	nativeRule := rule.ConfiguredRule{Name: "native/rule", Severity: rule.SeverityError}
 	pluginConfiguredRule := pluginRule("external/rule", []any{"option"}, rule.SeverityWarning)
-	plan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{
-		{file: nativeFile, rules: prepareRuleSet([]rule.ConfiguredRule{nativeRule}, true)},
-		{file: pluginFile, rules: prepareRuleSet([]rule.ConfiguredRule{nativeRule, pluginConfiguredRule}, true)},
-	}}}}
+	plan := engine.NewLintPlan([]engine.ProgramPlan{{Files: []engine.FilePlan{
+		{File: nativeFile, Rules: engine.PrepareRuleSet([]rule.ConfiguredRule{nativeRule}, true)},
+		{File: pluginFile, Rules: engine.PrepareRuleSet([]rule.ConfiguredRule{nativeRule, pluginConfiguredRule}, true)},
+	}}})
 
 	resolveCalls := 0
 	inputs := BuildEslintPluginFileInputs(plan, func(filePath string) EslintPluginFileConfig {
@@ -2565,12 +2566,12 @@ func TestGroupEslintPluginFiles_PreparedRuleSetCachingAndMutationSafety(t *testi
 			{Name: "p/z", Options: optsA, Severity: rule.SeverityError, IsEslintPluginRule: true, Environment: env},
 			{Name: "p/a", Options: optsA, Severity: rule.SeverityWarning, IsEslintPluginRule: true, Environment: env},
 		}
-		rsA := prepareRuleSet(rulesA, true)
-		plan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{
-			{file: sf0, rules: rsA},
-			{file: sf1, rules: rsA},
-			{file: sf2, rules: rsA},
-		}}}}
+		rsA := engine.PrepareRuleSet(rulesA, true)
+		plan := engine.NewLintPlan([]engine.ProgramPlan{{Files: []engine.FilePlan{
+			{File: sf0, Rules: rsA},
+			{File: sf1, Rules: rsA},
+			{File: sf2, Rules: rsA},
+		}}})
 		built := BuildEslintPluginFileInputs(plan, func(string) EslintPluginFileConfig {
 			return EslintPluginFileConfig{ConfigKey: "/repo"}
 		})
@@ -2613,11 +2614,11 @@ func TestGroupEslintPluginFiles_PreparedRuleSetCachingAndMutationSafety(t *testi
 	}
 
 	// Non-serializable option falls back per-file even with shared ruleSig.
-	unserializable := prepareRuleSet([]rule.ConfiguredRule{pluginRule("p/bad", []any{func() {}}, rule.SeverityError)}, true)
-	badPlan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{
-		{file: sf0, rules: unserializable},
-		{file: sf1, rules: unserializable},
-	}}}}
+	unserializable := engine.PrepareRuleSet([]rule.ConfiguredRule{pluginRule("p/bad", []any{func() {}}, rule.SeverityError)}, true)
+	badPlan := engine.NewLintPlan([]engine.ProgramPlan{{Files: []engine.FilePlan{
+		{File: sf0, Rules: unserializable},
+		{File: sf1, Rules: unserializable},
+	}}})
 	badInputs := BuildEslintPluginFileInputs(badPlan, func(string) EslintPluginFileConfig {
 		return EslintPluginFileConfig{ConfigKey: "/repo"}
 	})
@@ -2711,8 +2712,8 @@ func TestEslintPluginDetachedSignatureCacheAndLazyRuleContextID(t *testing.T) {
 	t.Run("single-file detached inline dispatch skips signature cache and digest", func(t *testing.T) {
 		src := "export const x = 1;"
 		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/a.ts", PathKey: "/repo/a.ts"}, src, core.ScriptKindTS)
-		rs := prepareRuleSet([]rule.ConfiguredRule{pluginRule("example/rule", []any{"always"}, rule.SeverityError)}, true)
-		plan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{{file: sf, rules: rs}}}}}
+		rs := engine.PrepareRuleSet([]rule.ConfiguredRule{pluginRule("example/rule", []any{"always"}, rule.SeverityError)}, true)
+		plan := engine.NewLintPlan([]engine.ProgramPlan{{Files: []engine.FilePlan{{File: sf, Rules: rs}}}})
 
 		// Single-file BuildEslintPluginFileInputs never allocates an unshared ruleSig.
 		files := BuildEslintPluginFileInputs(plan, func(string) EslintPluginFileConfig {
@@ -2761,11 +2762,11 @@ func TestEslintPluginDetachedSignatureCacheAndLazyRuleContextID(t *testing.T) {
 		srcB := "export const b = 2;"
 		sfA := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/a.ts", PathKey: "/repo/a.ts"}, srcA, core.ScriptKindTS)
 		sfB := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/b.ts", PathKey: "/repo/b.ts"}, srcB, core.ScriptKindTS)
-		rs := prepareRuleSet([]rule.ConfiguredRule{pluginRule("example/rule", []any{"always"}, rule.SeverityError)}, true)
-		plan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{
-			{file: sfA, rules: rs},
-			{file: sfB, rules: rs},
-		}}}}
+		rs := engine.PrepareRuleSet([]rule.ConfiguredRule{pluginRule("example/rule", []any{"always"}, rule.SeverityError)}, true)
+		plan := engine.NewLintPlan([]engine.ProgramPlan{{Files: []engine.FilePlan{
+			{File: sfA, Rules: rs},
+			{File: sfB, Rules: rs},
+		}}})
 
 		// Detached preparation never builds ruleSig even across multiple files sharing a rule set.
 		detachedInputs := buildEslintPluginFileInputs(plan, func(string) EslintPluginFileConfig {
@@ -2918,11 +2919,11 @@ func TestMaterializePluginTask_SharedEstreeBuilderPool(t *testing.T) {
 	srcB := "export const beta = [1, 2, 3].map((v) => v * 2);\n"
 	sfA := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/a.ts", PathKey: "/repo/a.ts"}, srcA, core.ScriptKindTS)
 	sfB := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/b.ts", PathKey: "/repo/b.ts"}, srcB, core.ScriptKindTS)
-	rs := prepareRuleSet([]rule.ConfiguredRule{pluginRule("example/rule", nil, rule.SeverityError)}, true)
-	plan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{
-		{file: sfA, rules: rs},
-		{file: sfB, rules: rs},
-	}}}}
+	rs := engine.PrepareRuleSet([]rule.ConfiguredRule{pluginRule("example/rule", nil, rule.SeverityError)}, true)
+	plan := engine.NewLintPlan([]engine.ProgramPlan{{Files: []engine.FilePlan{
+		{File: sfA, Rules: rs},
+		{File: sfB, Rules: rs},
+	}}})
 	gen := Generation{
 		Native: NativeGeneration{Cwd: "/repo", SingleThreaded: true},
 		Target: TargetProjection{ReadText: func(_ string, s ast.SourceFileLike) (string, error) { return s.Text(), nil }},
@@ -3227,11 +3228,11 @@ func TestDetachPluginInputMemoizesSharedRuleOptions(t *testing.T) {
 	sfA := pluginSyntax("/repo/a.ts", "export const a = 1;\n")
 	sfB := pluginSyntax("/repo/b.ts", "export const b = 2;\n")
 	origOpts := []any{map[string]any{"nested": []any{"x", "y"}}}
-	rs := prepareRuleSet([]rule.ConfiguredRule{pluginRule("p/r", origOpts, rule.SeverityError)}, true)
-	plan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{
-		{file: sfA, rules: rs},
-		{file: sfB, rules: rs},
-	}}}}
+	rs := engine.PrepareRuleSet([]rule.ConfiguredRule{pluginRule("p/r", origOpts, rule.SeverityError)}, true)
+	plan := engine.NewLintPlan([]engine.ProgramPlan{{Files: []engine.FilePlan{
+		{File: sfA, Rules: rs},
+		{File: sfB, Rules: rs},
+	}}})
 	gen := Generation{
 		Native: NativeGeneration{Cwd: "/repo", SingleThreaded: true},
 		Target: TargetProjection{ReadText: func(_ string, s ast.SourceFileLike) (string, error) { return s.Text(), nil }},
@@ -3245,9 +3246,9 @@ func TestDetachPluginInputMemoizesSharedRuleOptions(t *testing.T) {
 	if len(task.inputs) != 2 || len(task.inputs[0].Rules) != 1 || len(task.inputs[1].Rules) != 1 {
 		t.Fatalf("unexpected detached inputs: %+v", task.inputs)
 	}
-	// Both files sharing the preparedRuleSet should share the single memoized detached slice.
+	// Both files sharing the PreparedRuleSet should share the single memoized detached slice.
 	if &task.inputs[0].Rules[0] != &task.inputs[1].Rules[0] {
-		t.Fatal("expected files sharing preparedRuleSet to reuse one memoized detached rule slice")
+		t.Fatal("expected files sharing PreparedRuleSet to reuse one memoized detached rule slice")
 	}
 	// Mutating original options must not affect the detached cloned options.
 	origOpts[0].(map[string]any)["nested"] = "mutated"
@@ -4218,7 +4219,7 @@ func TestRebuildEslintPluginFixPreservesBOMRemovalSentinel(t *testing.T) {
 	}
 
 	// End-to-end: applying the BOM-removal fix strips the leading BOM cleanly.
-	fixed, _, applied := ApplyRuleFixes(withBOM, []rule.RuleDiagnostic{bomDiag})
+	fixed, _, applied := engine.ApplyRuleFixes(withBOM, []rule.RuleDiagnostic{bomDiag})
 	if !applied || fixed != code {
 		t.Fatalf("ApplyRuleFixes on BOM file = (%q, applied=%v), want (%q, true)", fixed, applied, code)
 	}

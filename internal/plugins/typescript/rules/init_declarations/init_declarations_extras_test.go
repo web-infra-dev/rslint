@@ -29,7 +29,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -850,7 +850,7 @@ let visibleAgain: number;
 		t.Run(test.name, func(t *testing.T) {
 			var diagnostics []rule.RuleDiagnostic
 			programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
-			lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+			lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 				Programs:         programs,
 				TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 				SingleThreaded:   true,
@@ -867,9 +867,7 @@ let visibleAgain: number;
 			if err != nil {
 				t.Fatalf("PrepareLintPlan: %v", err)
 			}
-			_, err = linter.RunLinter(linter.RunLinterOptions{
-				SingleThreaded: true,
-				LintPlan:       lintPlan,
+			_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 				Consumer: rule.DiagnosticConsumer{
 					Demand: test.demand,
 					Report: func(diagnostic rule.RuleDiagnostic) {

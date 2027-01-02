@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -151,7 +151,7 @@ const last = array.toSorted((a, b) => a - b).at(/* keep */ -1);
 	if err != nil {
 		t.Fatal(err)
 	}
-	options := linter.LintSingleFileOptions{
+	options := engine.LintSingleFileOptions{
 		Program: lintprogram.NewFromCompiler(program),
 		File:    sourceFile.FileName().AsString(),
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -164,7 +164,7 @@ const last = array.toSorted((a, b) => a - b).at(/* keep */ -1);
 	for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
 		var diagnostics []rule.RuleDiagnostic
 		options.Consumer = rule.DiagnosticConsumer{Demand: demand, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }}
-		linter.LintSingleFile(options)
+		engine.LintSingleFile(options)
 		if len(diagnostics) != 2 {
 			t.Fatalf("demand %d: got %d diagnostics, want 2", demand, len(diagnostics))
 		}

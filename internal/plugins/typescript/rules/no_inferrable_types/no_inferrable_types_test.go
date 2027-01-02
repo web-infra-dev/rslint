@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -644,7 +644,7 @@ const scoped: number = 1;
 		t.Helper()
 
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     lintprogram.NewFromCompiler(program),
 			File:        sourceFile.FileName().AsString(),
 			HasTypeInfo: true,
@@ -733,7 +733,7 @@ const scoped: number = 1;
 		}
 	}
 
-	fixedSource, _, fixed := linter.ApplyRuleFixes(source, allEdits)
+	fixedSource, _, fixed := engine.ApplyRuleFixes(source, allEdits)
 	const wantFixed = `const value = 1;
 function fn(optional = true) {}
 class Example {

@@ -13,7 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_trim_start_end"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -192,7 +192,7 @@ func TestPreferStringTrimStartEndEditDemand(t *testing.T) {
 	if autofixOnly == nil || allFixes == nil || !reflect.DeepEqual(*autofixOnly, *allFixes) {
 		t.Fatalf("autofix artifacts differ between autofix-only and all demand")
 	}
-	output, unapplied, fixed := linter.ApplyRuleFixes(source, []rule.RuleDiagnostic{diagnostics[rule.EditDemandAll]})
+	output, unapplied, fixed := engine.ApplyRuleFixes(source, []rule.RuleDiagnostic{diagnostics[rule.EditDemandAll]})
 	if !fixed || len(unapplied) != 0 || output != fixedSource {
 		t.Fatalf("autofix result = %q, unapplied = %d, fixed = %v; want %q", output, len(unapplied), fixed, fixedSource)
 	}
@@ -475,7 +475,7 @@ func lintPreferStringTrimStartEndSourceOnly(t *testing.T, baseName, code string)
 	}
 
 	diagnostics := make([]rule.RuleDiagnostic, 0, 1)
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{sourceProgram},
 		TargetsByProgram: [][]string{{fileName}},
 		SingleThreaded:   true,
@@ -495,9 +495,7 @@ func lintPreferStringTrimStartEndSourceOnly(t *testing.T, baseName, code string)
 	if err != nil {
 		t.Fatalf("prepare source-only lint plan: %v", err)
 	}
-	_, err = linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{Report: func(diagnostic rule.RuleDiagnostic) {
 			diagnostics = append(diagnostics, diagnostic)
 		}},

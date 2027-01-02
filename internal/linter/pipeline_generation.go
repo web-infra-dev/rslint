@@ -89,23 +89,23 @@ func projectGenerationTargets(
 		}
 		return nil, errors.New("linter pipeline: an in-memory snapshot requires a lint plan")
 	}
-	fileCount := plan.fileCount()
+	fileCount := plan.FileCount()
 	sources := make(map[string]ast.SourceFileLike, fileCount)
 	collectLintedFiles := demand.LintedFiles || demand.IncompleteRuleResults || demand.SourceFiles
 	var lintedFiles []LintedFile
 	if collectLintedFiles {
 		lintedFiles = make([]LintedFile, 0, fileCount)
 	}
-	var skippedByConfig map[ruleSetKey][]string
+	var skippedByConfig map[skippedRuleSetKey][]string
 	if demand.IncompleteRuleResults {
-		skippedByConfig = make(map[ruleSetKey][]string)
+		skippedByConfig = make(map[skippedRuleSetKey][]string)
 	}
-	for _, programPlan := range plan.programs {
-		for index, filePlan := range programPlan.files {
+	for _, programPlan := range plan.Programs() {
+		for index, filePlan := range programPlan.Files {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			source := filePlan.file
+			source := filePlan.File
 			if source == nil {
 				continue
 			}
@@ -118,8 +118,8 @@ func projectGenerationTargets(
 			}
 			sources[path] = source
 			if collectLintedFiles {
-				file := LintedFile{Path: path, SyntaxError: filePlan.syntaxError}
-				if configs := programPlan.rulesBeforeFilter; skippedByConfig != nil && configs != nil && len(configs[index]) > 0 {
+				file := LintedFile{Path: path, SyntaxError: filePlan.SyntaxError}
+				if configs := programPlan.RulesBeforeCheckerFilter; skippedByConfig != nil && configs != nil && len(configs[index]) > 0 {
 					file.SkippedErrorRules = skippedErrorRules(skippedByConfig, configs[index])
 				}
 				if demand.SourceFiles {
@@ -154,9 +154,14 @@ func projectGenerationTargets(
 	return lintedFiles, ctx.Err()
 }
 
+type skippedRuleSetKey struct {
+	first  *rule.ConfiguredRule
+	length int
+}
+
 // Files sharing an immutable config also share its excluded error-rule names.
-func skippedErrorRules(cache map[ruleSetKey][]string, rules []rule.ConfiguredRule) []string {
-	key := ruleSetKey{first: &rules[0], length: len(rules)}
+func skippedErrorRules(cache map[skippedRuleSetKey][]string, rules []rule.ConfiguredRule) []string {
+	key := skippedRuleSetKey{first: &rules[0], length: len(rules)}
 	if names, ok := cache[key]; ok {
 		return names
 	}

@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -522,7 +522,7 @@ export function exercise(): number {
 	}
 	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         programs,
 		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -545,9 +545,7 @@ export function exercise(): number {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		_, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Demand: rule.EditDemandNone,
 				Report: func(_ rule.RuleDiagnostic) {},

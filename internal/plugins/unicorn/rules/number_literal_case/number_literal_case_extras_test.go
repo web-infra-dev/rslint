@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/number_literal_case"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -120,7 +120,7 @@ func TestNumberLiteralCaseEditDemand(t *testing.T) {
 			}
 		}
 	}
-	output, unapplied, fixed := linter.ApplyRuleFixes(source, all)
+	output, unapplied, fixed := engine.ApplyRuleFixes(source, all)
 	if !fixed || len(unapplied) != 0 || output != fixedSource {
 		t.Fatalf("fix result = %q, unapplied = %d, fixed = %v; want %q", output, len(unapplied), fixed, fixedSource)
 	}

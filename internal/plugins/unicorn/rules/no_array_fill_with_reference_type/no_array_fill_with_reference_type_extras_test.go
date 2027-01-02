@@ -14,7 +14,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	no_array_fill_with_reference_type "github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_array_fill_with_reference_type"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -232,7 +232,7 @@ func TestNoArrayFillWithReferenceTypeDoesNotResolveConstAcrossFiles(t *testing.T
 	}
 
 	diagnostics := make([]rule.RuleDiagnostic, 0, 1)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     lintprogram.NewFromCompiler(program),
 		File:        usageFile,
 		HasTypeInfo: true,
@@ -273,7 +273,7 @@ func lintSourceOnly(t *testing.T, code string) []rule.RuleDiagnostic {
 
 	diagnostics := make([]rule.RuleDiagnostic, 0, 1)
 	programs := []*lintprogram.Program{sourceProgram}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         programs,
 		TargetsByProgram: [][]string{{fileName}},
 		SingleThreaded:   true,
@@ -293,9 +293,7 @@ func lintSourceOnly(t *testing.T, code string) []rule.RuleDiagnostic {
 	if err != nil {
 		t.Fatalf("prepare source-only lint plan: %v", err)
 	}
-	_, err = linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{Report: func(diagnostic rule.RuleDiagnostic) {
 			diagnostics = append(diagnostics, diagnostic)
 		}},

@@ -6,7 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_match_all"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -962,7 +962,7 @@ func TestPreferStringMatchAllCrossFileMergedNamespaceShadow(t *testing.T) {
 			} {
 				t.Run(mode.name, func(t *testing.T) {
 					var got []rule.RuleDiagnostic
-					linter.LintSingleFile(linter.LintSingleFileOptions{
+					engine.LintSingleFile(engine.LintSingleFileOptions{
 						Program: mode.prog,
 						File:    fileB,
 						GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -1015,7 +1015,7 @@ func TestPreferStringMatchAllEditDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program),
 					File:    file.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

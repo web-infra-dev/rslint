@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_modern_math_apis"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -261,7 +261,7 @@ func TestPreferModernMathApisEditDemand(t *testing.T) {
 	}
 	results := make(map[rule.EditDemand][]rule.RuleDiagnostic)
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: program.NewFromCompiler(compilerProgram), File: fileName,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{Name: prefer_modern_math_apis.PreferModernMathApisRule.Name, Severity: rule.SeverityError,
@@ -297,7 +297,7 @@ func TestPreferModernMathApisEditDemand(t *testing.T) {
 		}
 	}
 	for _, demand := range []rule.EditDemand{rule.EditDemandAutofix, rule.EditDemandAll} {
-		output, _, fixed := linter.ApplyRuleFixes(source, results[demand])
+		output, _, fixed := engine.ApplyRuleFixes(source, results[demand])
 		want := strings.ReplaceAll(strings.ReplaceAll(source, "Math.log(1) / Math.LN2", "Math.log2(1)"), "Math.sqrt(4 * 4)", "Math.abs(4)")
 		if !fixed || output != want {
 			t.Errorf("demand %d: output = %q, want %q", demand, output, want)
@@ -317,7 +317,7 @@ func TestPreferModernMathApisEditDemand(t *testing.T) {
 			if len(suggestions) != 1 || !reflect.DeepEqual(suggestions[0].Message, wantMessage) {
 				t.Fatalf("demand %d: unexpected suggestions: %#v", demand, suggestions)
 			}
-			output, _, fixed := linter.ApplyRuleFixes(source, suggestions)
+			output, _, fixed := engine.ApplyRuleFixes(source, suggestions)
 			if !fixed || output != strings.Replace(source, test.before, test.after, 1) {
 				t.Errorf("demand %d: suggestion output = %q", demand, output)
 			}

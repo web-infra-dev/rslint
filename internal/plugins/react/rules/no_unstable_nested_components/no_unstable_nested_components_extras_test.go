@@ -5,7 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -203,7 +203,7 @@ func TestNoUnstableNestedComponentsMultilineGenericNamedDisableDirective(t *test
 	if sf == nil {
 		t.Fatalf("source file not found for %s", filePath)
 	}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(prog)},
 		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -221,9 +221,7 @@ func TestNoUnstableNestedComponentsMultilineGenericNamedDisableDirective(t *test
 		t.Fatalf("PrepareLintPlan: %v", err)
 	}
 	var diags []rule.RuleDiagnostic
-	_, err = linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{
 			Demand: rule.EditDemandAll,
 			Report: func(d rule.RuleDiagnostic) { diags = append(diags, d) },

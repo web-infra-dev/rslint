@@ -24,6 +24,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/program"
 	programbudget "github.com/web-infra-dev/rslint/internal/program/budget"
 	"github.com/web-infra-dev/rslint/internal/program/checkerpool"
@@ -33,31 +34,6 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
-
-func TestPreparedRuleSetsPublishCompleteConcurrentViews(t *testing.T) {
-	input := make([]rule.ConfiguredRule, 100)
-	for index := range input {
-		input[index] = rule.ConfiguredRule{Name: "rule", RequiresTypeInfo: index%2 == 0, IsEslintPluginRule: index%3 == 0}
-	}
-	var builder ruleSetBuilder
-	var workers sync.WaitGroup
-	start := make(chan struct{})
-	results := make([]*preparedRuleSet, 32)
-	for index := range results {
-		workers.Go(func() {
-			<-start
-			results[index] = builder.prepare(input, index%2 == 0)
-		})
-	}
-	close(start)
-	workers.Wait()
-	for index, got := range results {
-		want := prepareRuleSet(input, index%2 == 0)
-		if !reflect.DeepEqual(got, want) || got != results[index%2] {
-			t.Fatal("concurrent cold readers did not receive one complete immutable result")
-		}
-	}
-}
 
 func TestRunLinterSharesEnvironmentCacheAcrossFiles(t *testing.T) {
 	raw, paths := createTestProgramWithFiles(t, map[string]string{
@@ -509,8 +485,8 @@ func TestPrepareLintPlanParallelizesRuleResolution(t *testing.T) {
 	if prepared.err != nil {
 		t.Fatalf("PrepareLintPlan: %v", prepared.err)
 	}
-	if len(prepared.plan.Targets()) != 4 {
-		t.Fatalf("prepared targets = %d, want 4", len(prepared.plan.Targets()))
+	if len(planTargets(prepared.plan)) != 4 {
+		t.Fatalf("prepared targets = %d, want 4", len(planTargets(prepared.plan)))
 	}
 }
 
@@ -534,7 +510,7 @@ func TestPrepareLintPlanHonorsSingleThreadedOrder(t *testing.T) {
 	if !reflect.DeepEqual(gotOrder, wantOrder) {
 		t.Fatalf("single-threaded resolution order = %v, want %v", gotOrder, wantOrder)
 	}
-	if gotTargets := plan.Targets(); len(gotTargets) != len(wantOrder) {
+	if gotTargets := planTargets(plan); len(gotTargets) != len(wantOrder) {
 		t.Fatalf("single-threaded prepared targets = %d, want %d", len(gotTargets), len(wantOrder))
 	}
 }
@@ -553,7 +529,7 @@ func TestPreparedLintPlanPreservesSameFileAcrossProgramsInParallel(t *testing.T)
 			return noopRule()
 		},
 	})
-	if targets := plan.Targets(); len(targets) != 2 {
+	if targets := planTargets(plan); len(targets) != 2 {
 		t.Fatalf("prepared targets = %d, want one entry per Program", len(targets))
 	}
 	result, err := RunLinter(RunLinterOptions{
@@ -581,13 +557,34 @@ func TestPrepareLintPlanDeduplicatesTargetsInFirstOccurrenceOrder(t *testing.T) 
 		SingleThreaded:   true,
 		GetRulesForFile:  func(*ast.SourceFile) []rule.ConfiguredRule { return noopRule() },
 	})
-	targets := plan.Targets()
+	targets := planTargets(plan)
 	if len(targets) != 2 || targets[0].File.FileName().AsString() != paths["b.ts"] || targets[1].File.FileName().AsString() != paths["a.ts"] {
 		t.Fatalf("deduplicated target order = %v, want [%q %q]", targetFileNames(targets), paths["b.ts"], paths["a.ts"])
 	}
 }
 
-func targetFileNames(targets []LintTarget) []string {
+type testLintTarget struct {
+	File  *ast.SourceFile
+	Rules []rule.ConfiguredRule
+}
+
+func planTargets(plan *LintPlan) []testLintTarget {
+	if plan == nil {
+		return nil
+	}
+	var targets []testLintTarget
+	for _, programPlan := range plan.Programs() {
+		for _, filePlan := range programPlan.Files {
+			if filePlan.Rules == nil {
+				continue
+			}
+			targets = append(targets, testLintTarget{File: filePlan.File, Rules: filePlan.Rules.All})
+		}
+	}
+	return targets
+}
+
+func targetFileNames(targets []testLintTarget) []string {
 	fileNames := make([]string, len(targets))
 	for index, target := range targets {
 		fileNames[index] = target.File.FileName().AsString()
@@ -891,18 +888,18 @@ func TestDynamicProgramAdmissionReplenishesBeforeProgramCompletes(t *testing.T) 
 		return nil
 	}
 	firstOptions := checkerFreeExecutionTestOptions(t, false, run)
-	first := firstOptions.LintPlan.programs[0]
-	fastFile = first.files[0].file.FileName().AsString()
-	slowFile = first.files[minCheckerFreeFilesPerLintWorker].file.FileName().AsString()
+	first := firstOptions.LintPlan.Programs()[0]
+	fastFile = first.Files[0].File.FileName().AsString()
+	slowFile = first.Files[minCheckerFreeFilesPerLintWorker].File.FileName().AsString()
 	followingOptions, followingPaths := programAdmissionTestOptions(t, 2, false, run)
-	following := followingOptions.LintPlan.programs
+	following := followingOptions.LintPlan.Programs()
 	nextFile = followingPaths[0]
-	firstTargets := make([]string, len(first.files))
-	for index, file := range first.files {
-		firstTargets[index] = file.file.FileName().AsString()
+	firstTargets := make([]string, len(first.Files))
+	for index, file := range first.Files {
+		firstTargets[index] = file.File.FileName().AsString()
 	}
 	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
-		Programs:         []*program.Program{first.program, following[0].program, following[1].program},
+		Programs:         []*program.Program{first.Program, following[0].Program, following[1].Program},
 		TargetsByProgram: [][]string{firstTargets, {followingPaths[0]}, {followingPaths[1]}},
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{Name: "native/admission", Run: run}}
@@ -948,7 +945,7 @@ func TestDynamicProgramAdmissionReplenishesBeforeProgramCompletes(t *testing.T) 
 	releaseSlow()
 	select {
 	case got := <-done:
-		if got.err != nil || got.result == nil || got.result.LintedFileCount != int32(len(first.files)+len(followingPaths)) {
+		if got.err != nil || got.result == nil || got.result.LintedFileCount != int32(len(first.Files)+len(followingPaths)) {
 			t.Fatalf("RunLinter: result=%+v error=%v", got.result, got.err)
 		}
 	case <-time.After(5 * time.Second):
@@ -984,14 +981,14 @@ func TestDynamicProgramAdmissionReusesMixedPlan(t *testing.T) {
 		programs = append(programs, program.NewFromCompiler(parallel))
 		targets = append(targets, []string{paths["one.ts"], paths["two.ts"], paths["plugin.ts"], paths["empty.ts"]})
 	}
-	plain := checkerFreeExecutionTestOptions(t, false, run).LintPlan.programs[0]
-	plainTargets := make([]string, len(plain.files))
-	for index, file := range plain.files {
-		plainTargets[index] = file.file.FileName().AsString()
+	plain := checkerFreeExecutionTestOptions(t, false, run).LintPlan.Programs()[0]
+	plainTargets := make([]string, len(plain.Files))
+	for index, file := range plain.Files {
+		plainTargets[index] = file.File.FileName().AsString()
 	}
 	// Keep a shared compiler, a checker-free Program large enough to split,
 	// a plugin-only task and an empty task in the same reusable plan.
-	programs = append(programs, plain.program, programs[1], programs[0], programs[0])
+	programs = append(programs, plain.Program, programs[1], programs[0], programs[0])
 	targets = append(targets, plainTargets, targets[1], []string{paths["plugin.ts"]}, nil)
 	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
 		Programs: programs, TargetsByProgram: targets,
@@ -1016,8 +1013,8 @@ func TestDynamicProgramAdmissionReusesMixedPlan(t *testing.T) {
 			if err != nil || result == nil {
 				t.Fatalf("RunLinter: result=%v error=%v", result, err)
 			}
-			wantFiles := int32(len(plain.files) + 17)
-			wantCalls := int32(len(plain.files) + 8)
+			wantFiles := int32(len(plain.Files) + 17)
+			wantCalls := int32(len(plain.Files) + 8)
 			if result.LintedFileCount != wantFiles || calls.Load()-before != wantCalls ||
 				!reflect.DeepEqual(result.ExecutedRules, map[string]struct{}{"native/admission": {}, "plugin": {}}) {
 				t.Fatalf("reused plan: result=%+v native calls=%d (want files=%d calls=%d)", result, calls.Load()-before, wantFiles, wantCalls)
@@ -4909,7 +4906,7 @@ func TestRunLinterLazyCheckerSlotGroupingAndConcurrentInit(t *testing.T) {
 			},
 		}
 		runLintRulesInProgramWithAutofix(
-			&checkPlan.programs[0],
+			&checkPlan.Programs()[0],
 			programRunOptions{},
 			consumer,
 			reuseSlot,
@@ -5058,10 +5055,10 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 	if got := planActiveCheckerSlotCount(nil, nil, 4); got != 0 {
 		t.Fatalf("planActiveCheckerSlotCount(nil) = %d, want 0", got)
 	}
-	if got := planActiveCheckerSlotCount(&fullPlan.programs[0], nil, 0); got != 0 {
+	if got := planActiveCheckerSlotCount(&fullPlan.Programs()[0], nil, 0); got != 0 {
 		t.Fatalf("planActiveCheckerSlotCount(maxCount=0) = %d, want 0", got)
 	}
-	if got := planActiveCheckerSlotCount(&fullPlan.programs[0], nil, 4); got != 4 {
+	if got := planActiveCheckerSlotCount(&fullPlan.Programs()[0], nil, 4); got != 4 {
 		t.Fatalf("planActiveCheckerSlotCount(all 4 slots active) = %d, want 4", got)
 	}
 
@@ -5075,12 +5072,12 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 			{},
 		},
 	}
-	if got := planActiveCheckerSlotCount(&fullPlan.programs[0], partialReuse, 4); got != 1 {
+	if got := planActiveCheckerSlotCount(&fullPlan.Programs()[0], partialReuse, 4); got != 1 {
 		t.Fatalf("planActiveCheckerSlotCount(1 non-reusable slot) = %d, want 1", got)
 	}
 
 	// Mix: slot 0 typed, slot 1 typed (will be reused), slot 2 non-typed file
-	// (!hasTypeChecker), slot 3 zero-native (e.g., per-glob 0-native or plugin-only).
+	// (!HasTypeChecker), slot 3 zero-native (e.g., per-glob 0-native or plugin-only).
 	mixedPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
 		Programs:         []*program.Program{prog},
 		TargetsByProgram: [][]string{repNames},
@@ -5095,8 +5092,8 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 			}
 		},
 	})
-	mixedPlan.programs[0].files[2].hasTypeChecker = false
-	if got := planActiveCheckerSlotCount(&mixedPlan.programs[0], nil, 4); got != 2 {
+	mixedPlan.Programs()[0].Files[2].HasTypeChecker = false
+	if got := planActiveCheckerSlotCount(&mixedPlan.Programs()[0], nil, 4); got != 2 {
 		t.Fatalf("planActiveCheckerSlotCount(2 active typed slots) = %d, want 2", got)
 	}
 	mixedReuse := &autofixProgramSlot{
@@ -5108,7 +5105,7 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 			nil,
 		},
 	}
-	if got := planActiveCheckerSlotCount(&mixedPlan.programs[0], mixedReuse, 4); got != 1 {
+	if got := planActiveCheckerSlotCount(&mixedPlan.Programs()[0], mixedReuse, 4); got != 1 {
 		t.Fatalf("planActiveCheckerSlotCount(1 active typed slot after reuse/non-typed/zero-native) = %d, want 1", got)
 	}
 
@@ -5125,15 +5122,15 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 			return []rule.ConfiguredRule{typedRule}
 		},
 	})
-	if got := planActiveCheckerSlotCount(&defaultPlan.programs[0], nil, 4); got != 4 {
+	if got := planActiveCheckerSlotCount(&defaultPlan.Programs()[0], nil, 4); got != 4 {
 		t.Fatalf("planActiveCheckerSlotCount(non-reclaimable pool) = %d, want conservative fallback 4", got)
 	}
-	if got := planActiveTypedFileUpperBound(&defaultPlan.programs[0], nil, 4); got != 4 {
+	if got := planActiveTypedFileUpperBound(&defaultPlan.Programs()[0], nil, 4); got != 4 {
 		t.Fatalf("planActiveTypedFileUpperBound(non-reclaimable pool) = %d, want conservative fallback 4", got)
 	}
 
 	// End-to-end execution: with only 1 active slot (out of 4 configured)—slot 0
-	// typed, slot 1 zero-native, slot 2 non-typed (!hasTypeChecker), slot 3
+	// typed, slot 1 zero-native, slot 2 non-typed (!HasTypeChecker), slot 3
 	// zero-native—and native shard reclamation enabled, reservation peaks at
 	// 1*perChecker (not 4*perChecker) and returns to 0 immediately after the
 	// active shard finishes, before res.close().
@@ -5157,7 +5154,7 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 			}
 		},
 	})
-	execPlan.programs[0].files[2].hasTypeChecker = false
+	execPlan.Programs()[0].Files[2].HasTypeChecker = false
 	execution, err := prepareLintExecution(RunLinterOptions{
 		LintPlan: execPlan,
 		Consumer: rule.DiagnosticConsumer{
@@ -5217,14 +5214,14 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 			return []rule.ConfiguredRule{typedRule}
 		},
 	})
-	coldPlan.programs[0].files[4].hasTypeChecker = false
+	coldPlan.Programs()[0].Files[4].HasTypeChecker = false
 	if got := planActiveTypedFileUpperBound(nil, nil, 4); got != 0 {
 		t.Fatalf("planActiveTypedFileUpperBound(nil) = %d, want 0", got)
 	}
-	if got := planActiveTypedFileUpperBound(&coldPlan.programs[0], nil, 0); got != 0 {
+	if got := planActiveTypedFileUpperBound(&coldPlan.Programs()[0], nil, 0); got != 0 {
 		t.Fatalf("planActiveTypedFileUpperBound(maxCount=0) = %d, want 0", got)
 	}
-	if got := planActiveTypedFileUpperBound(&coldPlan.programs[0], nil, 4); got != 4 {
+	if got := planActiveTypedFileUpperBound(&coldPlan.Programs()[0], nil, 4); got != 4 {
 		t.Fatalf("planActiveTypedFileUpperBound(4 eligible) = %d, want 4", got)
 	}
 	coldReuse := &autofixProgramSlot{
@@ -5238,7 +5235,7 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 			nil,
 		},
 	}
-	if got := planActiveTypedFileUpperBound(&coldPlan.programs[0], coldReuse, 4); got != 2 {
+	if got := planActiveTypedFileUpperBound(&coldPlan.Programs()[0], coldReuse, 4); got != 2 {
 		t.Fatalf("planActiveTypedFileUpperBound(2 eligible after reuse/non-typed/zero-native) = %d, want 2", got)
 	}
 	if viewProbe.HasInitializedView() {
@@ -9428,13 +9425,13 @@ func TestRunLintRulesInProgramZeroTargetsReleasesReservation(t *testing.T) {
 			t.Fatalf("claimShards(2) = %d, want 2", got)
 		}
 		got := runLintRulesInProgramWithAutofix(
-			&programLintPlan{program: prog},
+			&engine.ProgramPlan{Program: prog},
 			programRunOptions{reservation: res},
 			rule.DiagnosticConsumer{Report: discardDiagnostic},
 			nil,
 		)
-		if got.lintedFileCount != 0 {
-			t.Fatalf("lintedFileCount = %d, want 0", got.lintedFileCount)
+		if got.LintedFileCount != 0 {
+			t.Fatalf("LintedFileCount = %d, want 0", got.LintedFileCount)
 		}
 		a.mu.Lock()
 		workers, remaining, activeWorkers, shards := res.workers, res.remaining, a.activeWorkers, a.shards
@@ -9442,6 +9439,81 @@ func TestRunLintRulesInProgramZeroTargetsReleasesReservation(t *testing.T) {
 		if workers != 0 || remaining != 0 || activeWorkers != 0 || shards != 0 {
 			t.Fatalf("reservation not released on zero-target early return: workers=%d remaining=%d activeWorkers=%d shards=%d, want all 0",
 				workers, remaining, activeWorkers, shards)
+		}
+	})
+
+	t.Run("engine.RunPlan groups reclaimable slot shards and skips reclamation for foreign file", func(t *testing.T) {
+		prog, paths, view := makeColdReclaimableTypedProgram(t, "/engine-slot-groups", 2, 4)
+		prog.EnableNativeShardReclamation()
+		var runs int
+		plan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
+			Programs:         []*program.Program{prog},
+			TargetsByProgram: [][]string{paths},
+			SingleThreaded:   true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:             "typed/slot-probe",
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						runs++
+						if ctx.TypeChecker == nil {
+							t.Error("expected non-nil TypeChecker in slotGroups shard")
+						}
+						return nil
+					},
+				}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("PrepareLintPlan: %v", err)
+		}
+		res, err := engine.RunPlan(plan, engine.RunPlanOptions{})
+		if err != nil || res.LintedFileCount != int32(len(paths)) || runs != len(paths) {
+			t.Fatalf("RunPlan(slotGroups) = (%+v, %v) runs=%d, want %d files", res, err, runs, len(paths))
+		}
+		if !view.HasInitializedView() {
+			t.Fatal("RunPlan(slotGroups) never materialized the reclaimable checker slot view")
+		}
+		for _, p := range paths {
+			if prog.ReclaimNativeShardChecker(prog.GetSourceFile(p)) {
+				t.Fatalf("RunPlan(slotGroups) did not reclaim checker for %s after shard completion", p)
+			}
+		}
+
+		// Warm slot 0, then run a synthetic single-file ProgramPlan with a
+		// foreign SourceFile and HasTypeChecker=true. Because no checker is
+		// acquired (chk == nil), slot 0 must not be spuriously reclaimed.
+		sf0 := prog.GetSourceFile(paths[0])
+		chk0, done0 := prog.TypeCheckerForFileExclusive(t.Context(), sf0)
+		done0()
+		if chk0 == nil {
+			t.Fatal("expected non-nil checker for sf0")
+		}
+		otherRaw, otherPaths := createTestProgramWithFiles(t, map[string]string{"foreign.ts": "export const x = 1;\n"})
+		foreignSF := otherRaw.GetSourceFile(tspath.RootedFilePathFromAbsolute(otherPaths["foreign.ts"]))
+		synthetic := engine.NewLintPlan([]engine.ProgramPlan{{
+			Program: prog,
+			Files: []engine.FilePlan{{
+				File:           foreignSF,
+				HasTypeChecker: true,
+				Rules: engine.PrepareRuleSet([]rule.ConfiguredRule{{
+					Name: "probe",
+					Run:  func(rule.RuleContext) rule.RuleListeners { return nil },
+				}}, true),
+			}},
+		}})
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_, _ = engine.RunPlan(synthetic, engine.RunPlanOptions{})
+		}()
+		if recovered == nil {
+			t.Fatal("expected BindContext panic for foreign SourceFile in synthetic RunPlan")
+		}
+		// Even after the foreign-file panic unwind, slot 0 must still be live
+		// because chk was nil and runTypedShard must not reclaim slot 0.
+		if !prog.ReclaimNativeShardChecker(sf0) {
+			t.Fatal("synthetic foreign-file RunPlan spuriously reclaimed live slot 0 checker")
 		}
 	})
 

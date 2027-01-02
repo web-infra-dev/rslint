@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -1570,7 +1570,7 @@ func TestNoUnnecessaryTypeConstraintSuggestionEdges(t *testing.T) {
 					wantSuggestionMessage,
 				)
 			}
-			gotOutput, unapplied, fixed := linter.ApplyRuleFixes(
+			gotOutput, unapplied, fixed := engine.ApplyRuleFixes(
 				test.source,
 				[]rule.RuleSuggestion{suggestion},
 			)
@@ -1660,7 +1660,7 @@ func TestNoUnnecessaryTypeConstraintEditDemand(t *testing.T) {
 		suggestion.FixesArr[0].Text != "," {
 		t.Errorf("unexpected suggestion fix %#v", suggestion.FixesArr[0])
 	}
-	gotOutput, unapplied, fixed := linter.ApplyRuleFixes(
+	gotOutput, unapplied, fixed := engine.ApplyRuleFixes(
 		source,
 		[]rule.RuleSuggestion{suggestion},
 	)
@@ -1717,7 +1717,7 @@ func lintNoUnnecessaryTypeConstraintWithDemand(
 	demand rule.EditDemand,
 ) []rule.RuleDiagnostic {
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:         lintprogram.NewFromCompiler(program),
 		File:            sourceFile.FileName().AsString(),
 		HasTypeInfo:     true,

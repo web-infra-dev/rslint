@@ -1,4 +1,4 @@
-package linter
+package engine
 
 import (
 	"cmp"
@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+// LintMessage is implemented by diagnostics and suggestions carrying rule fixes.
 type LintMessage interface {
 	Fixes() []rule.RuleFix
 }

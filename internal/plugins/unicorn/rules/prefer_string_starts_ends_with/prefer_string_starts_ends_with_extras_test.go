@@ -10,7 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_starts_ends_with"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
@@ -497,7 +497,7 @@ func TestPreferStringStartsEndsWithEditDemand(t *testing.T) {
 					t.Errorf("demand %d changed suggestions", demand)
 				}
 			}
-			output, _, fixed := linter.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{all})
+			output, _, fixed := engine.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{all})
 			if fixed != (test.fixed != "") || (fixed && output != test.fixed) {
 				t.Errorf("autofix = %q, fixed = %v; want %q", output, fixed, test.fixed)
 			}
@@ -523,7 +523,7 @@ func TestPreferStringStartsEndsWithEditDemand(t *testing.T) {
 				}
 				diagnostic := all
 				diagnostic.FixesPtr = &suggestion.FixesArr
-				output, _, fixed := linter.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{diagnostic})
+				output, _, fixed := engine.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{diagnostic})
 				if !fixed || output != test.suggestions[i] {
 					t.Errorf("suggestion %d = %q, want %q", i, output, test.suggestions[i])
 				}

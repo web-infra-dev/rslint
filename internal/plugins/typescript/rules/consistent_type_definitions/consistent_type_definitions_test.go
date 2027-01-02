@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -468,7 +468,7 @@ declare global { interface Array<T> { item: T; } }`,
 				t.Helper()
 
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program),
 					File:    sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -665,7 +665,7 @@ func TestConsistentTypeDefinitionsFixEdits(t *testing.T) {
 				t.Errorf("merged fix text = %q, want %q", merged.Text, testCase.wantMergedText)
 			}
 
-			output, unapplied, fixed := linter.ApplyRuleFixes(testCase.code, diagnostics)
+			output, unapplied, fixed := engine.ApplyRuleFixes(testCase.code, diagnostics)
 			if !fixed || len(unapplied) != 0 {
 				t.Fatalf("ApplyRuleFixes fixed = %v, unapplied = %d", fixed, len(unapplied))
 			}
@@ -691,7 +691,7 @@ func lintConsistentTypeDefinitions(
 	}
 
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: lintprogram.NewFromCompiler(program),
 		File:    sourceFile.FileName().AsString(),
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

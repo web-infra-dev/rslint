@@ -9,7 +9,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -873,7 +873,7 @@ const el = <Btn onClick={fnUnknown} />;
 	)
 }
 
-func prepareNoMisusedPromisesLintPlan(tb testing.TB, fileName string, code string) *linter.LintPlan {
+func prepareNoMisusedPromisesLintPlan(tb testing.TB, fileName string, code string) *engine.LintPlan {
 	tb.Helper()
 	root := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(root.Dir, fileName)
@@ -888,7 +888,7 @@ func prepareNoMisusedPromisesLintPlan(tb testing.TB, fileName string, code strin
 		tb.Fatalf("source file %q not loaded", filePath)
 	}
 	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         programs,
 		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -1140,9 +1140,7 @@ func prepareLintPassRunner(t *testing.T, fileName string, code string) func() {
 	var diagCount int
 	runOnce := func() {
 		diagCount = 0
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		_, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Demand: rule.EditDemandNone,
 				Report: func(_ rule.RuleDiagnostic) { diagCount++ },
@@ -1295,9 +1293,7 @@ func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
 		code, _ := buildVariadicCallbacksFixture("() => Promise<void>", 2048, 1)
 		lintPlan := prepareNoMisusedPromisesLintPlan(t, "variadic_2048_async.ts", code)
 		var diagCount int
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		_, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Demand: rule.EditDemandNone,
 				Report: func(_ rule.RuleDiagnostic) { diagCount++ },
@@ -1315,9 +1311,7 @@ func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
 		code, wantRanges := buildVariadicCallbacksFixture("() => void", 512, 64)
 		lintPlan := prepareNoMisusedPromisesLintPlan(t, "variadic_512_void.ts", code)
 		var gotRanges [][2]int
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		_, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Demand: rule.EditDemandNone,
 				Report: func(d rule.RuleDiagnostic) {
@@ -1365,9 +1359,7 @@ func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
 
 		lintPlan := prepareNoMisusedPromisesLintPlan(t, "variadic_512_generic.ts", code)
 		var gotRanges [][2]int
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		_, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Demand: rule.EditDemandNone,
 				Report: func(d rule.RuleDiagnostic) {
@@ -1398,9 +1390,7 @@ func runNoMisusedPromisesBenchmark(b *testing.B, fileName string, code string) {
 	b.Helper()
 	lintPlan := prepareNoMisusedPromisesLintPlan(b, fileName, code)
 	// One initial warm-up pass mirrors single-threaded steady-state rule benchmarks.
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{
 			Demand: rule.EditDemandNone,
 			Report: func(_ rule.RuleDiagnostic) {},
@@ -1412,9 +1402,7 @@ func runNoMisusedPromisesBenchmark(b *testing.B, fileName string, code string) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		_, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Demand: rule.EditDemandNone,
 				Report: func(_ rule.RuleDiagnostic) {},
@@ -1630,7 +1618,7 @@ takeElem(asyncCb);
 	}
 
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     lintprogram.NewFromCompiler(compilerProgram),
 		File:        filePath,
 		HasTypeInfo: true,

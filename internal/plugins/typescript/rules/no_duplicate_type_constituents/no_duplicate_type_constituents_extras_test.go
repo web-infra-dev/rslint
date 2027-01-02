@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -346,7 +346,7 @@ func TestNoDuplicateTypeConstituentsLargeLiteralUnion(t *testing.T) {
 	}
 
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: lintprogram.NewFromCompiler(prog),
 		File:    sf.FileName().AsString(),
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -374,7 +374,7 @@ func TestNoDuplicateTypeConstituentsLargeLiteralUnion(t *testing.T) {
 		t.Fatal(err)
 	}
 	diagnostics = nil
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: lintprogram.NewFromCompiler(dupProg),
 		File:    dupSF.FileName().AsString(),
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -417,7 +417,7 @@ func BenchmarkNoDuplicateTypeConstituentsLargeLiteralUnion(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		var count int
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lp,
 			File:    fileName,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -635,7 +635,7 @@ type Pair10 = (-1 | -2n | true | false | null | undefined | void | never | any |
 			var diagnostics []rule.RuleDiagnostic
 			var fileHashMemo map[*ast.Node]uint64
 			nestedReuseChecks := 0
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program: lintprogram.NewFromCompiler(prog),
 				File:    testSF.FileName().AsString(),
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

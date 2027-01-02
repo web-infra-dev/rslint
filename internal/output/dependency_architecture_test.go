@@ -64,9 +64,13 @@ func TestOutputDependencyBoundary(t *testing.T) {
 	}
 }
 
+func isPackageOrSubpackage(importPath, pkg string) bool {
+	return importPath == pkg || strings.HasPrefix(importPath, pkg+"/")
+}
+
 func prohibitedOutputDependency(importPath string) bool {
-	return importPath == "github.com/web-infra-dev/rslint/internal/rule" ||
-		importPath == "github.com/web-infra-dev/rslint/internal/linter" ||
+	return isPackageOrSubpackage(importPath, "github.com/web-infra-dev/rslint/internal/rule") ||
+		isPackageOrSubpackage(importPath, "github.com/web-infra-dev/rslint/internal/linter") ||
 		strings.HasPrefix(importPath, "github.com/web-infra-dev/rslint/internal/config") ||
 		strings.HasPrefix(importPath, "github.com/web-infra-dev/rslint/internal/program") ||
 		strings.HasPrefix(importPath, "github.com/microsoft/TypeScript/tsc/shim/ast") ||

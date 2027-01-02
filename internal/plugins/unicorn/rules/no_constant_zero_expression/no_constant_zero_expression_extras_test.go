@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_constant_zero_expression"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -458,7 +458,7 @@ func TestNoConstantZeroExpressionEvaluationModes(t *testing.T) {
 			}
 			var diagnostics []rule.RuleDiagnostic
 			var hasChecker bool
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program: sourceProgram, File: source.FileName().AsString(),
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{Name: no_constant_zero_expression.NoConstantZeroExpressionRule.Name, Severity: rule.SeverityError,
@@ -486,7 +486,7 @@ func TestNoConstantZeroExpressionEvaluationModes(t *testing.T) {
 				if diagnostic.Suggestions == nil || len(*diagnostic.Suggestions) != 1 {
 					t.Fatal("the large dependency graph suppressed an unrelated literal suggestion")
 				}
-				output, _, fixed := linter.ApplyRuleFixes(code.String(), (*diagnostic.Suggestions)[:1])
+				output, _, fixed := engine.ApplyRuleFixes(code.String(), (*diagnostic.Suggestions)[:1])
 				if !fixed || output != strings.TrimSuffix(code.String(), "5 * 0;")+"0;" {
 					t.Fatalf("unexpected suggestion output: %q", output)
 				}
@@ -516,7 +516,7 @@ func TestNoConstantZeroExpressionSuggestionsFollowDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: no_constant_zero_expression.NoConstantZeroExpressionRule.Name, Severity: rule.SeverityError,
@@ -554,7 +554,7 @@ func TestNoConstantZeroExpressionSuggestionsFollowDemand(t *testing.T) {
 				if suggestion.Message.Id != "no-constant-zero-expression/suggestion" || suggestion.Message.Description != "Replace this expression with `0`." {
 					t.Errorf("demand %d: wrong suggestion message", demand)
 				}
-				output, _, fixed := linter.ApplyRuleFixes(test.code, (*diagnostic.Suggestions)[:1])
+				output, _, fixed := engine.ApplyRuleFixes(test.code, (*diagnostic.Suggestions)[:1])
 				if !fixed || output != test.output {
 					t.Errorf("demand %d: unexpected suggestion %q", demand, output)
 				}

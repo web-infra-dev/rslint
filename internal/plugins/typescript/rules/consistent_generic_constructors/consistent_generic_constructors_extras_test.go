@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -814,7 +814,7 @@ func TestConsistentGenericConstructorsProgramOptions(t *testing.T) {
 						t.Fatal("source-only fixture unexpectedly provides a checker")
 					}
 					var diagnostics []rule.RuleDiagnostic
-					linter.LintSingleFile(linter.LintSingleFileOptions{Program: sourceProgram, File: file.FileName().AsString(), HasTypeInfo: false,
+					engine.LintSingleFile(engine.LintSingleFileOptions{Program: sourceProgram, File: file.FileName().AsString(), HasTypeInfo: false,
 						GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 							return []rule.ConfiguredRule{{Name: ConsistentGenericConstructorsRule.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
 								if index == 1 && ctx.TypeChecker != nil {
@@ -842,7 +842,7 @@ func TestConsistentGenericConstructorsProgramOptions(t *testing.T) {
 					if diagnostics[0].Message.Id != wantID {
 						t.Fatalf("message=%q, want %q", diagnostics[0].Message.Id, wantID)
 					}
-					output, _, fixed := linter.ApplyRuleFixes(code, diagnostics)
+					output, _, fixed := engine.ApplyRuleFixes(code, diagnostics)
 					if !fixed || output != wantOutput {
 						t.Fatalf("output=%q, fixed=%v, want %q", output, fixed, wantOutput)
 					}
@@ -869,7 +869,7 @@ func TestConsistentGenericConstructorsWithoutProgram(t *testing.T) {
 	if len(diagnostics) != 1 || diagnostics[0].Message.Id != "preferConstructor" {
 		t.Fatalf("diagnostics=%v", diagnostics)
 	}
-	output, _, fixed := linter.ApplyRuleFixes(code, diagnostics)
+	output, _, fixed := engine.ApplyRuleFixes(code, diagnostics)
 	if !fixed || output != "const x = new Foo<string>();" {
 		t.Fatalf("output=%q, fixed=%v", output, fixed)
 	}

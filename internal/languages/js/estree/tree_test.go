@@ -955,7 +955,7 @@ func TestTriggerKindsSoundness(t *testing.T) {
 			node.ForEachChild(visit)
 			return false
 		}
-		// Match internal/linter/linter.go: starts at file.Node.ForEachChild.
+		// Match internal/linter/engine/runner.go: starts at file.Node.ForEachChild.
 		file.Node.ForEachChild(visit)
 
 		if err := builder.WithTree(file, TreeOptions{SourceType: "module"}, func(tree *Tree) {

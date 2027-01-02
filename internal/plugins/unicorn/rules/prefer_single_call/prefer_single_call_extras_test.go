@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_single_call"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -36,7 +36,7 @@ func TestPreferSingleCallEditDemand(t *testing.T) {
 			diagnostics := map[rule.EditDemand]rule.RuleDiagnostic{}
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var found []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: prefer_single_call.PreferSingleCallRule.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
@@ -68,7 +68,7 @@ func TestPreferSingleCallEditDemand(t *testing.T) {
 				}
 			}
 			if test.fix {
-				output, _, fixed := linter.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{all})
+				output, _, fixed := engine.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{all})
 				if !fixed || output != test.output {
 					t.Fatalf("fix: got %q, want %q", output, test.output)
 				}
@@ -79,7 +79,7 @@ func TestPreferSingleCallEditDemand(t *testing.T) {
 					!reflect.DeepEqual((*all.Suggestions)[0].Message.Data, all.Message.Data) {
 					t.Fatal("unexpected suggestion message")
 				}
-				output, _, fixed := linter.ApplyRuleFixes(test.code, *all.Suggestions)
+				output, _, fixed := engine.ApplyRuleFixes(test.code, *all.Suggestions)
 				if !fixed || output != test.output {
 					t.Fatalf("suggestion: got %q, want %q", output, test.output)
 				}

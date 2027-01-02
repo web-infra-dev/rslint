@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_useless_fallback_in_spread"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -37,7 +37,7 @@ func TestNoUselessFallbackInSpreadPreservesJSDocTypes(t *testing.T) {
 					t.Fatalf("input has %d checkJs diagnostics", len(diagnostics))
 				}
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: no_useless_fallback_in_spread.NoUselessFallbackInSpreadRule.Name, Severity: rule.SeverityError,
@@ -51,7 +51,7 @@ func TestNoUselessFallbackInSpreadPreservesJSDocTypes(t *testing.T) {
 				if len(diagnostics) != 1 {
 					t.Fatalf("got %d rule diagnostics, want 1", len(diagnostics))
 				}
-				output, _, fixed := linter.ApplyRuleFixes(code, diagnostics)
+				output, _, fixed := engine.ApplyRuleFixes(code, diagnostics)
 				if !fixed || output != fmt.Sprintf(body, testCase.fixed) {
 					t.Errorf("unexpected fixed output:\n%s", output)
 				}
@@ -84,7 +84,7 @@ func TestNoUselessFallbackInSpreadArtifactsFollowDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: no_useless_fallback_in_spread.NoUselessFallbackInSpreadRule.Name, Severity: rule.SeverityError,
@@ -115,7 +115,7 @@ func TestNoUselessFallbackInSpreadArtifactsFollowDemand(t *testing.T) {
 				if wantFix {
 					wantOutput = testCase.output
 				}
-				output, _, fixed := linter.ApplyRuleFixes(testCase.code, []rule.RuleDiagnostic{diagnostic})
+				output, _, fixed := engine.ApplyRuleFixes(testCase.code, []rule.RuleDiagnostic{diagnostic})
 				if output != wantOutput || fixed != wantFix {
 					t.Errorf("demand %d: unexpected autofix %q", demand, output)
 				}

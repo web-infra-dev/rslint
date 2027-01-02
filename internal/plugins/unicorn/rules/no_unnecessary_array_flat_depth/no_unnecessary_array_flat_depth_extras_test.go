@@ -10,7 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	no_unnecessary_array_flat_depth "github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_unnecessary_array_flat_depth"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -368,7 +368,7 @@ func TestNoUnnecessaryArrayFlatDepthEditDemand(t *testing.T) {
 	if autofixOnly == nil || allFixes == nil || !reflect.DeepEqual(*autofixOnly, *allFixes) {
 		t.Fatalf("autofix artifacts differ between autofix-only and all demand")
 	}
-	output, unapplied, fixed := linter.ApplyRuleFixes(source, []rule.RuleDiagnostic{diagnostics[rule.EditDemandAll]})
+	output, unapplied, fixed := engine.ApplyRuleFixes(source, []rule.RuleDiagnostic{diagnostics[rule.EditDemandAll]})
 	if !fixed || len(unapplied) != 0 || output != fixedSource {
 		t.Fatalf("autofix result = %q, unapplied = %d, fixed = %v; want %q", output, len(unapplied), fixed, fixedSource)
 	}
@@ -401,7 +401,7 @@ func lintNoUnnecessaryArrayFlatDepthWithDemand(
 	demand rule.EditDemand,
 ) []rule.RuleDiagnostic {
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     program.NewFromCompiler(compilerProgram),
 		File:        sourceFile.FileName().AsString(),
 		HasTypeInfo: true,

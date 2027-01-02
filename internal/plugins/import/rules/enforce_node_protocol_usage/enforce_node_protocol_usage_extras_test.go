@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	target "github.com/web-infra-dev/rslint/internal/plugins/import/rules/enforce_node_protocol_usage"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -57,7 +57,7 @@ func TestEnforceNodeProtocolUsageEditDemand(t *testing.T) {
 					if got.FixesPtr == nil || !reflect.DeepEqual(got.FixesPtr, all.FixesPtr) {
 						t.Fatalf("demand %d: missing or changed autofix", demand)
 					}
-					output, _, fixed := linter.ApplyRuleFixes(tc.code, diagnostics)
+					output, _, fixed := engine.ApplyRuleFixes(tc.code, diagnostics)
 					if !fixed || output != tc.output {
 						t.Fatalf("demand %d: got %q, want %q", demand, output, tc.output)
 					}

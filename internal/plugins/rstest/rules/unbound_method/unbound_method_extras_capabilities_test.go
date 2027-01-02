@@ -11,7 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
@@ -44,7 +44,7 @@ func TestUnboundMethodProgramCapabilities(t *testing.T) {
 			}
 			var ran bool
 			var reports []string
-			plan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+			plan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 				Programs: []*lintprogram.Program{program}, TargetsByProgram: [][]string{{file.FileName().AsString()}}, SingleThreaded: true,
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{
@@ -63,8 +63,7 @@ func TestUnboundMethodProgramCapabilities(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := linter.RunLinter(linter.RunLinterOptions{
-				LintPlan: plan, SingleThreaded: true,
+			result, err := engine.RunPlan(plan, engine.RunPlanOptions{
 				Consumer: rule.DiagnosticConsumer{Report: func(d rule.RuleDiagnostic) {
 					if d.Message.Id != "unboundWithoutThisAnnotation" {
 						t.Errorf("unexpected message %s", d.Message.Id)

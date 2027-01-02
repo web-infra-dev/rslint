@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_type_error"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -116,7 +116,7 @@ func TestPreferTypeErrorArtifactsFollowDemand(t *testing.T) {
 			diagnostics := make([]rule.RuleDiagnostic, len(demands))
 			for index, demand := range demands {
 				var found []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program),
 					File:    sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -169,7 +169,7 @@ func TestPreferTypeErrorArtifactsFollowDemand(t *testing.T) {
 				if wantFix {
 					expected = testCase.output
 				}
-				output, _, fixed := linter.ApplyRuleFixes(testCase.source, diagnostics[index:index+1])
+				output, _, fixed := engine.ApplyRuleFixes(testCase.source, diagnostics[index:index+1])
 				if output != expected || fixed != wantFix {
 					t.Errorf("demand %d: got %q, want %q", demand, output, expected)
 				}

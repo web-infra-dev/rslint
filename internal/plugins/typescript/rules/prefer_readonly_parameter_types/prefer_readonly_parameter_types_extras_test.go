@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -185,7 +185,7 @@ func benchmarkPreferReadonlyParameters(b *testing.B, source string, options []an
 		b.Fatal("failed to resolve main.ts")
 	}
 	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         programs,
 		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -203,10 +203,8 @@ func benchmarkPreferReadonlyParameters(b *testing.B, source string, options []an
 		b.Fatalf("PrepareLintPlan: %v", err)
 	}
 
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
-		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+	if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
+		Consumer: rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
 	}); err != nil {
 		b.Fatalf("warmup RunLinter: %v", err)
 	}
@@ -215,9 +213,7 @@ func benchmarkPreferReadonlyParameters(b *testing.B, source string, options []an
 	b.ResetTimer()
 	for b.Loop() {
 		count := 0
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		_, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Report: func(_ rule.RuleDiagnostic) {
 					count++

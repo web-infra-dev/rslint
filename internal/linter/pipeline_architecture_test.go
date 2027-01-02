@@ -13,7 +13,10 @@ import (
 	"testing"
 )
 
-const linterImportPath = "github.com/web-infra-dev/rslint/internal/linter"
+const (
+	linterImportPath       = "github.com/web-infra-dev/rslint/internal/linter"
+	linterEngineImportPath = "github.com/web-infra-dev/rslint/internal/linter/engine"
+)
 
 // TestProductLintBoundary protects module responsibilities rather than a
 // particular call shape. Product integrations may construct requests, generation
@@ -59,8 +62,18 @@ func TestProductLintBoundary(t *testing.T) {
 				if importPath == "github.com/web-infra-dev/rslint/internal/lintpipeline" {
 					violations = append(violations, relativePath+": imports retired internal/lintpipeline")
 				}
-				if packagePath == "internal/linter" && prohibitedPipelineDependency(importPath) {
+				if (packagePath == "internal/linter" || isPackageOrSubpackage(packagePath, "internal/linter/engine")) &&
+					prohibitedPipelineDependency(importPath) {
 					violations = append(violations, relativePath+": linter imports integration or persistence dependency "+importPath)
+				}
+				if isPackageOrSubpackage(importPath, linterEngineImportPath) {
+					if imported.Name != nil && imported.Name.Name == "." {
+						violations = append(violations, relativePath+": dot-imports "+importPath)
+					}
+					if isProductLintIntegration(packagePath) {
+						violations = append(violations, relativePath+": product integration directly imports low-level "+importPath)
+					}
+					continue
 				}
 				if importPath != linterImportPath {
 					continue
@@ -127,11 +140,16 @@ func prohibitedPipelineDependency(importPath string) bool {
 		strings.HasPrefix(importPath, "github.com/microsoft/TypeScript/tsc/shim/vfs")
 }
 
+func isPackageOrSubpackage(packagePath, root string) bool {
+	return packagePath == root || strings.HasPrefix(packagePath, root+"/")
+}
+
 func isProductLintIntegration(packagePath string) bool {
-	return packagePath == "cmd/rslint" ||
-		packagePath == "internal/api/server" ||
-		packagePath == "internal/linter/loader" ||
-		packagePath == "internal/lsp"
+	return isPackageOrSubpackage(packagePath, "cmd/rslint") ||
+		isPackageOrSubpackage(packagePath, "internal/api/plugin") ||
+		isPackageOrSubpackage(packagePath, "internal/api/server") ||
+		isPackageOrSubpackage(packagePath, "internal/linter/loader") ||
+		isPackageOrSubpackage(packagePath, "internal/lsp")
 }
 
 func rawPipelineStage(symbol string) bool {

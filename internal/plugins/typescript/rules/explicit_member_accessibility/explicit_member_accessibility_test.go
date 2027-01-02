@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
@@ -3882,7 +3882,7 @@ func TestExplicitMemberAccessibilityEditDemand(t *testing.T) {
 			}
 		}
 	}
-	fixedSource, unapplied, fixed := linter.ApplyRuleFixes(noPublicCode, autofixes)
+	fixedSource, unapplied, fixed := engine.ApplyRuleFixes(noPublicCode, autofixes)
 	const wantFixedSource = `class Example {
   /* keep */ static property = 1;
   constructor(/* keep */ readonly value: string) {}

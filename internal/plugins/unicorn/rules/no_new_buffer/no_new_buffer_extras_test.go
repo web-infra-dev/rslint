@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	no_new_buffer "github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_new_buffer"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -155,7 +155,7 @@ func TestNoNewBufferEditDemand(t *testing.T) {
 		rule.EditDemandAll,
 	} {
 		var got []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program),
 			File:    sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -194,7 +194,7 @@ func TestNoNewBufferEditDemand(t *testing.T) {
 	if suggestions == nil || allSuggestions == nil || !reflect.DeepEqual(*suggestions, *allSuggestions) {
 		t.Fatal("suggestion artifacts differ between suggestion-only and all demand")
 	}
-	output, _, _ := linter.ApplyRuleFixes(source, []rule.RuleSuggestion{(*allSuggestions)[0]})
+	output, _, _ := engine.ApplyRuleFixes(source, []rule.RuleSuggestion{(*allSuggestions)[0]})
 	if output != "Buffer.from(unknown);\n" {
 		t.Fatalf("suggestion output = %q", output)
 	}

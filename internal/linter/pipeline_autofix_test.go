@@ -2179,9 +2179,10 @@ func TestAutofixNativeAndTypeDiagnosticsShareCheckerOrder(t *testing.T) {
 		for _, localOnly := range []bool{false, true} {
 			var reports int
 			record := autofixFileRecord{pureCandidate: localOnly}
-			consumer, tracked, tracker := record.begin(rule.DiagnosticConsumer{
+			consumer, tracker := record.begin(rule.DiagnosticConsumer{
 				Report: func(rule.RuleDiagnostic) { reports++ },
-			}, prog, nil)
+			}, nil)
+			tracked := prog.WithExternalReadTracker(tracker)
 			consumer.Report(rule.RuleDiagnostic{})
 			tracked.ObserveRuleAccess()
 			if !localOnly {

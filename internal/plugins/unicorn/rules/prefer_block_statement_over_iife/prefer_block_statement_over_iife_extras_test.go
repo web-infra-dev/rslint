@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_block_statement_over_iife"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -197,7 +197,7 @@ func TestPreferBlockStatementOverIIFEEditDemand(t *testing.T) {
 	var all []rule.RuleDiagnostic
 	for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program),
 			File:    file.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -235,7 +235,7 @@ func TestPreferBlockStatementOverIIFEEditDemand(t *testing.T) {
 		if wantFix {
 			wantOutput = fixed
 		}
-		if output, _, applied := linter.ApplyRuleFixes(source, diagnostics); output != wantOutput || applied != wantFix {
+		if output, _, applied := engine.ApplyRuleFixes(source, diagnostics); output != wantOutput || applied != wantFix {
 			t.Errorf("demand %v: unexpected output %q", demand, output)
 		}
 	}

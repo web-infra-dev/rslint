@@ -10,7 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_unnecessary_array_splice_count"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -143,7 +143,7 @@ func TestNoUnnecessaryArraySpliceCountArtifactsFollowDemand(t *testing.T) {
 			diagnostics := make([]rule.RuleDiagnostic, len(demands))
 			for index, demand := range demands {
 				var found []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: no_unnecessary_array_splice_count.NoUnnecessaryArraySpliceCountRule.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
@@ -181,7 +181,7 @@ func TestNoUnnecessaryArraySpliceCountArtifactsFollowDemand(t *testing.T) {
 				if wantFix {
 					expected = testCase.output
 				}
-				output, _, fixed := linter.ApplyRuleFixes(testCase.source, diagnostics[index:index+1])
+				output, _, fixed := engine.ApplyRuleFixes(testCase.source, diagnostics[index:index+1])
 				if output != expected || fixed != wantFix {
 					t.Errorf("demand %d: got %q, want %q", demand, output, expected)
 				}
@@ -405,7 +405,7 @@ func lintNoUnnecessaryArraySpliceCountSourceOnly(t *testing.T, code string) []ru
 	}
 
 	diagnostics := []rule.RuleDiagnostic{}
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: program,
 		File:    fileName,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

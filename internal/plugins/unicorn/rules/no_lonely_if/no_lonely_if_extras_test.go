@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_lonely_if"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -117,7 +117,7 @@ func TestNoLonelyIfEditDemand(t *testing.T) {
 	var autofix *rule.RuleDiagnostic
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program), File: source.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{Name: "unicorn/no-lonely-if", Severity: rule.SeverityError,
@@ -149,7 +149,7 @@ func TestNoLonelyIfEditDemand(t *testing.T) {
 				t.Fatalf("demand %d: expected one replacement covering the outer if", demand)
 			}
 		}
-		output, _, fixed := linter.ApplyRuleFixes(code, diagnostics)
+		output, _, fixed := engine.ApplyRuleFixes(code, diagnostics)
 		wantOutput := code
 		if wantFix {
 			wantOutput = "if (a && b) foo();"
@@ -171,7 +171,7 @@ func TestNoLonelyIfDirectives(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program), File: source.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{Name: "unicorn/no-lonely-if", Severity: rule.SeverityError,

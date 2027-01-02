@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_unnecessary_splice"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_zero_fractions"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_map_from_entries"
@@ -210,7 +211,7 @@ func runMultiRuleFixCases(t *testing.T, tests []multiRuleFixCase) {
 			prog := pipelineTestProgram(t, root, filePath, tt.code)
 
 			var diagnostics []rule.RuleDiagnostic
-			LintSingleFile(LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program: prog,
 				File:    filePath,
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -230,7 +231,7 @@ func runMultiRuleFixCases(t *testing.T, tests []multiRuleFixCase) {
 				},
 			})
 
-			output, unapplied, fixed := ApplyRuleFixes(tt.code, diagnostics)
+			output, unapplied, fixed := engine.ApplyRuleFixes(tt.code, diagnostics)
 			if !fixed || len(unapplied) != 0 {
 				t.Fatalf("ApplyRuleFixes() fixed=%v unapplied=%d, want fixed=true unapplied=0 (diagnostics=%+v)", fixed, len(unapplied), diagnostics)
 			}

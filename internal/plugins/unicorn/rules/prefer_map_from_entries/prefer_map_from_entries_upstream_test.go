@@ -13,7 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_map_from_entries"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -448,7 +448,7 @@ func TestPreferMapFromEntriesUpstreamCheckedJS(t *testing.T) {
 
 	r := prefer_map_from_entries.PreferMapFromEntriesRule
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: lintprogram.NewFromCompiler(compilerProgram),
 		File:    filePath,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -477,7 +477,7 @@ func TestPreferMapFromEntriesUpstreamCheckedJS(t *testing.T) {
 	if suggestion.Message.Id != messageIDSuggestion || suggestion.Message.Description != suggestionText {
 		t.Fatalf("unexpected suggestion message: %+v", suggestion.Message)
 	}
-	got, _, _ := linter.ApplyRuleFixes(code, []rule.RuleSuggestion{suggestion})
+	got, _, _ := engine.ApplyRuleFixes(code, []rule.RuleSuggestion{suggestion})
 	const want = `const lookup = new Map([["a", 1]]); lookup.get('a');`
 	if got != want {
 		t.Fatalf("suggestion output = %q, want %q", got, want)

@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_object_from_entries"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -356,7 +356,7 @@ func TestPreferObjectFromEntriesEditDemand(t *testing.T) {
 			var autofixes []rule.RuleFix
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: prefer_object_from_entries.PreferObjectFromEntriesRule.Name, Severity: rule.SeverityError,
@@ -380,7 +380,7 @@ func TestPreferObjectFromEntriesEditDemand(t *testing.T) {
 					t.Fatalf("demand %d: unexpected edits: %+v", demand, diagnostic)
 				}
 				if wantFix {
-					output, _, fixed := linter.ApplyRuleFixes(test.code, diagnostics)
+					output, _, fixed := engine.ApplyRuleFixes(test.code, diagnostics)
 					if !fixed || output != test.output {
 						t.Fatalf("demand %d: fixed to %q, want %q", demand, output, test.output)
 					}

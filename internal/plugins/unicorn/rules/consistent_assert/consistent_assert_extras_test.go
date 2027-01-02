@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/consistent_assert"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -67,7 +67,7 @@ func TestConsistentAssertEditDemand(t *testing.T) {
 	diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 		var got []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program), File: source.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{
@@ -102,7 +102,7 @@ func TestConsistentAssertEditDemand(t *testing.T) {
 		if diagnostic.FixesPtr == nil || len(*diagnostic.FixesPtr) != 1 || !reflect.DeepEqual(diagnostic.FixesPtr, all.FixesPtr) {
 			t.Fatalf("demand %d: inconsistent autofixes", demand)
 		}
-		fixed, _, ok := linter.ApplyRuleFixes(code, []rule.RuleDiagnostic{diagnostic})
+		fixed, _, ok := engine.ApplyRuleFixes(code, []rule.RuleDiagnostic{diagnostic})
 		if !ok || fixed != output {
 			t.Errorf("demand %d: unexpected autofix %q", demand, fixed)
 		}

@@ -18,7 +18,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/name_replacements"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -221,7 +221,7 @@ func lintUpstreamCase(t *testing.T, testCase upstreamCase, globals map[string]an
 
 	var diagnosticsMu sync.Mutex
 	var diagnostics []rule.RuleDiagnostic
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{sourceProgram},
 		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -241,9 +241,7 @@ func lintUpstreamCase(t *testing.T, testCase upstreamCase, globals map[string]an
 	if err != nil {
 		t.Fatalf("prepare lint plan: %v", err)
 	}
-	_, err = linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{
 			Demand: rule.EditDemandAll,
 			Report: func(diagnostic rule.RuleDiagnostic) {
@@ -321,7 +319,7 @@ func assertUpstreamInvalid(t *testing.T, testCase upstreamCase, diagnostics []ru
 			if actualSuggestion.Message.Id != expectedSuggestion.MessageID {
 				t.Errorf("suggestion %d message ID = %q, want %q", suggestionIndex, actualSuggestion.Message.Id, expectedSuggestion.MessageID)
 			}
-			output, _, _ := linter.ApplyRuleFixes(testCase.Code, []rule.RuleSuggestion{actualSuggestion})
+			output, _, _ := engine.ApplyRuleFixes(testCase.Code, []rule.RuleSuggestion{actualSuggestion})
 			if output != expectedSuggestion.Output {
 				t.Errorf("suggestion %d output = %q, want %q", suggestionIndex, output, expectedSuggestion.Output)
 			}
@@ -335,7 +333,7 @@ func assertUpstreamInvalid(t *testing.T, testCase upstreamCase, diagnostics []ru
 			t.Fatalf("decode expected output: %v", err)
 		}
 	}
-	actualOutput, _, fixed := linter.ApplyRuleFixes(testCase.Code, diagnostics)
+	actualOutput, _, fixed := engine.ApplyRuleFixes(testCase.Code, diagnostics)
 	if hasOutput {
 		if !fixed || actualOutput != wantOutput {
 			t.Errorf("autofix output = %q (fixed=%t), want %q", actualOutput, fixed, wantOutput)

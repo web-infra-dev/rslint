@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_array_last_methods"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -42,7 +42,7 @@ func TestPreferArrayLastMethodsEditDemand(t *testing.T) {
 	diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 		var got []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program),
 			File:    sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -60,7 +60,7 @@ func TestPreferArrayLastMethodsEditDemand(t *testing.T) {
 			t.Fatalf("demand %d: got %d diagnostics", demand, len(got))
 		}
 		diagnostics[demand] = got[0]
-		output, _, fixed := linter.ApplyRuleFixes(source, got)
+		output, _, fixed := engine.ApplyRuleFixes(source, got)
 		if fixed || output != source {
 			t.Fatalf("demand %d: unexpected autofix %q", demand, output)
 		}
@@ -86,7 +86,7 @@ func TestPreferArrayLastMethodsEditDemand(t *testing.T) {
 	if (*all)[0].Message.Id != "replace" {
 		t.Fatalf("wrong suggestion message id %q", (*all)[0].Message.Id)
 	}
-	output, _, fixed := linter.ApplyRuleFixes(source, *all)
+	output, _, fixed := engine.ApplyRuleFixes(source, *all)
 	if !fixed || output != suggestedSource {
 		t.Fatalf("unexpected suggestion output %q", output)
 	}

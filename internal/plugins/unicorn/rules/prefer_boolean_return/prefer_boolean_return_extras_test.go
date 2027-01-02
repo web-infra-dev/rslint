@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_boolean_return"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -262,7 +262,7 @@ func TestPreferBooleanReturnEditDemand(t *testing.T) {
 	var all []rule.RuleDiagnostic
 	for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintProgram, File: sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{
@@ -299,7 +299,7 @@ func TestPreferBooleanReturnEditDemand(t *testing.T) {
 		if wantFixed {
 			wantOutput = fixed
 		}
-		output, _, didFix := linter.ApplyRuleFixes(code, diagnostics)
+		output, _, didFix := engine.ApplyRuleFixes(code, diagnostics)
 		if output != wantOutput || didFix != wantFixed {
 			t.Errorf("demand %d: got output %q, want %q", demand, output, wantOutput)
 		}
