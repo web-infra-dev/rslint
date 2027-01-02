@@ -9081,4 +9081,229 @@ func TestTypeCheckAndRootNativeWorkerGrantsRespectCPUBudget(t *testing.T) {
 			t.Fatalf("after close: (activeWorkers=%d, idleProgramFloor=%d), want (0, 0)", gotActive, gotIdle)
 		}
 	})
+
+	t.Run("phase boundary preserves idle floor against queued load and sibling child admission", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			sibling bool
+			limit   int
+		}{
+			{name: "new_load", sibling: false, limit: 3},
+			{name: "existing_load_next_child", sibling: true, limit: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a := newProgramAdmissionWithCheckerBudget(tc.limit, tc.limit, defaultProgramMemoryBudget, 512<<20)
+				pending := []scheduledProgramTask{
+					{index: 0, estimate: 2, weight: estimateProgramMemoryWeight(true, 256, 2, 2)},
+					{index: 1, estimate: 2, weight: estimateProgramMemoryWeight(true, 2, 2, 2)},
+					{index: 2, estimate: 1, weight: estimateProgramMemoryWeight(true, 1, 1, 1)},
+				}
+				next := func() *programReservation {
+					a.mu.Lock()
+					defer a.mu.Unlock()
+					_, res, ok := a.selectNextLocked(&pending)
+					if !ok {
+						return nil
+					}
+					return res
+				}
+				busy := next()
+				if busy == nil {
+					t.Fatal("first load was not admitted")
+				}
+				defer busy.close()
+
+				startChild := func(parent *programReservation, prog *program.Program, wait time.Duration) *programReservation {
+					ctx, cancel := context.WithTimeout(t.Context(), wait)
+					defer cancel()
+					price, _ := program.EstimatedCheckerMemoryBytes(prog)
+					child, err := parent.acquireChildProgram(ctx, prog, 1, price, price)
+					if errors.Is(err, context.DeadlineExceeded) {
+						return nil
+					}
+					if err != nil {
+						t.Fatalf("acquireChildProgram: %v", err)
+					}
+					child.claimShards(1)
+					return child
+				}
+				if tc.sibling {
+					busy.beginChildPrograms(2)
+					defer busy.endChildProgramsReleasing(true)
+					p, _, _ := makeColdReclaimableTypedProgram(t, "/acct-busy-first", 1, 128)
+					first := startChild(busy, p, time.Second)
+					if first == nil {
+						t.Fatal("first child unexpectedly blocked")
+					}
+					defer first.finishChildReleasing(true)
+				} else if got := busy.claimShards(2); got != 2 {
+					t.Fatalf("initial busy claimShards(2) = %d, want 2", got)
+				}
+
+				phase := next()
+				if phase == nil {
+					t.Fatal("second phased load was not admitted")
+				}
+				defer phase.close()
+				one, _, _ := makeColdReclaimableTypedProgram(t, "/acct-phase-one-"+tc.name, 1, 1)
+				two, _, _ := makeColdReclaimableTypedProgram(t, "/acct-phase-two-"+tc.name, 1, 1)
+				runTypeCheckAcrossPrograms(typeCheckRequest{
+					Ctx:              t.Context(),
+					Programs:         []*program.Program{one, two},
+					Reservation:      phase,
+					RetainedPrograms: []bool{true, true},
+				})
+
+				// Between Phase 1 and Phase 2, phase holds 1 idleProgramFloor slot.
+				// Neither an extra child on busy nor a queued 3rd root load may steal it.
+				if tc.sibling {
+					p, _, _ := makeColdReclaimableTypedProgram(t, "/acct-busy-second", 1, 128)
+					if second := startChild(busy, p, 40*time.Millisecond); second != nil {
+						second.finishChildReleasing(true)
+						t.Fatal("sibling child stole the CPU slot reserved for idle phased load")
+					}
+				} else {
+					if queued := next(); queued != nil {
+						queued.close()
+						t.Fatal("queued third load stole the CPU slot reserved for idle phased load")
+					}
+				}
+
+				// The resuming phased load consumes its own reserved slot within limit.
+				phase.beginChildPrograms(2)
+				defer phase.endChildProgramsReleasing(true)
+				native := startChild(phase, one, time.Second)
+				if native == nil {
+					t.Fatal("resuming phased native child did not receive its reserved slot")
+				}
+				defer native.finishChildReleasing(true)
+				a.mu.Lock()
+				gotActive := a.activeWorkers
+				gotIdle := a.idleProgramFloor
+				a.mu.Unlock()
+				if gotActive > tc.limit || gotActive+gotIdle > tc.limit {
+					t.Fatalf("after native child resumed: (activeWorkers=%d, idleProgramFloor=%d), want sum <= %d",
+						gotActive, gotIdle, tc.limit)
+				}
+			})
+		}
+	})
+
+	t.Run("end-to-end phased pipeline does not double-grant idle slot to queued third load", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(3)
+		defer runtime.GOMAXPROCS(prev)
+		oldMem := hostMemoryLimit
+		hostMemoryLimit = func() sysmem.MemoryLimit { return sysmem.MemoryLimit{Bytes: 8 << 30, Known: true} }
+		defer func() { hostMemoryLimit = oldMem }()
+
+		big, bigFiles, _ := makeColdReclaimableTypedProgram(t, "/phase-boundary-busy", 2, 256)
+		var selected [2]string
+		for _, name := range bigFiles {
+			if i, ok := big.CheckerSlotForFile(big.GetSourceFile(name)); ok {
+				selected[i] = name
+			}
+			if selected[0] != "" && selected[1] != "" {
+				break
+			}
+		}
+		if selected[0] == "" || selected[1] == "" {
+			t.Fatal("expected two distinct checker slots in busy program")
+		}
+		var middle []*program.Program
+		var targets [][]string
+		for i := range 8 {
+			p, names, _ := makeColdReclaimableTypedProgram(t, fmt.Sprintf("/phase-boundary-mid-%d", i), 1, 1)
+			middle = append(middle, p)
+			targets = append(targets, names)
+		}
+		last, lastFiles, _ := makeColdReclaimableTypedProgram(t, "/phase-boundary-queued", 1, 1)
+		busy, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+
+		var started, active, peak, completed atomic.Int32
+		rules := func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             "test/typed",
+				RequiresTypeInfo: true,
+				Run: func(c rule.RuleContext) rule.RuleListeners {
+					if c.TypeChecker == nil {
+						t.Error("expected TypeChecker")
+					}
+					n := active.Add(1)
+					updateProgramAdmissionPeak(&peak, n)
+					if strings.HasPrefix(c.SourceFile.FileName().AsString(), "/phase-boundary-busy/") && started.Add(1) == 2 {
+						close(busy)
+					}
+					if n >= 4 {
+						unblock()
+					}
+					select {
+					case <-release:
+					case <-time.After(300 * time.Millisecond):
+						unblock()
+					}
+					active.Add(-1)
+					completed.Add(1)
+					return nil
+				},
+			}}
+		}
+		loads := []GenerationLoad{
+			{
+				TargetCount:   2,
+				RootFileCount: len(bigFiles),
+				CheckerCount:  2,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					return Generation{Native: NativeGeneration{
+						Programs:         []*program.Program{big},
+						TargetsByProgram: [][]string{selected[:]},
+						RulesForFile:     rules,
+					}}, nil, nil
+				},
+			},
+			{
+				TargetCount:   len(middle),
+				RootFileCount: len(middle),
+				CheckerCount:  len(middle),
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					select {
+					case <-busy:
+					case <-time.After(2 * time.Second):
+						return Generation{}, nil, errors.New("first two workers did not start")
+					}
+					return Generation{Native: NativeGeneration{
+						Programs:         middle,
+						TargetsByProgram: targets,
+						TypeCheck:        true,
+						RulesForFile:     rules,
+					}}, nil, nil
+				},
+			},
+			{
+				TargetCount:   1,
+				RootFileCount: 1,
+				CheckerCount:  1,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					return Generation{Native: NativeGeneration{
+						Programs:         []*program.Program{last},
+						TargetsByProgram: [][]string{lastFiles},
+						RulesForFile:     rules,
+					}}, nil, nil
+				},
+			},
+		}
+		if _, err := RunPipeline(
+			t.Context(),
+			NewLintRequest(pipelinePlanProvider{plan: GenerationPlan{Loads: loads}}, ObservationPolicy{ProgramExecution: ProgramPhases}, nil),
+		); err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+		if got := int(completed.Load()); got != len(middle)+3 {
+			t.Fatalf("completed callbacks = %d, want %d", got, len(middle)+3)
+		}
+		if got := peak.Load(); got > 3 {
+			t.Fatalf("phase boundary peak typed callbacks = %d, want <= 3", got)
+		}
+	})
 }

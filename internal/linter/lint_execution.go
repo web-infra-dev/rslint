@@ -1665,6 +1665,7 @@ func (a *programAdmission) canFitLocked(weight int, thinRoot bool, untyped bool)
 		effMaxProgs = a.maxPrograms
 	}
 	if a.shards >= a.limit ||
+		a.activeWorkers+a.idleProgramFloor >= a.limit ||
 		a.programs >= effMaxProgs ||
 		a.activeUnits >= a.maxPrograms+maxDetachedPluginUnits {
 		return false
@@ -1753,6 +1754,7 @@ func (a *programAdmission) canBackfillLocked(head scheduledProgramTask) bool {
 	return (!headOversized || a.programs == 0) &&
 		head.skipped < min(a.maxPrograms, maxBackfillSkips) &&
 		a.shards < a.limit &&
+		a.activeWorkers+a.idleProgramFloor < a.limit &&
 		a.programs < effMaxProgs &&
 		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
 		(a.maxActiveBuilding == 0 || a.activeBuilding < a.maxActiveBuilding)
@@ -2092,10 +2094,16 @@ func (r *programReservation) acquireChildProgram(
 				addedActiveCost = need
 			}
 		}
+		selfCommitted := 0
+		if r.countedIdleFloor {
+			selfCommitted = 1
+		}
+		otherCommitted := (a.activeWorkers + a.idleProgramFloor) - selfCommitted
 		otherLoadShards := a.shards - r.remaining
 		shardOK := shardEstimate == 0 ||
 			r.activeChildren == 0 ||
-			otherLoadShards+r.childShards+shardEstimate <= a.limit
+			(otherLoadShards+r.childShards+shardEstimate <= a.limit &&
+				otherCommitted < a.limit)
 		memOK := r.canAcquireChildCheckerMemoryLocked(need, addedActiveCost)
 		if shardOK && memOK {
 			if r.pendingChildren > 0 {
@@ -2104,11 +2112,6 @@ func (r *programReservation) acquireChildProgram(
 			grantedShards := shardEstimate
 			if grantedShards > 0 {
 				availShards := max(1, a.limit-(otherLoadShards+r.childShards))
-				selfCommitted := 0
-				if r.countedIdleFloor {
-					selfCommitted = 1
-				}
-				otherCommitted := (a.activeWorkers + a.idleProgramFloor) - selfCommitted
 				availWorkers := max(1, a.limit-otherCommitted)
 				grantedShards = min(grantedShards, min(availShards, availWorkers))
 			}
