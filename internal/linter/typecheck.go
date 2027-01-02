@@ -344,10 +344,6 @@ func runTypeCheckForProgram(prog *program.Program, projectSources bool) []collec
 	return runTypeCheckForProgramWithWorkers(context.Background(), prog, projectSources, 0)
 }
 
-func runTypeCheckForProgramWithContext(ctx context.Context, prog *program.Program, projectSources bool) []collectedTypeCheckDiagnostic {
-	return runTypeCheckForProgramWithWorkers(ctx, prog, projectSources, 0)
-}
-
 func runTypeCheckForProgramWithWorkers(ctx context.Context, prog *program.Program, projectSources bool, maxWorkers int) []collectedTypeCheckDiagnostic {
 	if ctx == nil {
 		ctx = context.Background()
