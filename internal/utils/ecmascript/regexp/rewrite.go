@@ -4,7 +4,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 // lineTerminators spells the characters ECMAScript reads as ending a line, in
@@ -70,10 +71,11 @@ func literalRune(r rune) string {
 // rewriteOptions says which of a JavaScript regexp's flags the rewrite has to
 // make up for, because regexp2 reads them differently or not at all.
 type rewriteOptions struct {
-	multiline  bool
-	dotAll     bool
-	ignoreCase bool
-	unicode    bool
+	multiline    bool
+	dotAll       bool
+	ignoreCase   bool
+	unicode      bool
+	validateOnly bool
 }
 
 // groupKind tells the groups whose closing parenthesis a quantifier may follow
@@ -120,7 +122,7 @@ func rewrite(source string, options rewriteOptions, captures captureLayout) (str
 	}
 
 	for i := 0; i < len(source); {
-		r, size := utf8.DecodeRuneInString(source[i:])
+		r, size := ecmascript.DecodeStringRune(source[i:])
 
 		switch r {
 		case '\\':
@@ -297,6 +299,24 @@ func rewrite(source string, options rewriteOptions, captures captureLayout) (str
 			i += size
 			continue
 
+		case '{':
+			if options.validateOnly {
+				if width, minDigits, maxDigits, hasMax := parseBoundedQuantifier(source[i:]); width > 0 {
+					if hasMax && compareDecimalDigits(minDigits, maxDigits) > 0 {
+						return "", false, fmt.Errorf("%w: numbers out of order in quantifier", ErrUnsupportedSyntax)
+					}
+					// Clamp valid bounded quantifiers to `{1}` during syntax-only
+					// validation so ECMAScript-legal counts > math.MaxInt32 (e.g.
+					// `{2147483648}`) don't hit regexp2's int32 compile cap while
+					// still enforcing quantifier position/nesting errors.
+					out.WriteString("{1}")
+					i += width
+					continue
+				}
+			}
+			out.WriteByte('{')
+			i += size
+
 		default:
 			if current.ignoreCase {
 				if class, widened := CaseClass(r, current.unicode); widened {
@@ -305,7 +325,11 @@ func rewrite(source string, options rewriteOptions, captures captureLayout) (str
 					continue
 				}
 			}
-			out.WriteRune(r)
+			if r >= 0xD800 && r <= 0xDFFF {
+				out.WriteString(literalRune(r))
+			} else {
+				out.WriteRune(r)
+			}
 			i += size
 		}
 	}
@@ -343,24 +367,51 @@ func quantifierWidth(source string) int {
 
 // boundedQuantifierWidth reads `{m}`, `{m,}` or `{m,n}`.
 func boundedQuantifierWidth(source string) int {
+	width, _, _, _ := parseBoundedQuantifier(source)
+	return width
+}
+
+// parseBoundedQuantifier reads `{m}`, `{m,}`, or `{m,n}` at the front of source.
+func parseBoundedQuantifier(source string) (width int, minDigits, maxDigits string, hasMax bool) {
+	if !strings.HasPrefix(source, "{") {
+		return 0, "", "", false
+	}
 	i := len("{")
-	digits := i
+	minStart := i
 	for isDecimalDigit(source, i) {
 		i++
 	}
-	if i == digits {
-		return 0
+	if i == minStart {
+		return 0, "", "", false
 	}
+	minDigits = source[minStart:i]
 	if i < len(source) && source[i] == ',' {
 		i++
+		maxStart := i
 		for isDecimalDigit(source, i) {
 			i++
 		}
+		if i > maxStart {
+			maxDigits = source[maxStart:i]
+			hasMax = true
+		}
 	}
 	if i < len(source) && source[i] == '}' {
-		return i + 1
+		return i + 1, minDigits, maxDigits, hasMax
 	}
-	return 0
+	return 0, "", "", false
+}
+
+func compareDecimalDigits(a, b string) int {
+	a = strings.TrimLeft(a, "0")
+	b = strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
 }
 
 // groupKindOf reads whether a group is a lookaround, which is what decides

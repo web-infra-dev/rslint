@@ -14,6 +14,8 @@ import (
 	"weak"
 
 	"github.com/dlclark/regexp2"
+
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 func TestNormalizeAnnexBEscapesForParser(t *testing.T) {
@@ -475,7 +477,7 @@ func TestTestRunesWithErr(t *testing.T) {
 	}
 
 	// Pooled handle propagates MatchTimeout error and discards the timed-out backend.
-	rewritten, options, captures, timedBackend, compileErr := compileBackend(`^(?:(a+)+b|a+)$`, "")
+	rewritten, options, captures, timedBackend, compileErr := compileBackend(`^(?:(a+)+b|a+)$`, "", false)
 	if compileErr != nil {
 		t.Fatal(compileErr)
 	}
@@ -1404,5 +1406,129 @@ func TestFindStringSubmatchConcurrent(t *testing.T) {
 
 	if re.unwrapped.Load() != nil {
 		t.Fatal("concurrent FindString/FindStringSubmatch pinned unwrapped backend")
+	}
+}
+
+func TestValidateECMAScriptEdgeCases(t *testing.T) {
+	wtf8 := func(units ...uint16) string {
+		return ecmascript.StringFromCodeUnits(units)
+	}
+
+	validCases := []struct {
+		name   string
+		source string
+		flags  string
+	}{
+		{
+			name:   "legacy raw WTF-8 lone surrogate ascending range",
+			source: "[" + wtf8(0xD83D) + "-" + wtf8(0xE000) + "]",
+		},
+		{
+			name:   "legacy raw WTF-8 lone surrogate outside class",
+			source: wtf8(0xD83D) + "+",
+		},
+		{
+			name:   "legacy Annex B class-escape-dash triple before hyphen",
+			source: `[\d-z-a]`,
+		},
+		{
+			name:   "legacy raw astral to BMP upper bound",
+			source: "[😀-\\uFFFF]",
+		},
+		{
+			name:   "legacy chained range through raw astral",
+			source: "[a-😀-\\uFFFF]",
+		},
+		{
+			name:   "large exact quantifier beyond int32",
+			source: `[😀]{2147483648}`,
+		},
+		{
+			name:   "large lazy quantifier beyond int32",
+			source: `a{2147483648}?`,
+		},
+		{
+			name:   "large equal bounds beyond int32",
+			source: `[😀]{2147483648,2147483648}`,
+		},
+		{
+			name:   "large unbounded quantifier beyond uint64",
+			source: `a{999999999999999999999999999999,}`,
+		},
+		{
+			name:   "large bounded quantifier with leading zeros",
+			source: `a{0002147483648,2147483649}`,
+		},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			if err := Validate(tc.source, tc.flags); err != nil {
+				t.Fatalf("Validate(%q, %q) unexpected error: %v", tc.source, tc.flags, err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name   string
+		source string
+		flags  string
+	}{
+		{
+			name:   "legacy raw WTF-8 lone surrogate reversed range",
+			source: "[" + wtf8(0xDC00) + "-" + wtf8(0xD800) + "]",
+		},
+		{
+			name:   "legacy raw astral to raw astral reversed code-unit range",
+			source: "[😀-😁]",
+		},
+		{
+			name:   "legacy raw astral to low surrogate below trail unit",
+			source: "[👍-\\uDC4C]",
+		},
+		{
+			name:   "large reversed bounds beyond int32",
+			source: `[😀]{2147483648,2147483647}`,
+		},
+		{
+			name:   "large reversed bounds beyond uint64",
+			source: `a{999999999999999999999999999999,999999999999999999999999999998}`,
+		},
+		{
+			name:   "large reversed bounds with leading zeros",
+			source: `a{2147483648,0002147483647}`,
+		},
+		{
+			name:   "nothing to repeat with large quantifier",
+			source: `{2147483648}`,
+		},
+		{
+			name:   "double lazy modifier after large quantifier",
+			source: `a{2147483648}??`,
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if err := Validate(tc.source, tc.flags); err == nil {
+				t.Fatalf("Validate(%q, %q) succeeded, want error", tc.source, tc.flags)
+			}
+		})
+	}
+
+	// Annex B class-escape-dash triple must consume all three atoms (`\d`, `-`, `a`)
+	// so `-c` stays literal `-` and `c` rather than forming an `a-c` range.
+	re := MustCompile(`[\d-a-c]`, "")
+	for _, s := range []string{"0", "-", "a", "c"} {
+		if !re.Test(s) {
+			t.Fatalf("Test(%q) = false, want true", s)
+		}
+	}
+	if re.Test("b") {
+		t.Fatalf("Test(\"b\") = true, want false")
+	}
+
+	// Runtime Compile must still match astral runes in legacy character classes.
+	astralRe := MustCompile(`[😀]`, "")
+	if !astralRe.Test("😀") {
+		t.Fatalf("Compile([😀]).Test(\"😀\") = false, want true")
 	}
 }

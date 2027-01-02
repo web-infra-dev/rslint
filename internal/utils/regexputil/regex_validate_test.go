@@ -38,9 +38,13 @@ func TestRegexPatternLiteral(t *testing.T) {
 		{name: "paragraph separator", pattern: "\u2029", flags: RegexFlags{Unicode: true}, want: `/\u2029/u`, ok: true},
 		{name: "two backslashes and line feed", pattern: "\\\\\n", flags: RegexFlags{Unicode: true}, want: `/\\\n/u`, ok: true},
 		{name: "escaped line feed", pattern: "\\\n", flags: RegexFlags{Unicode: true}},
-		{name: "lone surrogate", pattern: high, flags: RegexFlags{Unicode: true}, want: `/\uD800/u`, ok: true},
+		{name: "lone surrogate", pattern: high, flags: RegexFlags{Unicode: true}, want: `/\u{D800}/u`, ok: true},
 		{name: "surrogate pair", pattern: "😀", flags: RegexFlags{Unicode: true}, want: `/\uD83D\uDE00/u`, ok: true},
 		{name: "wtf8 surrogate pair combined", pattern: ecmascript.StringFromCodeUnits([]uint16{0xD83D}) + ecmascript.StringFromCodeUnits([]uint16{0xDE00}), flags: RegexFlags{Unicode: true}, want: `/\uD83D\uDE00/u`, ok: true},
+		{name: "escaped single quote rejected under u", pattern: `\'`, flags: RegexFlags{Unicode: true}},
+		{name: "escaped double quote rejected under u", pattern: `\"`, flags: RegexFlags{Unicode: true}},
+		{name: "unescaped quotes allowed under u", pattern: `'"`, flags: RegexFlags{Unicode: true}, want: `/'"/u`, ok: true},
+		{name: "escaped backslash before quote allowed under u", pattern: `\\'`, flags: RegexFlags{Unicode: true}, want: `/\\'/u`, ok: true},
 		{name: "bmp utf8", pattern: "中文a/b", flags: RegexFlags{Unicode: true}, want: `/中文a\/b/u`, ok: true},
 		{name: "escaped astral", pattern: `\😀`, flags: RegexFlags{Unicode: true}},
 		{name: "escaped surrogate", pattern: `\` + high, flags: RegexFlags{Unicode: true}},
@@ -129,6 +133,15 @@ func TestIsValidRegexPatternUnicode(t *testing.T) {
 		{name: "lone low surrogate", pattern: low, flags: u, want: true},
 		{name: "escaped lone surrogate", pattern: `\` + high, flags: u},
 		{name: "escaped astral", pattern: `\` + "😀", flags: u},
+		{name: "escaped single quote rejected under u", pattern: `[😀\']`, flags: u},
+		{name: "escaped double quote rejected under u", pattern: `[😀\"]`, flags: u},
+		{name: "escaped single quote rejected under v", pattern: `[😀\']`, flags: v},
+		{name: "unescaped single quote allowed under u", pattern: `[😀']`, flags: u, want: true},
+		{name: "unescaped double quote allowed under u", pattern: `[😀"]`, flags: u, want: true},
+		{name: "raw low surrogate does not merge with escaped high in range", pattern: `[\u{10000}-\uD800` + low + `]`, flags: u},
+		{name: "raw high surrogate does not merge with escaped low range start", pattern: `[` + high + `\uDC00-\uFFFF]`, flags: u, want: true},
+		{name: "raw high surrogate range valid under u", pattern: `[` + high + `-\uE000]`, flags: u, want: true},
+		{name: "reversed raw surrogate range rejected under u", pattern: `[` + low + `-` + high + `]`, flags: u},
 		{name: "invalid identity escape", pattern: `\q`, flags: u},
 		{name: "class identity escape", pattern: `[\B]`, flags: u},
 		{name: "class named-looking escape", pattern: `[\k<a>]`, flags: u},
@@ -372,9 +385,32 @@ func TestIsValidRegexPatternLegacyES2025DuplicateNames(t *testing.T) {
 func TestIsValidRegexPatternLegacyPath(t *testing.T) {
 	// Annex B accepts escapes that u/v reject. This locks in that the tsgo
 	// literal adapter is confined to the Unicode modes.
-	for _, pattern := range []string{"\\\n", `\q`, `\01`} {
+	high := ecmascript.StringFromCodeUnits([]uint16{0xD83D})
+	low := ecmascript.StringFromCodeUnits([]uint16{0xDC00})
+	for _, pattern := range []string{
+		"\\\n",
+		`\q`,
+		`\01`,
+		`[😀\']`,
+		`[\000-\037][😀]`,
+		`[\d-z-a][😀]`,
+		`[😀-\uFFFF][👍]`,
+		`[😀]{2147483648}`,
+		`[` + high + `-\uE000😀]`,
+		`[\u{10000}-\uD800` + low + `]`,
+	} {
 		if !IsValidRegexPattern(pattern, RegexFlags{}) {
 			t.Errorf("legacy IsValidRegexPattern(%q) = false, want true", pattern)
+		}
+	}
+	for _, pattern := range []string{
+		`[😀-😁][👍]`,
+		`[` + low + `-` + high + `😀]`,
+		`[😀]{2147483648,2147483647}`,
+		`{2147483648}`,
+	} {
+		if IsValidRegexPattern(pattern, RegexFlags{}) {
+			t.Errorf("legacy IsValidRegexPattern(%q) = true, want false", pattern)
 		}
 	}
 }

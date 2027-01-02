@@ -179,7 +179,8 @@ func TestCanMatchEmpty(t *testing.T) {
 		{name: "out-of-order quantifier range fails closed", pattern: "a{1,0}", flags: "g", want: true},
 
 		// Additional Annex B / quantifier / backref edge cases
-		{name: "huge quantifier in legacy mode fails closed", pattern: "a{999999999999999999999}", flags: "g", want: true},
+		{name: "huge quantifier non-zero min in legacy mode does not overflow", pattern: "a{999999999999999999999}", flags: "g", want: false},
+		{name: "huge out-of-order quantifier in legacy mode fails closed", pattern: "a{999999999999999999999,999999999999999999998}", flags: "g", want: true},
 		{name: "huge quantifier non-zero min u does not overflow", pattern: "a{999999999999999999999}", flags: "gu", want: false},
 		{name: "huge quantifier zero min", pattern: "a{0,999999999999999999999}", flags: "g", want: true},
 		{name: "Annex B literal open brace with zero quantifier", pattern: "{{0}", flags: "g", want: true},

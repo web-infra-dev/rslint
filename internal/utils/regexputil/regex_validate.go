@@ -138,7 +138,7 @@ func regexClassUsesUnicodeProperty(pattern string, start int, end int, flags Reg
 			if i+1 < end && (pattern[i+1] == 'p' || pattern[i+1] == 'P') {
 				return true
 			}
-			step, ok := SkipPatternEscape(pattern, i, flags)
+			step, ok := skipEscape(pattern, i, flags, true)
 			if !ok {
 				return false
 			}
@@ -559,7 +559,7 @@ func analyzeRegexVClass(pattern string, start int) (end int, errorPosition int, 
 				continue
 			}
 			mayHaveStrings := regexVPropertyMayContainStrings(pattern, i)
-			step, ok := SkipPatternEscape(pattern, i, flags)
+			step, ok := skipEscape(pattern, i, flags, true)
 			if !ok {
 				return start, i, false
 			}
@@ -628,14 +628,22 @@ func analyzeRegexVClass(pattern string, start int) (end int, errorPosition int, 
 	return start, len(pattern), false
 }
 
+// scanRegexVQString scans a v-flag `\q{...}` class string disjunction starting
+// at pattern[start] (which must be `\q{`) by stepping through ClassSetCharacter
+// elements and escape sequences until the matching unescaped `}`. Returns the
+// byte index just past `}`, whether any alternative can match a string of
+// length != 1 (MayContainStrings), the first error byte offset when !ok, and ok.
 func scanRegexVQString(pattern string, start int) (next int, mayHaveStrings bool, errorPosition int, ok bool) {
-	flags := RegexFlags{UnicodeSets: true}
+	if start+3 > len(pattern) || pattern[start] != '\\' || pattern[start+1] != 'q' || pattern[start+2] != '{' {
+		return 0, false, start, false
+	}
 	characterCount := 0
 	for i := start + 3; i < len(pattern); {
-		switch pattern[i] {
+		c := pattern[i]
+		switch c {
 		case '\\':
-			step, ok := SkipPatternEscape(pattern, i, flags)
-			if !ok {
+			step, escOK := skipQStringEscape(pattern, i)
+			if !escOK {
 				return 0, false, i, false
 			}
 			characterCount++
@@ -651,33 +659,31 @@ func scanRegexVQString(pattern string, start int) (next int, mayHaveStrings bool
 			i++
 		case '}':
 			return i + 1, mayHaveStrings || characterCount != 1, 0, true
-		case '/':
-			return 0, false, i, false
-		case '^', '$':
-			if i+1 < len(pattern) && pattern[i+1] == pattern[i] {
+		default:
+			if isClassSetSyntaxChar(c) ||
+				(isClassSetDoublePunctuator(c) && i+1 < len(pattern) && pattern[i+1] == c) {
 				return 0, false, i, false
 			}
 			characterCount++
-			i++
-		default:
-			characterCount++
-			_, width := ecmascript.DecodeStringRune(pattern[i:])
-			if width == 0 {
-				width = 1
+			if c < utf8.RuneSelf {
+				i++
+			} else {
+				_, width := ecmascript.DecodeStringRune(pattern[i:])
+				if width == 0 {
+					width = 1
+				}
+				i += width
 			}
-			i += width
 		}
 	}
 	return 0, false, len(pattern), false
 }
 
 func regexFixedUnicodeEscape(pattern string, start int) (uint32, bool) {
-	if start < 0 || start+6 > len(pattern) || pattern[start] != '\\' || pattern[start+1] != 'u' ||
-		!allHexStr(pattern[start+2:start+6]) {
+	if start < 0 || start+6 > len(pattern) || pattern[start] != '\\' || pattern[start+1] != 'u' {
 		return 0, false
 	}
-	value, err := strconv.ParseUint(pattern[start+2:start+6], 16, 16)
-	return uint32(value), err == nil
+	return parseFixedHex(pattern[start+2 : start+6])
 }
 
 func regexVPropertyMayContainStrings(pattern string, start int) bool {
@@ -809,7 +815,7 @@ func firstInvalidUnicodeNumericBackreference(pattern string, flags RegexFlags) (
 					return i, true
 				}
 			}
-			step, ok := SkipPatternEscape(pattern, i, flags)
+			step, ok := skipEscape(pattern, i, flags, classDepth > 0)
 			if !ok {
 				i++
 			} else {
@@ -932,6 +938,15 @@ func buildRegexPatternLiteral(pattern string, flags RegexFlags, trackOffsets boo
 			}
 		}
 	}
+	writeUnicodeBracedEscape := func(unit uint16, patternOffset int) {
+		before := literal.Len()
+		writeRegexUnicodeBracedEscape(&literal, unit)
+		if trackOffsets {
+			for range literal.Len() - before {
+				offsets = append(offsets, patternOffset)
+			}
+		}
+	}
 
 	writeString("/", 0)
 	if len(pattern) == 0 {
@@ -952,12 +967,16 @@ func buildRegexPatternLiteral(pattern string, flags RegexFlags, trackOffsets boo
 		}
 		originalSourceStart := patternOffset(sourceStart)
 		if escaped && trackOffsets &&
-			(r == '\n' || r == '\r' || r == 0x2028 || r == 0x2029 || r >= 0xD800 && r <= 0xDFFF || r > 0xFFFF) {
+			(r == '\n' || r == '\r' || r == 0x2028 || r == 0x2029 || r >= 0xD800 && r <= 0xDFFF || r > 0xFFFF ||
+				flags.UV() && (r == '\'' || r == '"')) {
 			// A constructor pattern may contain characters that cannot follow a
-			// backslash in a RegExp literal carrier. Keep an invalid one-atom
-			// escape in its place so tsgo can still reveal any earlier grammar
-			// error; the inserted byte maps back to the original escape.
-			writeString("q", escapeStart)
+			// backslash in a RegExp literal carrier (or `\'`/`\"`, which tsgo's
+			// shared string-escape scanner accepts even under u/v). Keep a
+			// one-atom placeholder escape (`\a`: valid identity under legacy,
+			// unconditionally invalid under u/v even before `{...}`) so tsgo
+			// can still reveal any earlier grammar error; the inserted byte
+			// maps back to the original escape.
+			writeString("a", escapeStart)
 			escaped = false
 			escapeStart = -1
 			sourceStart += size
@@ -992,6 +1011,14 @@ func buildRegexPatternLiteral(pattern string, flags RegexFlags, trackOffsets boo
 					writeString("\\", originalSourceStart)
 				}
 				writeString("/", originalSourceStart)
+			case '\'', '"':
+				// `\'` and `\"` are not valid IdentityEscape[+U] in ECMAScript;
+				// reject them here because tsgo's shared scanEscapeSequence accepts
+				// JS string single-escape quotes inside RegExp literals.
+				if escaped && flags.UV() {
+					return "", nil, escapeStart, false
+				}
+				writeRune(rune(unit), originalSourceStart)
 			case '\n':
 				if escaped {
 					return "", nil, escapeStart, false
@@ -1012,7 +1039,16 @@ func buildRegexPatternLiteral(pattern string, flags RegexFlags, trackOffsets boo
 					if escaped {
 						return "", nil, escapeStart, false
 					}
-					writeUnicodeEscape(unit, originalSourceStart)
+					// For an unpaired raw lone surrogate (unitCount == 1) under u/v,
+					// spell it as `\u{HHHH}` instead of `\uHHHH` so tsgo never merges
+					// a raw surrogate with an adjacent `\uHHHH` escape (e.g.
+					// `[\uD800\uDC00-\uFFFF]` where raw `\uD800` must stay separate
+					// from escaped `\uDC00`).
+					if flags.UV() && unitCount == 1 {
+						writeUnicodeBracedEscape(unit, originalSourceStart)
+					} else {
+						writeUnicodeEscape(unit, originalSourceStart)
+					}
 				} else {
 					writeRune(rune(unit), originalSourceStart)
 				}
@@ -1046,6 +1082,16 @@ func writeRegexUnicodeEscape(builder *strings.Builder, unit uint16) {
 	builder.WriteByte(hex[unit>>8&0xF])
 	builder.WriteByte(hex[unit>>4&0xF])
 	builder.WriteByte(hex[unit&0xF])
+}
+
+func writeRegexUnicodeBracedEscape(builder *strings.Builder, unit uint16) {
+	const hex = "0123456789ABCDEF"
+	builder.WriteString(`\u{`)
+	builder.WriteByte(hex[unit>>12])
+	builder.WriteByte(hex[unit>>8&0xF])
+	builder.WriteByte(hex[unit>>4&0xF])
+	builder.WriteByte(hex[unit&0xF])
+	builder.WriteByte('}')
 }
 
 // normalizeRegexCaptureName validates the RegExpIdentifierName grammar and
@@ -1117,31 +1163,14 @@ func decodeRegexCaptureNameEscape(name string, start int) (value uint32, width i
 		return 0, 0, false, false
 	}
 	if name[start+2] != '{' {
-		if start+6 > len(name) || !allHexStr(name[start+2:start+6]) {
-			return 0, 0, false, false
-		}
-		parsed, err := strconv.ParseUint(name[start+2:start+6], 16, 16)
-		if err != nil {
-			return 0, 0, false, false
-		}
-		return uint32(parsed), 6, true, true
+		parsed, valid := regexFixedUnicodeEscape(name, start)
+		return parsed, 6, true, valid
 	}
-
-	value = 0
-	digits := 0
-	for i := start + 3; i < len(name) && name[i] != '}'; i++ {
-		digit, valid := regexHexValue(name[i])
-		if !valid || value > (utf8.MaxRune-digit)/16 {
-			return 0, 0, false, false
-		}
-		value = value*16 + digit
-		digits++
-	}
-	end := start + 3 + digits
-	if digits == 0 || end >= len(name) || name[end] != '}' {
+	parsed, end, valid := parseUnicodeBracedEscape(name, start)
+	if !valid {
 		return 0, 0, false, false
 	}
-	return value, end - start + 1, false, true
+	return parsed, end - start, false, true
 }
 
 func regexHexValue(value byte) (uint32, bool) {
