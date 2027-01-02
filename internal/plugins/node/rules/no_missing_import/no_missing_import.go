@@ -23,16 +23,14 @@ var NoMissingImportRule = rule.Rule{
 		if fileName == "<input>" {
 			return nil
 		}
-		p := program.FromContext(&ctx)
-		if p == nil {
-			return nil
-		}
 		var opts map[string]any
 		if len(options) > 0 {
 			opts, _ = options[0].(map[string]any)
 		}
 		ignoreTypeImport, _ := opts["ignoreTypeImport"].(bool)
 		allowed := nodeutil.StringListSetting("allowModules", opts, ctx.Settings)
+		var p *program.Program
+		programChecked := false
 		var resolutionOptions [2]*moduleresolver.PreparedOptions
 		var resolveErrors [2]map[string]string
 		return nodeutil.VisitImports(ctx, nodeutil.ImportVisitorOptions{IgnoreTypeImport: ignoreTypeImport}, func(source *ast.Node, specifier string, typeOnly bool) {
@@ -44,6 +42,13 @@ var NoMissingImportRule = rule.Rule{
 			if !checked {
 				name, resource := nodeutil.ImportModuleName(specifier)
 				if name != "" && slices.Contains(allowed, name) {
+					return
+				}
+				if !programChecked {
+					programChecked = true
+					p = program.FromContext(&ctx)
+				}
+				if p == nil {
 					return
 				}
 				if resolutionOptions[index] == nil {

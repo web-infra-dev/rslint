@@ -180,14 +180,19 @@ var NoExtraneousDependenciesRule = rule.Rule{
 	RequiresModuleResolution: true,
 	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		p := program.FromContext(&ctx)
-		if !p.IsValid() {
-			return nil
-		}
 		compiled := getCompiledOptions(ctx, options)
+		var p *program.Program
+		programChecked := false
 		cwd := ctx.ProcessCurrentDirectory()
-		if cwd == "" {
-			cwd = p.CurrentDirectory()
+		ensureProgram := func() *program.Program {
+			if !programChecked {
+				programChecked = true
+				p = program.FromContext(&ctx)
+				if p.IsValid() && cwd == "" {
+					cwd = p.CurrentDirectory()
+				}
+			}
+			return p
 		}
 
 		// An explicit single packageDir reports missing or malformed manifests
@@ -195,7 +200,11 @@ var NoExtraneousDependenciesRule = rule.Rule{
 		var deps *dependencySet
 		if compiled.hasPackageDirs && len(compiled.packageDirs) == 1 {
 			if dir := compiled.packageDirs[0]; dir != "" {
-				entry := readSingleManifest(p, tspath.ResolvePath(cwd, dir))
+				prog := ensureProgram()
+				if !prog.IsValid() {
+					return nil
+				}
+				entry := readSingleManifest(prog, tspath.ResolvePath(cwd, dir))
 				if !entry.found {
 					ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{Description: "The package.json file could not be found."})
 				} else if entry.parseErr != "" {
@@ -215,6 +224,10 @@ var NoExtraneousDependenciesRule = rule.Rule{
 		return import_utils.VisitModules(func(source modules.Source) {
 			typeOnly := source.TypeOnly() || source.Declaration().Kind == ast.KindExportDeclaration && source.Declaration().IsTypeOnly()
 			if !compiled.includeTypes && typeOnly {
+				return
+			}
+			prog := ensureProgram()
+			if !prog.IsValid() {
 				return
 			}
 			if resolver == nil {
@@ -240,7 +253,7 @@ var NoExtraneousDependenciesRule = rule.Rule{
 				return
 			}
 			if deps == nil {
-				deps = loadDependencies(p, ctx.SourceFile.FileName().AsString(), compiled, cwd)
+				deps = loadDependencies(prog, ctx.SourceFile.FileName().AsString(), compiled, cwd)
 			}
 			if !allowedComputed {
 				allowed = compiled.computeAllowed(ctx.SourceFile.FileName().AsString(), cwd)
@@ -251,7 +264,7 @@ var NoExtraneousDependenciesRule = rule.Rule{
 			if permitted(status, allowed) {
 				return
 			}
-			realName := realPackageName(p, resolved)
+			realName := realPackageName(prog, resolved)
 			if realName != "" && realName != original {
 				extra := declared(deps, realName)
 				for i := range status {

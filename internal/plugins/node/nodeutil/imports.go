@@ -316,21 +316,20 @@ func importPreparedResolutionOptions(ctx rule.RuleContext, kind resolutionKind, 
 			tsconfigPath = config.ConfigFilePath.AsString()
 		}
 	}
-	if ctx.Environment() != nil && !hasResolutionRuleOption(options) {
+	if env := ctx.Environment(); env != nil && (env.Settings != nil || len(ctx.Settings) == 0) && !hasResolutionRuleOption(options) {
 		return program.CachedByEnvironment(ctx, nodeResolutionOptionsKey{
 			kind:         kind,
 			cwd:          cwd,
 			isTS:         isTS,
 			tsconfigPath: tsconfigPath,
 		}, func() *moduleresolver.PreparedOptions {
-			return moduleresolver.PrepareOptions(buildImportResolutionOptions(ctx, kind, cwd, isTS, config, nil))
+			return moduleresolver.PrepareOptions(buildImportResolutionOptions(ctx, env.Settings, kind, cwd, isTS, config, nil))
 		})
 	}
-	return moduleresolver.PrepareOptions(buildImportResolutionOptions(ctx, kind, cwd, isTS, config, options))
+	return moduleresolver.PrepareOptions(buildImportResolutionOptions(ctx, ctx.Settings, kind, cwd, isTS, config, options))
 }
 
-func buildImportResolutionOptions(ctx rule.RuleContext, kind resolutionKind, cwd string, isTS bool, config *core.CompilerOptions, options map[string]any) moduleresolver.Options {
-	settings := ctx.Settings
+func buildImportResolutionOptions(ctx rule.RuleContext, settings map[string]any, kind resolutionKind, cwd string, isTS bool, config *core.CompilerOptions, options map[string]any) moduleresolver.Options {
 	result := moduleresolver.Options{
 		Extensions: StringListSetting("tryExtensions", options, settings),
 		Paths:      StringListSetting("resolvePaths", options, settings),
@@ -350,7 +349,7 @@ func buildImportResolutionOptions(ctx rule.RuleContext, kind resolutionKind, cwd
 				result.Extensions = []string{".js", ".ts", ".mjs", ".mts", ".cjs", ".cts", ".json", ".node"}
 			}
 		}
-		result.ExtensionAliases = importExtensionMapping(ctx, options).aliases
+		result.ExtensionAliases = importExtensionMapping(ctx, settings, options).aliases
 	}
 	if result.Extensions == nil {
 		result.Extensions = moduleresolver.DefaultExtensions()

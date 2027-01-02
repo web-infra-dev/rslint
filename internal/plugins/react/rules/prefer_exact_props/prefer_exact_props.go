@@ -16,7 +16,7 @@ var PreferExactPropsRule = rule.Rule{
 	Name:   "react/prefer-exact-props",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		exactWrappers := getExactPropWrappers(ctx.Settings)
+		exactWrappers := getExactPropWrappers(ctx)
 		if len(exactWrappers) == 0 {
 			return nil
 		}
@@ -67,8 +67,11 @@ var PreferExactPropsRule = rule.Rule{
 	},
 }
 
-func getExactPropWrappers(settings map[string]interface{}) []reactutil.PropWrapperEntry {
-	wrappers := reactutil.GetPropWrapperFunctions(settings)
+func getExactPropWrappers(ctx rule.RuleContext) []reactutil.PropWrapperEntry {
+	wrappers := reactutil.GetReactSettings(ctx).PropWrappers
+	if len(wrappers) == 0 {
+		return nil
+	}
 	exact := make([]reactutil.PropWrapperEntry, 0, len(wrappers))
 	for _, wrapper := range wrappers {
 		if wrapper.Exact {

@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
+	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
 //go:embed no_missing_require.schema.json
@@ -22,9 +23,8 @@ var NoMissingRequireRule = rule.Rule{
 		if !nodeutil.MayHaveRequireInContext(ctx) {
 			return nil
 		}
-		p := program.FromContext(&ctx)
 		fileName := ctx.SourceFile.FileName().AsString()
-		if p == nil || fileName == "<input>" {
+		if fileName == "<input>" {
 			return nil
 		}
 		var opts map[string]any
@@ -36,9 +36,14 @@ var NoMissingRequireRule = rule.Rule{
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 				allowed := nodeutil.StringListSetting("allowModules", opts, ruleCtx.Settings)
+				var p *program.Program
+				programChecked := false
 				var resolution *moduleresolver.PreparedOptions
 				resolveErrors := map[string]string{}
 				for _, target := range nodeutil.CollectRequireTargets(ruleCtx) {
+					if modules.IsNodeBuiltin(target.Name) {
+						continue
+					}
 					resolveError, checked := resolveErrors[target.Name]
 					if !checked {
 						if len(allowed) > 0 {
@@ -47,6 +52,13 @@ var NoMissingRequireRule = rule.Rule{
 								resolveErrors[target.Name] = ""
 								continue
 							}
+						}
+						if !programChecked {
+							programChecked = true
+							p = program.FromContext(&ruleCtx)
+						}
+						if p == nil {
+							return
 						}
 						if resolution == nil {
 							resolution = nodeutil.PreparedRequireResolutionOptions(ruleCtx, opts)

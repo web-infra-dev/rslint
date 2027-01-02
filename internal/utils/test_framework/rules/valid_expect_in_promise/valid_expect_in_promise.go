@@ -542,6 +542,10 @@ func (a *analyzer) resolveFunctionConsumption(
 		a.values = rulectx.ForPrimitiveConstants(a.ctx)
 	}
 	safety := identifiersafety.NewIdentifierSafety(&a.ctx, function.function)
+	var jsx jsxruntime.JSXRuntime
+	if internalUtils.SourceFileMayHaveJSXInContext(a.ctx) {
+		jsx = jsxruntime.ClassicJSXRuntimeWithReactSettings(a.ctx)
+	}
 	var events cfg.BlockEvents[flowEvent]
 	graph := cfg.BuildDataflow(function.function, cfg.Hooks{
 		Expression: func(builder *cfg.Builder, node *ast.Node) {
@@ -598,7 +602,7 @@ func (a *analyzer) resolveFunctionConsumption(
 			}
 		},
 	}, cfg.DataflowOptions{
-		Emit:           safety.EmitOptions(jsxruntime.ClassicJSXRuntimeWithReactSettings(a.ctx)),
+		Emit:           safety.EmitOptions(jsx),
 		SafeGlobalRead: safety.SafeGlobalRead,
 		SafeCatchRead:  safety.SafeRead,
 		SafeCatchWrite: safety.SafeWrite,

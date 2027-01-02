@@ -2,7 +2,6 @@ package utils
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
@@ -128,18 +127,6 @@ const (
 	RSTEST_GLOBAL_MODE = testFramework.ReferenceModeGlobal
 	RSTEST_IMPORT_MODE = testFramework.ReferenceModeImport
 )
-
-func GetRstestFnMemberEntries(node *ast.Node) []ParsedRstestFnMemberEntry {
-	return testFramework.GetMemberEntries(node)
-}
-
-func JoinRstestFnMemberEntries(entries []ParsedRstestFnMemberEntry) string {
-	return testFramework.JoinMemberEntries(entries)
-}
-
-func RstestFnMemberEntriesRange(sourceFile *ast.SourceFile, entries []ParsedRstestFnMemberEntry) (core.TextRange, bool) {
-	return testFramework.MemberEntriesRange(sourceFile, entries)
-}
 
 func ResolveFirstIdentifier(node *ast.Node) *ast.Node {
 	return testFramework.ResolveFirstIdentifier(node)

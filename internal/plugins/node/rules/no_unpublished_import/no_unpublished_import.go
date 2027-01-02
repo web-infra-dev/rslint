@@ -19,24 +19,33 @@ var NoUnpublishedImportRule = rule.Rule{
 	Name:   "node/no-unpublished-import",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if len(modules.Collect(ctx.SourceFile, modules.ESModuleReferences)) == 0 {
-			return nil
-		}
-		publication := nodeutil.NewPublicationCheck(ctx, options)
-		if publication == nil {
+		fileName := ctx.SourceFile.FileName().AsString()
+		if fileName == "<input>" || len(modules.Collect(ctx.SourceFile, modules.ESModuleReferences)) == 0 {
 			return nil
 		}
 		// Copy after early exits so ctx does not escape on the fast path.
 		ruleCtx := ctx
-		p, fileName := program.FromContext(&ruleCtx), ruleCtx.SourceFile.FileName().AsString()
 		var opts map[string]any
 		if len(options) > 0 {
 			opts, _ = options[0].(map[string]any)
 		}
 		ignoreTypeImport, _ := opts["ignoreTypeImport"].(bool)
+		var publication *nodeutil.PublicationCheck
+		var p *program.Program
+		publicationChecked := false
 		var resolutionOptions [2]*moduleresolver.PreparedOptions
 		var unpublished [2]map[string]bool
 		return nodeutil.VisitImports(ruleCtx, nodeutil.ImportVisitorOptions{IgnoreTypeImport: ignoreTypeImport}, func(source *ast.Node, specifier string, typeOnly bool) {
+			if !publicationChecked {
+				publicationChecked = true
+				publication = nodeutil.NewPublicationCheck(ruleCtx, options)
+				if publication != nil {
+					p = program.FromContext(&ruleCtx)
+				}
+			}
+			if publication == nil {
+				return
+			}
 			name, resource := nodeutil.ImportModuleName(specifier)
 			if name != "" {
 				if !publication.IsUnpublishedDependency(name) {

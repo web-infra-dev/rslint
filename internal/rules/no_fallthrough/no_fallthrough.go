@@ -2,7 +2,6 @@ package no_fallthrough
 
 import (
 	_ "embed"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -93,8 +92,6 @@ var NoFallthroughRule = rule.Rule{
 
 				clauses := caseBlock.Clauses.Nodes
 				sourceText := ctx.SourceFile.Text()
-				var comments []*ast.CommentRange
-				commentsLoaded := false
 
 				for i := range len(clauses) - 1 {
 					currentClause := clauses[i].CaseOrDefaultClauseData()
@@ -135,13 +132,8 @@ var NoFallthroughRule = rule.Rule{
 						continue
 					}
 
-					if !commentsLoaded {
-						comments = ctx.Comments.All()
-						commentsLoaded = true
-					}
-
 					nextClause := clauses[i+1]
-					commentRange, hasComment := findFallthroughComment(ctx.SourceFile, sourceText, comments, statements.Nodes, nextClause, opts.commentPattern)
+					commentRange, hasComment := findFallthroughComment(ctx.SourceFile, sourceText, ctx.Comments, statements.Nodes, nextClause, opts.commentPattern)
 
 					if !isFallthrough {
 						if hasComment {
@@ -364,12 +356,12 @@ func forEachDescendant(node *ast.Node, fn func(*ast.Node) bool) {
 func findFallthroughComment(
 	sourceFile *ast.SourceFile,
 	sourceText string,
-	comments []*ast.CommentRange,
+	comments *rule.CommentStore,
 	statements []*ast.Node,
 	nextClause *ast.Node,
 	pattern *esregexp.RegExp,
 ) (core.TextRange, bool) {
-	if len(comments) == 0 || len(statements) == 0 {
+	if comments == nil || len(statements) == 0 {
 		return core.TextRange{}, false
 	}
 
@@ -409,18 +401,13 @@ func isFallthroughComment(sourceText string, comment *ast.CommentRange, pattern 
 }
 
 // lastCommentInSpan returns the last comment wholly contained in [start, end),
-// or nil if none exists. comments must be sorted by Pos().
-func lastCommentInSpan(comments []*ast.CommentRange, start, end int) *ast.CommentRange {
-	if start >= end || len(comments) == 0 {
+// or nil if none exists.
+func lastCommentInSpan(comments *rule.CommentStore, start, end int) *ast.CommentRange {
+	inRange := comments.InRange(start, end)
+	if len(inRange) == 0 {
 		return nil
 	}
-	idx := sort.Search(len(comments), func(i int) bool {
-		return comments[i].Pos() >= end
-	})
-	if idx == 0 {
-		return nil
-	}
-	last := comments[idx-1]
+	last := inRange[len(inRange)-1]
 	if last.Pos() >= start && last.End() <= end {
 		return last
 	}

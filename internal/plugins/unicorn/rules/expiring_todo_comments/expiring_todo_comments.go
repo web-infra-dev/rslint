@@ -47,14 +47,31 @@ var ExpiringTodoCommentsRule = rule.Rule{
 		if len(comments) == 0 {
 			return nil
 		}
-		pkg := packagejson.FindNearest(program.FromContext(&ctx), ctx.SourceFile.FileName().AsString())
+		var pkg *packagejson.Package
+		pkgLoaded := false
+		getPackage := func() *packagejson.Package {
+			if !pkgLoaded {
+				pkgLoaded = true
+				pkg = packagejson.FindNearest(program.FromContext(&ctx), ctx.SourceFile.FileName().AsString())
+			}
+			return pkg
+		}
 		// Upstream parseArgument checks package availability from cwd, while
 		// comparisons read the package nearest the linted file.
-		cwd := ctx.ProcessCurrentDirectory()
-		if cwd == "" {
-			cwd = program.FromContext(&ctx).CurrentDirectory()
+		hasPackageLoaded := false
+		hasPackageVal := false
+		hasPackage := func() bool {
+			if !hasPackageLoaded {
+				hasPackageLoaded = true
+				p := program.FromContext(&ctx)
+				cwd := ctx.ProcessCurrentDirectory()
+				if cwd == "" {
+					cwd = p.CurrentDirectory()
+				}
+				hasPackageVal = packagejson.FindNearest(p, tspath.ResolvePath(cwd, "__rslint__.js")) != nil
+			}
+			return hasPackageVal
 		}
-		hasPackage := packagejson.FindNearest(program.FromContext(&ctx), tspath.ResolvePath(cwd, "__rslint__.js")) != nil
 		var cachedNowDate string
 		currentDate := func() string {
 			if opts.hasExplicitDate {
@@ -94,7 +111,7 @@ var ExpiringTodoCommentsRule = rule.Rule{
 				report := func(id, message string) {
 					ctx.ReportRange(core.NewTextRange(comment.Pos(), comment.End()), rule.RuleMessage{Id: id, Description: message})
 				}
-				if processComment(line, opts, currentDate, hasPackage, pkg, report) || opts.allowWarningComments {
+				if processComment(line, opts, currentDate, hasPackage, getPackage, report) || opts.allowWarningComments {
 					continue
 				}
 				if utils.IsDirectiveComment(comment.Kind, ecmascript.StringTrim(line)) && selfConfig.Test(line) {
@@ -291,11 +308,11 @@ func captures(pattern *esregexp.RegExp, text string) []string {
 	return match
 }
 
-func parseArgument(text string, hasPackage bool) argument {
+func parseArgument(text string, hasPackage func() bool) argument {
 	if datePattern.Test(text) {
 		return argument{kind: "dates", version: text}
 	}
-	if hasPackage {
+	if hasPackage() {
 		// Upstream's non-Unicode \S{2,} counts UTF-16 units, so one emoji
 		// qualifies. Keep that length check outside the code-point matcher.
 		if match := captures(inclusionPattern, text); match != nil && ecmascript.StringCodeUnitCount(match[1]) >= 2 {
@@ -321,7 +338,7 @@ func parseArgument(text string, hasPackage bool) argument {
 	return argument{kind: "unknowns", name: text}
 }
 
-func processComment(text string, opts *ruleOptions, currentDate func() string, hasPackage bool, pkg *packagejson.Package, report func(string, string)) bool {
+func processComment(text string, opts *ruleOptions, currentDate func() string, hasPackage func() bool, getPackage func() *packagejson.Package, report func(string, string)) bool {
 	if !strings.Contains(text, "[") {
 		return false
 	}
@@ -349,6 +366,7 @@ func processComment(text string, opts *ruleOptions, currentDate func() string, h
 	message = ecmascript.StringTrim(strings.TrimPrefix(message, ":"))
 	emit := func(id, prefix string) { report("unicorn/"+id, prefix+". "+message) }
 	field := func(names ...string) any {
+		pkg := getPackage()
 		if pkg == nil {
 			return nil
 		}

@@ -1,10 +1,7 @@
 package no_unused_vars
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -36,15 +33,15 @@ type collectedVariables struct {
 }
 
 func (c *collectedVariables) mayBeCompilerJSXBinding(ctx rule.RuleContext, name string) bool {
-	file := ctx.SourceFile
-	if file == nil || file.LanguageVariant != core.LanguageVariantJSX {
+	if !utils.SourceFileMayHaveJSXInContext(ctx) {
 		return false
 	}
+	file := ctx.SourceFile
 	if !c.compilerJSXChecked {
 		c.compilerJSXChecked = true
-		c.compilerJSX = jsxruntime.CompilerJSXRuntimeFor(ctx)
-		if !c.compilerJSX.Automatic {
-			c.hasJSX = strings.IndexByte(file.Text(), '<') >= 0 && file.SubtreeFacts()&ast.SubtreeContainsJsx != 0
+		c.hasJSX = file.SubtreeFacts()&ast.SubtreeContainsJsx != 0
+		if c.hasJSX {
+			c.compilerJSX = jsxruntime.CompilerJSXRuntimeFor(ctx)
 		}
 	}
 	if !c.hasJSX || c.compilerJSX.Automatic {
@@ -300,7 +297,7 @@ func hasOverridingExportStatement(statements []*ast.Node) bool {
 }
 
 func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected *collectedVariables, hasNonGlobalScope bool) {
-	if ctx.SourceFile == nil || ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX {
+	if !utils.SourceFileMayHaveJSXInContext(ctx) {
 		return
 	}
 
@@ -349,7 +346,7 @@ func markJSXTypeNamespaceUses(ctx rule.RuleContext, collected *collectedVariable
 			}
 		}
 	}
-	if remaining == 0 || strings.IndexByte(ctx.SourceFile.Text(), '<') < 0 ||
+	if remaining == 0 || !utils.SourceFileMayHaveJSXInContext(ctx) ||
 		ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
 		return
 	}

@@ -139,33 +139,56 @@ var NoRestrictedPathsRule = rule.Rule{
 	Schema:                   rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		compiled := getCompiledOptions(ctx, options)
-		if len(compiled.opts.zones) == 0 || !program.FromContext(&ctx).IsValid() {
+		if len(compiled.opts.zones) == 0 {
 			return nil
 		}
 
-		basePath := resolveBasePath(ctx, compiled.opts.basePath)
 		// `path.relative` and Minimatch both pick their win32 flavor from the
 		// platform rather than the host file system, so a case-insensitive
 		// volume on macOS still gets a case-sensitive compare.
 		windows := runtime.GOOS == "windows"
-
-		baseZones := compiled.zonesForBasePath(basePath, windows)
 		currentFilename := ctx.SourceFile.FileName().AsString()
+
+		var basePath string
 		var matchingZones []*compiledZone
-		for i := range baseZones.zones {
-			if baseZones.zones[i].matchesFile(currentFilename, windows) {
-				matchingZones = append(matchingZones, &baseZones.zones[i])
+		zonesResolved := false
+		resolveZones := func(cwd string) {
+			basePath = resolveBasePathFromCwd(cwd, compiled.opts.basePath)
+			baseZones := compiled.zonesForBasePath(basePath, windows)
+			for i := range baseZones.zones {
+				if baseZones.zones[i].matchesFile(currentFilename, windows) {
+					matchingZones = append(matchingZones, &baseZones.zones[i])
+				}
+			}
+			zonesResolved = true
+		}
+		if cwd := ctx.ProcessCurrentDirectory(); cwd != "" {
+			resolveZones(cwd)
+			if len(matchingZones) == 0 {
+				return nil
 			}
 		}
-		if len(matchingZones) == 0 {
-			return nil
-		}
 
+		var p *program.Program
+		programChecked := false
 		var applicable []int
 		var globCache import_utils.GlobMatcherCache
 
 		return import_utils.VisitModules(func(source modules.Source) {
-			absoluteImportPath, _, ok := program.FromContext(&ctx).ResolveModule(ctx.SourceFile, source)
+			if !programChecked {
+				programChecked = true
+				p = program.FromContext(&ctx)
+				if !p.IsValid() {
+					return
+				}
+				if !zonesResolved {
+					resolveZones(p.CurrentDirectory())
+				}
+			}
+			if !p.IsValid() || len(matchingZones) == 0 {
+				return
+			}
+			absoluteImportPath, _, ok := p.ResolveModule(ctx.SourceFile, source)
 			if !ok {
 				return
 			}
@@ -199,16 +222,11 @@ var NoRestrictedPathsRule = rule.Rule{
 	},
 }
 
-// resolveBasePath mirrors upstream's `options.basePath || process.cwd()` fed
-// into `path.resolve`: a configured relative `basePath` is made absolute
+// resolveBasePathFromCwd mirrors upstream's `options.basePath || process.cwd()`
+// fed into `path.resolve`: a configured relative `basePath` is made absolute
 // against the working directory, so zone paths resolved from it can be
-// compared against absolute file names. Rule tests and any other caller
-// without a process directory fall back to the Program's own directory.
-func resolveBasePath(ctx rule.RuleContext, configured string) string {
-	cwd := ctx.ProcessCurrentDirectory()
-	if cwd == "" {
-		cwd = program.FromContext(&ctx).CurrentDirectory()
-	}
+// compared against absolute file names.
+func resolveBasePathFromCwd(cwd, configured string) string {
 	if configured == "" {
 		return tspath.NormalizePath(cwd)
 	}

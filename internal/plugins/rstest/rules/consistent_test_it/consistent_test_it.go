@@ -18,7 +18,7 @@ var ConsistentTestItRule = shared.NewRule(shared.Config{
 	MayRun: rstestUtils.MayContainRstestTest,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
-		scan := &shadowScan{shadowed: utils.NewShadowCache(ctx.SourceFile)}
+		scan := &shadowScan{shadowed: utils.ShadowCacheFor(ctx)}
 		return shared.Runtime{
 			// Entry and exit resolve registrations through the same filter so a
 			// shadowed `describe` cannot unbalance the suite depth counter.

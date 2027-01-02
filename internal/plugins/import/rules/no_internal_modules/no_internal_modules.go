@@ -68,10 +68,14 @@ var NoInternalModulesRule = rule.Rule{
 			}
 			return false
 		}
-		settings := import_utils.SettingsFor(ctx)
-		resolver := import_utils.NewImportResolver(ctx)
+		var settings *import_utils.ModuleSettings
+		var resolver *import_utils.ImportResolver
 		reportedResolverError := false
 		return import_utils.VisitModules(func(ref modules.Source) {
+			if resolver == nil {
+				settings = import_utils.SettingsFor(ctx)
+				resolver = import_utils.NewImportResolver(ctx)
+			}
 			source := ref.Specifier()
 			name := source.Text()
 			// importType resolves even when a normalized raw path matches.

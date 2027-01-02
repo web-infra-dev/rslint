@@ -4,7 +4,6 @@ import (
 	_ "embed"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -39,11 +38,9 @@ type unifyResult struct {
 }
 
 type overloadAnalyzer struct {
-	ctx            rule.RuleContext
-	options        unifiedSignaturesOptions
-	comments       []*ast.CommentRange
-	commentsLoaded bool
-	tokens         *scanner.Scanner
+	ctx     rule.RuleContext
+	options unifiedSignaturesOptions
+	tokens  *scanner.Scanner
 }
 
 var UnifiedSignaturesRule = rule.CreateRule(rule.Rule{
@@ -118,11 +115,6 @@ func (a *overloadAnalyzer) checkScope(scope *ast.Node) {
 	}
 	if maxGroupSize < 2 {
 		return
-	}
-
-	if a.options.ignoreOverloadsWithDifferentJSDoc && !a.commentsLoaded && a.ctx.Comments != nil {
-		a.comments = a.ctx.Comments.All()
-		a.commentsLoaded = true
 	}
 
 	var outerTypeParamNames map[string]struct{}
@@ -545,22 +537,12 @@ func unionMembers(node *ast.Node) []*ast.Node {
 }
 
 func (a *overloadAnalyzer) blockCommentValue(node *ast.Node) string {
-	if len(a.comments) == 0 {
-		return ""
-	}
 	start, end := node.Pos(), scanner.SkipTrivia(a.ctx.SourceFile.Text(), node.Pos())
-	// Comments are ordered by non-decreasing Pos(); binary search for the first
-	// comment starting past end, then walk backwards across trivia [start, end].
-	upper := sort.Search(len(a.comments), func(i int) bool {
-		return a.comments[i].Pos() > end
-	})
+	comments := a.ctx.Comments.InRange(start, end)
 	var found *ast.CommentRange
-	for i := upper - 1; i >= 0; i-- {
-		comment := a.comments[i]
-		if comment.Pos() < start {
-			break
-		}
-		if comment.End() <= end && comment.Kind == ast.KindMultiLineCommentTrivia {
+	for i := len(comments) - 1; i >= 0; i-- {
+		comment := comments[i]
+		if comment.Pos() >= start && comment.End() <= end && comment.Kind == ast.KindMultiLineCommentTrivia {
 			found = comment
 			break
 		}

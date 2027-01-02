@@ -21,24 +21,35 @@ var NoExtraneousImportRule = rule.Rule{
 	Name:   "node/no-extraneous-import",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		p := program.FromContext(&ctx)
 		fileName := ctx.SourceFile.FileName().AsString()
-		if p == nil || fileName == "<input>" {
-			return nil
-		}
-		pkg := packagejson.FindNearestValid(p, fileName)
-		if pkg == nil {
+		if fileName == "<input>" {
 			return nil
 		}
 		var opts map[string]any
 		if len(options) > 0 {
 			opts, _ = options[0].(map[string]any)
 		}
-		allowed := nodeutil.StringListSetting("allowModules", opts, ctx.Settings)
+		var p *program.Program
+		var pkg *packagejson.Package
+		var allowed []string
+		pkgChecked := false
 		var resolutionOptions [2]*moduleresolver.PreparedOptions
 		extraneousName := func(specifier string, typeOnly bool) string {
 			name, resource := nodeutil.ImportModuleName(specifier)
-			if name == "" || nodeutil.AllowsDependency(p, pkg, name) || slices.Contains(allowed, name) ||
+			if name == "" {
+				return ""
+			}
+			if !pkgChecked {
+				pkgChecked = true
+				p = program.FromContext(&ctx)
+				if p != nil {
+					pkg = packagejson.FindNearestValid(p, fileName)
+				}
+				if pkg != nil {
+					allowed = nodeutil.StringListSetting("allowModules", opts, ctx.Settings)
+				}
+			}
+			if p == nil || pkg == nil || nodeutil.AllowsDependency(p, pkg, name) || slices.Contains(allowed, name) ||
 				typeOnly && nodeutil.AllowsDependency(p, pkg, module.GetTypesPackageName(name)) ||
 				nodeutil.HasTypeScriptAlias(p, fileName, resource) {
 				return ""

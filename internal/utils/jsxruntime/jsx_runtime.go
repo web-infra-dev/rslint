@@ -348,22 +348,6 @@ func classifyJSXValueBindingsAt(s *scope.Scope, pos int, decls []*scope.Variable
 	return hasEmitted, hasAmbient
 }
 
-// RequiresUnknownName reports whether JSX in `file` may invoke a classic
-// factory or fragment factory whose name only an unseen tsconfig determines
-// (for example, linting with `parserOptions.project: false` or an unmatched
-// file). Automatic runtimes never require an unknown local binding.
-func (r JSXRuntime) RequiresUnknownName(file *ast.SourceFile) bool {
-	if r.Automatic || (r.FactoryKnown && r.FragmentKnown) {
-		return false
-	}
-	if file == nil || file.AsNode().SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
-		return false
-	}
-	// Every classic JSX element and fragment calls the factory; only
-	// fragments also need the fragment factory.
-	return !r.FactoryKnown || containsJSXFragment(file.AsNode())
-}
-
 // MayRequireBinding applies to files containing JSX. A type-only import can
 // supply Factory.JSX or be resolved by the checker as a fragment factory in
 // preserve mode. Syntax alone cannot exclude either use.

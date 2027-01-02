@@ -142,7 +142,7 @@ func isUnshadowedGlobalBuiltin(
 		return false
 	}
 	if ctx.TypeChecker != nil {
-		return !cache.isShadowed(ctx.SourceFile, ident, name)
+		return !cache.isShadowed(ctx, ident, name)
 	}
 	return ctx.Refs != nil && ctx.Refs.IsGlobalNameReference(ident, name, ast.SymbolFlagsAll)
 }

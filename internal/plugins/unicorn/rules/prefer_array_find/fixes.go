@@ -1207,8 +1207,7 @@ func isGlobalOrAmbientCollision(ctx rule.RuleContext, varDecl *ast.Node, isGloba
 }
 
 func isImplicitJSXName(ctx rule.RuleContext, candidate string) bool {
-	if ctx.SourceFile == nil ||
-		ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX ||
+	if !utils.SourceFileMayHaveJSXInContext(ctx) ||
 		ctx.SourceFile.AsNode().SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
 		return false
 	}

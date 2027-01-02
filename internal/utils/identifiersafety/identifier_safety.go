@@ -2,10 +2,10 @@ package identifiersafety
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
 	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 )
@@ -43,14 +43,15 @@ func NewIdentifierSafety(ctx *rule.RuleContext, root *ast.Node) *IdentifierSafet
 // EmitOptions supplies the runtime operations that depend on this file's
 // compiler configuration and the bindings visible at a JSX opening.
 func (c *IdentifierSafety) EmitOptions(jsx jsxruntime.JSXRuntime) cfg.EmitOptions {
-	var opts *core.CompilerOptions
-	if prog := program.FromContext(c.ctx); prog != nil {
-		opts = prog.Options()
-	}
 	emit := cfg.EmitOptions{
-		AssignClassFields: opts != nil && !opts.GetUseDefineForClassFields(),
-		LegacyDecorators:  opts != nil && opts.ExperimentalDecorators.IsTrue(),
-		AutomaticJSX:      jsx.Automatic,
+		AutomaticJSX: jsx.Automatic,
+	}
+	if utils.SourceFileMayHaveIdentifierInContext(*c.ctx, "class") {
+		if prog := program.FromContext(c.ctx); prog != nil {
+			opts := prog.Options()
+			emit.AssignClassFields = opts != nil && !opts.GetUseDefineForClassFields()
+			emit.LegacyDecorators = opts != nil && opts.ExperimentalDecorators.IsTrue()
+		}
 	}
 	// Automatic helpers are imports. A CommonJS getter or an uninitialized
 	// live binding in a module cycle can throw before argument evaluation.

@@ -65,12 +65,6 @@ func isBinFile(fileName string, bin any, directory string, cs tspath.CaseSensiti
 	return false
 }
 
-// ConvertPath applies the configured source-to-published path mapping.
-// The boolean is false if the conversion cannot be evaluated safely.
-func ConvertPath(fileName string, options, settings map[string]any) (string, bool) {
-	return compilePathConverter(options, settings).convert(fileName)
-}
-
 // ConvertPathForContext applies the configured source-to-published path
 // mapping, caching compiled globs and regular expressions via rule options
 // when configured on the rule, or via rule.CachedByEnvironment when
@@ -127,19 +121,6 @@ func resolvePathConverter(ctx rule.RuleContext, rawOptions []any, opts map[strin
 	conversion := lookupConvertPathSetting(ctx.Settings)
 	if conversion == nil {
 		return nil
-	}
-	return compilePathConversion(conversion)
-}
-
-// Compile once when a publication check converts several targets. Matching and
-// replacement still use the existing JavaScript-compatible helpers.
-func compilePathConverter(options, settings map[string]any) pathConverter {
-	var conversion any
-	if options != nil {
-		conversion = options["convertPath"]
-	}
-	if conversion == nil {
-		conversion = lookupConvertPathSetting(settings)
 	}
 	return compilePathConversion(conversion)
 }

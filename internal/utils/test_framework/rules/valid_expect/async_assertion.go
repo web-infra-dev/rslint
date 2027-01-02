@@ -299,8 +299,10 @@ type AsyncAssertionResolver struct {
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
 func NewAsyncAssertionResolver(ctx rule.RuleContext) *AsyncAssertionResolver {
 	var compilerOptions *core.CompilerOptions
-	if prog := program.FromContext(&ctx); prog != nil {
-		compilerOptions = prog.Options()
+	if ctx.TypeChecker != nil {
+		if prog := program.FromContext(&ctx); prog != nil {
+			compilerOptions = prog.Options()
+		}
 	}
 	return &AsyncAssertionResolver{
 		ctx:             ctx.FileScoped(),

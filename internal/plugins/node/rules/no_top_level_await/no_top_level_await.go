@@ -33,27 +33,40 @@ var NoTopLevelAwaitRule = rule.Rule{
 		if ignoreBin && strings.HasPrefix(ctx.SourceFile.Text(), "#!/usr/bin/env") {
 			return nil
 		}
-		program := lintprogram.FromContext(&ctx)
 		fileName := ctx.SourceFile.FileName().AsString()
-		if program == nil || fileName == "<input>" {
-			return nil
-		}
-		pkg := packagejson.FindNearestValid(program, fileName)
-		if pkg == nil {
-			return nil
-		}
-		relative := tspath.GetRelativePathFromDirectory(pkg.Directory(), fileName, tspath.CaseSensitive)
-		converted, ok := nodeutil.ConvertPathForContext(ctx, relative, options)
-		if !ok {
-			return nil
-		}
-		absolute := tspath.ResolvePath(pkg.Directory(), converted)
-		if ignoreBin && nodeutil.IsBinFile(program, pkg, absolute) || nodeutil.IsUnpublished(program, pkg, absolute) {
+		if fileName == "<input>" {
 			return nil
 		}
 
 		// Copy after early exits so ctx does not escape on the fast path.
 		ruleCtx := ctx
+		publishedChecked := false
+		isPublished := false
+		checkPublished := func() bool {
+			if !publishedChecked {
+				publishedChecked = true
+				program := lintprogram.FromContext(&ruleCtx)
+				if program == nil {
+					return false
+				}
+				pkg := packagejson.FindNearestValid(program, fileName)
+				if pkg == nil {
+					return false
+				}
+				relative := tspath.GetRelativePathFromDirectory(pkg.Directory(), fileName, tspath.CaseSensitive)
+				converted, ok := nodeutil.ConvertPathForContext(ruleCtx, relative, options)
+				if !ok {
+					return false
+				}
+				absolute := tspath.ResolvePath(pkg.Directory(), converted)
+				if ignoreBin && nodeutil.IsBinFile(program, pkg, absolute) || nodeutil.IsUnpublished(program, pkg, absolute) {
+					return false
+				}
+				isPublished = true
+			}
+			return isPublished
+		}
+
 		report := func(node *ast.Node) {
 			for child, parent := node, node.Parent; parent != nil; child, parent = parent, parent.Parent {
 				// ESTree keeps computed method names and member decorators
@@ -61,6 +74,9 @@ var NoTopLevelAwaitRule = rule.Rule{
 				if ast.IsFunctionLikeDeclaration(parent) && child != parent.Name() && child.Kind != ast.KindDecorator {
 					return
 				}
+			}
+			if !checkPublished() {
+				return
 			}
 			start := scanner.GetTokenPosOfNode(node, ruleCtx.SourceFile, false)
 			ruleCtx.ReportRange(node.Loc.WithPos(start), rule.RuleMessage{

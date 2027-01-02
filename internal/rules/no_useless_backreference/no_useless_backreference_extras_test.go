@@ -2342,7 +2342,7 @@ void shadowedParam;`
 									budget := maxPatternProbeSteps
 									mayEvalResults = append(mayEvalResults, mayPatternEvalToBackreference(ctx, call.Arguments.Nodes[0], cache, 0, &budget))
 								case "String":
-									isShadowedResults = append(isShadowedResults, cache.isShadowed(ctx.SourceFile, call.Expression, "String"))
+									isShadowedResults = append(isShadowedResults, cache.isShadowed(ctx, call.Expression, "String"))
 								}
 							},
 						}

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	tsast "github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
@@ -25,6 +26,7 @@ import (
 	tsparser "github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/config"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -180,7 +182,6 @@ var importUtilsExportedFuncs = map[string]importUtilsCapability{
 	"LiteralModuleSource":           {},
 	"MayHaveDynamicImport":          {},
 	"MemberReceiverNames":           {},
-	"NewPathGroupMatcher":           {},
 	"NodeVersion":                   {},
 	"PlatformRelativePath":          {},
 	"RelativePathFromDirectory":     {},
@@ -2291,6 +2292,278 @@ func TestDirectRuleCallsWithOmittedStoresDoNotPanic(t *testing.T) {
 			walk(file.AsNode())
 			if got != tc.want {
 				t.Fatalf("rule %q reported %d diagnostics, want %d", tc.ruleName, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAutofixPurityCleanFilesDoNotObserveProgram(t *testing.T) {
+	t.Parallel()
+
+	const root = "/autofix-purity"
+	files := map[string]string{
+		root + "/package.json": `{"name":"purity","version":"1.0.0","engines":{"node":">=20.0.0"}}`,
+		root + "/src/clean.ts": `export const value = 1;
+export function add(a: number, b: number) {
+	const sum = a + b;
+	return sum;
+}
+`,
+		root + "/src/clean.tsx": `export const value = 1;
+export function double(a: number) {
+	return a * 2;
+}
+`,
+		root + "/src/useless_assign.ts": `export function run(flag: boolean) {
+	let x = 1;
+	x = 2;
+	return flag ? x : 0;
+}
+`,
+		root + "/src/expect_promise.ts": `declare function expect(v: unknown): any;
+declare const p: Promise<number>;
+export function check() {
+	return p.then((v) => {
+		expect(v).toBe(1);
+	});
+}
+`,
+		root + "/src/jest_clean.ts": `declare const jest: any;
+const mock = 1;
+export const fn = jest.fn(() => mock);
+`,
+		root + "/src/explicit_length.ts": `export function check(arr: number[]) {
+	if (arr.length) {
+		return true;
+	}
+	return false;
+}
+`,
+		root + "/src/valid_expect.ts": `declare function expect(v: unknown): any;
+export function testCase() {
+	expect(1).toBe(1);
+}
+`,
+		root + "/src/var_prop.ts": `export function read(obj: { var: number }) {
+	return obj.var;
+}
+`,
+		root + "/src/generic_ctor.ts": `export const a = new Map<string, number>();
+export const b = new Map();
+`,
+		root + "/src/type_imports_value.ts": `import { dep } from './dep';
+export const out = dep();
+`,
+		root + "/src/type_imports_jsx.tsx": `import { dep } from './dep';
+export function Comp() {
+	return <div>{dep()}</div>;
+}
+`,
+		root + "/src/type_imports_decorator.ts": `import { dep } from './dep';
+declare function dec(target: unknown): void;
+@dec
+export class Box {
+	value = dep();
+}
+`,
+		root + "/src/todo_comments.ts": `// TODO: plain note without brackets
+// TODO [2099-01-01]: far future date
+export const x = 1;
+`,
+		root + "/src/bigint_clean.ts": `export type B = BigInt;
+export function wrap(x: number) {
+	return BigInt(x);
+}
+`,
+		root + "/src/es_builtins_explicit.ts": `export const arr = Array.from([1, 2]);
+`,
+		root + "/src/node_builtins_clean.ts": `import { dep } from './dep';
+export const x = dep();
+`,
+		root + "/src/node_builtins_local_require.js": `const dep = require('./dep');
+module.exports = dep;
+`,
+		root + "/src/async_await.ts": `export async function run(fn: () => Promise<number>) {
+	return await fn();
+}
+`,
+		root + "/src/import_only.ts": `import { dep } from './dep';
+export const x = dep();
+`,
+		root + "/src/cjs_only.js": `module.exports = 1;
+`,
+		root + "/src/import_shadowed_module.ts": `import { dep } from './dep';
+const module = { exports: dep() };
+export const x = module.exports;
+`,
+		root + "/src/type_only_import.ts": `import type { Foo } from 'some-pkg';
+export type Bar = Foo;
+`,
+		root + "/src/order_rel_builtin.ts": `import path from 'node:path';
+import { dep } from './dep';
+export const x = path.join('a', String(dep()));
+`,
+		root + "/src/bare_import.ts": `import pkg from 'some-pkg';
+export const x = pkg;
+`,
+		root + "/src/builtin_import.ts": `import fs from 'node:fs';
+export const x = fs;
+`,
+		root + "/src/require_comment.js": `// require('foo')
+var x = 1;
+`,
+		root + "/src/builtin_require.js": `const fs = require('node:fs');
+module.exports = fs;
+`,
+		root + "/src/dep.ts": `export function dep() { return 1; }
+`,
+	}
+
+	rootFiles := make([]string, 0, len(files))
+	for name := range files {
+		if strings.HasSuffix(name, ".json") {
+			continue
+		}
+		rootFiles = append(rootFiles, name)
+	}
+	sort.Strings(rootFiles)
+
+	vfs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+	baseProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		Host:            hostfs.CreateCompilerHost(root, vfs),
+		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+		RootFileNames:   rootFiles,
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+
+	catalog := rules.All()
+	cases := []struct {
+		name     string
+		ruleName string
+		file     string
+		options  []any
+		settings map[string]any
+		globals  map[string]rule.GlobalAccess
+	}{
+		{name: "no-unused-vars non-JSX", ruleName: "no-unused-vars", file: "/src/clean.ts"},
+		{name: "ts/no-unused-vars non-JSX", ruleName: "@typescript-eslint/no-unused-vars", file: "/src/clean.ts"},
+		{name: "ts/no-unused-vars TSX without JSX", ruleName: "@typescript-eslint/no-unused-vars", file: "/src/clean.tsx"},
+		{name: "no-useless-assignment non-class non-JSX", ruleName: "no-useless-assignment", file: "/src/useless_assign.ts"},
+		{name: "jest/valid-expect-in-promise non-class non-JSX", ruleName: "jest/valid-expect-in-promise", file: "/src/expect_promise.ts"},
+		{name: "jest/no-deprecated-functions no jest/require", ruleName: "jest/no-deprecated-functions", file: "/src/clean.ts"},
+		{name: "jest/no-deprecated-functions non-deprecated jest.fn", ruleName: "jest/no-deprecated-functions", file: "/src/jest_clean.ts"},
+		{name: "jest/valid-mock-module-path non-mock", ruleName: "jest/valid-mock-module-path", file: "/src/jest_clean.ts"},
+		{name: "unicorn/explicit-length-check nil checker", ruleName: "unicorn/explicit-length-check", file: "/src/explicit_length.ts"},
+		{name: "jest/valid-expect nil checker", ruleName: "jest/valid-expect", file: "/src/valid_expect.ts"},
+		{name: "block-scoped-var property named var", ruleName: "block-scoped-var", file: "/src/var_prop.ts"},
+		{name: "ts/consistent-generic-constructors clean", ruleName: "@typescript-eslint/consistent-generic-constructors", file: "/src/generic_ctor.ts"},
+		{name: "ts/consistent-type-imports value import", ruleName: "@typescript-eslint/consistent-type-imports", file: "/src/type_imports_value.ts"},
+		{name: "ts/consistent-type-imports TSX value import", ruleName: "@typescript-eslint/consistent-type-imports", file: "/src/type_imports_jsx.tsx"},
+		{name: "ts/consistent-type-imports decorated value import", ruleName: "@typescript-eslint/consistent-type-imports", file: "/src/type_imports_decorator.ts"},
+		{name: "unicorn/expiring-todo-comments plain and date-only", ruleName: "unicorn/expiring-todo-comments", file: "/src/todo_comments.ts"},
+		{name: "unicorn/prefer-bigint-literals non-literal BigInt", ruleName: "unicorn/prefer-bigint-literals", file: "/src/bigint_clean.ts"},
+		{name: "node/es-builtins clean file", ruleName: "node/no-unsupported-features/es-builtins", file: "/src/clean.ts"},
+		{name: "node/es-builtins explicit version", ruleName: "node/no-unsupported-features/es-builtins", file: "/src/es_builtins_explicit.ts", options: []any{map[string]any{"version": ">=20.0.0"}}},
+		{name: "node/node-builtins clean ESM", ruleName: "node/no-unsupported-features/node-builtins", file: "/src/node_builtins_clean.ts"},
+		{name: "node/node-builtins explicit version", ruleName: "node/no-unsupported-features/node-builtins", file: "/src/builtin_import.ts", options: []any{map[string]any{"version": ">=20.0.0"}}},
+		{name: "node/es-syntax explicit version", ruleName: "node/no-unsupported-features/es-syntax", file: "/src/clean.ts", options: []any{map[string]any{"version": ">=20.0.0"}}},
+		{name: "node/no-top-level-await nested async", ruleName: "node/no-top-level-await", file: "/src/async_await.ts"},
+		{name: "import/no-import-module-exports ESM only", ruleName: "import/no-import-module-exports", file: "/src/import_only.ts"},
+		{name: "import/no-import-module-exports CJS only", ruleName: "import/no-import-module-exports", file: "/src/cjs_only.js"},
+		{name: "import/no-import-module-exports shadowed module", ruleName: "import/no-import-module-exports", file: "/src/import_shadowed_module.ts"},
+		{
+			name:     "import/no-restricted-paths outside zone",
+			ruleName: "import/no-restricted-paths",
+			file:     "/src/import_only.ts",
+			options:  []any{map[string]any{"zones": []any{map[string]any{"target": "./other", "from": "./src"}}}},
+		},
+		{
+			name:     "import/no-restricted-paths inside zone no imports",
+			ruleName: "import/no-restricted-paths",
+			file:     "/src/clean.ts",
+			options:  []any{map[string]any{"zones": []any{map[string]any{"target": "./src", "from": "./other"}}}},
+		},
+		{name: "import/no-extraneous-dependencies no imports", ruleName: "import/no-extraneous-dependencies", file: "/src/clean.ts"},
+		{name: "import/no-extraneous-dependencies type-only import", ruleName: "import/no-extraneous-dependencies", file: "/src/type_only_import.ts"},
+		{name: "import/order relative and builtin only", ruleName: "import/order", file: "/src/order_rel_builtin.ts"},
+		{name: "import/no-internal-modules no imports", ruleName: "import/no-internal-modules", file: "/src/clean.ts"},
+		{name: "node/file-extension-in-import no imports", ruleName: "node/file-extension-in-import", file: "/src/clean.ts"},
+		{name: "node/file-extension-in-import bare only", ruleName: "node/file-extension-in-import", file: "/src/bare_import.ts"},
+		{name: "node/no-extraneous-import relative only", ruleName: "node/no-extraneous-import", file: "/src/import_only.ts"},
+		{name: "node/no-extraneous-require comment only", ruleName: "node/no-extraneous-require", file: "/src/require_comment.js", globals: map[string]rule.GlobalAccess{"require": rule.GlobalAccessReadonly}},
+		{name: "node/no-extraneous-require local only", ruleName: "node/no-extraneous-require", file: "/src/node_builtins_local_require.js", globals: map[string]rule.GlobalAccess{"require": rule.GlobalAccessReadonly, "module": rule.GlobalAccessWritable}},
+		{name: "node/no-missing-import no imports", ruleName: "node/no-missing-import", file: "/src/clean.ts"},
+		{name: "node/no-missing-import builtin only", ruleName: "node/no-missing-import", file: "/src/builtin_import.ts"},
+		{name: "node/no-missing-require comment only", ruleName: "node/no-missing-require", file: "/src/require_comment.js", globals: map[string]rule.GlobalAccess{"require": rule.GlobalAccessReadonly}},
+		{name: "node/no-missing-require builtin only", ruleName: "node/no-missing-require", file: "/src/builtin_require.js", globals: map[string]rule.GlobalAccess{"require": rule.GlobalAccessReadonly, "module": rule.GlobalAccessWritable}},
+		{name: "node/no-unpublished-import no imports", ruleName: "node/no-unpublished-import", file: "/src/clean.ts"},
+		{name: "node/no-unpublished-import builtin only", ruleName: "node/no-unpublished-import", file: "/src/builtin_import.ts"},
+		{name: "node/no-unpublished-require comment only", ruleName: "node/no-unpublished-require", file: "/src/require_comment.js", globals: map[string]rule.GlobalAccess{"require": rule.GlobalAccessReadonly}},
+		{name: "node/no-unpublished-require builtin only", ruleName: "node/no-unpublished-require", file: "/src/builtin_require.js", globals: map[string]rule.GlobalAccess{"require": rule.GlobalAccessReadonly, "module": rule.GlobalAccessWritable}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, ok := catalog.Lookup(tc.ruleName)
+			if !ok {
+				t.Fatalf("rule %q not found in catalog", tc.ruleName)
+			}
+			sf := baseProg.GetSourceFile(root + tc.file)
+			if sf == nil {
+				t.Fatalf("source file %q not found in program", tc.file)
+			}
+			var reads lintprogram.ExternalReadTracker
+			trackedProg := baseProg.WithExternalReadTracker(&reads)
+			env := &rule.RuleEnvironment{
+				Settings: tc.settings,
+				Globals:  tc.globals,
+			}
+			rt, langOpts, globals, exported := ruleruntime.NewFileRuntime(
+				sf,
+				baseProg.FS(),
+				baseProg.Options(),
+				nil,
+				root,
+				env,
+				new(rule.OptionCache),
+			)
+			ctx := lintprogram.BindContext(rule.RuleContext{
+				SourceFile:      sf,
+				Settings:        tc.settings,
+				LanguageOptions: langOpts,
+				Globals:         globals,
+				Exported:        exported,
+				Comments:        rt.Comments(),
+				Refs:            rt.Refs(),
+				BOM:             rt.BOM(),
+				DisableManager:  rt.DisableManager(),
+			}, trackedProg).
+				WithFileCache(rt.FileCache()).
+				WithReporter(r.Name, rule.SeverityError, func(rule.RuleDiagnostic) {})
+
+			listeners := r.Run(ctx, tc.options)
+			if len(listeners) > 0 {
+				var walk func(*tsast.Node) bool
+				walk = func(n *tsast.Node) bool {
+					if fn := listeners[n.Kind]; fn != nil {
+						fn(n)
+					}
+					n.ForEachChild(walk)
+					if fn := listeners[rule.ListenerOnExit(n.Kind)]; fn != nil {
+						fn(n)
+					}
+					return false
+				}
+				walk(sf.AsNode())
+			}
+
+			if reads.ObservedProgram() || reads.ObservedExternalFS() {
+				t.Fatalf("rule %q on %s observed Program=%v ExternalFS=%v, want false/false",
+					tc.ruleName, tc.file, reads.ObservedProgram(), reads.ObservedExternalFS())
 			}
 		})
 	}

@@ -68,7 +68,7 @@ var SortPropTypesRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, input []any) rule.RuleListeners {
 		opts := parseOptions(input)
-		wrappers := reactutil.GetPropWrapperFunctions(ctx.Settings)
+		wrappers := reactutil.GetReactSettings(ctx).PropWrappers
 		var typeAliases map[string]*ast.Node
 
 		report := func(node *ast.Node, id, description string) {

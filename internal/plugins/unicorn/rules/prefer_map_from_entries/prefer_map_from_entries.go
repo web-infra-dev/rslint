@@ -316,16 +316,13 @@ func needsTrailingSemicolonForSet(sf *ast.SourceFile, node *ast.Node) (bool, int
 func buildConversionFixes(ctx rule.RuleContext, rawCallee *ast.Node, operations []mapOperation) []rule.RuleFix {
 	sf := ctx.SourceFile
 	calleeRange := nodeTextRange(sf, rawCallee)
-	comments := ctx.Comments.All()
-	if len(comments) > 0 {
-		if utils.HasCommentInSpan(comments, calleeRange.Pos(), calleeRange.End()) {
+	if ctx.Comments.HasInRange(calleeRange.Pos(), calleeRange.End()) {
+		return nil
+	}
+	for _, op := range operations {
+		r := nodeTextRange(sf, op.node)
+		if ctx.Comments.HasInRange(r.Pos(), r.End()) {
 			return nil
-		}
-		for _, op := range operations {
-			r := nodeTextRange(sf, op.node)
-			if utils.HasCommentInSpan(comments, r.Pos(), r.End()) {
-				return nil
-			}
 		}
 	}
 
@@ -557,8 +554,7 @@ func hasDirectEvalInSubtree(node *ast.Node) bool {
 }
 
 func isImplicitJSXFactoryBinding(ctx rule.RuleContext, scopeBlock, nameNode *ast.Node) bool {
-	if ctx.SourceFile == nil ||
-		ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX ||
+	if !utils.SourceFileMayHaveJSXInContext(ctx) ||
 		scopeBlock == nil ||
 		scopeBlock.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
 		return false

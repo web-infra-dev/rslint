@@ -118,7 +118,7 @@ func TestConvertPath(t *testing.T) {
 		{"src/{a,b}.js", "src/a.js", "src/a.js"},
 		{"src/**", "src/.hidden.js", ".hidden.js"},
 	} {
-		got, ok := ConvertPath(test.input, map[string]any{"convertPath": map[string]any{test.pattern: []any{"^src/", ""}}}, nil)
+		got, ok := ConvertPathForContext(rule.RuleContext{}, test.input, []any{map[string]any{"convertPath": map[string]any{test.pattern: []any{"^src/", ""}}}})
 		if !ok || got != test.want {
 			t.Errorf("%q with %q = %q, %v; want %q", test.input, test.pattern, got, ok, test.want)
 		}
@@ -126,27 +126,27 @@ func TestConvertPath(t *testing.T) {
 	// Object order is unavailable after config decoding. Use array form when
 	// overlapping patterns need priority; this is an explicit documented difference.
 	mapping := map[string]any{"src/**": []any{"^src/", "first/"}, "**": []any{"^src/", "second/"}}
-	got, ok := ConvertPath("src/a.js", map[string]any{"convertPath": mapping}, nil)
+	got, ok := ConvertPathForContext(rule.RuleContext{}, "src/a.js", []any{map[string]any{"convertPath": mapping}})
 	if !ok || got != "second/a.js" {
 		t.Fatalf("object order = %q, %v", got, ok)
 	}
 	ordered := []any{map[string]any{"include": []any{"src/**"}, "replace": []any{"^src/", "first/"}}, map[string]any{"include": []any{"**"}, "replace": []any{"^src/", "second/"}}}
-	got, ok = ConvertPath("src/a.js", map[string]any{"convertPath": ordered}, nil)
+	got, ok = ConvertPathForContext(rule.RuleContext{}, "src/a.js", []any{map[string]any{"convertPath": ordered}})
 	if !ok || got != "first/a.js" {
 		t.Fatalf("array order = %q, %v", got, ok)
 	}
 	// Named and unnamed captures share JavaScript's lexical numbering.
-	got, ok = ConvertPath("src/cli.js", map[string]any{"convertPath": map[string]any{"**": []any{`(?<dir>src)/(.*)`, "$1/$2"}}}, nil)
+	got, ok = ConvertPathForContext(rule.RuleContext{}, "src/cli.js", []any{map[string]any{"convertPath": map[string]any{"**": []any{`(?<dir>src)/(.*)`, "$1/$2"}}}})
 	if !ok || got != "src/cli.js" {
 		t.Fatalf("mixed capture numbering = %q, %v", got, ok)
 	}
 	// Reusing compiled expressions must preserve first-match priority and must
 	// not let an invalid later entry suppress earlier successful conversions.
 	for _, invalid := range []any{[]any{"[", "unused"}, []any{"missing replacement"}} {
-		converter := compilePathConverter(map[string]any{"convertPath": []any{
+		converter := compilePathConversion([]any{
 			map[string]any{"include": []any{"src/**"}, "exclude": []any{"src/skip.js"}, "replace": []any{`^src/(.*)$`, "dist/$1"}},
 			map[string]any{"include": []any{"**"}, "replace": invalid},
-		}}, nil)
+		})
 		for _, test := range []struct {
 			input, want string
 			ok          bool

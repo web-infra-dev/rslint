@@ -92,7 +92,7 @@ var NoTypeofUndefinedRule = rule.Rule{
 				fixes := func() []rule.RuleFix {
 					if !safetyChecked {
 						if shadowCache == nil {
-							shadowCache = utils.NewShadowCache(ruleCtx.SourceFile)
+							shadowCache = utils.ShadowCacheFor(ruleCtx)
 						}
 						safeReplacement = ruleCtx.Globals.Access("undefined").IsDeclared() &&
 							!shadowCache.IsShadowed(node, "undefined") &&

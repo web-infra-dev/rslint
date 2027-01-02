@@ -19,26 +19,31 @@ var NoUnpublishedRequireRule = rule.Rule{
 	Name:   "node/no-unpublished-require",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !nodeutil.MayHaveRequireInContext(ctx) {
+		if !nodeutil.MayHaveRequireInContext(ctx) || ctx.SourceFile.FileName().AsString() == "<input>" {
 			return nil
 		}
 		var opts map[string]any
 		if len(options) > 0 {
 			opts, _ = options[0].(map[string]any)
 		}
-		publication := nodeutil.NewPublicationCheck(ctx, options)
-		if publication == nil {
-			return nil
-		}
 		// Copy after early exits so ctx does not escape on the fast path.
 		ruleCtx := ctx
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				var publication *nodeutil.PublicationCheck
+				publicationChecked := false
 				var resolution *moduleresolver.PreparedOptions
 				messages := map[string]*rule.RuleMessage{}
 				for _, target := range nodeutil.CollectRequireTargets(ruleCtx) {
 					if modules.IsNodeBuiltin(target.Name) {
 						continue
+					}
+					if !publicationChecked {
+						publicationChecked = true
+						publication = nodeutil.NewPublicationCheck(ruleCtx, options)
+					}
+					if publication == nil {
+						return
 					}
 					message, checked := messages[target.Name]
 					if !checked {

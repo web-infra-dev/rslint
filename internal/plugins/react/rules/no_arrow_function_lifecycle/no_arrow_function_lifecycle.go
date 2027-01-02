@@ -1,7 +1,6 @@
 package no_arrow_function_lifecycle
 
 import (
-	"sort"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -185,10 +184,10 @@ func hasExplicitReactComponentJSDoc(ctx rule.RuleContext, classNode *ast.Node) b
 	if !matched {
 		return false
 	}
-	return nearestAttachedJSDocComment(ctx.SourceFile, ctx.Comments.All(), classNode) != nil
+	return nearestAttachedJSDocComment(ctx.SourceFile, ctx.Comments, classNode) != nil
 }
 
-func nearestAttachedJSDocComment(sf *ast.SourceFile, comments []*ast.CommentRange, node *ast.Node) *ast.CommentRange {
+func nearestAttachedJSDocComment(sf *ast.SourceFile, comments *rule.CommentStore, node *ast.Node) *ast.CommentRange {
 	if sf == nil || node == nil {
 		return nil
 	}
@@ -202,11 +201,11 @@ func nearestAttachedJSDocComment(sf *ast.SourceFile, comments []*ast.CommentRang
 		}
 		sourceScanner.Scan()
 	}
-	index := sort.Search(len(comments), func(i int) bool { return comments[i].Pos() >= nodeStart })
-	if index == 0 {
+	before := comments.InRange(0, nodeStart)
+	if len(before) == 0 {
 		return nil
 	}
-	comment := comments[index-1]
+	comment := before[len(before)-1]
 	if comment.End() > nodeStart || !ecmascript.IsBlank(text[comment.End():nodeStart]) ||
 		comment.Kind != ast.KindMultiLineCommentTrivia || !strings.HasPrefix(text[comment.Pos():comment.End()], "/**") {
 		return nil

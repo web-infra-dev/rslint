@@ -1390,22 +1390,15 @@ func (r *ImportResolver) EquivalentNodeCandidate(source modules.Source, candidat
 			return false
 		}
 	}
-	condition := "import"
+	options := defaultNodeImportResolveOptions
 	if require {
-		condition = "require"
-	}
-	options := moduleresolver.Options{
-		Extensions: []string{".js", ".json", ".node"},
-		Conditions: []string{"node", condition},
-		MainFields: []moduleresolver.MainField{{Name: []string{"main"}, ForceRelative: true}},
-		MainFiles:  []string{"index"}, NodeMain: true, NodeExports: true,
-		FullySpecified: !require, NoDirectory: !require, LiteralPaths: require,
+		options = defaultNodeRequireResolveOptions
 	}
 	// Default Node resolves relative to the real importer directory and
 	// canonicalizes symlinks. Do not compare two merely equal lexical spellings.
 	p := program.FromContext(&r.ctx)
 	fileName := realContainingFileCached(r.ctx, p, sourceFileName)
-	original := moduleresolver.Resolve(p, imported, fileName, options)
+	original := options.Resolve(p, imported, fileName)
 	if original.Error != "" || original.Path == "" || original.ResourceSuffix != "" {
 		return false
 	}
@@ -1414,9 +1407,31 @@ func (r *ImportResolver) EquivalentNodeCandidate(source modules.Source, candidat
 	default:
 		return false
 	}
-	proposed := moduleresolver.Resolve(p, candidate, fileName, options)
+	proposed := options.Resolve(p, candidate, fileName)
 	return proposed.Error == "" && proposed.Path == original.Path && proposed.ResourceSuffix == ""
 }
+
+var (
+	defaultNodeImportResolveOptions = moduleresolver.PrepareOptions(moduleresolver.Options{
+		Extensions:     []string{".js", ".json", ".node"},
+		Conditions:     []string{"node", "import"},
+		MainFields:     []moduleresolver.MainField{{Name: []string{"main"}, ForceRelative: true}},
+		MainFiles:      []string{"index"},
+		NodeMain:       true,
+		NodeExports:    true,
+		FullySpecified: true,
+		NoDirectory:    true,
+	})
+	defaultNodeRequireResolveOptions = moduleresolver.PrepareOptions(moduleresolver.Options{
+		Extensions:   []string{".js", ".json", ".node"},
+		Conditions:   []string{"node", "require"},
+		MainFields:   []moduleresolver.MainField{{Name: []string{"main"}, ForceRelative: true}},
+		MainFiles:    []string{"index"},
+		NodeMain:     true,
+		NodeExports:  true,
+		LiteralPaths: true,
+	})
+)
 
 func plainExports(value any) bool {
 	switch exports := value.(type) {

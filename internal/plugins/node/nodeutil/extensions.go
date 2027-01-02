@@ -33,16 +33,16 @@ func typescriptExtensions(jsx core.JsxEmit) extensionMapping {
 	return mapping
 }
 
-func importExtensionMapping(ctx rule.RuleContext, options map[string]any) extensionMapping {
+func importExtensionMapping(ctx rule.RuleContext, settings map[string]any, options map[string]any) extensionMapping {
 	p := program.FromContext(&ctx)
 	cwd := ctx.ProcessCurrentDirectory()
 	if cwd == "" {
 		cwd = p.CurrentDirectory()
 	}
 	// Upstream chooses settings.n as a whole before settings.node.
-	sharedValue := ctx.Settings["n"]
+	sharedValue := settings["n"]
 	if sharedValue == nil {
-		sharedValue = ctx.Settings["node"]
+		sharedValue = settings["node"]
 	}
 	shared, _ := sharedValue.(map[string]any)
 	for _, value := range []map[string]any{options, shared} {
@@ -102,7 +102,7 @@ func configuredExtensions(p *program.Program, cwd string, options map[string]any
 // extension. Like upstream, JavaScript importers keep the original extension.
 func ImportExtension(ctx rule.RuleContext, extension string) string {
 	if tspath.HasTSFileExtension(ctx.SourceFile.FileName().AsString()) {
-		if emitted, ok := importExtensionMapping(ctx, nil).forward[extension]; ok {
+		if emitted, ok := importExtensionMapping(ctx, ctx.Settings, nil).forward[extension]; ok {
 			return emitted
 		}
 	}
