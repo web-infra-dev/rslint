@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -382,7 +383,7 @@ func runTypeCheckForProgramWithWorkers(ctx context.Context, prog *program.Progra
 		// type-check is meant to be a transparent passthrough of tsc.
 
 		message, identityMessage := flattenDiagnosticMessages(d, relatedIdentityPath)
-		diagnostic := newTypeScriptDiagnostic(file, d, message)
+		diagnostic := engine.NewTypeScriptDiagnostic(file, d, message)
 		if projectSources {
 			diagnostic.SourceFile = diagnosticTextSource(file)
 		}

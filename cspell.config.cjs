@@ -24,7 +24,7 @@ module.exports = {
     './agents',
     'crates/rslint-native/index.js',
     'crates/rslint-native/index.d.ts',
-    'internal/linter/*_test.go',
+    'internal/linter/**/*_test.go',
     'internal/utils/minimatch3/*_test.go',
     'internal/lsp/*_test.go',
     'internal/config/*_test.go',

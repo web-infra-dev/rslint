@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
@@ -38,9 +39,9 @@ func runLinterPositional(
 			}
 		}
 	}
-	prepared := &LintPlan{programs: make([]programLintPlan, len(lintPrograms))}
+	prepared := make([]engine.ProgramPlan, len(lintPrograms))
 	for index, sourceProgram := range lintPrograms {
-		var plan programLintPlan
+		var plan engine.ProgramPlan
 		var err error
 		if targetFiles != nil {
 			targets := filterTestTargets(targetFiles[index], filterAt(filters, index))
@@ -60,11 +61,11 @@ func runLinterPositional(
 		if err != nil {
 			return nil, err
 		}
-		prepared.programs[index] = plan
+		prepared[index] = plan
 	}
 	return RunLinter(RunLinterOptions{
 		SingleThreaded: singleThreaded,
-		LintPlan:       prepared,
+		LintPlan:       engine.NewLintPlan(prepared),
 		TypeCheck:      typeCheck,
 		Consumer: rule.DiagnosticConsumer{
 			Demand: rule.EditDemandAll,
@@ -157,9 +158,9 @@ func runLinterInCompilerProgram(
 			Report: onDiagnostic,
 		},
 	}
-	prepared := &LintPlan{programs: make([]programLintPlan, len(programs))}
+	prepared := make([]engine.ProgramPlan, len(programs))
 	for index, sourceProgram := range programs {
-		var plan programLintPlan
+		var plan engine.ProgramPlan
 		var err error
 		if targets != nil {
 			plan, err = prepareExactTestProgramLintPlan(
@@ -182,9 +183,9 @@ func runLinterInCompilerProgram(
 		if err != nil {
 			panic(err)
 		}
-		prepared.programs[index] = plan
+		prepared[index] = plan
 	}
-	runOpts.LintPlan = prepared
+	runOpts.LintPlan = engine.NewLintPlan(prepared)
 	result, err := RunLinter(runOpts)
 	if err != nil || result == nil {
 		return 0
@@ -234,7 +235,7 @@ func prepareExactTestProgramLintPlan(
 	excludePaths []string,
 	skipSyntaxCheck bool,
 	getRulesForFile RuleHandler,
-) (programLintPlan, error) {
+) (engine.ProgramPlan, error) {
 	files := make([]*ast.SourceFile, 0, len(targets))
 	seen := make(map[string]struct{}, len(targets))
 	for _, target := range targets {
@@ -248,28 +249,38 @@ func prepareExactTestProgramLintPlan(
 		seen[file.FileName().AsString()] = struct{}{}
 		files = append(files, file)
 	}
-	return prepareProgramLintPlanForFiles(programRulePlanOptions{
-		Program:         sourceProgram,
-		SkipSyntaxCheck: skipSyntaxCheck,
-		GetRulesForFile: getRulesForFile,
-	}, files)
+	return prepareCompatProgramPlan(sourceProgram, files, skipSyntaxCheck, getRulesForFile)
 }
 
-func prepareLegacyProgramLintPlan(opts legacyProgramPlanOptions) (programLintPlan, error) {
-	plan, err := newProgramLintPlanForFiles(opts.program, collectLegacyFilesToLint(opts))
-	if err != nil {
-		return programLintPlan{}, err
+func prepareLegacyProgramLintPlan(opts legacyProgramPlanOptions) (engine.ProgramPlan, error) {
+	return prepareCompatProgramPlan(opts.program, collectLegacyFilesToLint(opts), opts.skipSyntaxCheck, opts.getRulesForFile)
+}
+
+func prepareCompatProgramPlan(
+	sourceProgram *lintprogram.Program,
+	files []*ast.SourceFile,
+	skipSyntaxCheck bool,
+	getRulesForFile RuleHandler,
+) (engine.ProgramPlan, error) {
+	if err := engine.ValidateProgram(sourceProgram); err != nil {
+		return engine.ProgramPlan{}, err
 	}
-	ruleOpts := programRulePlanOptions{
-		Program:         opts.program,
-		SkipSyntaxCheck: opts.skipSyntaxCheck,
-		GetRulesForFile: opts.getRulesForFile,
+	ctx := context.Background()
+	filePlans := make([]engine.FilePlan, len(files))
+	for i, file := range files {
+		filePlan := engine.FilePlan{File: file}
+		if !skipSyntaxCheck && len(sourceProgram.SyntacticDiagnostics(ctx, file)) > 0 {
+			filePlan.SyntaxError = true
+			filePlans[i] = filePlan
+			continue
+		}
+		filePlan.HasTypeChecker = sourceProgram.CanProvideTypeChecker(file)
+		if getRulesForFile != nil {
+			filePlan.Rules = engine.PrepareRuleSet(getRulesForFile(file), filePlan.HasTypeChecker)
+		}
+		filePlans[i] = filePlan
 	}
-	var ruleSets ruleSetBuilder
-	for fileIndex := range plan.files {
-		resolveProgramLintPlanFile(ruleOpts, &plan, fileIndex, context.Background(), &ruleSets)
-	}
-	return plan, nil
+	return engine.ProgramPlan{Program: sourceProgram, Files: filePlans}, nil
 }
 
 func collectLegacyFilesToLint(opts legacyProgramPlanOptions) []*ast.SourceFile {

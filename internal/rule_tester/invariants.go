@@ -15,7 +15,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 )
@@ -29,7 +29,7 @@ const (
 
 // splitsUTF8Rune reports whether byte offset lands strictly inside a valid
 // multi-byte UTF-8 sequence in text. Matches internal/rule/context.go and
-// internal/linter/source_code_fixer.go so non-UTF-8 continuation bytes
+// internal/linter/engine/source_code_fixer.go so non-UTF-8 continuation bytes
 // (decoded as 1-byte U+FFFD) are not treated as splitting a multi-byte rune.
 func splitsUTF8Rune(text string, offset int) bool {
 	if offset <= 0 || offset >= len(text) || utf8.RuneStart(text[offset]) {
@@ -48,7 +48,7 @@ func splitsUTF8Rune(text string, offset int) bool {
 // validateDiagnosticRanges verifies every emitted diagnostic range and every
 // autofix/suggestion fix range against the BOM-free source text: in-bounds,
 // non-inverted, aligned to UTF-8 rune boundaries, and free of intra-list fix
-// overlaps (matching RuleContext and linter.NormalizeRuleFixes).
+// overlaps (matching RuleContext and engine.NormalizeRuleFixes).
 func validateDiagnosticRanges(code string, diagnostics []rule.RuleDiagnostic) []string {
 	text := strings.TrimPrefix(code, sourcebom.BOM)
 	var violations []string
@@ -133,7 +133,7 @@ func validateFixRanges(label string, text string, fixes []rule.RuleFix) []string
 	}
 
 	if len(violations) == 0 {
-		if _, ok := linter.NormalizeRuleFixes(text, fixes); !ok {
+		if _, ok := engine.NormalizeRuleFixes(text, fixes); !ok {
 			violations = append(violations, label+": fixes rejected by NormalizeRuleFixes")
 		}
 	}

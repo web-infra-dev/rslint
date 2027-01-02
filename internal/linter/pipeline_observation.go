@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
@@ -34,12 +35,12 @@ type observationUnitExecution struct {
 // validation and execution. Only actual fix planning retains a source reader;
 // the executor retains neither the producer Generation nor its LintPlan.
 type preparedObservation struct {
-	native                     *nativeObservationWork
-	plugin                     pluginTask
-	lease                      *releaseLease
-	reservation                *programReservation
-	readFixText                sourceTextReader
-	targetSyntaxBlocked        bool
+	native                *nativeObservationWork
+	plugin                pluginTask
+	lease                 *releaseLease
+	reservation           *programReservation
+	readFixText           sourceTextReader
+	targetSyntaxBlocked   bool
 	hasLoadedPrograms     bool
 	loadedWeightFiles     int
 	actualCheckerCount    int
@@ -87,12 +88,12 @@ func prepareObservation(
 
 	var plan *LintPlan
 	if generation.Native.RulesForFile != nil {
-		plan, err = PrepareLintPlanContext(ctx, PrepareLintPlanOptions{
-			Programs:                 generation.Native.Programs,
-			TargetsByProgram:         generation.Native.TargetsByProgram,
-			SingleThreaded:           generation.Native.SingleThreaded,
-			GetRulesForFile:          generation.Native.RulesForFile,
-			collectSkippedErrorRules: policy.Demand.IncompleteRuleResults,
+		plan, err = engine.PrepareLintPlanContext(ctx, PrepareLintPlanOptions{
+			Programs:                       generation.Native.Programs,
+			TargetsByProgram:               generation.Native.TargetsByProgram,
+			SingleThreaded:                 generation.Native.SingleThreaded,
+			GetRulesForFile:                generation.Native.RulesForFile,
+			RetainRulesBeforeCheckerFilter: policy.Demand.IncompleteRuleResults,
 		})
 		if err != nil {
 			return preparedObservation{}, fmt.Errorf("linter pipeline: prepare lint plan: %w", err)

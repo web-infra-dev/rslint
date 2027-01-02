@@ -350,13 +350,13 @@ func TestConcurrentPipelineJoinsNativeShardsBeforeReleaseOnPanic(t *testing.T) {
 		return nil
 	}
 	options := checkerFreeExecutionTestOptions(t, false, run)
-	plan := options.LintPlan.programs[0]
-	paths := make([]string, len(plan.files))
-	for index, file := range plan.files {
-		paths[index] = file.file.FileName().AsString()
+	plan := options.LintPlan.Programs()[0]
+	paths := make([]string, len(plan.Files))
+	for index, file := range plan.Files {
+		paths[index] = file.File.FileName().AsString()
 	}
 	generation := Generation{Native: NativeGeneration{
-		Programs:         []*program.Program{plan.program},
+		Programs:         []*program.Program{plan.Program},
 		TargetsByProgram: [][]string{paths},
 		RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{Name: "native/panic", Run: run}}

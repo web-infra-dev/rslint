@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -253,7 +254,7 @@ func TestRunLinter_TargetFilesEmptyDoesNotScanProgram(t *testing.T) {
 		t.Fatalf("expected zero linted files for an empty target plan, got %d", result.LintedFileCount)
 	}
 
-	targets := plan.Targets()
+	targets := planTargets(plan)
 	if len(targets) != 0 {
 		t.Fatalf("PrepareLintPlan should also see zero files for an empty target plan, got %+v", targets)
 	}
@@ -288,7 +289,7 @@ func TestRunLinter_TargetFilesCanSelectImportedNonRootFile(t *testing.T) {
 		t.Fatalf("expected only lib.ts to be linted, got %v", linted)
 	}
 
-	targets := plan.Targets()
+	targets := planTargets(plan)
 	if len(targets) != 1 || targets[0].File.FileName().AsString() != target || len(targets[0].Rules) == 0 {
 		t.Fatalf("PrepareLintPlan should mirror native exact targeting, got %+v", targets)
 	}
@@ -299,7 +300,7 @@ func TestLintSingleFile_TargetsImportedNonRootFile(t *testing.T) {
 	target := paths["lib.ts"]
 
 	var linted []string
-	LintSingleFile(LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: lintprogram.NewFromCompiler(program),
 		File:    target,
 		GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {

@@ -25,6 +25,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
@@ -344,12 +345,12 @@ func TestTypedRetirementBypassesFileSlotsAndPreservesBatchOrder(t *testing.T) {
 }
 
 func pluginTextTestPlan(count int) *LintPlan {
-	files := make([]lintFilePlan, count)
-	rules := &preparedRuleSet{plugins: []rule.ConfiguredRule{{Name: "plugin/check", IsEslintPluginRule: true}}}
+	files := make([]engine.FilePlan, count)
+	rules := &engine.PreparedRuleSet{Plugins: []rule.ConfiguredRule{{Name: "plugin/check", IsEslintPluginRule: true}}}
 	for i := range files {
-		files[i] = lintFilePlan{file: pluginSyntax(fmt.Sprintf("/src/%d.ts", i), "x;"), rules: rules}
+		files[i] = engine.FilePlan{File: pluginSyntax(fmt.Sprintf("/src/%d.ts", i), "x;"), Rules: rules}
 	}
-	return &LintPlan{programs: []programLintPlan{{files: files}}}
+	return engine.NewLintPlan([]engine.ProgramPlan{{Files: files}})
 }
 
 func TestPluginSourceReadsShareBudgetAndPreserveOrder(t *testing.T) {

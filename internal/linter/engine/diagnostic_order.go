@@ -1,4 +1,4 @@
-package linter
+package engine
 
 import (
 	"cmp"

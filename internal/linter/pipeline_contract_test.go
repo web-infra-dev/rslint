@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
@@ -95,8 +96,8 @@ func TestPipelineReleasesGenerationOnPreparationFailureAndPanic(t *testing.T) {
 			return nil
 		})
 		recoveredErr, ok := recovered.(error)
-		if !ok || !errors.Is(recoveredErr, errPlanWorkerAborted) || releases != 1 {
-			t.Fatalf("abnormal worker exit/releases = %v/%d, want %v/1", recovered, releases, errPlanWorkerAborted)
+		if !ok || !errors.Is(recoveredErr, engine.ErrPlanWorkerAborted) || releases != 1 {
+			t.Fatalf("abnormal worker exit/releases = %v/%d, want %v/1", recovered, releases, engine.ErrPlanWorkerAborted)
 		}
 	})
 }

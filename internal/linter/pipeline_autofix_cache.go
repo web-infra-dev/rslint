@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
@@ -46,7 +47,7 @@ type autofixProgramRecord struct {
 type autofixFileRecord struct {
 	file          weak.Pointer[ast.SourceFile]
 	targetPath    string
-	rulesKey      autofixRuleSetKey
+	rulesKey      engine.RuleSetKey
 	metadata      ast.SourceFileMetaData
 	syntaxError   bool
 	bomObserved   bool
@@ -57,7 +58,7 @@ type autofixFileRecord struct {
 
 type autofixPureFileKey struct {
 	file       weak.Pointer[ast.SourceFile]
-	rulesKey   autofixRuleSetKey
+	rulesKey   engine.RuleSetKey
 	programCwd string
 }
 
@@ -83,9 +84,8 @@ func (rec *autofixFileRecord) canReplay(tracker *program.ExternalReadTracker) bo
 
 func (rec *autofixFileRecord) begin(
 	consumer rule.DiagnosticConsumer,
-	prog *program.Program,
 	file *ast.SourceFile,
-) (rule.DiagnosticConsumer, *program.Program, *program.ExternalReadTracker) {
+) (rule.DiagnosticConsumer, *program.ExternalReadTracker) {
 	tracker := &program.ExternalReadTracker{}
 	report := consumer.Report
 	consumer.Report = func(diag rule.RuleDiagnostic) {
@@ -94,7 +94,7 @@ func (rec *autofixFileRecord) begin(
 		}
 		report(diag)
 	}
-	return consumer, prog.WithExternalReadTracker(tracker), tracker
+	return consumer, tracker
 }
 
 func (rec *autofixFileRecord) finish(sourceBOM *rule.SourceBOM, tracker *program.ExternalReadTracker) bool {
@@ -183,32 +183,17 @@ func (c *autofixNativeCache) canReuse(cwd string, typeCheck bool, demand rule.Ed
 		c.prev.demand == demand
 }
 
-// Keep only the identity across observations. Configured callbacks can close
-// over an entire compiler generation.
-type autofixRuleSetKey struct {
-	first  weak.Pointer[rule.ConfiguredRule]
-	length int
-}
-
-func ruleSetKeyForPlan(fp *lintFilePlan) autofixRuleSetKey {
-	if fp.rules == nil {
-		return autofixRuleSetKey{}
-	}
-	key := fp.rules.key
-	return autofixRuleSetKey{first: weak.Make(key.first), length: key.length}
-}
-
 // ProjectKey covers the parsed config, host and metadata. Also require the
 // same ordered sources, targets and rules. A native miss must run type checks
 // first on the new checker, since query order can affect circular inference.
 func (c *autofixNativeCache) matchProject(
-	project program.ProjectKey, plan *programLintPlan, targetPath func(string) string,
+	project program.ProjectKey, plan *engine.ProgramPlan, targetPath func(string) string,
 ) *autofixProgramRecord {
 	prev := c.prev.programs[project]
-	if prev == nil || prev.cwd != plan.program.CurrentDirectory() {
+	if prev == nil || prev.cwd != plan.Program.CurrentDirectory() {
 		return nil
 	}
-	sources := plan.program.SourceFiles()
+	sources := plan.Program.SourceFiles()
 	if len(sources) != len(prev.sourceFiles) {
 		return nil
 	}
@@ -221,19 +206,19 @@ func (c *autofixNativeCache) matchProject(
 			return nil
 		}
 	}
-	if len(prev.files) != len(plan.files) {
+	if len(prev.files) != len(plan.Files) {
 		return nil
 	}
-	for i := range plan.files {
-		fp, cached := &plan.files[i], &prev.files[i]
-		if fp.file == nil || weak.Make(fp.file) != cached.file ||
-			fp.syntaxError != cached.syntaxError ||
-			ruleSetKeyForPlan(fp) != cached.rulesKey {
+	for i := range plan.Files {
+		fp, cached := &plan.Files[i], &prev.files[i]
+		if fp.File == nil || weak.Make(fp.File) != cached.file ||
+			fp.SyntaxError != cached.syntaxError ||
+			fp.Rules.Key() != cached.rulesKey {
 			return nil
 		}
-		path := fp.file.FileName().AsString()
+		path := fp.File.FileName().AsString()
 		if projectTargetPath(targetPath, path) != cached.targetPath || c.isChangedPath(cached.targetPath) ||
-			(cached.bomObserved && ruleruntime.NewSourceBOMForFile(plan.program.FS(), fp.file).Value() != cached.hadBOM) {
+			(cached.bomObserved && ruleruntime.NewSourceBOMForFile(plan.Program.FS(), fp.File).Value() != cached.hadBOM) {
 			return nil
 		}
 	}
@@ -312,9 +297,9 @@ func (slot *autofixProgramSlot) finishProgram(prog *program.Program, rules map[s
 }
 
 // Source-only targets have no project key and can only replay local rules.
-func (fp lintFilePlan) canRecordNative(typed bool) bool {
-	return fp.file != nil && !fp.syntaxError && fp.rules != nil && len(fp.rules.native) != 0 &&
-		(typed || !fp.rules.requiresCrossFileAST)
+func canRecordNativeFile(fp engine.FilePlan, typed bool) bool {
+	return fp.File != nil && !fp.SyntaxError && fp.Rules != nil && len(fp.Rules.Native) != 0 &&
+		(typed || !fp.Rules.RequiresCrossFileAST)
 }
 
 func (c *autofixNativeCache) beginObservation(
@@ -328,12 +313,13 @@ func (c *autofixNativeCache) beginObservation(
 		return nil
 	}
 	c.pending = nil
+	planPrograms := plan.Programs()
 	totalTargets := 0
 	capableTypeChecks := 0
-	for progIdx := range plan.programs {
-		progPlan := &plan.programs[progIdx]
-		totalTargets += len(progPlan.files)
-		if typeCheck && progPlan.program != nil && progPlan.program.CanProvideProgramDiagnostics() {
+	for progIdx := range planPrograms {
+		progPlan := &planPrograms[progIdx]
+		totalTargets += len(progPlan.Files)
+		if typeCheck && progPlan.Program != nil && progPlan.Program.CanProvideProgramDiagnostics() {
 			capableTypeChecks++
 		}
 	}
@@ -343,7 +329,7 @@ func (c *autofixNativeCache) beginObservation(
 
 	// In a single compiler project every native edit invalidates the only
 	// project-wide entry. There is no file-local fallback for a typed target.
-	if len(plan.programs) == 1 && plan.programs[0].program.CanProvideProgramDiagnostics() {
+	if len(planPrograms) == 1 && planPrograms[0].Program.CanProvideProgramDiagnostics() {
 		return nil
 	}
 	canReuse := c.canReuse(cwd, typeCheck, demand)
@@ -351,12 +337,12 @@ func (c *autofixNativeCache) beginObservation(
 		cwd:          cwd,
 		typeCheck:    typeCheck,
 		demand:       demand,
-		programs:     make([]autofixProgramSlot, len(plan.programs)),
-		programSlots: make([]*autofixProgramSlot, 0, len(plan.programs)),
+		programs:     make([]autofixProgramSlot, len(planPrograms)),
+		programSlots: make([]*autofixProgramSlot, 0, len(planPrograms)),
 	}
-	for progIdx := range plan.programs {
-		progPlan := &plan.programs[progIdx]
-		prog := progPlan.program
+	for progIdx := range planPrograms {
+		progPlan := &planPrograms[progIdx]
+		prog := progPlan.Program
 		if prog == nil || !prog.IsValid() {
 			continue
 		}
@@ -367,8 +353,8 @@ func (c *autofixNativeCache) beginObservation(
 			// the same roots, source identities and effective options.
 			continue
 		}
-		if (!typed || !typeCheck) && !slices.ContainsFunc(progPlan.files, func(fp lintFilePlan) bool {
-			return fp.canRecordNative(typed)
+		if (!typed || !typeCheck) && !slices.ContainsFunc(progPlan.Files, func(fp engine.FilePlan) bool {
+			return canRecordNativeFile(fp, typed)
 		}) {
 			continue
 		}
@@ -382,33 +368,33 @@ func (c *autofixNativeCache) beginObservation(
 				continue
 			}
 		}
-		if typed && typeCheck && len(progPlan.files) == 0 {
+		if typed && typeCheck && len(progPlan.Files) == 0 {
 			record.captureSources(prog)
 		}
-		record.files = make([]autofixFileRecord, len(progPlan.files))
-		for fileIdx := range progPlan.files {
-			fp := &progPlan.files[fileIdx]
-			if !typed && !fp.canRecordNative(false) {
+		record.files = make([]autofixFileRecord, len(progPlan.Files))
+		for fileIdx := range progPlan.Files {
+			fp := &progPlan.Files[fileIdx]
+			if !typed && !canRecordNativeFile(*fp, false) {
 				continue
 			}
 			file := &record.files[fileIdx]
-			file.rulesKey = ruleSetKeyForPlan(fp)
-			file.syntaxError = fp.syntaxError
-			if fp.file == nil {
+			file.rulesKey = fp.Rules.Key()
+			file.syntaxError = fp.SyntaxError
+			if fp.File == nil {
 				continue
 			}
-			path := fp.file.FileName().AsString()
-			file.file = weak.Make(fp.file)
+			path := fp.File.FileName().AsString()
+			file.file = weak.Make(fp.File)
 			file.targetPath = projectTargetPath(targetPath, path)
 			if typed {
 				continue
 			}
 			file.pureCandidate = true
-			file.metadata = prog.SourceFileMetadata(fp.file)
+			file.metadata = prog.SourceFileMetadata(fp.File)
 			if canReuse {
-				if matched := c.matchPureSyntaxFile(prog, file, fp.file, path); matched != nil {
+				if matched := c.matchPureSyntaxFile(prog, file, fp.File, path); matched != nil {
 					if slot.reusableFiles == nil {
-						slot.reusableFiles = make([]*autofixPureFileRecord, len(progPlan.files))
+						slot.reusableFiles = make([]*autofixPureFileRecord, len(progPlan.Files))
 					}
 					slot.reusableFiles[fileIdx] = matched
 				}

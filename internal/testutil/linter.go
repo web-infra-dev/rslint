@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
@@ -21,8 +21,8 @@ type LintProgramOptions struct {
 	Program                *program.Program
 	Files                  []string
 	ExcludedPathSubstrings []string
-	GetRulesForFile        linter.RuleHandler
-	OnDiagnostic           linter.DiagnosticHandler
+	GetRulesForFile        engine.RuleHandler
+	OnDiagnostic           func(rule.RuleDiagnostic)
 }
 
 // LintProgram preserves the parser-recovery behavior needed by a small number
@@ -50,7 +50,7 @@ func LintProgram(t testing.TB, opts LintProgramOptions) {
 		if pathContainsAny(string(file.PathKey()), opts.ExcludedPathSubstrings) {
 			continue
 		}
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:         opts.Program,
 			File:            file.FileName().AsString(),
 			HasTypeInfo:     opts.Program.CanProvideTypeChecker(file),

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -48,7 +49,7 @@ func planFixes(diagnostics []rule.RuleDiagnostic, texts fixTextSnapshot) ([]File
 		if !ok {
 			return nil, fmt.Errorf("linter pipeline: fix target %q has no frozen text", path)
 		}
-		fixed, unapplied, changed := ApplyRuleFixes(text, byPath[path])
+		fixed, unapplied, changed := engine.ApplyRuleFixes(text, byPath[path])
 		if !changed {
 			continue
 		}

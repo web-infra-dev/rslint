@@ -5,7 +5,6 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -17,7 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
@@ -230,7 +229,7 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 	type preparedLintRun struct {
 		sourceFile      *ast.SourceFile
 		compilerOptions *core.CompilerOptions
-		lintPlan        *linter.LintPlan
+		lintPlan        *engine.LintPlan
 	}
 
 	prepareLintRun := func(t *testing.T, code string, rawOptions any, settings map[string]interface{}, languageOptions rule.LanguageOptions, rawGlobals map[string]any, tsconfigPathOverride string, fileName string) preparedLintRun {
@@ -260,7 +259,7 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 		sourceFile := program.GetSourceFile(resolvedFileName)
 		allowedFiles := []string{sourceFile.FileName().AsString()}
 		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
-		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 			Programs:         programs,
 			TargetsByProgram: [][]string{allowedFiles},
 			SingleThreaded:   true,
@@ -290,19 +289,13 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 		}
 	}
 
-	executeLintPlan := func(t *testing.T, lintPlan *linter.LintPlan, code string, demand rule.EditDemand) []rule.RuleDiagnostic {
-		var diagnosticsMu sync.Mutex
+	executeLintPlan := func(t *testing.T, lintPlan *engine.LintPlan, code string, demand rule.EditDemand) []rule.RuleDiagnostic {
 		diagnostics := make([]rule.RuleDiagnostic, 0, 3)
 
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		_, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Demand: demand,
 				Report: func(diagnostic rule.RuleDiagnostic) {
-					diagnosticsMu.Lock()
-					defer diagnosticsMu.Unlock()
-
 					diagnostics = append(diagnostics, diagnostic)
 				},
 			},
@@ -381,7 +374,7 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 						continue
 					}
 					for sIdx, suggestion := range *diagnostic.Suggestions {
-						output, _, _ := linter.ApplyRuleFixes(code, []rule.RuleSuggestion{suggestion})
+						output, _, _ := engine.ApplyRuleFixes(code, []rule.RuleSuggestion{suggestion})
 						if _, checked := verifiedSuggestionOutputs[output]; checked {
 							continue
 						}
@@ -396,7 +389,7 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 					}
 				}
 
-				fixedCode, _, fixed := linter.ApplyRuleFixes(code, diagnostics)
+				fixedCode, _, fixed := engine.ApplyRuleFixes(code, diagnostics)
 
 				if !fixed {
 					break
@@ -462,7 +455,7 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 						if expectedSuggestion.MessageId != suggestion.Message.Id {
 							t.Errorf("Invalid suggestion message id %v. Expected %v", suggestion.Message.Id, expectedSuggestion.MessageId)
 						} else {
-							output, _, _ := linter.ApplyRuleFixes(testCase.Code, []rule.RuleSuggestion{suggestion})
+							output, _, _ := engine.ApplyRuleFixes(testCase.Code, []rule.RuleSuggestion{suggestion})
 
 							assert.Equal(t, expectedSuggestion.Output, output, "Expected code after suggestion fix")
 						}

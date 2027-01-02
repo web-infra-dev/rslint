@@ -17,6 +17,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -419,9 +420,9 @@ type EslintPluginFileInput struct {
 	// file, carrying Name / Options / Severity.
 	Rules []rule.ConfiguredRule
 	// ruleSig caches the sorted rule signature and (configKey, cwd) batch
-	// identity for files built from a shared preparedRuleSet. It stores only
+	// identity for files built from a shared PreparedRuleSet. It stores only
 	// rule names and Options slice headers (never RuleEnvironment, Run
-	// closures, or preparedRuleSet).
+	// closures, or PreparedRuleSet).
 	ruleSig           *preparedPluginRuleSignature
 	languageOptionsID *lazyJSONMapID
 	settingsID        *lazyJSONMapID
@@ -460,8 +461,8 @@ func buildEffectiveLanguageOptions(languageOptions map[string]any, ecmaVersion i
 
 // buildEslintPluginFileInput adds file-specific defaults and routing to an
 // already prepared plugin projection. It never selects or copies rules.
-func buildEslintPluginFileInput(filePath, configKey string, rules *preparedRuleSet, languageOptions, settings map[string]any, text *string, sourceFile *ast.SourceFile) EslintPluginFileInput {
-	_, _, normalizedLanguageOptions := ruleruntime.ResolveLanguageDefaults(filePath, rules.pluginLanguageOptions)
+func buildEslintPluginFileInput(filePath, configKey string, rules *engine.PreparedRuleSet, languageOptions, settings map[string]any, text *string, sourceFile *ast.SourceFile) EslintPluginFileInput {
+	_, _, normalizedLanguageOptions := ruleruntime.ResolveLanguageDefaults(filePath, rules.PluginLanguageOptions)
 	effectiveLanguageOptions := buildEffectiveLanguageOptions(
 		languageOptions,
 		normalizedLanguageOptions.EffectiveECMAVersion(),
@@ -474,7 +475,7 @@ func buildEslintPluginFileInput(filePath, configKey string, rules *preparedRuleS
 		ConfigKey:       configKey,
 		LanguageOptions: effectiveLanguageOptions,
 		Settings:        settings,
-		Rules:           rules.plugins,
+		Rules:           rules.Plugins,
 	}
 }
 
@@ -512,22 +513,22 @@ func buildEslintPluginFileInputs(
 		return nil
 	}
 	var inputs []EslintPluginFileInput
-	var firstRules *preparedRuleSet
+	var firstRules *engine.PreparedRuleSet
 	firstIdx := -1
-	var ruleFirstIdx map[*preparedRuleSet]int
+	var ruleFirstIdx map[*engine.PreparedRuleSet]int
 	var effectiveLangCache map[effectiveLanguageOptionsKey]*memoizedLanguageOptions
 	var settingsIDCache map[uintptr]*memoizedSettings
-	for _, programPlan := range plan.programs {
-		for _, filePlan := range programPlan.files {
-			if filePlan.rules == nil || len(filePlan.rules.plugins) == 0 {
+	for _, programPlan := range plan.Programs() {
+		for _, filePlan := range programPlan.Files {
+			if filePlan.Rules == nil || len(filePlan.Rules.Plugins) == 0 {
 				continue
 			}
-			filePath := filePlan.file.FileName().AsString()
+			filePath := filePlan.File.FileName().AsString()
 			var fileConfig EslintPluginFileConfig
 			if resolveConfig != nil {
 				fileConfig = resolveConfig(filePath)
 			}
-			_, _, normalizedLanguageOptions := ruleruntime.ResolveLanguageDefaults(filePath, filePlan.rules.pluginLanguageOptions)
+			_, _, normalizedLanguageOptions := ruleruntime.ResolveLanguageDefaults(filePath, filePlan.Rules.PluginLanguageOptions)
 			ecmaVersion := normalizedLanguageOptions.EffectiveECMAVersion()
 			sourceType := normalizedLanguageOptions.EffectiveSourceType()
 			rawLangPtr := reflect.ValueOf(fileConfig.LanguageOptions).Pointer()
@@ -578,52 +579,52 @@ func buildEslintPluginFileInputs(
 
 			input := EslintPluginFileInput{
 				Path:              filePath,
-				SourceFile:        filePlan.file,
+				SourceFile:        filePlan.File,
 				ConfigKey:         fileConfig.ConfigKey,
 				LanguageOptions:   effectiveLangOpts,
 				Settings:          fileConfig.Settings,
-				Rules:             filePlan.rules.plugins,
+				Rules:             filePlan.Rules.Plugins,
 				languageOptionsID: langID,
 				settingsID:        settingsID,
 			}
 			if cacheRuleSigs {
 				// Only allocate a shared preparedPluginRuleSignature once at least
-				// two files share the same preparedRuleSet; single-file plans never
+				// two files share the same PreparedRuleSet; single-file plans never
 				// hit the cache.
 				if ruleFirstIdx == nil {
 					if firstIdx < 0 {
-						firstRules = filePlan.rules
+						firstRules = filePlan.Rules
 						firstIdx = len(inputs)
-					} else if filePlan.rules == firstRules {
+					} else if filePlan.Rules == firstRules {
 						sig := inputs[firstIdx].ruleSig
 						if sig == nil {
-							sig = newPreparedPluginRuleSignature(filePlan.rules.plugins)
+							sig = newPreparedPluginRuleSignature(filePlan.Rules.Plugins)
 							inputs[firstIdx].ruleSig = sig
 						}
 						input.ruleSig = sig
 					} else {
-						ruleFirstIdx = map[*preparedRuleSet]int{
+						ruleFirstIdx = map[*engine.PreparedRuleSet]int{
 							firstRules:     firstIdx,
-							filePlan.rules: len(inputs),
+							filePlan.Rules: len(inputs),
 						}
 					}
-				} else if idx, seen := ruleFirstIdx[filePlan.rules]; seen {
+				} else if idx, seen := ruleFirstIdx[filePlan.Rules]; seen {
 					sig := inputs[idx].ruleSig
 					if sig == nil {
-						sig = newPreparedPluginRuleSignature(filePlan.rules.plugins)
+						sig = newPreparedPluginRuleSignature(filePlan.Rules.Plugins)
 						inputs[idx].ruleSig = sig
 					}
 					input.ruleSig = sig
 				} else {
-					ruleFirstIdx[filePlan.rules] = len(inputs)
+					ruleFirstIdx[filePlan.Rules] = len(inputs)
 				}
 			}
 			input.TypeServicesEnabled = fileConfig.TypeServices
 			var programOpts *core.CompilerOptions
-			if programPlan.program != nil {
-				programOpts = programPlan.program.Options()
+			if programPlan.Program != nil {
+				programOpts = programPlan.Program.Options()
 			}
-			input.Scope = pluginscope.ResolvePluginScope(programOpts, filePlan.file, false)
+			input.Scope = pluginscope.ResolvePluginScope(programOpts, filePlan.File, false)
 			inputs = append(inputs, input)
 		}
 	}
@@ -1622,7 +1623,7 @@ type pluginBatchCacheKey struct {
 
 // preparedPluginRuleSignature caches the sorted JSON rule-options signature
 // and (configKey, cwd) -> batchKey map for files originating from a shared
-// preparedRuleSet. It retains no preparedRuleSet, RuleEnvironment, Run
+// PreparedRuleSet. It retains no PreparedRuleSet, RuleEnvironment, Run
 // closures, or SourceFile references.
 type preparedPluginRuleSignature struct {
 	entries []pluginRuleEntryKey

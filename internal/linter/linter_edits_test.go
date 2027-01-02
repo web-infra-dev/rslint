@@ -424,19 +424,3 @@ func TestRunLinterRejectsInvalidEditDemand(t *testing.T) {
 		t.Fatalf("error = %v, want invalid edit-demand failure", err)
 	}
 }
-
-func TestLintSingleFileRejectsInvalidEditDemand(t *testing.T) {
-	defer func() {
-		got := recover()
-		if got != "linter: invalid native edit demand" {
-			t.Fatalf("panic = %v, want invalid edit-demand failure", got)
-		}
-	}()
-
-	LintSingleFile(LintSingleFileOptions{
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemand(1 << 7),
-			Report: func(rule.RuleDiagnostic) {},
-		},
-	})
-}

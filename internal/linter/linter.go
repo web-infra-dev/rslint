@@ -4,57 +4,30 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
-	"math/bits"
 	"runtime"
 	"slices"
 	"sync/atomic"
 	"time"
 
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
-	"github.com/web-infra-dev/rslint/internal/utils"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 )
 
-var (
-	errNilProgram                    = errors.New("linter: Program must not be nil")
-	errInvalidProgram                = errors.New("linter: Program must be created by internal/program")
-	errTypeCheckOnlyProgramsWithPlan = errors.New("linter: TypeCheckOnlyPrograms must be nil when LintPlan is provided")
-)
-
-func validateProgram(sourceProgram *program.Program) error {
-	if sourceProgram == nil {
-		return errNilProgram
-	}
-	if !sourceProgram.IsValid() {
-		return errInvalidProgram
-	}
-	return nil
-}
-
-func validatePrograms(sourcePrograms []*program.Program) error {
-	for _, sourceProgram := range sourcePrograms {
-		if err := validateProgram(sourceProgram); err != nil {
-			return err
-		}
-	}
-	return nil
-}
+var errTypeCheckOnlyProgramsWithPlan = errors.New("linter: TypeCheckOnlyPrograms must be nil when LintPlan is provided")
 
 // programRunOptions contains the run-scoped sinks and scheduling knobs that do
 // not change a prepared plan's meaning.
 type programRunOptions struct {
-	Cwd                  string
-	CollectExecutedRules bool
-	SingleThreaded       bool
-	Timing               *TimingCollector
-	reservation          *programReservation
-	checkerFreeWorkers   int
-	diagnosticCollector  *diagnosticCollector
+	Cwd                 string
+	SingleThreaded      bool
+	Timing              *TimingCollector
+	reservation         *programReservation
+	checkerFreeWorkers  int
+	diagnosticCollector *diagnosticCollector
 }
 
 // Keep checker-free lint shards large enough to amortize their goroutine,
@@ -106,377 +79,58 @@ type lintShard struct {
 	stealPool  *checkerFreeStealPool
 }
 
-type programLintResult struct {
-	lintedFileCount int32
-	executedRules   map[string]struct{}
-}
-
-const (
-	listenerSlotCount = rule.ListenerSlotCount
-	listenerMaskWords = (listenerSlotCount + 63) / 64
-
-	// 16 slice headers per page = 384 B on 64-bit platforms, landing on an exact
-	// Go <=512 B no-malloc-header size class while keeping the top-level page
-	// directory compact (<1 KiB total struct) for L1-cache locality.
-	listenerPageShift = 4
-	listenerPageSize  = 1 << listenerPageShift
-	listenerPageMask  = listenerPageSize - 1
-	listenerPageCount = (listenerSlotCount + listenerPageSize - 1) >> listenerPageShift
-)
-
-type listenerPage [listenerPageSize][]func(node *ast.Node)
-
-// astWalker holds pre-bound specialized traversal visitors for AST walks,
-// avoiding both per-file closure allocations and per-node JS/TS or
-// exit-listener branches.
-type astWalker struct {
-	tsEnter    ast.Visitor
-	jsEnter    ast.Visitor
-	tsWithExit ast.Visitor
-	jsWithExit ast.Visitor
-}
-
-func (w *astWalker) init(listeners *listenerRegistry) {
-	w.tsEnter = listeners.visitTS
-	w.jsEnter = listeners.visitJS
-	w.tsWithExit = listeners.visitTSWithExit
-	w.jsWithExit = listeners.visitJSWithExit
-}
-
-func (w *astWalker) walk(file *ast.SourceFile, isJSFile bool, hasExitListeners bool) {
-	var visitor ast.Visitor
-	switch {
-	case !isJSFile && !hasExitListeners:
-		visitor = w.tsEnter
-	case isJSFile && !hasExitListeners:
-		visitor = w.jsEnter
-	case !isJSFile:
-		visitor = w.tsWithExit
-	default:
-		visitor = w.jsWithExit
-	}
-	file.Node.ForEachChild(visitor)
-}
-
-func (r *listenerRegistry) visitTS(node *ast.Node) bool {
-	if utils.IsJSDocSyntaxNode(node) {
-		return false
-	}
-	if idx := uint(node.Kind); idx < listenerSlotCount {
-		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) != 0 {
-			for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
-				listener(node)
-			}
-		}
-	} else if r.overflow != nil {
-		r.run(node.Kind, node)
-	}
-	node.ForEachChild(r.walker.tsEnter)
-	return false
-}
-
-func (r *listenerRegistry) visitJS(node *ast.Node) bool {
-	switch node.Kind {
-	case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
-		if expression := utils.JSDocTypeCastExpression(node); expression != nil {
-			return r.visitJS(expression)
-		}
-	}
-	if utils.IsJSDocSyntaxNode(node) {
-		return false
-	}
-	if idx := uint(node.Kind); idx < listenerSlotCount {
-		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) != 0 {
-			for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
-				listener(node)
-			}
-		}
-	} else if r.overflow != nil {
-		r.run(node.Kind, node)
-	}
-	node.ForEachChild(r.walker.jsEnter)
-	return false
-}
-
-func (r *listenerRegistry) visitTSWithExit(node *ast.Node) bool {
-	if utils.IsJSDocSyntaxNode(node) {
-		return false
-	}
-	if idx := uint(node.Kind); idx < listenerSlotCount {
-		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) != 0 {
-			for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
-				listener(node)
-			}
-		}
-	} else if r.overflow != nil {
-		r.run(node.Kind, node)
-	}
-	node.ForEachChild(r.walker.tsWithExit)
-	exitKind := rule.ListenerOnExit(node.Kind)
-	if idx := uint(exitKind); idx < listenerSlotCount {
-		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) != 0 {
-			for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
-				listener(node)
-			}
-		}
-	} else if r.overflow != nil {
-		r.run(exitKind, node)
-	}
-	return false
-}
-
-func (r *listenerRegistry) visitJSWithExit(node *ast.Node) bool {
-	switch node.Kind {
-	case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
-		if expression := utils.JSDocTypeCastExpression(node); expression != nil {
-			return r.visitJSWithExit(expression)
-		}
-	}
-	if utils.IsJSDocSyntaxNode(node) {
-		return false
-	}
-	if idx := uint(node.Kind); idx < listenerSlotCount {
-		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) != 0 {
-			for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
-				listener(node)
-			}
-		}
-	} else if r.overflow != nil {
-		r.run(node.Kind, node)
-	}
-	node.ForEachChild(r.walker.jsWithExit)
-	exitKind := rule.ListenerOnExit(node.Kind)
-	if idx := uint(exitKind); idx < listenerSlotCount {
-		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) != 0 {
-			for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
-				listener(node)
-			}
-		}
-	} else if r.overflow != nil {
-		r.run(exitKind, node)
-	}
-	return false
-}
-
-type listenerRegistry struct {
-	mask             [listenerMaskWords]uint64
-	pages            [listenerPageCount]*listenerPage
-	overflow         map[ast.Kind][]func(node *ast.Node)
-	overflowKinds    []ast.Kind
-	walker           astWalker
-	activeWords      [listenerMaskWords]uint8
-	activeWordsLen   uint16
-	hasExitListeners bool
-}
-
-func newListenerRegistry() *listenerRegistry {
-	r := &listenerRegistry{}
-	r.walker.init(r)
-	return r
-}
-
-var (
-	eofEnterKind = ast.KindEndOfFile
-	eofEnterWord = uint8(uint(eofEnterKind) >> 6)
-	eofEnterBit  = uint64(1) << (uint(eofEnterKind) & 63)
-	eofExitKind  = rule.ListenerOnExit(ast.KindEndOfFile)
-	eofExitWord  = uint8(uint(eofExitKind) >> 6)
-	eofExitBit   = uint64(1) << (uint(eofExitKind) & 63)
-)
-
-func (r *listenerRegistry) isEmpty() bool {
-	return r.activeWordsLen == 0 && len(r.overflowKinds) == 0
-}
-
-func (r *listenerRegistry) isOnlyEOF() bool {
-	if r.activeWordsLen == 0 || r.activeWordsLen > 2 || len(r.overflowKinds) != 0 {
-		return false
-	}
-	for _, word := range r.activeWords[:r.activeWordsLen] {
-		var allowed uint64
-		if word == eofEnterWord {
-			allowed |= eofEnterBit
-		}
-		if word == eofExitWord {
-			allowed |= eofExitBit
-		}
-		if r.mask[word]&^allowed != 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func (r *listenerRegistry) add(kind ast.Kind, listener func(node *ast.Node)) {
-	idx := uint(kind)
-	if idx < listenerSlotCount {
-		if idx >= uint(rule.ListenerPhaseStride) && kind != eofExitKind {
-			r.hasExitListeners = true
-		}
-		pageIdx := idx >> listenerPageShift
-		page := r.pages[pageIdx]
-		if page == nil {
-			page = new(listenerPage)
-			r.pages[pageIdx] = page
-		}
-		word := idx >> 6
-		old := r.mask[word]
-		if old == 0 {
-			r.activeWords[r.activeWordsLen] = uint8(word)
-			r.activeWordsLen++
-		}
-		r.mask[word] = old | (uint64(1) << (idx & 63))
-		slot := idx & listenerPageMask
-		page[slot] = append(page[slot], listener)
-		return
-	}
-	r.addOverflow(kind, listener)
-}
-
-func (r *listenerRegistry) addOverflow(kind ast.Kind, listener func(node *ast.Node)) {
-	r.hasExitListeners = true
-	if r.overflow == nil {
-		r.overflow = make(map[ast.Kind][]func(node *ast.Node))
-	}
-	listeners := r.overflow[kind]
-	if len(listeners) == 0 {
-		r.overflowKinds = append(r.overflowKinds, kind)
-	}
-	r.overflow[kind] = append(listeners, listener)
-}
-
-func (r *listenerRegistry) listeners(kind ast.Kind) []func(node *ast.Node) {
-	idx := uint(kind)
-	if idx < listenerSlotCount {
-		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
-			return nil
-		}
-		return r.pages[idx>>listenerPageShift][idx&listenerPageMask]
-	}
-	if r.overflow == nil {
-		return nil
-	}
-	return r.overflow[kind]
-}
-
-func (r *listenerRegistry) run(kind ast.Kind, node *ast.Node) {
-	idx := uint(kind)
-	if idx < listenerSlotCount {
-		if r.mask[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
-			return
-		}
-		for _, listener := range r.pages[idx>>listenerPageShift][idx&listenerPageMask] {
-			listener(node)
-		}
-		return
-	}
-	if r.overflow != nil {
-		for _, listener := range r.overflow[kind] {
-			listener(node)
-		}
-	}
-}
-
-// reset releases every listener closure from the completed file while
-// retaining allocated pages and slice capacities for the next file in the same
-// checker-shard task.
-func (r *listenerRegistry) reset() {
-	for _, word := range r.activeWords[:r.activeWordsLen] {
-		active := r.mask[word]
-		r.mask[word] = 0
-		baseIdx := uint(word) << 6
-		for active != 0 {
-			idx := baseIdx + uint(bits.TrailingZeros64(active)&63)
-			if idx < listenerSlotCount {
-				page := r.pages[idx>>listenerPageShift]
-				slot := idx & listenerPageMask
-				listeners := page[slot]
-				clear(listeners)
-				page[slot] = listeners[:0]
-			}
-			active &= active - 1
-		}
-	}
-	r.activeWordsLen = 0
-	r.hasExitListeners = false
-	if len(r.overflowKinds) != 0 {
-		for _, kind := range r.overflowKinds {
-			listeners := r.overflow[kind]
-			clear(listeners)
-			r.overflow[kind] = listeners[:0]
-		}
-		r.overflowKinds = r.overflowKinds[:0]
-	}
-}
-
-// wrapTimedListener attributes one listener's wall time to *duration. Keeping
-// closure creation out of the rule-registration loop avoids Go 1.22+ per-iteration
-// loop-variable heap allocation when timing is disabled.
-func wrapTimedListener(listener func(node *ast.Node), duration *time.Duration) func(node *ast.Node) {
-	return func(node *ast.Node) {
-		start := time.Now()
-		listener(node)
-		*duration += time.Since(start)
-	}
-}
-
-// runLintRulesInProgram executes the files and rules already frozen for one
-// Program. It does not perform target discovery, filtering, or rule resolution.
+// runLintRulesInProgramWithAutofix executes the files and rules already frozen
+// for one Program. It does not perform target discovery, filtering, or rule
+// resolution.
 //
 // Unless SingleThreaded is set, files are linted in parallel shards — one
 // task per pool checker, each task owning its checker exclusively and
 // processing the files associated to it (see the sharding comment in the
 // function body for the invariants this preserves).
 //
-// This project executor is shared by lintExecution and LintSingleFile.
 // Program-wide type checking is a separate phase coordinated by lintExecution.
 // consumer is passed separately because edit demand belongs to the reporting
 // pass, not to the immutable plan or the Program itself.
-func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consumer rule.DiagnosticConsumer) programLintResult {
-	return runLintRulesInProgramWithAutofix(plan, opts, consumer, nil)
-}
-
 func runLintRulesInProgramWithAutofix(
-	plan *programLintPlan,
+	plan *engine.ProgramPlan,
 	opts programRunOptions,
 	consumer rule.DiagnosticConsumer,
 	slot *autofixProgramSlot,
-) programLintResult {
-	if plan == nil || !plan.program.IsValid() {
-		return programLintResult{}
+) engine.LintResult {
+	if plan == nil || plan.Program == nil || !plan.Program.IsValid() {
+		return engine.LintResult{}
 	}
-	filesToLint := plan.files
-	sourceProgram := plan.program
+	filesToLint := plan.Files
+	sourceProgram := plan.Program
 
-	result := programLintResult{lintedFileCount: int32(len(filesToLint))}
+	result := engine.LintResult{LintedFileCount: int32(len(filesToLint))}
 
 	// Early-out: if this Program has no selected lint targets, do not pay the
 	// cost of acquiring a TypeChecker (which forces program binding and is
 	// non-trivial when the checker hasn't been created yet).
-	if result.lintedFileCount == 0 {
+	if result.LintedFileCount == 0 {
 		opts.reservation.ready(0)
 		return result
 	}
 
 	// lintFile lints one file with its already-resolved rules and checker. Its
-	// comments, DisableManager, and rule contexts are per-file. The listener
-	// registry belongs to the calling checker-shard task and is empty on entry;
-	// reset clears all captured per-file state before the next serial file.
+	// comments, DisableManager, and rule contexts are per-file. The runner
+	// belongs to the calling checker-shard task and resets its listener
+	// registry before returning.
 	lintFile := func(
 		fileIndex int,
 		chk *checker.Checker,
 		checkerCache *rule.CheckerCache,
-		registeredListeners *listenerRegistry,
+		runner *engine.FileRunner,
 		shardConsumer rule.DiagnosticConsumer,
 	) {
 		filePlan := &filesToLint[fileIndex]
-		file := filePlan.file
-		rules := filePlan.rules.native
+		file := filePlan.File
+		rules := filePlan.Rules.Native
 		fileConsumer := shardConsumer
-		fileProgram := sourceProgram
 		var tracker *program.ExternalReadTracker
 		if slot.shouldRecord(fileIndex) {
-			fileConsumer, fileProgram, tracker = slot.record.files[fileIndex].begin(shardConsumer, sourceProgram, file)
+			fileConsumer, tracker = slot.record.files[fileIndex].begin(shardConsumer, file)
 		}
 
 		// Per-rule durations for this file, parallel to rules. Listeners are
@@ -489,95 +143,27 @@ func runLintRulesInProgramWithAutofix(
 			ruleDurations = make([]time.Duration, len(rules))
 		}
 
-		// Bundle all per-file lazy runtime stores (comments, disable directives,
-		// inline directives, reference index, BOM, file cache, globals, exported)
-		// into one allocation. Most files never materialize any of them.
-		var envSettings map[string]interface{}
-		var envTypeServicesEnabled bool
-		if env := filePlan.rules.environment; env != nil {
-			envSettings = env.Settings
-			envTypeServicesEnabled = env.TypeServicesEnabled
-		}
-		fileRuntime, languageOptions, globals, exported := ruleruntime.NewFileRuntime(
-			file,
-			sourceProgram.FS(),
-			sourceProgram.Options(),
-			chk,
-			opts.Cwd,
-			filePlan.rules.environment,
-			&filePlan.rules.options,
-		)
-		sourceBOM := fileRuntime.BOM()
-		baseContext := program.BindContext(rule.RuleContext{
+		sourceBOM := runner.LintFile(engine.LintFileOptions{
+			Program:             sourceProgram,
+			ExternalReadTracker: tracker,
 			SourceFile:          file,
-			Settings:            envSettings,
-			LanguageOptions:     languageOptions,
-			Globals:             globals,
-			Exported:            exported,
-			Comments:            fileRuntime.Comments(),
-			Refs:                fileRuntime.Refs(),
-			BOM:                 sourceBOM,
+			Rules:               filePlan.Rules,
+			HasTypeChecker:      filePlan.HasTypeChecker,
 			TypeChecker:         chk,
-			DisableManager:      fileRuntime.DisableManager(),
-			TypeServicesEnabled: envTypeServicesEnabled && filePlan.hasTypeChecker,
-		}, fileProgram).WithFileCache(fileRuntime.FileCache()).WithCheckerCache(checkerCache)
-
-		for ruleIndex, r := range rules {
-			ctx := baseContext
-			ctx = ctx.WithDiagnosticConsumer(
-				r.Name,
-				r.Severity,
-				fileConsumer,
-			)
-
-			var runStart time.Time
-			if ruleDurations != nil {
-				runStart = time.Now()
-			}
-			ruleListeners := r.Run(ctx)
-			if ruleDurations != nil {
-				ruleDurations[ruleIndex] += time.Since(runStart)
-			}
-
-			if len(ruleListeners) > 0 {
-				for kind, listener := range ruleListeners {
-					if ruleDurations != nil {
-						listener = wrapTimedListener(listener, &ruleDurations[ruleIndex])
-					}
-					registeredListeners.add(kind, listener)
-				}
-			}
-		}
-
-		if !registeredListeners.isEmpty() {
-			if registeredListeners.isOnlyEOF() {
-				if file.EndOfFileToken != nil {
-					registeredListeners.run(eofEnterKind, file.EndOfFileToken)
-					registeredListeners.run(eofExitKind, file.EndOfFileToken)
-				}
-			} else {
-				isJSFile := ast.IsSourceFileJS(file)
-				hasExitListeners := registeredListeners.hasExitListeners
-				registeredListeners.walker.walk(file, isJSFile, hasExitListeners)
-				// Root-level EndOfFile exit listeners do not set hasExitListeners so
-				// enter-only AST traversal stays on the fast path; dispatch them once
-				// after ForEachChild (matching the exact order of full exit traversal,
-				// since EndOfFileToken is always the final leaf child of SourceFile).
-				if !hasExitListeners && file.EndOfFileToken != nil {
-					registeredListeners.run(eofExitKind, file.EndOfFileToken)
-				}
-			}
-		}
+			CheckerCache:        checkerCache,
+			Cwd:                 opts.Cwd,
+			Consumer:            fileConsumer,
+			RuleDurations:       ruleDurations,
+		})
 		if tracker != nil {
 			slot.finishFile(fileIndex, sourceBOM, tracker)
 		}
 		if opts.Timing != nil {
 			opts.Timing.addFile(file.FileName().AsString(), rules, ruleDurations)
 		}
-		registeredListeners.reset()
 	}
 
-	// Phase 1 parallelism is per-file within the program: files are grouped
+	// Native lint parallelism is per-file within the program: files are grouped
 	// by the checker the pool associated to them (for the compiler pool this
 	// is the stable index%N mapping built in checkerpool.go), and each group
 	// is linted serially by one checker-shard task holding that checker
@@ -591,12 +177,6 @@ func runLintRulesInProgramWithAutofix(
 	//   - native lint visits files through the same checker association as
 	//     program-wide type checking, reusing the type caches warmed when
 	//     type-check runs first.
-	// The LSP project pool builds its file association dynamically on first
-	// GetChecker instead of precomputing index%N — with this loop's
-	// acquire/release probing, a fresh project pool associates every file
-	// to the first checker, so the grouping collapses to a single group
-	// (no intra-program parallelism on that path; today it is only reached
-	// via LintSingleFile, where one file means one group anyway).
 	// Correctness never depends on the grouping: each task only uses the
 	// checker it acquired exclusively for its own shard.
 	ctx := context.Background()
@@ -610,27 +190,25 @@ func runLintRulesInProgramWithAutofix(
 	var lastInitEnv *rule.RuleEnvironment
 	for fileIndex := range filesToLint {
 		filePlan := &filesToLint[fileIndex]
-		file := filePlan.file
-		if filePlan.hasTypeChecker {
+		file := filePlan.File
+		if filePlan.HasTypeChecker {
 			checkerFreeGeneration = false
 		}
-		if filePlan.rules == nil {
+		if filePlan.Rules == nil {
 			continue
 		}
-		rules := filePlan.rules
-		if rules.environment != nil && rules.environment != lastInitEnv {
-			rules.environment.InitCache()
-			lastInitEnv = rules.environment
+		rules := filePlan.Rules
+		if rules.Environment != nil && rules.Environment != lastInitEnv {
+			rules.Environment.InitCache()
+			lastInitEnv = rules.Environment
 		}
-		if opts.CollectExecutedRules {
-			if result.executedRules == nil {
-				result.executedRules = make(map[string]struct{}, len(rules.all))
-			}
-			for _, configuredRule := range rules.all {
-				result.executedRules[configuredRule.Name] = struct{}{}
-			}
+		if result.ExecutedRules == nil {
+			result.ExecutedRules = make(map[string]struct{}, len(rules.All))
 		}
-		if len(rules.native) == 0 {
+		for _, configuredRule := range rules.All {
+			result.ExecutedRules[configuredRule.Name] = struct{}{}
+		}
+		if len(rules.Native) == 0 {
 			continue
 		}
 		if slot != nil && fileIndex < len(slot.reusableFiles) {
@@ -651,7 +229,7 @@ func runLintRulesInProgramWithAutofix(
 				continue
 			}
 		}
-		if !filePlan.hasTypeChecker {
+		if !filePlan.HasTypeChecker {
 			plainTasks = append(plainTasks, fileIndex)
 			continue
 		}
@@ -688,7 +266,7 @@ func runLintRulesInProgramWithAutofix(
 			ordered := make([]weightedLintTask, len(plainTasks))
 			var totalWeight int64
 			for origPos, fileIndex := range plainTasks {
-				w := checkerFreeFileSyntaxWeight(filesToLint[fileIndex].file)
+				w := checkerFreeFileSyntaxWeight(filesToLint[fileIndex].File)
 				ordered[origPos] = weightedLintTask{fileIndex: fileIndex, origPos: origPos, weight: w}
 				totalWeight += w
 			}
@@ -748,7 +326,7 @@ func runLintRulesInProgramWithAutofix(
 		workerCount = min(len(shards), opts.reservation.claimShards(len(shards)))
 	}
 	wg := newLintWorkGroup(opts.SingleThreaded)
-	runShard := func(shard lintShard, registeredListeners *listenerRegistry) {
+	runShard := func(shard lintShard, runner *engine.FileRunner) {
 		if pool := shard.stealPool; pool != nil {
 			shardConsumer := consumer
 			var shardBuf shardDiagnosticBuffer
@@ -764,12 +342,12 @@ func runLintRulesInProgramWithAutofix(
 				item := pool.ordered[idx]
 				if pool.collect {
 					start := len(shardBuf.batch)
-					lintFile(item.fileIndex, nil, nil, registeredListeners, shardConsumer)
+					lintFile(item.fileIndex, nil, nil, runner, shardConsumer)
 					if end := len(shardBuf.batch); end > start {
 						pool.perTask[item.origPos] = shardBuf.batch[start:end:end]
 					}
 				} else {
-					lintFile(item.fileIndex, nil, nil, registeredListeners, shardConsumer)
+					lintFile(item.fileIndex, nil, nil, runner, shardConsumer)
 				}
 			}
 			return
@@ -784,21 +362,22 @@ func runLintRulesInProgramWithAutofix(
 		var chk *checker.Checker
 		var checkerCache *rule.CheckerCache
 		if shard.hasChecker {
-			shardFile := filesToLint[shard.files[0]].file
+			shardFile := filesToLint[shard.files[0]].File
 			var done func()
 			chk, done = sourceProgram.TypeCheckerForFileExclusive(ctx, shardFile)
 			checkerCache = rule.NewCheckerCache(chk)
+			reclaim := chk != nil
 			defer func() {
 				checkerCache = nil
 				chk = nil
 				done()
-				if sourceProgram.ReclaimNativeShardChecker(shardFile) {
+				if reclaim && sourceProgram.ReclaimNativeShardChecker(shardFile) {
 					opts.reservation.releaseReclaimedChecker()
 				}
 			}()
 		}
 		for _, fileIndex := range shard.files {
-			lintFile(fileIndex, chk, checkerCache, registeredListeners, shardConsumer)
+			lintFile(fileIndex, chk, checkerCache, runner, shardConsumer)
 		}
 	}
 	if workerCount < len(shards) {
@@ -806,7 +385,7 @@ func runLintRulesInProgramWithAutofix(
 		for range workerCount {
 			wg.Queue(func() {
 				defer opts.reservation.done()
-				registeredListeners := newListenerRegistry()
+				runner := engine.NewFileRunner()
 				for !wg.panics.aborted.Load() {
 					idx := int(nextShard.Add(1) - 1)
 					if idx >= len(shards) {
@@ -814,7 +393,7 @@ func runLintRulesInProgramWithAutofix(
 					}
 					shard := shards[idx]
 					shards[idx] = lintShard{}
-					runShard(shard, registeredListeners)
+					runShard(shard, runner)
 				}
 			})
 		}
@@ -824,7 +403,7 @@ func runLintRulesInProgramWithAutofix(
 			shards[i] = lintShard{}
 			wg.Queue(func() {
 				defer opts.reservation.done()
-				runShard(shard, newListenerRegistry())
+				runShard(shard, engine.NewFileRunner())
 			})
 		}
 	}
@@ -885,49 +464,6 @@ func RunLinter(opts RunLinterOptions) (*LintResult, error) {
 	result, typeDiagnostics := execution.run(consumer)
 	emitDeduplicatedTypeCheckDiagnostics(typeDiagnostics, consumer.Report)
 	return result, nil
-}
-
-// LintSingleFile runs lint rules against one already selected file in one
-// Program. The caller owns target selection and syntactic diagnostics; this
-// pass does not apply path exclusions or run type-check. A non-empty request
-// whose File is absent from Program violates the exact-file contract and
-// panics.
-func LintSingleFile(opts LintSingleFileOptions) {
-	if !opts.Consumer.Demand.IsValid() {
-		panic("linter: invalid native edit demand")
-	}
-	consumer := normalizeDiagnosticConsumer(opts.Consumer)
-	getRulesForFile := opts.GetRulesForFile
-	if getRulesForFile == nil {
-		return
-	}
-	if err := validateProgram(opts.Program); err != nil {
-		panic(err)
-	}
-	file := opts.Program.GetSourceFile(opts.File)
-	if file == nil {
-		panic(fmt.Errorf("%w: %q", errTargetNotInProgram, opts.File))
-	}
-	if !opts.HasTypeInfo {
-		base := getRulesForFile
-		getRulesForFile = func(file *ast.SourceFile) []rule.ConfiguredRule {
-			return rule.FilterNonTypeAwareRules(base(file))
-		}
-	}
-	plan, err := prepareProgramLintPlanForFiles(programRulePlanOptions{
-		Program:         opts.Program,
-		SkipSyntaxCheck: true,
-		GetRulesForFile: getRulesForFile,
-	}, []*ast.SourceFile{file})
-	if err != nil {
-		panic(err)
-	}
-	runLintRulesInProgram(&plan, programRunOptions{
-		Cwd: opts.Cwd,
-		// A single file is a single shard — run it on the calling goroutine
-		// instead of scheduling a background task.
-		SingleThreaded: true,
-	}, consumer)
 }
 
 func normalizeDiagnosticConsumer(consumer rule.DiagnosticConsumer) rule.DiagnosticConsumer {

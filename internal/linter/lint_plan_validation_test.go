@@ -11,6 +11,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
@@ -61,7 +62,7 @@ func TestPrepareLintPlanRequiresTargetsForEveryProgram(t *testing.T) {
 				return noopRule()
 			},
 		})
-		if !errors.Is(err, errTargetsByProgramLength) {
+		if !errors.Is(err, engine.ErrTargetsByProgramLength) {
 			t.Fatalf("TargetsByProgram length %d error = %v", len(targetsByProgram), err)
 		}
 	}
@@ -78,7 +79,7 @@ func TestPrepareLintPlanRequiresRuleHandler(t *testing.T) {
 		Programs:         wrapTestPrograms(raw),
 		TargetsByProgram: [][]string{nil},
 	})
-	if !errors.Is(err, errNilRuleHandler) {
+	if !errors.Is(err, engine.ErrNilRuleHandler) {
 		t.Fatalf("nil GetRulesForFile error = %v", err)
 	}
 }
@@ -109,7 +110,7 @@ func TestPrepareLintPlanContextDoesNotPublishCanceledPlan(t *testing.T) {
 	}
 	resultCh := make(chan preparationResult, 1)
 	go func() {
-		plan, err := PrepareLintPlanContext(ctx, PrepareLintPlanOptions{
+		plan, err := engine.PrepareLintPlanContext(ctx, PrepareLintPlanOptions{
 			Programs:         wrapTestPrograms(raw),
 			TargetsByProgram: [][]string{{paths["a.ts"], paths["b.ts"]}},
 			GetRulesForFile: func(source *ast.SourceFile) []rule.ConfiguredRule {
@@ -164,7 +165,7 @@ func TestPrepareLintPlanRejectsTargetOutsideBoundProgramBeforeRuleResolution(t *
 			return noopRule()
 		},
 	})
-	if !errors.Is(err, errTargetNotInProgram) || !strings.Contains(err.Error(), missing) {
+	if !errors.Is(err, engine.ErrTargetNotInProgram) || !strings.Contains(err.Error(), missing) {
 		t.Fatalf("missing target error = %v", err)
 	}
 	if ruleCalls.Load() != 0 {
@@ -241,7 +242,7 @@ func TestRunLinterRejectsNilProgramBeforeLintSideEffects(t *testing.T) {
 			return noopRule()
 		},
 	}
-	if _, err := PrepareLintPlan(planOpts); !errors.Is(err, errNilProgram) {
+	if _, err := PrepareLintPlan(planOpts); !errors.Is(err, engine.ErrNilProgram) {
 		t.Fatalf("PrepareLintPlan nil Program error = %v", err)
 	}
 	if ruleCalls.Load() != 0 {
@@ -252,7 +253,7 @@ func TestRunLinterRejectsNilProgramBeforeLintSideEffects(t *testing.T) {
 		TypeCheck:             true,
 	}
 	typeCheckOnly.TypeCheckOnlyPrograms = append(typeCheckOnly.TypeCheckOnlyPrograms, nil)
-	if _, err := RunLinter(typeCheckOnly); !errors.Is(err, errNilProgram) {
+	if _, err := RunLinter(typeCheckOnly); !errors.Is(err, engine.ErrNilProgram) {
 		t.Fatalf("type-check-only RunLinter nil Program error = %v", err)
 	}
 	noOp, err := RunLinter(RunLinterOptions{TypeCheckOnlyPrograms: []*lintprogram.Program{nil}})
@@ -266,12 +267,12 @@ func TestRunLinterRejectsNilProgramBeforeLintSideEffects(t *testing.T) {
 		TargetsByProgram: [][]string{nil},
 		GetRulesForFile:  func(*ast.SourceFile) []rule.ConfiguredRule { return noopRule() },
 	}
-	if _, err := PrepareLintPlan(invalidOpts); !errors.Is(err, errInvalidProgram) {
+	if _, err := PrepareLintPlan(invalidOpts); !errors.Is(err, engine.ErrInvalidProgram) {
 		t.Fatalf("PrepareLintPlan zero Program error = %v", err)
 	}
 	if _, err := RunLinter(RunLinterOptions{
-		LintPlan: &LintPlan{programs: []programLintPlan{{program: invalid}}},
-	}); !errors.Is(err, errInvalidProgram) {
+		LintPlan: engine.NewLintPlan([]engine.ProgramPlan{{Program: invalid}}),
+	}); !errors.Is(err, engine.ErrInvalidProgram) {
 		t.Fatalf("RunLinter zero Program error = %v", err)
 	}
 }

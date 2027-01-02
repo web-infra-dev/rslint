@@ -674,7 +674,7 @@ func TestCompleteProgramsPreservesDuplicateInputsAndReusablePlan(t *testing.T) {
 		}
 		_, typeDiagnostics := execution.run(consumer)
 		emitDeduplicatedTypeCheckDiagnostics(typeDiagnostics, consumer.Report)
-		if len(diagnostics) != 1 || diagnostics[0].SourceFile != raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["source.ts"])) || len(plan.programs) != 3 {
+		if len(diagnostics) != 1 || diagnostics[0].SourceFile != raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["source.ts"])) || len(plan.Programs()) != 3 {
 			t.Fatalf("mode %d changed dedupe, source identity, or the reusable input plan: %+v", mode, diagnostics)
 		}
 	}

@@ -537,14 +537,14 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 		seenTypedProgs       map[*program.Program]uint64
 	)
 	cursor := 0
-	for _, p := range plan.programs {
+	for _, p := range plan.Programs() {
 		type matchedInput struct {
 			file  *ast.SourceFile
 			input *EslintPluginFileInput
 		}
 		var typed, syntax []matchedInput
-		for _, file := range p.files {
-			if file.rules == nil || len(file.rules.plugins) == 0 {
+		for _, file := range p.Files {
+			if file.Rules == nil || len(file.Rules.Plugins) == 0 {
 				continue
 			}
 			if cursor >= len(inputs) {
@@ -552,13 +552,13 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 			}
 			input := &inputs[cursor]
 			cursor++
-			if !p.program.IsValid() || input.SourceFile == nil {
+			if !p.Program.IsValid() || input.SourceFile == nil {
 				continue
 			}
-			if input.TypeServicesEnabled && p.program.CanProvideTypeChecker(file.file) {
-				typed = append(typed, matchedInput{file: file.file, input: input})
+			if input.TypeServicesEnabled && p.Program.CanProvideTypeChecker(file.File) {
+				typed = append(typed, matchedInput{file: file.File, input: input})
 			} else {
-				syntax = append(syntax, matchedInput{file: file.file, input: input})
+				syntax = append(syntax, matchedInput{file: file.File, input: input})
 			}
 		}
 		bindGroup := func(items []matchedInput, syntaxOnly bool) error {
@@ -574,14 +574,14 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 				createErr error
 			)
 			if syntaxOnly {
-				session, createErr = typeservice.NewSyntaxOnly(ctx, p.program, admitted)
+				session, createErr = typeservice.NewSyntaxOnly(ctx, p.Program, admitted)
 			} else {
-				session, createErr = typeservice.New(ctx, p.program, admitted)
+				session, createErr = typeservice.New(ctx, p.Program, admitted)
 			}
 			if createErr != nil {
 				return createErr
 			}
-			options := p.program.Options()
+			options := p.Program.Options()
 			emitDecoratorMetadata := !syntaxOnly && options != nil && options.EmitDecoratorMetadata.IsTrue()
 			experimentalDecorators := !syntaxOnly && options != nil && options.ExperimentalDecorators.IsTrue()
 			isolatedDeclarations := !syntaxOnly && options != nil && options.IsolatedDeclarations.IsTrue()
@@ -594,22 +594,22 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 				perCheckerBytes uint64
 			)
 			if !syntaxOnly {
-				sessionProg = p.program
+				sessionProg = p.Program
 				if firstTypedProg == nil {
-					firstTypedProg = p.program
-					perCheckerBytes, _ = program.EstimatedCheckerMemoryBytes(p.program)
+					firstTypedProg = p.Program
+					perCheckerBytes, _ = program.EstimatedCheckerMemoryBytes(p.Program)
 					firstTypedPerChecker = perCheckerBytes
-				} else if p.program == firstTypedProg {
+				} else if p.Program == firstTypedProg {
 					perCheckerBytes = firstTypedPerChecker
 				} else {
 					if seenTypedProgs == nil {
 						seenTypedProgs = map[*program.Program]uint64{firstTypedProg: firstTypedPerChecker}
 					}
-					if cached, dup := seenTypedProgs[p.program]; dup {
+					if cached, dup := seenTypedProgs[p.Program]; dup {
 						perCheckerBytes = cached
 					} else {
-						perCheckerBytes, _ = program.EstimatedCheckerMemoryBytes(p.program)
-						seenTypedProgs[p.program] = perCheckerBytes
+						perCheckerBytes, _ = program.EstimatedCheckerMemoryBytes(p.Program)
+						seenTypedProgs[p.Program] = perCheckerBytes
 					}
 				}
 			}
