@@ -2817,6 +2817,88 @@ describe('applyOptionDefaults', () => {
     expect(rClean0).toBe(rClean1);
     expect(rClean0).not.toBe(disjointClean);
   });
+
+  test('plain-JSON default merge fast path preserves key order, undefined keys, null-proto defaults, own __proto__, and frozen outer defaultOptions arrays', () => {
+    const frozenOuterDefaults = Object.freeze([
+      {
+        a: { keep: 1, override: 'def', arr: ['x'] },
+        b: 2,
+      },
+    ]);
+    const user = [
+      {
+        a: { override: 'user', extra: true, keep: undefined },
+        b: undefined,
+        onlyUserUndef: undefined,
+        toString: { custom: true },
+      },
+    ];
+    const [m1] = applyOptionDefaults(
+      user,
+      undefined,
+      frozenOuterDefaults,
+      true,
+      true,
+    ) as [Record<string, unknown>];
+    const [m2] = applyOptionDefaults(
+      user,
+      undefined,
+      frozenOuterDefaults,
+      true,
+      true,
+    ) as [Record<string, unknown>];
+
+    expect(Object.keys(m1)).toEqual(['a', 'b', 'onlyUserUndef', 'toString']);
+    expect(Object.hasOwn(m1, 'onlyUserUndef')).toBe(true);
+    expect(m1.onlyUserUndef).toBeUndefined();
+    expect(m1.b).toBe(2);
+    expect(m1.toString).toEqual({ custom: true });
+    expect(m1.a).toEqual({
+      keep: 1,
+      override: 'user',
+      arr: ['x'],
+      extra: true,
+    });
+    // Cross-file isolation of untouched nested default arrays.
+    ((m1.a as Record<string, unknown>).arr as string[]).push('mutated');
+    expect((m2.a as Record<string, unknown>).arr).toEqual(['x']);
+    expect(frozenOuterDefaults[0].a.arr).toEqual(['x']);
+
+    // Null-prototype default object merged with plain user object produces Object.prototype
+    // and merges own `__proto__` data properties without prototype pollution.
+    const nullDef = Object.create(null) as Record<string, unknown>;
+    nullDef.base = 1;
+    Object.defineProperty(nullDef, '__proto__', {
+      value: { dKey: true },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    const userWithProto: Record<string, unknown> = { extra: 2 };
+    Object.defineProperty(userWithProto, '__proto__', {
+      value: { uKey: true },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    const [mergedNull] = applyOptionDefaults(
+      [userWithProto],
+      undefined,
+      [nullDef],
+      true,
+      true,
+    ) as [Record<string, unknown>];
+    expect(Object.getPrototypeOf(mergedNull)).toBe(Object.prototype);
+    expect(mergedNull.base).toBe(1);
+    expect(mergedNull.extra).toBe(2);
+    expect(
+      Object.getOwnPropertyDescriptor(mergedNull, '__proto__')?.value,
+    ).toEqual({
+      dKey: true,
+      uKey: true,
+    });
+    expect(({} as Record<string, unknown>).uKey).toBeUndefined();
+  });
 });
 
 describe('createUtf16ToByteMapper differential parity with buildUtf16ToByteMap', () => {

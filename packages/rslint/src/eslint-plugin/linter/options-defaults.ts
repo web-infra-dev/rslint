@@ -205,19 +205,11 @@ export function clonePlainJsonOrStructured<T>(value: T): T {
 
 // ── Primitive 2: User option normalization (ESLint `structuredClone`) ──
 
-function cloneUserOptions(
+function cloneNonPlainUserOptions(
   userOptions: readonly unknown[],
-  plainUserOptions: boolean,
   sharedJsonOptions: boolean,
 ): unknown[] {
   const len = userOptions.length;
-  if (plainUserOptions) {
-    const out = new Array<unknown>(len);
-    for (let i = 0; i < len; i++) out[i] = clonePlainJson(userOptions[i]);
-    return out;
-  }
-  const fast = walkPlainJson(userOptions, 'try-clone', 0, new Set());
-  if (fast !== NOT_PLAIN_JSON) return fast as unknown[];
   const dense = new Array<unknown>(len);
   for (let i = 0; i < len; i++) dense[i] = userOptions[i];
   try {
@@ -592,6 +584,7 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
 }
 
 type PreparedDefaults =
+  | { readonly mode: 'plain'; readonly values: unknown[] }
   | { readonly mode: 'eager'; readonly values: unknown[] }
   | { readonly mode: 'passthrough'; readonly defLen: number };
 
@@ -671,19 +664,54 @@ function cloneCleanDefaultSlots(
   }
 }
 
+function tryClonePlainDefaultSlots(
+  defaultOptions: readonly unknown[],
+): unknown[] | typeof NOT_PLAIN_JSON {
+  if (types.isProxy(defaultOptions)) return NOT_PLAIN_JSON;
+  const len = defaultOptions.length;
+  const out = new Array<unknown>(len);
+  let seen: Set<object> | undefined;
+  for (let i = 0; i < len; i++) {
+    const d = Object.getOwnPropertyDescriptor(defaultOptions, i);
+    if (d === undefined) {
+      if (i in defaultOptions) return NOT_PLAIN_JSON;
+      out[i] = undefined;
+      continue;
+    }
+    if (!('value' in d)) return NOT_PLAIN_JSON;
+    const v = d.value;
+    if (v !== null && typeof v === 'object') {
+      const cloned = walkPlainJson(
+        v,
+        'try-clone',
+        0,
+        (seen ??= new Set()),
+        false,
+        true,
+      );
+      if (cloned === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
+      out[i] = cloned;
+    } else if (
+      v === null ||
+      v === undefined ||
+      typeof v === 'string' ||
+      typeof v === 'number' ||
+      typeof v === 'boolean'
+    ) {
+      out[i] = v;
+    } else {
+      return NOT_PLAIN_JSON;
+    }
+  }
+  return out;
+}
+
 function prepareDefaultOptions(
   defaultOptions: readonly unknown[],
 ): PreparedDefaults {
-  const fast = walkPlainJson(
-    defaultOptions,
-    'try-clone',
-    0,
-    new Set(),
-    false,
-    true,
-  );
+  const fast = tryClonePlainDefaultSlots(defaultOptions);
   if (fast !== NOT_PLAIN_JSON) {
-    return { mode: 'eager', values: fast as unknown[] };
+    return { mode: 'plain', values: fast };
   }
   const len = defaultOptions.length;
   if (types.isProxy(defaultOptions)) {
@@ -758,28 +786,55 @@ export function applyOptionDefaults(
     return [];
   }
 
-  const ua =
-    userLen > 0
-      ? cloneUserOptions(userOptions!, plainUserOptions, sharedJsonOptions)
-      : [];
+  let ua: unknown[];
+  let userIsPlain: boolean;
+  if (userLen === 0) {
+    ua = [];
+    userIsPlain = true;
+  } else if (plainUserOptions) {
+    ua = new Array<unknown>(userLen);
+    for (let i = 0; i < userLen; i++) ua[i] = clonePlainJson(userOptions![i]);
+    userIsPlain = true;
+  } else {
+    const fast = walkPlainJson(userOptions!, 'try-clone', 0, new Set());
+    if (fast !== NOT_PLAIN_JSON) {
+      ua = fast as unknown[];
+      userIsPlain = true;
+    } else {
+      ua = cloneNonPlainUserOptions(userOptions!, sharedJsonOptions);
+      userIsPlain = false;
+    }
+  }
 
   if (hasDefaults) {
     const prep = prepareDefaultOptions(defaultOptions);
-    const defLen = prep.mode === 'eager' ? prep.values.length : prep.defLen;
+    const defLen =
+      prep.mode === 'passthrough' ? prep.defLen : prep.values.length;
     if (defLen > ua.length) ua.length = defLen;
-    let pairSeen: ObjPairMap | undefined;
-    const applySlot = (i: number, d: unknown): void => {
-      const u = i < userLen ? ua[i] : undefined;
-      if (u === undefined) ua[i] = d;
-      else if (isObj(u) && isObj(d)) {
-        ua[i] = mergeDefault(u, d, (pairSeen ??= new Map()));
+    if (prep.mode === 'plain' && userIsPlain) {
+      for (let i = 0; i < defLen; i++) {
+        const d = prep.values[i];
+        const u = i < userLen ? ua[i] : undefined;
+        if (u === undefined) ua[i] = d;
+        else if (isObj(u) && isObj(d)) {
+          ua[i] = mergePlainJsonObject(u, d);
+        }
       }
-    };
-
-    if (prep.mode === 'eager') {
-      for (let i = 0; i < defLen; i++) applySlot(i, prep.values[i]);
     } else {
-      for (let i = 0; i < defLen; i++) applySlot(i, defaultOptions[i]);
+      let pairSeen: ObjPairMap | undefined;
+      const applySlot = (i: number, d: unknown): void => {
+        const u = i < userLen ? ua[i] : undefined;
+        if (u === undefined) ua[i] = d;
+        else if (isObj(u) && isObj(d)) {
+          ua[i] = mergeDefault(u, d, (pairSeen ??= new Map()));
+        }
+      };
+
+      if (prep.mode === 'passthrough') {
+        for (let i = 0; i < defLen; i++) applySlot(i, defaultOptions[i]);
+      } else {
+        for (let i = 0; i < defLen; i++) applySlot(i, prep.values[i]);
+      }
     }
   }
 
@@ -797,6 +852,41 @@ export function applyOptionDefaults(
     }
   }
   return ua;
+}
+
+/**
+ * Fast merge for two freshly cloned, acyclic plain-JSON objects (no symbols,
+ * accessors, proxies, cycles, or shared references). Mutates `defVal` in place
+ * when it already has `Object.prototype`, preserving exact ESLint key order.
+ */
+function mergePlainJsonObject(userVal: ObjRec, defVal: ObjRec): ObjRec {
+  let target: ObjRec;
+  if (Object.getPrototypeOf(defVal) === Object.prototype) {
+    target = defVal;
+  } else {
+    target = {};
+    const dKeys = Object.keys(defVal);
+    for (let i = 0; i < dKeys.length; i++) {
+      const k = dKeys[i];
+      setOwnData(target, k, defVal[k]);
+    }
+  }
+  const uKeys = Object.keys(userVal);
+  for (let i = 0; i < uKeys.length; i++) {
+    const k = uKeys[i];
+    const u = userVal[k];
+    if (u === undefined) {
+      if (!Object.hasOwn(target, k)) setOwnData(target, k, undefined);
+      continue;
+    }
+    const d = Object.hasOwn(target, k) ? target[k] : undefined;
+    if (isObj(u) && isObj(d)) {
+      setOwnData(target, k, mergePlainJsonObject(u, d));
+    } else {
+      setOwnData(target, k, u);
+    }
+  }
+  return target;
 }
 
 function mergeDefault(
