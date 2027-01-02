@@ -2899,6 +2899,175 @@ describe('applyOptionDefaults', () => {
     });
     expect(({} as Record<string, unknown>).uKey).toBeUndefined();
   });
+
+  test('caches empty shared-DAG schema subgraphs without leaking placeholders', () => {
+    const sharedEmpty = {
+      type: 'object',
+      properties: { x: { type: 'string' } },
+    };
+    const dagSchema = [
+      {
+        type: 'object',
+        properties: { a: sharedEmpty, b: sharedEmpty },
+      },
+    ];
+    let dagReads = 0;
+    const dagTarget = {
+      get a() {
+        dagReads++;
+        return {};
+      },
+      get b() {
+        dagReads++;
+        return {};
+      },
+    };
+    const [dagOut] = applyOptionDefaults([], dagSchema, [dagTarget]) as [
+      typeof dagTarget,
+    ];
+    expect(dagOut).toBe(dagTarget);
+    expect(dagReads).toBe(0);
+  });
+
+  test('fills defaults on get-only Proxies, prototype-shadowing Proxies, and Proxies with frozen children', () => {
+    // 1. get-only Proxy (no `has` trap) keeps virtual values in Pass 1 and
+    //    fills nested defaults in Pass 2.
+    const virtualNested: Record<string, unknown> = { a: 1 };
+    const getOnlyProxy = new Proxy(
+      {},
+      {
+        get: (_t, prop) =>
+          prop === 'mode'
+            ? 'strict'
+            : prop === 'nested'
+              ? virtualNested
+              : undefined,
+      },
+    );
+    const proxySchema = [
+      {
+        type: 'object',
+        properties: {
+          mode: { type: 'string', default: 'loose' },
+          nested: {
+            type: 'object',
+            properties: { b: { type: 'number', default: 2 } },
+          },
+        },
+      },
+    ];
+    const [goOut] = applyOptionDefaults([], proxySchema, [getOnlyProxy]) as [
+      { mode: string; nested: Record<string, unknown> },
+    ];
+    expect(goOut).toBe(getOnlyProxy);
+    expect(goOut.mode).toBe('strict');
+    expect(goOut.nested).toEqual({ a: 1, b: 2 });
+
+    // 2. Proxy shadowing an inherited prototype data property fills the
+    //    shadowed nested object while leaving the prototype's object untouched.
+    const sharedProto = {
+      mode: 'from-proto',
+      nested: { fromProto: true },
+    };
+    const shadowedNested: Record<string, unknown> = { shadowed: true };
+    const shadowingProxy = new Proxy(Object.create(sharedProto) as object, {
+      get: (_t, prop) =>
+        prop === 'nested'
+          ? shadowedNested
+          : prop === 'mode'
+            ? 'from-proxy'
+            : undefined,
+    });
+    const [shOut] = applyOptionDefaults([], proxySchema, [shadowingProxy]) as [
+      { mode: string; nested: Record<string, unknown> },
+    ];
+    expect(shOut).toBe(shadowingProxy);
+    expect(shOut.mode).toBe('from-proxy');
+    expect(shadowedNested).toEqual({ shadowed: true, b: 2 });
+    expect((sharedProto.nested as Record<string, unknown>).b).toBeUndefined();
+
+    // 3. Transparent Proxy forwarding an inherited prototype data property
+    //    still protects the shared prototype object from mutation.
+    const transparentProto = { nested: { inner: 1 } };
+    const transparentProxy = new Proxy(
+      Object.create(transparentProto) as object,
+      {},
+    );
+    applyOptionDefaults([], proxySchema, [transparentProxy]);
+    expect(
+      (transparentProto.nested as Record<string, unknown>).b,
+    ).toBeUndefined();
+
+    // 4. Transparent Proxy with frozen child preserves the Proxy receiver so
+    //    getters see the updated child, `delete` removes properties, and
+    //    `Object.freeze` succeeds.
+    const nestedFlagSchema = [
+      {
+        type: 'object',
+        properties: {
+          nested: {
+            type: 'object',
+            properties: { flag: { type: 'boolean', default: true } },
+          },
+        },
+      },
+    ];
+    const proxyWithGetter = new Proxy(
+      {
+        nested: Object.freeze({} as { flag?: boolean }),
+        get flag() {
+          return this.nested.flag;
+        },
+        debug: true as boolean | undefined,
+      },
+      {},
+    );
+    const [getterProxyOut] = applyOptionDefaults([], nestedFlagSchema, [
+      proxyWithGetter,
+    ]) as [typeof proxyWithGetter];
+    expect(getterProxyOut).toBe(proxyWithGetter);
+    expect([getterProxyOut.nested.flag, getterProxyOut.flag]).toEqual([
+      true,
+      true,
+    ]);
+    expect(delete getterProxyOut.debug).toBe(true);
+    expect(getterProxyOut.debug).toBeUndefined();
+    expect(Object.isFrozen(Object.freeze(getterProxyOut))).toBe(true);
+
+    // 5. Proxies with custom `get` traps (both virtual keys and overridden own
+    //    keys) keep their trap behavior when a frozen child CoWs in Pass 2.
+    const virtualTrapProxy = new Proxy(
+      { nested: Object.freeze({} as { flag?: boolean }) },
+      {
+        get(target, prop, receiver) {
+          if (prop === 'mode') return 'strict';
+          return Reflect.get(target, prop, receiver) as unknown;
+        },
+      },
+    );
+    const [virtualTrapOut] = applyOptionDefaults([], nestedFlagSchema, [
+      virtualTrapProxy,
+    ]) as [{ mode: string; nested: { flag: boolean } }];
+    expect(virtualTrapOut).toBe(virtualTrapProxy);
+    expect(virtualTrapOut.mode).toBe('strict');
+    expect(virtualTrapOut.nested.flag).toBe(true);
+
+    const overrideTrapProxy = new Proxy(
+      { mode: 'loose', nested: Object.freeze({} as { flag?: boolean }) },
+      {
+        get(target, prop, receiver) {
+          if (prop === 'mode') return 'strict';
+          return Reflect.get(target, prop, receiver) as unknown;
+        },
+      },
+    );
+    const [overrideTrapOut] = applyOptionDefaults([], nestedFlagSchema, [
+      overrideTrapProxy,
+    ]) as [{ mode: string; nested: { flag: boolean } }];
+    expect(overrideTrapOut).toBe(overrideTrapProxy);
+    expect(overrideTrapOut.mode).toBe('strict');
+    expect(overrideTrapOut.nested.flag).toBe(true);
+  });
 });
 
 describe('createUtf16ToByteMapper differential parity with buildUtf16ToByteMap', () => {

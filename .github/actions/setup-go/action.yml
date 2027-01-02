@@ -1,5 +1,6 @@
 name: Setup Go
 description: Setup Go
+# cspell:ignore GOCACHE GOTMPDIR
 
 inputs:
   go-version:
@@ -55,14 +56,6 @@ runs:
         path: |
           ~/go/pkg/mod
 
-    # Clean GOCACHE on self-hosted runners to prevent disk space issues.
-    # Build cache is not persisted via cache action, so it grows indefinitely
-    # on persistent runners and must be cleaned each run.
-    - name: Clean Go build cache
-      shell: bash
-      if: runner.environment == 'self-hosted'
-      run: go clean -cache
-
     # Clean up after cache restore - remove toolchain to save space
     - name: Clean Go module cache dir (Linux)
       shell: bash
@@ -97,3 +90,11 @@ runs:
         "TEMP=$temp"       | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
         "TMP=$temp"        | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
         "GOTMPDIR=$temp"   | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+    # Clean GOCACHE on self-hosted runners to prevent disk space issues.
+    # Run after the Windows relocation step so the active relocated GOCACHE is
+    # cleaned instead of the unused default drive cache.
+    - name: Clean Go build cache
+      shell: bash
+      if: runner.environment == 'self-hosted'
+      run: go clean -cache

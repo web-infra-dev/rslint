@@ -392,3 +392,116 @@ describe('applyDisableDirectives rule-bucketed binary search differential parity
     }
   });
 });
+
+describe('buildDiagnostic: suggest messageId validation', () => {
+  const fixer = makeFixer();
+  const text = 'const x = 1;\n';
+  const lso = buildLineStartOffsets(text);
+
+  test('rejects inherited Object.prototype keys and empty/undefined own messages as suggest[].messageId', () => {
+    for (const protoKey of [
+      'toString',
+      'valueOf',
+      'constructor',
+      '__proto__',
+    ]) {
+      expect(() =>
+        buildDiagnostic({
+          ruleName: 'test/rule',
+          descriptor: {
+            loc: { line: 1, column: 0 },
+            message: 'problem',
+            suggest: [{ messageId: protoKey, fix: () => null }],
+          },
+          text,
+          messages: { realSuggestion: 'Use something else' },
+          fixer,
+          collectFixes: false,
+          suggestionsMode: 'eager',
+          lsoCache: lso,
+        }),
+      ).toThrow(TypeError);
+    }
+
+    for (const [key, messages] of [
+      ['empty', { empty: '' }],
+      ['undef', { undef: undefined as unknown as string }],
+    ] as const) {
+      expect(() =>
+        buildDiagnostic({
+          ruleName: 'test/rule',
+          descriptor: {
+            loc: { line: 1, column: 0 },
+            message: 'problem',
+            suggest: [{ messageId: key, fix: () => null }],
+          },
+          text,
+          messages,
+          fixer,
+          collectFixes: false,
+          suggestionsMode: 'eager',
+          lsoCache: lso,
+        }),
+      ).toThrow(TypeError);
+    }
+  });
+
+  test('accepts own messageId in messages for suggest[]', () => {
+    const diag = buildDiagnostic({
+      ruleName: 'test/rule',
+      descriptor: {
+        loc: { line: 1, column: 0 },
+        message: 'problem',
+        suggest: [
+          {
+            messageId: 'realSuggestion',
+            fix: (f) => f.replaceTextRange([6, 7], 'y'),
+          },
+        ],
+      },
+      text,
+      messages: { realSuggestion: 'Rename to y' },
+      fixer,
+      collectFixes: false,
+      suggestionsMode: 'eager',
+      lsoCache: lso,
+    });
+    expect(diag?.suggestions).toHaveLength(1);
+    expect(diag?.suggestions?.[0]?.messageId).toBe('realSuggestion');
+    expect(diag?.suggestions?.[0]?.desc).toBe('Rename to y');
+  });
+
+  test('accepts inherited nonempty string templates in messages for suggest[]', () => {
+    const inheritedMessages = Object.assign(
+      Object.create({ rename: 'Rename to {{target}}' }) as Record<
+        string,
+        string
+      >,
+      { problem: 'Check this' },
+    );
+    const diag = buildDiagnostic({
+      ruleName: 'test/rule',
+      descriptor: {
+        loc: { line: 1, column: 0 },
+        messageId: 'problem',
+        suggest: [
+          {
+            messageId: 'rename',
+            data: { target: 'y' },
+            fix: (f) => f.replaceTextRange([6, 7], 'y'),
+          },
+        ],
+      },
+      text,
+      messages: inheritedMessages,
+      fixer,
+      collectFixes: false,
+      suggestionsMode: 'eager',
+      lsoCache: lso,
+    });
+    expect(diag?.message).toBe('Check this');
+    expect(diag?.suggestions).toHaveLength(1);
+    expect(diag?.suggestions?.[0]?.messageId).toBe('rename');
+    expect(diag?.suggestions?.[0]?.desc).toBe('Rename to y');
+  });
+});

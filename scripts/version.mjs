@@ -249,7 +249,9 @@ async function main() {
         ),
       );
       console.log(
-        chalk.yellow('   Or use: pnpm run release:canary (automated)'),
+        chalk.yellow(
+          '   Or dispatch the "Release packages" workflow (.github/workflows/release.yml) with npm_tag=canary',
+        ),
       );
     } else {
       console.log(chalk.gray('  4. Commit changes and create release'));

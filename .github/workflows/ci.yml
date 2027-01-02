@@ -159,7 +159,7 @@ jobs:
           GOCACHEPROG: ${{ steps.nocache.outputs.path }}
         run: |
           mkdir -p "$RUNNER_TEMP/bins" npm/rslint/linux-x64-gnu
-          go build -ldflags="-s -w" -o "$RUNNER_TEMP/bins/" ./tools/dump_rule_schemas ./cmd/rslint
+          go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/bins/" ./tools/dump_rule_schemas ./cmd/rslint
           "$RUNNER_TEMP/bins/dump_rule_schemas" > packages/rslint/rule-schemas.json
           mv "$RUNNER_TEMP/bins/rslint" npm/rslint/linux-x64-gnu/rslint
           rm -rf "$RUNNER_TEMP/bins"

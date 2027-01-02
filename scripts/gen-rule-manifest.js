@@ -2,6 +2,7 @@
 // Generate rule-manifest.json, initially all marked as none, can be improved for auto detection
 const fs = require('fs');
 const path = require('path');
+const ts = require('typescript');
 const { getRuleDirectories } = require('./rule-paths');
 
 const REPO_ROOT = path.join(__dirname, '..');
@@ -127,163 +128,108 @@ function getIncludedRuleTests(ruleEntries, configPath, testsBaseDir) {
   return included;
 }
 
-function isEscaped(content, index) {
-  let backslashes = 0;
-  for (let i = index - 1; i >= 0 && content[i] === '\\'; i--) {
-    backslashes++;
+const NON_CASE_SUBTREE_PROPS = new Set([
+  'code',
+  'errors',
+  'globals',
+  'languageOptions',
+  'options',
+  'output',
+  'parserOptions',
+  'settings',
+]);
+
+function getPropertyNameText(name) {
+  if (
+    ts.isIdentifier(name) ||
+    ts.isStringLiteral(name) ||
+    ts.isNoSubstitutionTemplateLiteral(name)
+  ) {
+    return name.text;
   }
-  return backslashes % 2 === 1;
+  return null;
 }
 
-function createParserState() {
-  return {
-    stack: [{ type: 'normal' }],
-  };
-}
-
-function getCurrentContext(state) {
-  return state.stack[state.stack.length - 1];
-}
-
-function isStatementLevel(state) {
-  return state.stack.length === 1 && getCurrentContext(state).type === 'normal';
-}
-
-function advanceParserState(state, content, start, end) {
-  for (let i = start; i < end; i++) {
-    const ch = content[i];
-    const next = content[i + 1];
-    const escaped = isEscaped(content, i);
-    const context = getCurrentContext(state);
-
-    if (context.type === 'lineComment') {
-      if (ch === '\n') {
-        state.stack.pop();
-      }
-      continue;
-    }
-    if (context.type === 'blockComment') {
-      if (ch === '*' && next === '/') {
-        state.stack.pop();
-        i++;
-      }
-      continue;
-    }
-    if (context.type === 'singleQuote') {
-      if (ch === "'" && !escaped) {
-        state.stack.pop();
-      }
-      continue;
-    }
-    if (context.type === 'doubleQuote') {
-      if (ch === '"' && !escaped) {
-        state.stack.pop();
-      }
-      continue;
-    }
-    if (context.type === 'templateLiteral') {
-      if (ch === '`' && !escaped) {
-        state.stack.pop();
-      } else if (ch === '$' && next === '{' && !escaped) {
-        state.stack.push({ type: 'templateExpression', braceDepth: 0 });
-        i++;
-      }
-      continue;
-    }
-    if (context.type === 'templateExpression') {
-      if (ch === '}' && !escaped) {
-        if (context.braceDepth === 0) {
-          state.stack.pop();
-        } else {
-          context.braceDepth--;
-        }
-        continue;
-      }
-      if (ch === '{' && !escaped) {
-        context.braceDepth++;
-        continue;
-      }
-    }
-
-    if (ch === '/' && next === '/' && !escaped) {
-      state.stack.push({ type: 'lineComment' });
-      i++;
-    } else if (ch === '/' && next === '*' && !escaped) {
-      state.stack.push({ type: 'blockComment' });
-      i++;
-    } else if (ch === "'" && !escaped) {
-      state.stack.push({ type: 'singleQuote' });
-    } else if (ch === '"' && !escaped) {
-      state.stack.push({ type: 'doubleQuote' });
-    } else if (ch === '`' && !escaped) {
-      state.stack.push({ type: 'templateLiteral' });
-    }
-  }
-}
-
-function getStatementLevelSkipCases(content, relPath) {
-  // Match top-level it.skip/describe.skip only. Ignore Jest API calls embedded in
-  // RuleTester fixture strings (code/output properties or template literals).
+function getStatementLevelSkipCases(content, relPath, sourceFile) {
+  // Match statement-level it.skip('name', ...) / describe.skip('name', ...).
+  // Fixture strings and comments are excluded by the TypeScript AST.
+  const sf =
+    sourceFile ||
+    ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
   const skipCases = [];
-  const lines = content.split('\n');
-  const stmtSkipRegex =
-    /(?:^|[^\w$])((?:it|describe)\.skip\s*\(['"]([^'"]+)['"])/g;
-  const state = createParserState();
-  let offset = 0;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const lineNum = i + 1;
-    let cursor = offset;
-    let match;
-
-    stmtSkipRegex.lastIndex = 0;
-    while ((match = stmtSkipRegex.exec(line))) {
-      const prefixLength = match[0].length - match[1].length;
-      const matchIndex = match.index + prefixLength;
-      const absoluteMatchIndex = offset + matchIndex;
-
-      advanceParserState(state, content, cursor, absoluteMatchIndex);
-      if (isStatementLevel(state)) {
-        skipCases.push({
-          name: match[2],
-          url: `${relPath}#L${lineNum}`,
-        });
-      }
-      cursor = absoluteMatchIndex;
-    }
-
-    advanceParserState(state, content, cursor, offset + line.length);
-    if (getCurrentContext(state).type === 'lineComment') {
-      state.stack.pop();
-    }
-    offset += line.length + 1;
-  }
-
-  return skipCases;
-}
-
-function getObjectSkipCases(content, relPath) {
-  // Match statement-level `skip: true` test-case objects, whether or not they
-  // carry a `name` property; unnamed cases get a line-based placeholder.
-  const skipCases = [];
-  const skipRegex = /\bskip\s*:\s*true\b/g;
-  const state = createParserState();
-  let cursor = 0;
-  let match;
-
-  while ((match = skipRegex.exec(content))) {
-    advanceParserState(state, content, cursor, match.index);
-    if (isStatementLevel(state)) {
-      const line = content.slice(0, match.index).split('\n').length;
+  function visit(node) {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === 'skip' &&
+      ts.isIdentifier(node.expression.expression) &&
+      (node.expression.expression.text === 'it' ||
+        node.expression.expression.text === 'describe') &&
+      node.arguments.length > 0 &&
+      (ts.isStringLiteral(node.arguments[0]) ||
+        ts.isNoSubstitutionTemplateLiteral(node.arguments[0]))
+    ) {
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
       skipCases.push({
-        name: `Skipped test case at line ${line}`,
+        name: node.arguments[0].text,
         url: `${relPath}#L${line}`,
       });
     }
-    cursor = skipRegex.lastIndex;
+    ts.forEachChild(node, visit);
   }
 
+  visit(sf);
+  return skipCases;
+}
+
+function getObjectSkipCases(content, relPath, sourceFile) {
+  // Walk the TypeScript AST for test-case `skip` properties (`skip: true` or
+  // string/template reasons), pruning nested test-case config subtrees.
+  const sf =
+    sourceFile ||
+    ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
+  const skipCases = [];
+
+  function visit(node) {
+    if (ts.isPropertyAssignment(node)) {
+      const propName = getPropertyNameText(node.name);
+      if (propName && NON_CASE_SUBTREE_PROPS.has(propName)) {
+        return;
+      }
+      if (propName === 'skip' && ts.isObjectLiteralExpression(node.parent)) {
+        const init = node.initializer;
+        const line =
+          sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        if (init.kind === ts.SyntaxKind.TrueKeyword) {
+          skipCases.push({
+            name: `Skipped test case at line ${line}`,
+            url: `${relPath}#L${line}`,
+          });
+        } else if (
+          ts.isStringLiteral(init) ||
+          ts.isNoSubstitutionTemplateLiteral(init)
+        ) {
+          const normalizedReason = init.text.replace(/\s+/g, ' ').trim();
+          if (normalizedReason !== '') {
+            skipCases.push({
+              name: normalizedReason,
+              url: `${relPath}#L${line}`,
+            });
+          }
+        } else if (ts.isTemplateExpression(init)) {
+          skipCases.push({
+            name: `Skipped test case at line ${line}`,
+            url: `${relPath}#L${line}`,
+          });
+        }
+        return;
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sf);
   return skipCases;
 }
 
@@ -291,10 +237,17 @@ function getSkipCases(testFile, repoRoot) {
   // Return skip cases as [{name, url}] for a single enabled test file.
   if (!fs.existsSync(testFile)) return [];
   const content = fs.readFileSync(testFile, 'utf-8');
+  if (!content.includes('skip')) return [];
   const relPath = path.relative(repoRoot, testFile).split(path.sep).join('/');
-  const skipCases = getObjectSkipCases(content, relPath);
-  // Also collect top-level it.skip('name', ...) / describe.skip('name', ...).
-  skipCases.push(...getStatementLevelSkipCases(content, relPath));
+  const sf = ts.createSourceFile(
+    relPath,
+    content,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  const skipCases = getObjectSkipCases(content, relPath, sf);
+  // Also collect statement-level it.skip('name', ...) / describe.skip('name', ...).
+  skipCases.push(...getStatementLevelSkipCases(content, relPath, sf));
   return skipCases;
 }
 
@@ -369,5 +322,6 @@ if (require.main === module) {
 
 module.exports = {
   buildManifest,
+  getObjectSkipCases,
   getStatementLevelSkipCases,
 };

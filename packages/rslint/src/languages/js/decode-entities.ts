@@ -21,6 +21,11 @@
  *   2. A reference must terminate with `;` within 10 characters of the
  *      `&`; otherwise the `&` is emitted literally and scanning resumes
  *      at the next character.
+ *
+ * Deliberate parity exception: unlike Espree 11.2.0 (which looks up
+ * `Object.prototype` keys such as `&toString;` and `&__proto__;` on its
+ * plain entity map), named lookup checks `Object.hasOwn(XHTML_ENTITIES, str)`
+ * so prototype-key references stay literal, matching Go AST decoding.
  */
 import { XHTML_ENTITIES } from './entities.js';
 
@@ -62,7 +67,7 @@ function readEntityAt(
             entity = String.fromCharCode(parseInt(dec, 10));
           }
         }
-      } else {
+      } else if (Object.hasOwn(XHTML_ENTITIES, str)) {
         entity = XHTML_ENTITIES[str];
       }
       break;
