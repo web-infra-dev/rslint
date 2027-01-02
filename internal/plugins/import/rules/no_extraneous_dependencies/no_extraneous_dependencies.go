@@ -226,10 +226,6 @@ var NoExtraneousDependenciesRule = rule.Rule{
 			if !compiled.includeTypes && typeOnly {
 				return
 			}
-			prog := ensureProgram()
-			if !prog.IsValid() {
-				return
-			}
 			if resolver == nil {
 				settings = import_utils.SettingsFor(ctx)
 				resolver = import_utils.NewImportResolver(ctx)
@@ -237,10 +233,16 @@ var NoExtraneousDependenciesRule = rule.Rule{
 			name := source.Specifier().Text()
 			resolved, found, resolveError := resolver.Resolve(source)
 			if resolveError != "" && !reportedResolverError {
-				ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{Description: "Resolve error: " + resolveError})
-				reportedResolverError = true
+				if ensureProgram().IsValid() {
+					ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{Description: "Resolve error: " + resolveError})
+					reportedResolverError = true
+				}
 			}
 			if !found || resolved == "" {
+				return
+			}
+			prog := ensureProgram()
+			if !prog.IsValid() {
 				return
 			}
 			// importType classifies resolved paths before checking lexical package

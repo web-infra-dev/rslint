@@ -234,10 +234,7 @@ func getFileMatchProgramInfo(p *program.Program) *fileMatchProgramInfo {
 	}
 	return program.Cached(p, fileMatchProgramInfoKey{}, func() *fileMatchProgramInfo {
 		cwd := p.CurrentDirectory()
-		caseSensitivity := tspath.CaseSensitive
-		if fsys := p.FS(); fsys != nil {
-			caseSensitivity = fsys.CaseSensitivity()
-		}
+		caseSensitivity := p.CaseSensitivity()
 		var rootedCwd tspath.RootedDirectoryPath
 		if dir, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
 			rootedCwd = tspath.RootedDirectoryPathFromPath(dir)

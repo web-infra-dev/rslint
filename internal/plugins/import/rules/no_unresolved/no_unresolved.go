@@ -82,6 +82,7 @@ var NoUnresolvedRule = rule.Rule{
 		opts := getOptions(ctx, options)
 		var resolver *import_utils.ImportResolver
 		reportedResolverError := false
+		checkCaseChecked := false
 		var checkCase bool
 		for _, ref := range modules.Collect(ctx.SourceFile, opts.kinds) {
 			source := unresolvedSource(ref)
@@ -90,7 +91,6 @@ var NoUnresolvedRule = rule.Rule{
 			}
 			if resolver == nil {
 				resolver = import_utils.NewImportResolver(ctx)
-				checkCase = (opts.strict || opts.caseSensitive) && !program.FromContext(&ctx).FS().CaseSensitivity().IsCaseSensitive()
 			}
 			path, found, resolveError := resolver.Resolve(ref.WithSpecifier(source))
 			if resolveError != "" && !reportedResolverError {
@@ -99,8 +99,14 @@ var NoUnresolvedRule = rule.Rule{
 			}
 			if !found {
 				ctx.ReportNode(source, rule.RuleMessage{Description: "Unable to resolve path to module '" + source.Text() + "'."})
-			} else if checkCase && !pathHasExactCase(ctx, path, opts.strict) {
-				ctx.ReportNode(source, rule.RuleMessage{Description: "Casing of " + source.Text() + " does not match the underlying filesystem."})
+			} else if (opts.strict || opts.caseSensitive) && path != "" {
+				if !checkCaseChecked {
+					checkCase = !program.FromContext(&ctx).CaseSensitivity().IsCaseSensitive()
+					checkCaseChecked = true
+				}
+				if checkCase && !pathHasExactCase(ctx, path, opts.strict) {
+					ctx.ReportNode(source, rule.RuleMessage{Description: "Casing of " + source.Text() + " does not match the underlying filesystem."})
+				}
 			}
 		}
 		return nil

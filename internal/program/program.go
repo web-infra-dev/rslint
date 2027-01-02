@@ -394,6 +394,19 @@ func (p *Program) FS() vfs.FS {
 	return p.source.fileSystem()
 }
 
+// CaseSensitivity returns the host filesystem's case sensitivity without
+// recording an external filesystem read. Like CurrentDirectory and Options, it
+// is an immutable property of the Program host rather than a file probe.
+func (p *Program) CaseSensitivity() tspath.CaseSensitivity {
+	if !p.IsValid() {
+		return tspath.CaseSensitive
+	}
+	if fsys := p.source.fileSystem(); fsys != nil {
+		return fsys.CaseSensitivity()
+	}
+	return tspath.CaseSensitive
+}
+
 func (p *Program) CurrentDirectory() string {
 	if !p.IsValid() {
 		return ""

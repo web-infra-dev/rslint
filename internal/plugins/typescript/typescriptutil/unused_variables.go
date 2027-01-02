@@ -107,7 +107,7 @@ func UnusedVariables(ctx rule.RuleContext) *UnusedVariablesIndex {
 	return rule.CachedByFile(ctx, unusedVariablesKey{}, func() *UnusedVariablesIndex {
 		manager := scopeanalysis.Get(ctx, scope.Options{CollectReferences: true})
 		collected := CollectBaseUnusedVariables(manager, nil)
-		if utils.SourceFileMayHaveJSXInContext(ctx) {
+		if utils.SourceFileMayHaveJSXInContext(ctx) && HasUnusedVariable(collected, true) && FileContainsJSXNode(ctx.SourceFile) {
 			if jsx := jsxruntime.JSXRuntimeFor(ctx); !jsx.Automatic {
 				markClassicJSXFactoryUses(ctx, manager, collected, jsx, true, nil, nil)
 			}
@@ -289,6 +289,46 @@ func CollectBaseUnusedVariables(
 
 	markBaseImplicitUses(manager, collected)
 	return collected
+}
+
+// HasUnusedVariable reports whether collected contains at least one variable
+// not yet marked used. Callers can skip JSX factory lookup when every binding
+// is already used.
+func HasUnusedVariable(collected *CollectedVariables, strictMergedTypeValue bool) bool {
+	for i := range collected.AllVars {
+		lv := &collected.AllVars[i]
+		if len(lv.Defs) > 0 && !lv.EslintUsed && !isVariableUsed(lv, strictMergedTypeValue) {
+			return true
+		}
+	}
+	return false
+}
+
+// FileContainsJSXNode reports whether sf contains any JSX opening,
+// self-closing, or fragment node, including inside type-level computed
+// property names where tsgo omits SubtreeContainsJsx.
+func FileContainsJSXNode(sf *ast.SourceFile) bool {
+	if sf == nil {
+		return false
+	}
+	if sf.SubtreeFacts()&ast.SubtreeContainsJsx != 0 {
+		return true
+	}
+	found := false
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if utils.IsJSDocCommentSyntax(node) {
+			return false
+		}
+		switch node.Kind {
+		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement, ast.KindJsxOpeningFragment:
+			found = true
+			return true
+		}
+		return node.ForEachChild(visit)
+	}
+	sf.AsNode().ForEachChild(visit)
+	return found
 }
 
 // MarkClassicJSXFactoryUses handles classic, preserved, and syntax-only JSX

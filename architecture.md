@@ -154,7 +154,7 @@ Downstream stages validate or project upstream decisions without rediscovering c
 
 Architectural invariants enforced in CI rather than prose:
 
-- **Go package layering**: `.golangci.yml` (`depguard` rules covering `config`, `rule`, `rules`/`plugins`, `program`, `utils`, `scopeanalysis`, `sourcebom`, `hostfs`/`projectfs`, `rule_tester`, `cmd/tsgo`, `estree`, `ipc`, and `api` wire boundaries).
+- **Go package layering**: `.golangci.yml` (`depguard` rules covering `config`, `rule`, `rules`/`plugins`, `program`, `utils`, `scopeanalysis`, `sourcebom`, `hostfs`/`projectfs`, `rule_tester`, `cmd/tsgo`, `estree`, `typeservice`, `ipc`, and `api` wire boundaries).
 - **Pipeline, output & ESTree boundaries**: `internal/linter/pipeline_architecture_test.go`, `internal/output/dependency_architecture_test.go`, and `TestEstreeImportBoundary` in `internal/languages/js/estree/tree_test.go`.
 - **Rule & VFS contracts**: `internal/rules/rule_contracts_test.go` (`TestRuleStaticInvariants` including `RequiresModuleResolution`, catalog/doc layout, deferred edits, VFS path normalization) and `internal/rules/all_rules_test.go` (`TestAllRules_CrossFileProgramQueriesDeclareRequiresCrossFileAST`, `TestAllRules_ModuleResolutionQueriesDeclareRequiresModuleResolution`, `TestBundledPluginDeclarationsCoverCatalogNamespaces`).
 - **Editor & JS layering contracts**: `internal/lsp/editor_contract_test.go`, `packages/rslint/tests/editor-contract.test.ts`, and `packages/rslint/tests/languages/js/boundary.test.ts`.

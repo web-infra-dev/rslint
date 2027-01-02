@@ -228,10 +228,15 @@ func (f *OverlayVFS) directoryEntriesComplete(path tspath.RootedDirectoryPath, e
 		}
 		// When the underlying filesystem cannot itself produce partial non-empty
 		// listings, any entry not supplied by this overlay proves the base listing
-		// was readable and non-empty. Never re-read f.fs here: a fresh listing
-		// could observe a different filesystem state than pre-fetched entries.
-		if !mayHavePartialDirectoryEntries(f.fs, path) && hasNonSortedOverlayEntry(entries, entry.files, entry.directories) {
-			return true
+		// was readable and non-empty. Fail closed immediately on invalid delegates
+		// without probing f.fs, and never re-read f.fs's directory entries here.
+		switch classifyBaseDirectoryEntries(f.fs, path) {
+		case baseDirEntriesInvalid:
+			return false
+		case baseDirEntriesComplete:
+			if hasNonSortedOverlayEntry(entries, entry.files, entry.directories) {
+				return true
+			}
 		}
 		return !f.fs.DirectoryExists(path)
 	}
@@ -247,10 +252,15 @@ func (f *OverlayVFS) directoryEntriesComplete(path tspath.RootedDirectoryPath, e
 	}
 	// When the underlying filesystem cannot itself produce partial non-empty
 	// listings, any entry not supplied by this overlay proves the base listing
-	// was readable and non-empty. Never re-read f.fs here: a fresh listing
-	// could observe a different filesystem state than pre-fetched entries.
-	if !mayHavePartialDirectoryEntries(f.fs, path) && hasNonOverlayEntry(entries, files, directories) {
-		return true
+	// was readable and non-empty. Fail closed immediately on invalid delegates
+	// without probing f.fs, and never re-read f.fs's directory entries here.
+	switch classifyBaseDirectoryEntries(f.fs, path) {
+	case baseDirEntriesInvalid:
+		return false
+	case baseDirEntriesComplete:
+		if hasNonOverlayEntry(entries, files, directories) {
+			return true
+		}
 	}
 	return !f.fs.DirectoryExists(path)
 }

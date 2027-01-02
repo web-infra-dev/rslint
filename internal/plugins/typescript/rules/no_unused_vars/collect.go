@@ -296,8 +296,27 @@ func hasOverridingExportStatement(statements []*ast.Node) bool {
 	return false
 }
 
+func hasAnyUnusedJSXCandidate(manager *scope.Manager, collected *collectedVariables, hasNonGlobalScope bool) bool {
+	if typescriptutil.HasUnusedVariable(collected.CollectedVariables, false) {
+		return true
+	}
+	var globalVarScope *scope.Scope
+	if !hasNonGlobalScope {
+		globalVarScope = manager.Global
+	}
+	for name, refs := range collected.unresolvedByName {
+		if hasTrackableUnusedInlineGlobal(manager, collected, name, hasNonGlobalScope) &&
+			!typescriptutil.HasInlineGlobalReadUse(refs, globalVarScope) {
+			return true
+		}
+	}
+	return false
+}
+
 func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected *collectedVariables, hasNonGlobalScope bool) {
-	if !utils.SourceFileMayHaveJSXInContext(ctx) {
+	if !utils.SourceFileMayHaveJSXInContext(ctx) ||
+		!hasAnyUnusedJSXCandidate(manager, collected, hasNonGlobalScope) ||
+		!typescriptutil.FileContainsJSXNode(ctx.SourceFile) {
 		return
 	}
 

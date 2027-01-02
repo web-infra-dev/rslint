@@ -780,6 +780,12 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 		rootedDir := tspath.RootedDirectoryPathFromAbsolute("/repo/pkg")
 		sampleEntries := vfs.Entries{Files: []string{"a.ts"}}
 
+		if DirectoryEntriesComplete(nil, rootedDir, sampleEntries) {
+			t.Fatal("untyped nil FS must report incomplete")
+		}
+		if mayHavePartialDirectoryEntries(nil, rootedDir) {
+			t.Fatal("untyped nil FS must report non-partial")
+		}
 		if DirectoryEntriesComplete(nilOverlay, rootedDir, sampleEntries) {
 			t.Fatal("typed-nil *OverlayVFS must report incomplete")
 		}
@@ -890,8 +896,9 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 			t.Fatalf("SourceSnapshotIdentity(wrapper over nil slice) = %T, want nil", got)
 		}
 
-		// SourceSnapshotFSProvider returning nil, typed-nil, or self fails closed
-		// for DirectoryEntriesComplete and mayHavePartialDirectoryEntries.
+		// SourceSnapshotFSProvider and DirectoryEntriesCompletenessProvider returning
+		// nil, typed-nil, or self fail closed for DirectoryEntriesComplete and
+		// mayHavePartialDirectoryEntries.
 		for _, tc := range []struct {
 			name string
 			fsys vfs.FS
@@ -900,6 +907,9 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 			{"typed-nil pointer inner", &snapshotProviderFS{FS: osvfs.FS(), inner: nilOverlay}},
 			{"typed-nil slice inner", &snapshotProviderFS{FS: osvfs.FS(), inner: nilSliceFS}},
 			{"self-cyclic snapshot provider", selfSnap},
+			{"completeness provider untyped nil next", &completenessProviderTestFS{FS: osvfs.FS(), next: nil, delegate: true}},
+			{"completeness provider typed-nil pointer next", &completenessProviderTestFS{FS: osvfs.FS(), next: nilOverlay, delegate: true}},
+			{"completeness provider typed-nil slice next", &completenessProviderTestFS{FS: osvfs.FS(), next: nilSliceFS, delegate: true}},
 		} {
 			if DirectoryEntriesComplete(tc.fsys, rootedDir, sampleEntries) {
 				t.Fatalf("%s: DirectoryEntriesComplete = true, want false (fail closed)", tc.name)

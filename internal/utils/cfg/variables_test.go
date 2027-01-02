@@ -1593,6 +1593,49 @@ func TestDeadWritesFromBinderPreconditionFastFail(t *testing.T) {
 	})
 }
 
+func TestEmitOptionsResolveClassEmitLazy(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		source    string
+		wantCalls int
+	}{
+		{
+			name:      "plain class and uninitialized static field",
+			source:    `class C { static x: number; run() { let v = 1; v = 2; return v; } }`,
+			wantCalls: 0,
+		},
+		{
+			name:      "decorated class resolves once",
+			source:    `declare function dec(v: any): any; @dec class C { static a = 1; static b = 2; }`,
+			wantCalls: 1,
+		},
+		{
+			name:      "static field initializer resolves once across classes",
+			source:    `try { class C { static a = 1; } class D { static b = 2; } } catch {}`,
+			wantCalls: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/lazy_emit.ts", PathKey: "/lazy_emit.ts"}, tc.source, core.ScriptKindTS)
+			binder.BindSourceFile(sf)
+			calls := 0
+			BuildDataflow(sf.AsNode(), Hooks{}, DataflowOptions{
+				Emit: EmitOptions{
+					ResolveClassEmit: func() (bool, bool) {
+						calls++
+						return true, false
+					},
+				},
+			})
+			if calls != tc.wantCalls {
+				t.Fatalf("ResolveClassEmit calls = %d, want %d", calls, tc.wantCalls)
+			}
+		})
+	}
+}
+
 func BenchmarkDeadWritesFromBinderFastFail(b *testing.B) {
 	var sb strings.Builder
 	sb.WriteString("function large(x: number) {\n")

@@ -374,7 +374,7 @@ func getAccessibleEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath) 
 }
 
 func directoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entries vfs.Entries) bool {
-	if !hasDirectoryEntries(entries) {
+	if IsNilFS(fsys) || !hasDirectoryEntries(entries) {
 		return false
 	}
 	for depth := 0; fsys != nil; depth++ {
@@ -392,7 +392,7 @@ func directoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entr
 			if !delegate {
 				return true
 			}
-			if SameComparableFS(next, fsys) {
+			if IsNilFS(next) || SameComparableFS(next, fsys) {
 				return false
 			}
 			fsys = next
@@ -417,46 +417,58 @@ func directoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entr
 		}
 		return true
 	}
-	return true
+	return false
 }
 
-func mayHavePartialDirectoryEntries(fsys vfs.FS, path tspath.RootedDirectoryPath) bool {
+type baseDirectoryEntriesState uint8
+
+const (
+	baseDirEntriesComplete baseDirectoryEntriesState = iota
+	baseDirEntriesMayBePartial
+	baseDirEntriesInvalid
+)
+
+func classifyBaseDirectoryEntries(fsys vfs.FS, path tspath.RootedDirectoryPath) baseDirectoryEntriesState {
 	for depth := 0; fsys != nil; depth++ {
 		if IsNilFS(fsys) {
-			return false
+			return baseDirEntriesComplete
 		}
 		if depth >= MaxOverlayUnwrapDepth {
-			return true
+			return baseDirEntriesInvalid
 		}
 		if _, ok := fsys.(*OverlayVFS); ok {
-			return true
+			return baseDirEntriesMayBePartial
 		}
 		if provider, ok := fsys.(DirectoryEntriesCompletenessProvider); ok {
 			next, delegate := provider.DirectoryEntriesCompletenessBase(path)
 			if !delegate {
-				return false
+				return baseDirEntriesComplete
 			}
-			if SameComparableFS(next, fsys) {
-				return true
+			if IsNilFS(next) || SameComparableFS(next, fsys) {
+				return baseDirEntriesInvalid
 			}
 			fsys = next
 			continue
 		}
 		if _, ok := fsys.(directoryEntriesCompletenessFS); ok {
-			return true
+			return baseDirEntriesMayBePartial
 		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
 			next := provider.SourceSnapshotFS()
 			if IsNilFS(next) || SameComparableFS(next, fsys) {
-				return true
+				return baseDirEntriesInvalid
 			}
 			fsys = next
 			continue
 		}
 		if _, ok := fsys.(AccessibleDirectoryEntriesFS); ok {
-			return true
+			return baseDirEntriesMayBePartial
 		}
-		return false
+		return baseDirEntriesComplete
 	}
-	return false
+	return baseDirEntriesComplete
+}
+
+func mayHavePartialDirectoryEntries(fsys vfs.FS, path tspath.RootedDirectoryPath) bool {
+	return classifyBaseDirectoryEntries(fsys, path) != baseDirEntriesComplete
 }

@@ -3803,4 +3803,7 @@ func TestImportResolverAndResolveTypeScriptDirectoryScopedCaching(t *testing.T) 
 	if p, ok, errMsg := impA.ResolveNameWithFS(emptyFS, "./helper", firstSpec(ctxA, 1)); ok || p != "" || errMsg != "" {
 		t.Fatalf("ResolveNameWithFS(emptyFS) leaked cached result: (%q, %v, %q)", p, ok, errMsg)
 	}
+	if got := realContainingFileWithFS(nil, "/src/a.ts"); got != "/src/a.ts" {
+		t.Fatalf("realContainingFileWithFS(nil, /src/a.ts) = %q, want /src/a.ts", got)
+	}
 }
