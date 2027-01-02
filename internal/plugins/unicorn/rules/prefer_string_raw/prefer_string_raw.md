@@ -37,6 +37,9 @@ change when JavaScript converts those substitutions to strings.
 
 ## Differences from upstream
 
+- Inline snapshots remain literals even with property matchers, messages,
+  `.resolves`, `.rejects`, or `toThrowErrorMatchingInlineSnapshot`, so snapshot
+  updaters can replace them in place.
 - In JavaScript files, `--fix` can convert `const path = 'C:\\temp'` even in a
   project that also checks TypeScript. ESLint can offer an editor suggestion
   for the same conversion.

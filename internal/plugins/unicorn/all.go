@@ -148,6 +148,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_spread"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_match_all"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_raw"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_repeat"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_slice"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_starts_ends_with"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_trim_start_end"
@@ -315,6 +316,7 @@ func GetAllRules() []rule.Rule {
 		prefer_spread.PreferSpreadRule,
 		prefer_string_match_all.PreferStringMatchAllRule,
 		prefer_string_raw.PreferStringRawRule,
+		prefer_string_repeat.PreferStringRepeatRule,
 		prefer_string_slice.PreferStringSliceRule,
 		prefer_string_starts_ends_with.PreferStringStartsEndsWithRule,
 		prefer_string_trim_start_end.PreferStringTrimStartEndRule,
