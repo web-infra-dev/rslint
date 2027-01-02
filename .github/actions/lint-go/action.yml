@@ -114,7 +114,7 @@ runs:
     - name: Restore golangci-lint cache (github-hosted)
       id: restore-cache-gh
       if: steps.selection.outputs.mode != 'skip' && runner.environment == 'github-hosted'
-      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.env.outputs.cache-dir }}
         key: golangci-lint-2-${{ runner.os }}-go${{ inputs.go-version }}-${{ inputs.golangci-lint-version }}-export-only-${{ steps.selection.outputs.tsgo-commit }}-${{ hashFiles('.golangci.yml', 'go.mod', 'go.sum', 'go.work', 'go.work.sum', 'shim/**', 'typescript-go/tsc/go.sum') }}-${{ github.sha }}
@@ -161,7 +161,7 @@ runs:
         steps.restore-cache-gh.outputs.cache-hit != 'true' &&
         steps.restore-cache-gh.outputs.cache-primary-key != ''
       continue-on-error: true
-      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.env.outputs.cache-dir }}
         key: ${{ steps.restore-cache-gh.outputs.cache-primary-key }}
