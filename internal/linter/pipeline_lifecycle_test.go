@@ -27,6 +27,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 
 	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/program/checkerpool"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -4928,7 +4929,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 											cfg,
 											host,
 											false,
-											program.NewReclaimableCheckerPoolFactory(1, []string{typedPath}),
+											checkerpool.NewReclaimableCheckerPoolFactory(1, []string{typedPath}),
 										)
 										if poolErr != nil {
 											return Generation{}, nil, poolErr
@@ -5150,7 +5151,7 @@ func TestPipelineReclaimablePoolShrinksTypedPluginCheckersAndUnblocksBudget(t *t
 					cfg,
 					host,
 					false,
-					program.NewReclaimableCheckerPoolFactory(len(firstNames), firstNames),
+					checkerpool.NewReclaimableCheckerPoolFactory(len(firstNames), firstNames),
 				)
 				if err != nil {
 					return Generation{}, nil, err
@@ -5363,7 +5364,7 @@ func TestPipelineSingleLoadReclaimablePoolShrinksCheckersBeforeTypedPlugin(t *te
 				cfg,
 				host,
 				false,
-				program.NewReclaimableCheckerPoolFactory(len(names), names),
+				checkerpool.NewReclaimableCheckerPoolFactory(len(names), names),
 			)
 			if err != nil {
 				return Generation{}, nil, err
@@ -5502,7 +5503,7 @@ func TestPipelineReclaimablePoolSharedASTsPreserveExactTypedPluginReservation(t 
 			cfg,
 			host,
 			false,
-			program.NewReclaimableCheckerPoolFactory(1, roots[:1]),
+			checkerpool.NewReclaimableCheckerPoolFactory(1, roots[:1]),
 		)
 		if poolErr != nil {
 			return nil, poolErr
@@ -5921,7 +5922,7 @@ func TestRunLinterFullProgramPoolDistributesNativeRulesAcrossAllCheckers(t *test
 				cfg := testLinterParsedCommandLine(opts, names, host)
 				var factory func(*compiler.Program) compiler.CheckerPool
 				if useFullProgramPool {
-					factory = program.NewFullProgramReclaimableCheckerPoolFactory(len(names))
+					factory = checkerpool.NewFullProgramReclaimableCheckerPoolFactory(len(names))
 				}
 				raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, factory)
 				if err != nil {
@@ -6082,7 +6083,7 @@ func TestRunLinterFullProgramPoolDistributesNativeRulesAcrossAllCheckers(t *test
 					cfg,
 					host,
 					false,
-					program.NewFullProgramReclaimableCheckerPoolFactory(len(roots)),
+					checkerpool.NewFullProgramReclaimableCheckerPoolFactory(len(roots)),
 				)
 				if err != nil {
 					t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
@@ -6581,7 +6582,7 @@ func TestPipelinePureNativeOneShotReclaimsCompletedShardCheckerBeforeSlowShardFi
 				cfg,
 				host,
 				false,
-				program.NewRightSizedCheckerPoolFactory(len(names), names, allowShrink),
+				checkerpool.NewRightSizedCheckerPoolFactory(len(names), names, allowShrink),
 			)
 			if err != nil {
 				t.Fatalf("CreateProgram: %v", err)
@@ -6743,7 +6744,7 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 			effectiveBudget = effectiveLimit.Bytes / 4
 		}
 
-		var sharedMemCache program.MemoryLimitCache
+		var sharedMemCache checkerpool.MemoryLimitCache
 		sharedMemCache.SetConcurrentPrograms(2)
 
 		releaseShards := make(chan struct{})
@@ -6817,7 +6818,7 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 				}
 			}
 			targets := roots[:spec.targetCount]
-			plannedInitialCheckers := program.PlannedCheckerCountWithMemoryCache(
+			plannedInitialCheckers := checkerpool.PlannedCheckerCountWithMemoryCache(
 				false,
 				spec.targetCount,
 				spec.rootCount,
@@ -6842,7 +6843,7 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 						cfg,
 						host,
 						false,
-						program.NewRightSizedCheckerPoolFactoryWithMemoryCache(len(targets), targets, true, &sharedMemCache),
+						checkerpool.NewRightSizedCheckerPoolFactoryWithMemoryCache(len(targets), targets, true, &sharedMemCache),
 					)
 					if err != nil {
 						return Generation{}, nil, err
@@ -7009,9 +7010,9 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 		}
 		baseFiles[tspath.ResolvePath(sharedRoot, "node_modules/lib/package.json")] = `{"name":"lib","version":"1.0.0"}`
 
-		var sharedMemCache program.MemoryLimitCache
+		var sharedMemCache checkerpool.MemoryLimitCache
 		sharedMemCache.SetConcurrentPrograms(2)
-		plannedCheckers := program.PlannedCheckerCountWithMemoryCache(false, roots, roots, nil, &sharedMemCache)
+		plannedCheckers := checkerpool.PlannedCheckerCountWithMemoryCache(false, roots, roots, nil, &sharedMemCache)
 
 		perCheckerCost := perCheckerBytes(graphFiles) // 32 MiB + 5,888 × 48 KiB = 308 MiB
 		if got := perCheckerCost >> 20; got != 308 {
@@ -7058,7 +7059,7 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 						cfg,
 						host,
 						false,
-						program.NewRightSizedCheckerPoolFactoryWithMemoryCache(roots, pkgRoots, true, &sharedMemCache),
+						checkerpool.NewRightSizedCheckerPoolFactoryWithMemoryCache(roots, pkgRoots, true, &sharedMemCache),
 					)
 					if err != nil {
 						return Generation{}, nil, err
@@ -7206,7 +7207,7 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 						cfg,
 						host,
 						false,
-						program.NewRightSizedCheckerPoolFactory(roots, rootPaths, true),
+						checkerpool.NewRightSizedCheckerPoolFactory(roots, rootPaths, true),
 					)
 					if err != nil {
 						return Generation{}, nil, err
@@ -7312,7 +7313,7 @@ func TestPipelineAutofixReclaimsShardCheckersAndPreservesMultiRoundAndTypeCheck(
 				cfg,
 				host,
 				false,
-				program.NewRightSizedCheckerPoolFactory(len(names), names, true),
+				checkerpool.NewRightSizedCheckerPoolFactory(len(names), names, true),
 			)
 			if err != nil {
 				return Generation{}, nil, err
@@ -7496,7 +7497,7 @@ func TestPipelineAutofixReclaimsShardCheckersAndPreservesMultiRoundAndTypeCheck(
 				cfg,
 				host,
 				false,
-				program.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(len(names), true, nil),
+				checkerpool.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(len(names), true, nil),
 			)
 			if err != nil {
 				return Generation{}, nil, err
@@ -7617,7 +7618,7 @@ func TestPipelineAutofixReclaimsShardCheckersAndPreservesMultiRoundAndTypeCheck(
 						cfg,
 						host,
 						false,
-						program.NewReclaimableCheckerPoolFactory(len(names), names),
+						checkerpool.NewReclaimableCheckerPoolFactory(len(names), names),
 					)
 					if err != nil {
 						return Generation{}, nil, err

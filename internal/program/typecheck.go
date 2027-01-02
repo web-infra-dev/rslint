@@ -55,7 +55,7 @@ func collectNoEmitDiagnostics(ctx context.Context, b *compilerBackend, maxWorker
 	}
 
 	if !raw.SingleThreaded() {
-		if pool, ok := raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+		if pool, ok := raw.GetCheckerPool().(ReclaimableCheckerPool); ok {
 			pool.PrewarmNoEmitCheckers(ctx, limit)
 		}
 	}

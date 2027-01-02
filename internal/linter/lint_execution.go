@@ -16,6 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/program/budget"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -837,7 +838,7 @@ func programCheckerHint(source *program.Program) int {
 const (
 	// maxAdmittedPrograms is the baseline concurrent-Program cap for standard
 	// 8 GiB / unknown-memory hosts. computeProgramSchedulingLimits delegates to
-	// program.MaxConcurrentProgramsForResources to scale down to 2 on constrained
+	// budget.MaxConcurrentProgramsForResources to scale down to 2 on constrained
 	// containers (<= 4 GiB) and grow smoothly on higher-RAM multi-core hosts.
 	maxAdmittedPrograms = 4
 
@@ -1294,7 +1295,7 @@ func (a *programAdmission) removeRetainedASTLocked(sf *ast.SourceFile) {
 func newProgramAdmission(limit int, maxPrograms int, memBudget int) *programAdmission {
 	var checkerBudget uint64
 	if memBudget > 0 {
-		checkerBudget = program.CheckerMemoryBudgetBytes(hostMemoryLimit())
+		checkerBudget = budget.CheckerMemoryBudgetBytes(hostMemoryLimit())
 	}
 	return newProgramAdmissionWithCheckerBudget(limit, maxPrograms, memBudget, checkerBudget)
 }
@@ -1522,7 +1523,7 @@ func (a *programAdmission) onUnitReleasedLocked(
 func newProgramAdmissionWithBuildCap(limit int, maxPrograms int, maxBuilding int, memBudget int) *programAdmission {
 	var checkerBudget uint64
 	if memBudget > 0 {
-		checkerBudget = program.CheckerMemoryBudgetBytes(hostMemoryLimit())
+		checkerBudget = budget.CheckerMemoryBudgetBytes(hostMemoryLimit())
 	}
 	return newProgramAdmissionWithBuildCapAndCheckerBudget(limit, maxPrograms, maxBuilding, memBudget, checkerBudget)
 }

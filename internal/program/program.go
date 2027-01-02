@@ -1245,16 +1245,16 @@ func (b *compilerBackend) noEmitDiagnostics(ctx context.Context, maxWorkers int)
 	return collectNoEmitDiagnostics(ctx, b, maxWorkers)
 }
 func (b *compilerBackend) hasReclaimableCheckerPool() bool {
-	_, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool)
+	_, ok := b.raw.GetCheckerPool().(ReclaimableCheckerPool)
 	return ok
 }
 func (b *compilerBackend) configureReclaimableTargets(targetCount int, targetPaths []string) {
-	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+	if pool, ok := b.raw.GetCheckerPool().(ReclaimableCheckerPool); ok {
 		pool.ConfigureBoundTargets(targetCount, targetPaths)
 	}
 }
 func (b *compilerBackend) configuredCheckerCount() int {
-	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+	if pool, ok := b.raw.GetCheckerPool().(ReclaimableCheckerPool); ok {
 		return pool.CheckerCount()
 	}
 	if b.raw.SingleThreaded() {
@@ -1263,27 +1263,27 @@ func (b *compilerBackend) configuredCheckerCount() int {
 	if configured := b.raw.Options().Checkers; configured != nil {
 		return max(1, *configured)
 	}
-	return defaultMaxCheckers
+	return DefaultMaxCheckers
 }
 func (b *compilerBackend) checkerSlotForFile(file *ast.SourceFile) (int, bool) {
-	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+	if pool, ok := b.raw.GetCheckerPool().(ReclaimableCheckerPool); ok {
 		return pool.CheckerSlotForFile(file), true
 	}
 	return 0, false
 }
 func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) (int, int) {
-	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+	if pool, ok := b.raw.GetCheckerPool().(ReclaimableCheckerPool); ok {
 		return pool.ShrinkToAnchor(anchor)
 	}
 	return 0, 0
 }
 func (b *compilerBackend) enableNativeShardReclamation() {
-	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+	if pool, ok := b.raw.GetCheckerPool().(ReclaimableCheckerPool); ok {
 		pool.EnableNativeShardReclamation()
 	}
 }
 func (b *compilerBackend) reclaimNativeShardChecker(file *ast.SourceFile) bool {
-	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+	if pool, ok := b.raw.GetCheckerPool().(ReclaimableCheckerPool); ok {
 		return pool.ReclaimShardChecker(file)
 	}
 	return false

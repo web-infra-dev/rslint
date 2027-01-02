@@ -24,6 +24,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/program"
+	programbudget "github.com/web-infra-dev/rslint/internal/program/budget"
+	"github.com/web-infra-dev/rslint/internal/program/checkerpool"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -2896,7 +2898,7 @@ func TestRunTypeCheckAcrossProgramsEnforcesCheckerMemoryBudget(t *testing.T) {
 		g.active.Add(-1)
 	}
 
-	buildProject := func(pkg string, parseCache *projectfs.ParseCache, memCache *program.MemoryLimitCache, gate *symmetricTypeCheckGate) (*program.Program, string) {
+	buildProject := func(pkg string, parseCache *projectfs.ParseCache, memCache *checkerpool.MemoryLimitCache, gate *symmetricTypeCheckGate) (*program.Program, string) {
 		entryPath := tspath.ResolvePath(sharedRoot, pkg+"/index.ts")
 		files := make(map[string]string, len(baseFiles)+2)
 		for k, v := range baseFiles {
@@ -2928,7 +2930,7 @@ func TestRunTypeCheckAcrossProgramsEnforcesCheckerMemoryBudget(t *testing.T) {
 			cfg,
 			host,
 			false,
-			program.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(1, false, memCache),
+			checkerpool.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(1, false, memCache),
 		)
 		if err != nil {
 			t.Fatalf("CreateProgram %s: %v", pkg, err)
@@ -2972,7 +2974,7 @@ func TestRunTypeCheckAcrossProgramsEnforcesCheckerMemoryBudget(t *testing.T) {
 
 	t.Run("type-check-only serializes concurrent type-check execution within 256 MiB budget", func(t *testing.T) {
 		parseCache := projectfs.NewWeakParseCache()
-		var memCache program.MemoryLimitCache
+		var memCache checkerpool.MemoryLimitCache
 		memCache.SetConcurrentPrograms(2)
 		gate := newGate()
 
@@ -3023,7 +3025,7 @@ func TestRunTypeCheckAcrossProgramsEnforcesCheckerMemoryBudget(t *testing.T) {
 	// serialized within the 256 MiB checker budget.
 	t.Run("autofix phased type-check serializes Phase-1 checker initialization within 256 MiB budget", func(t *testing.T) {
 		parseCache := projectfs.NewWeakParseCache()
-		var memCache program.MemoryLimitCache
+		var memCache checkerpool.MemoryLimitCache
 		memCache.SetConcurrentPrograms(2)
 		gate := newGate()
 
@@ -4619,7 +4621,7 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 				host := hostfs.CreateCompilerHost(root, fsys)
 				one := 1
 				cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &one}, names, host)
-				cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, program.NewRightSizedCheckerPoolFactory(1, names, true))
+				cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, checkerpool.NewRightSizedCheckerPoolFactory(1, names, true))
 				if err != nil {
 					return Generation{}, nil, err
 				}
@@ -4834,7 +4836,7 @@ func TestRunLinterLazyCheckerSlotGroupingAndConcurrentInit(t *testing.T) {
 			cfg,
 			host,
 			false,
-			program.NewReclaimableCheckerPoolFactory(len(names), names),
+			checkerpool.NewReclaimableCheckerPoolFactory(len(names), names),
 		)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
@@ -5068,7 +5070,7 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 			cfg,
 			host,
 			false,
-			program.NewReclaimableCheckerPoolFactory(len(names), names),
+			checkerpool.NewReclaimableCheckerPoolFactory(len(names), names),
 		)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
@@ -5256,7 +5258,7 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 		cfg,
 		host,
 		false,
-		program.NewReclaimableCheckerPoolFactory(len(names), names),
+		checkerpool.NewReclaimableCheckerPoolFactory(len(names), names),
 	)
 	if err != nil {
 		t.Fatalf("cold CreateProgram: %v", err)
@@ -5347,7 +5349,7 @@ func TestMultiProgramPreAdmissionDefersQueuedCheckerPartitioning(t *testing.T) {
 			cfg,
 			host,
 			false,
-			program.NewReclaimableCheckerPoolFactory(len(names), names),
+			checkerpool.NewReclaimableCheckerPoolFactory(len(names), names),
 		)
 		if err != nil {
 			t.Fatalf("CreateProgram %d: %v", pIdx, err)
@@ -5727,7 +5729,7 @@ func TestMultiProgramGenerationLoadWithOuterReservation(t *testing.T) {
 			cfg,
 			host,
 			false,
-			program.NewReclaimableCheckerPoolFactory(len(names), names),
+			checkerpool.NewReclaimableCheckerPoolFactory(len(names), names),
 		)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
@@ -5964,7 +5966,7 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 			cfg,
 			host,
 			false,
-			program.NewReclaimableCheckerPoolFactory(len(names), names),
+			checkerpool.NewReclaimableCheckerPoolFactory(len(names), names),
 		)
 		if err != nil {
 			t.Fatalf("CreateProgram %s: %v", root, err)
@@ -6607,7 +6609,7 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 				cfg,
 				host,
 				false,
-				program.NewRightSizedCheckerPoolFactory(len(names), names, allowShrink),
+				checkerpool.NewRightSizedCheckerPoolFactory(len(names), names, allowShrink),
 			)
 			if err != nil {
 				t.Fatalf("CreateProgram %s: %v", root, err)
@@ -6793,7 +6795,7 @@ func TestMultiProgramGenerationLoadRespectsBudgetsInRunPipeline(t *testing.T) {
 			}
 			prog := program.NewFromCompiler(raw)
 			per, count := program.EstimatedCheckerMemoryBytes(prog)
-			budget := program.CheckerMemoryBudgetBytes(hostMemoryLimit())
+			budget := programbudget.CheckerMemoryBudgetBytes(hostMemoryLimit())
 			if count != 1 || per == 0 || per >= budget || 2*per <= budget {
 				t.Fatalf("unexpected setup: per=%d count=%d budget=%d (want per < budget < 2*per)", per, count, budget)
 			}
@@ -8066,7 +8068,7 @@ func makeColdReclaimableTypedProgram(
 		cfg,
 		host,
 		false,
-		program.NewReclaimableCheckerPoolFactory(checkerCount, paths),
+		checkerpool.NewReclaimableCheckerPoolFactory(checkerCount, paths),
 	)
 	if err != nil {
 		t.Fatalf("CreateProgram(%s): %v", root, err)

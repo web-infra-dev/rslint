@@ -3,7 +3,7 @@ package linter
 import (
 	"math"
 
-	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/program/budget"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
@@ -20,7 +20,7 @@ var hostMemoryLimit = sysmem.EffectiveMemoryLimit
 func effectiveSchedulingLimitsWithCheckerBudget(gomaxprocs int) (memBudget int, maxPrograms int, checkerMemBudget uint64) {
 	limit := hostMemoryLimit()
 	memBudget, maxPrograms = computeProgramSchedulingLimits(limit, gomaxprocs)
-	return memBudget, maxPrograms, program.CheckerMemoryBudgetBytes(limit)
+	return memBudget, maxPrograms, budget.CheckerMemoryBudgetBytes(limit)
 }
 
 // computeProgramSchedulingLimits scales the resident Program memory budget and
@@ -30,7 +30,7 @@ func effectiveSchedulingLimitsWithCheckerBudget(gomaxprocs int) (memBudget int, 
 // higher-RAM hosts grow smoothly and concavely as 1,650 * sqrt(M / 8 GiB)
 // with no hardcoded upper tier.
 func computeProgramSchedulingLimits(limit sysmem.MemoryLimit, gomaxprocs int) (memBudget int, maxPrograms int) {
-	maxProgs := program.MaxConcurrentProgramsForResources(limit, gomaxprocs)
+	maxProgs := budget.MaxConcurrentProgramsForResources(limit, gomaxprocs)
 	switch {
 	case limit.UnresolvedConstraint || (limit.Known && limit.Bytes <= 4*gib):
 		return constrainedProgramMemoryBudget, maxProgs

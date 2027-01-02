@@ -43,6 +43,7 @@ import (
 	import_no_self_import "github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_self_import"
 	import_no_unresolved "github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_unresolved"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/program/checkerpool"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
@@ -3928,7 +3929,7 @@ func TestBalancedUnboundBatchingAndRightSizedFixPools(t *testing.T) {
 			t.Fatalf("BuildProjects(64 targets): len=%d err=%v", allSet.Len(), err)
 		}
 		prog := allSet.Programs()[0]
-		wantAll := lintprogram.PlannedCheckerCount(false, len(paths), len(paths), nil)
+		wantAll := checkerpool.PlannedCheckerCount(false, len(paths), len(paths), nil)
 		if got := prog.ConfiguredCheckerCount(); got != wantAll {
 			t.Fatalf("64-target RightSizeCheckerPools ConfiguredCheckerCount = %d, want %d", got, wantAll)
 		}

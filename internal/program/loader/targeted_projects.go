@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/program/checkerpool"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
@@ -87,7 +88,7 @@ type targetedProjectExecution struct {
 	singleThreaded     bool
 	useRightSizedPools bool
 	allowPoolShrink    bool
-	memCache           *lintprogram.MemoryLimitCache
+	memCache           *checkerpool.MemoryLimitCache
 	slots              []targetedProjectSlot
 }
 
@@ -229,7 +230,7 @@ func (execution *targetedProjectExecution) build(index int) error {
 		}
 		var poolFactory func(*compiler.Program) compiler.CheckerPool
 		if execution.useRightSizedPools {
-			poolFactory = lintprogram.NewRightSizedCheckerPoolFactoryWithMemoryCache(0, nil, execution.allowPoolShrink, execution.memCache)
+			poolFactory = checkerpool.NewRightSizedCheckerPoolFactoryWithMemoryCache(0, nil, execution.allowPoolShrink, execution.memCache)
 		}
 		slot.program, slot.buildErr = execution.session.context.createProjectProgramFromParsedConfigWithPool(
 			execution.singleThreaded,
@@ -490,7 +491,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 	execution.useRightSizedPools = useRightSizedPools
 	execution.allowPoolShrink = request.allowCheckerPoolShrink()
 	if useRightSizedPools || (!singleThreaded && len(plan.specs) > 1) {
-		execution.memCache = &lintprogram.MemoryLimitCache{}
+		execution.memCache = &checkerpool.MemoryLimitCache{}
 	}
 	hasCachedOwners := fallback != nil && fallback.hasOwners
 	if hasCachedOwners {

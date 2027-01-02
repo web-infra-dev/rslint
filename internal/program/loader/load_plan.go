@@ -17,6 +17,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/program/checkerpool"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
@@ -224,7 +225,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	snapshots := newOneShotSnapshotTracker(request.OneShot, s, cwd)
 	configuredLoads := 0
 	var specIndexByConfigPath map[tspath.PathKey]int
-	var memCache lintprogram.MemoryLimitCache
+	var memCache checkerpool.MemoryLimitCache
 	if !request.SingleThreaded && projectCount > 1 {
 		memCache.SetConcurrentPrograms(projectCount)
 	}
@@ -431,11 +432,11 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				// project roots do not inflate the pool's minimum demand; the
 				// factory counts actual checked files in raw.SourceFiles().
 				demand = max(demand, directRoots)
-				poolFactory = lintprogram.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(demand, request.allowCheckerPoolShrink(), &memCache)
+				poolFactory = checkerpool.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(demand, request.allowCheckerPoolShrink(), &memCache)
 			} else {
-				poolFactory = lintprogram.NewRightSizedCheckerPoolFactoryWithMemoryCache(0, nil, request.allowCheckerPoolShrink(), &memCache)
+				poolFactory = checkerpool.NewRightSizedCheckerPoolFactoryWithMemoryCache(0, nil, request.allowCheckerPoolShrink(), &memCache)
 			}
-			plannedCheckers = lintprogram.PlannedCheckerCountWithMemoryCache(
+			plannedCheckers = checkerpool.PlannedCheckerCountWithMemoryCache(
 				request.SingleThreaded,
 				demand,
 				rootFileCount,

@@ -114,6 +114,7 @@ func prohibitedPipelineDependency(importPath string) bool {
 		importPath == "io/fs" ||
 		importPath == "log" ||
 		importPath == "github.com/web-infra-dev/rslint/internal/output" ||
+		importPath == "github.com/web-infra-dev/rslint/internal/program/checkerpool" ||
 		importPath == "github.com/web-infra-dev/rslint/internal/program/loader" ||
 		strings.HasPrefix(importPath, "github.com/web-infra-dev/rslint/internal/api") ||
 		strings.HasPrefix(importPath, "github.com/web-infra-dev/rslint/internal/config") ||
