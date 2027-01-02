@@ -6,7 +6,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
@@ -345,7 +344,7 @@ func (s *Server) documentWorkspaceDirectory(file target.File, pathSpaces *config
 	// Share directory observations across candidates for this operation only.
 	fs := s.fs
 	if fs != nil {
-		fs = cachedvfs.From(fs)
+		fs = hostfs.CachedFS(fs)
 	}
 	directory := hostfs.DirectoryIdentity{LexicalPath: tspath.GetDirectoryPath(file.Path), CanonicalPath: file.CanonicalParentPath}
 	selected, depth := "", 0

@@ -3,12 +3,14 @@ package lsp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"weak"
@@ -25,6 +27,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
@@ -3857,4 +3860,2266 @@ func TestLSPProgramMemoryWeightMatchesNonDefaultLibraryCount(t *testing.T) {
 	if len(prog.GetSourceFiles()) <= 2 {
 		t.Fatalf("expected default library files in Program, got %d total source files", len(prog.GetSourceFiles()))
 	}
+}
+
+func TestLSPProgramMemoryWeightExternalDTS(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	pkgDir := filepath.Join(dir, "node_modules", "ext-pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"name":"ext-pkg","types":"index.d.ts"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var indexDTS strings.Builder
+	const externalFileCount = 16
+	for i := range externalFileCount {
+		name := "t" + strconv.Itoa(i)
+		if err := os.WriteFile(filepath.Join(pkgDir, name+".d.ts"), []byte("export declare const "+name+": number;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		indexDTS.WriteString("export * from './" + name + "';\n")
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "index.d.ts"), []byte(indexDTS.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tsconfig.json"), []byte(`{"compilerOptions":{"target":"es5","lib":["es5"],"moduleResolution":"bundler","types":[]},"files":["a.ts","b.d.ts"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.ts"), []byte("import { t0 } from 'ext-pkg';\nexport const a = t0;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.d.ts"), []byte("export declare const b: number;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fsys := hostfs.BundledFS(hostfs.CachedFS(osvfs.FS()))
+	host := hostfs.CreateCompilerHost(dir, fsys)
+	prog, err := hostfs.CreateProgram(true, fsys, dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	wrapped := lintprogram.NewFromCompiler(prog)
+	firstPartyCount := len(wrapped.FirstPartySourceFiles())
+	nonDefaultCount := len(wrapped.NonDefaultLibrarySourceFiles())
+	if firstPartyCount != 2 {
+		t.Fatalf("first-party source files = %d, want 2 (a.ts + root b.d.ts)", firstPartyCount)
+	}
+	if nonDefaultCount < firstPartyCount+externalFileCount+1 {
+		t.Fatalf("non-default-library source files = %d, want >= %d", nonDefaultCount, firstPartyCount+externalFileCount+1)
+	}
+	got := lspProgramMemoryWeight(prog)
+	if got <= lspProgramBaseWeight+firstPartyCount {
+		t.Fatalf("lspProgramMemoryWeight = %d, want > %d (external .d.ts files must carry positive fractional weight)", got, lspProgramBaseWeight+firstPartyCount)
+	}
+	if got >= lspProgramBaseWeight+nonDefaultCount {
+		t.Fatalf("lspProgramMemoryWeight = %d, want < %d (external .d.ts files must be weighted fractionally below 1.0/file)", got, lspProgramBaseWeight+nonDefaultCount)
+	}
+}
+
+func TestLSPPlainOSVFSLoadsBundledLibsWithoutDoubleWrap(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	srcPath := tspath.ResolvePath(dir, "src/index.ts")
+	if err := os.MkdirAll(filepath.Dir(srcPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const srcText = "export const nums: Array<number> = [1, 2, 3];\n"
+	if err := os.WriteFile(srcPath, []byte(srcText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := tspath.ResolvePath(dir, "tsconfig.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"compilerOptions":{"target":"es5","lib":["es5"],"types":[]},"include":["src/**/*.ts"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tgt := lspConfigTarget(srcPath, dir, osvfs.FS())
+	files := map[string]string{srcPath: srcText, tgt.CanonicalPath: srcText}
+	libPath := tspath.RootedFilePathFromNormalized(tspath.CombinePaths(bundled.LibPath().AsString(), "lib.es5.d.ts"))
+
+	for _, tc := range []struct {
+		name string
+		fsys vfs.FS
+	}{
+		{name: "cached overlay over plain osvfs", fsys: newCachedLintTargetOverlayFS(osvfs.FS(), files, tgt)},
+		{name: "frozen overlay over plain osvfs", fsys: newFrozenLintTargetOverlayFS(osvfs.FS(), files, tgt)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.fsys.FileExists(libPath) {
+				t.Fatalf("bundled lib %q not visible through %s", libPath, tc.name)
+			}
+			if content, ok := tc.fsys.ReadFile(libPath); !ok || content == "" {
+				t.Fatalf("failed to read bundled lib %q through %s", libPath, tc.name)
+			}
+			host := hostfs.CreateCompilerHost(dir, tc.fsys)
+			prog, err := hostfs.CreateProgram(true, tc.fsys, dir, "tsconfig.json", host)
+			if err != nil {
+				t.Fatalf("CreateProgram with %s: %v", tc.name, err)
+			}
+			hasDefaultLib := false
+			for _, sf := range prog.GetSourceFiles() {
+				if sf != nil && prog.IsSourceFileDefaultLibrary(sf.PathKey()) {
+					hasDefaultLib = true
+					break
+				}
+			}
+			if !hasDefaultLib {
+				t.Fatalf("expected default library source file in Program built via %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestLintProgramStoreBorrowedCachedByFSInvalidation(t *testing.T) {
+	type cachedExtKey struct{ path string }
+
+	readCachedExternal := func(prog *compiler.Program, path string) string {
+		wrapped := lintprogram.NewFromCompiler(prog)
+		return lintprogram.CachedByFS(wrapped, cachedExtKey{path: path}, func() string {
+			rooted := tspath.RootedFilePathFromAbsolute(path)
+			text, ok := prog.Host().FS().ReadFile(rooted)
+			if !ok {
+				return "<missing>"
+			}
+			return text
+		})
+	}
+
+	t.Run("external file read through tracker while borrowed then edited before finalize", func(t *testing.T) {
+		fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+		extPath := tspath.ResolvePath(fixture.server.cwd, "external.ts")
+		extURI := documentURIFromPath(extPath)
+		const v1 = "export const ext = 'v1';\n"
+		const v2 = "export const ext = 'v2';\n"
+		if err := os.WriteFile(extPath, []byte(v1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[extURI] = v1
+
+		first := fixture.load(t)
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+		if state == nil {
+			t.Fatal("expected resident Program")
+		}
+
+		// Borrow the resident Program.
+		loadBorrow, _, finalizeBorrow := fixture.request(fixture.sourceURI)
+		borrowed, _, err := loadBorrow(fixture.configPath)
+		if err != nil || borrowed != first || state.borrowers != 1 {
+			t.Fatalf("borrow failed: err=%v same=%v borrowers=%d", err, borrowed == first, state.borrowers)
+		}
+
+		// Read external.ts through the active borrower's tracker and cache it on
+		// cacheForCompiler(borrowed), while a second goroutine keeps reading
+		// concurrently through state.tracker to exercise -race.
+		readDone := make(chan string, 1)
+		stopReader := make(chan struct{})
+		var readerWG sync.WaitGroup
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			got := readCachedExternal(borrowed, extPath)
+			readDone <- got
+			otherPath := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(fixture.server.cwd, "concurrent-probe.ts"))
+			for {
+				select {
+				case <-stopReader:
+					return
+				default:
+					_, _ = borrowed.Host().FS().ReadFile(otherPath)
+				}
+			}
+		}()
+		if got := <-readDone; got != v1 {
+			close(stopReader)
+			readerWG.Wait()
+			t.Fatalf("initial CachedByFS = %q, want %q", got, v1)
+		}
+
+		// Edit external.ts while borrowers == 1 and tracker has NOT been drained.
+		fixture.server.documents[extURI] = v2
+		affected := fixture.store.DidChange(extURI, v2)
+		close(stopReader)
+		readerWG.Wait()
+
+		if _, stillResident := fixture.store.programs[key]; stillResident {
+			t.Fatal("borrowed Program was not evicted after editing an external file read via state.tracker")
+		}
+		if !slices.Contains(affected, fixture.sourceURI) {
+			t.Fatalf("affected owners = %v, want to include %s", affected, fixture.sourceURI)
+		}
+
+		finalizeBorrow()
+		if state.borrowers != 0 {
+			t.Fatalf("borrowers after finalize = %d, want 0", state.borrowers)
+		}
+
+		reloaded := fixture.load(t)
+		if reloaded == first {
+			t.Fatal("expected fresh Program after eviction")
+		}
+		if got := readCachedExternal(reloaded, extPath); got != v2 {
+			t.Fatalf("reloaded CachedByFS = %q, want %q", got, v2)
+		}
+	})
+
+	t.Run("late external read after applyContentUpdate while borrowed evicts on finalize", func(t *testing.T) {
+		fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+		extPath := tspath.ResolvePath(fixture.server.cwd, "late-external.ts")
+		extURI := documentURIFromPath(extPath)
+		const v1 = "export const late = 'v1';\n"
+		const v2 = "export const late = 'v2';\n"
+		if err := os.WriteFile(extPath, []byte(v1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[extURI] = v1
+
+		first := fixture.load(t)
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+		if state == nil {
+			t.Fatal("expected resident Program")
+		}
+
+		loadBorrow, _, finalizeBorrow := fixture.request(fixture.sourceURI)
+		borrowed, _, err := loadBorrow(fixture.configPath)
+		if err != nil || borrowed != first || state.borrowers != 1 {
+			t.Fatalf("borrow failed: err=%v same=%v borrowers=%d", err, borrowed == first, state.borrowers)
+		}
+
+		// Edit external.ts BEFORE the borrower reads it.
+		fixture.server.documents[extURI] = v2
+		_ = fixture.store.DidChange(extURI, v2)
+		if fixture.store.programs[key] != state {
+			t.Fatal("unread external file edit should not prematurely evict before finalize")
+		}
+		if len(state.pendingBorrowedUpdates) == 0 {
+			t.Fatal("expected non-evicting update while borrowed to be recorded on state")
+		}
+
+		// Now the borrower performs a late read from its frozen snapshot and
+		// caches stale v1 on cacheForCompiler(borrowed).
+		done := make(chan string, 1)
+		go func() {
+			done <- readCachedExternal(borrowed, extPath)
+		}()
+		if got := <-done; got != v1 {
+			t.Fatalf("frozen borrowed late read = %q, want %q", got, v1)
+		}
+
+		// Finalizing the last borrower drains state.tracker, matches the
+		// recorded update, evicts the resident Program, and clears pending state.
+		finalizeBorrow()
+		if _, stillResident := fixture.store.programs[key]; stillResident {
+			t.Fatal("finalize did not evict Program after late read of updated external file")
+		}
+		if len(state.pendingBorrowedUpdates) != 0 {
+			t.Fatalf("pendingBorrowedUpdates not cleared on finalize: %d", len(state.pendingBorrowedUpdates))
+		}
+
+		reloaded := fixture.load(t)
+		if reloaded == first {
+			t.Fatal("expected fresh Program after late-read eviction")
+		}
+		if got := readCachedExternal(reloaded, extPath); got != v2 {
+			t.Fatalf("reloaded CachedByFS = %q, want %q", got, v2)
+		}
+	})
+
+	t.Run("unrelated edit while borrowed clears pending list without false eviction", func(t *testing.T) {
+		fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+		unrelatedPath := tspath.ResolvePath(fixture.server.cwd, "unrelated.ts")
+		unrelatedURI := documentURIFromPath(unrelatedPath)
+		if err := os.WriteFile(unrelatedPath, []byte("export const u = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[unrelatedURI] = "export const u = 1;\n"
+
+		first := fixture.load(t)
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+
+		loadBorrow, _, finalizeBorrow := fixture.request(fixture.sourceURI)
+		borrowed, _, err := loadBorrow(fixture.configPath)
+		if err != nil || borrowed != first || state.borrowers != 1 {
+			t.Fatalf("borrow failed: err=%v borrowers=%d", err, state.borrowers)
+		}
+
+		fixture.server.documents[unrelatedURI] = "export const u = 2;\n"
+		_ = fixture.store.DidChange(unrelatedURI, "export const u = 2;\n")
+		finalizeBorrow()
+
+		if fixture.store.programs[key] != state {
+			t.Fatal("unrelated file edit while borrowed falsely evicted resident Program")
+		}
+		if len(state.pendingBorrowedUpdates) != 0 {
+			t.Fatalf("pendingBorrowedUpdates not cleared on finalize: %d", len(state.pendingBorrowedUpdates))
+		}
+	})
+
+	t.Run("failed directory lookup while borrowed followed by DidOpen evicts", func(t *testing.T) {
+		fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+		missingDir := tspath.ResolvePath(fixture.server.cwd, "gen-missing")
+		newFile := tspath.ResolvePath(missingDir, "helper.ts")
+		newURI := documentURIFromPath(newFile)
+
+		first := fixture.load(t)
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+
+		loadBorrow, _, finalizeBorrow := fixture.request(fixture.sourceURI)
+		borrowed, _, err := loadBorrow(fixture.configPath)
+		if err != nil || borrowed != first || state.borrowers != 1 {
+			t.Fatalf("borrow failed: err=%v borrowers=%d", err, state.borrowers)
+		}
+
+		// Record a failed DirectoryExists lookup directly on the active borrower's tracker.
+		if borrowed.Host().FS().DirectoryExists(tspath.RootedDirectoryPathFromAbsolute(missingDir)) {
+			t.Fatal("expected missingDir not to exist")
+		}
+		if err := os.MkdirAll(missingDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(newFile, []byte("export const h = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[newURI] = "export const h = 1;\n"
+		affected := fixture.store.DidOpen(newURI, "export const h = 1;\n", true)
+
+		if _, stillResident := fixture.store.programs[key]; stillResident {
+			t.Fatal("borrowed Program was not evicted when DidOpen satisfied tracker failed directory lookup")
+		}
+		if !slices.Contains(affected, fixture.sourceURI) {
+			t.Fatalf("affected owners = %v, want %s", affected, fixture.sourceURI)
+		}
+		finalizeBorrow()
+	})
+}
+
+func TestLintProgramStoreUTF8BOMHandling(t *testing.T) {
+	t.Run("unchanged open UTF-8 BOM document does not dirty or rebuild even when borrowed", func(t *testing.T) {
+		const bomSource = utils.BOM + "export const value = 1;\n"
+		fixture := newLintProgramStoreFixture(t, bomSource)
+
+		first := fixture.load(t)
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+		if state == nil || len(state.dirtyFiles) != 0 {
+			t.Fatalf("initial state dirtyFiles = %v, want empty", state.dirtyFiles)
+		}
+
+		// Unchanged DidChange with UTF-8 BOM must not dirty state or report affected owners.
+		if affected := fixture.store.DidChange(fixture.sourceURI, bomSource); len(affected) != 0 {
+			t.Fatalf("unchanged BOM DidChange affected = %v, want empty", affected)
+		}
+		if len(state.dirtyFiles) != 0 {
+			t.Fatalf("unchanged BOM DidChange dirtied state.dirtyFiles = %v", state.dirtyFiles)
+		}
+
+		// Reload with borrowers == 0 must reuse exact Program without UpdateProgram.
+		second := fixture.load(t)
+		if second != first || second.Host() != first.Host() {
+			t.Fatal("unchanged UTF-8 BOM document rebuilt or updated Program when unborrowed")
+		}
+
+		// Borrow resident Program, then load again while borrowers > 0.
+		loadBorrow, _, finalizeBorrow := fixture.request(fixture.sourceURI)
+		borrowed, _, err := loadBorrow(fixture.configPath)
+		if err != nil || borrowed != first || state.borrowers != 1 {
+			t.Fatalf("borrow failed: err=%v same=%v borrowers=%d", err, borrowed == first, state.borrowers)
+		}
+		loadConcurrent, _, finalizeConcurrent := fixture.request(fixture.sourceURI)
+		concurrent, _, err := loadConcurrent(fixture.configPath)
+		if err != nil || concurrent != first || state.borrowers != 2 || len(state.dirtyFiles) != 0 {
+			t.Fatalf("unchanged BOM document while borrowed rebuilt: err=%v same=%v borrowers=%d dirty=%v",
+				err, concurrent == first, state.borrowers, state.dirtyFiles)
+		}
+		finalizeConcurrent()
+		finalizeBorrow()
+	})
+
+	t.Run("BOM-only add and remove while borrowed refreshes visibility and node/hashbang", func(t *testing.T) {
+		const body = "#!/usr/bin/env node\nexport {};\n"
+		fixture := newLintProgramStoreFixture(t, body)
+
+		first := fixture.load(t)
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+
+		// Hold a borrow on the no-BOM Program.
+		loadBorrow, _, finalizeBorrow := fixture.request(fixture.sourceURI)
+		borrowed, _, err := loadBorrow(fixture.configPath)
+		if err != nil || borrowed != first || state.borrowers != 1 {
+			t.Fatalf("borrow failed: err=%v borrowers=%d", err, state.borrowers)
+		}
+
+		// Add BOM while borrowed: must report affected owner without dirtying AST.
+		const withBOM = utils.BOM + body
+		fixture.server.documents[fixture.sourceURI] = withBOM
+		affected := fixture.store.DidChange(fixture.sourceURI, withBOM)
+		if !slices.Contains(affected, fixture.sourceURI) {
+			t.Fatalf("BOM add affected owners = %v, want %s", affected, fixture.sourceURI)
+		}
+		if len(state.dirtyFiles) != 0 {
+			t.Fatalf("BOM-only add dirtied state.dirtyFiles = %v", state.dirtyFiles)
+		}
+
+		// Loading while borrowers > 0 must rebuild so the new request observes BOM=true
+		// without mutating the borrowed Program's frozen BOM=false view.
+		loadWithBOM, _, finalizeWithBOM := fixture.request(fixture.sourceURI)
+		rebuilt, _, err := loadWithBOM(fixture.configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rebuilt == first {
+			t.Fatal("BOM-only add while borrowed reused frozen no-BOM Program")
+		}
+		if utils.SourceHasBOM(borrowed.Host().FS(), fixture.sourcePath) {
+			t.Fatal("borrowed Program observed mutated BOM state")
+		}
+		if !utils.SourceHasBOM(rebuilt.Host().FS(), fixture.sourcePath) {
+			t.Fatal("rebuilt Program did not observe added editor BOM")
+		}
+		finalizeBorrow()
+
+		// Now hold a borrow on rebuilt (withBOM), remove BOM, and verify refresh.
+		fixture.server.documents[fixture.sourceURI] = body
+		affected = fixture.store.DidChange(fixture.sourceURI, body)
+		if !slices.Contains(affected, fixture.sourceURI) {
+			t.Fatalf("BOM remove affected owners = %v, want %s", affected, fixture.sourceURI)
+		}
+		loadNoBOM, _, finalizeNoBOM := fixture.request(fixture.sourceURI)
+		rebuiltNoBOM, _, err := loadNoBOM(fixture.configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rebuiltNoBOM == rebuilt {
+			t.Fatal("BOM-only remove while borrowed reused frozen BOM Program")
+		}
+		if utils.SourceHasBOM(rebuiltNoBOM.Host().FS(), fixture.sourcePath) {
+			t.Fatal("rebuilt Program still observed removed editor BOM")
+		}
+		finalizeWithBOM()
+		finalizeNoBOM()
+
+		// End-to-end node/hashbang check while an active borrow is held.
+		s, uri, outgoing := newPushDiagnosticsPluginFixture(t, body, config.RslintConfig{{
+			Plugins: []string{"node"},
+			Rules:   config.Rules{"node/hashbang": "error"},
+			LanguageOptions: &config.LanguageOptions{
+				ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./tsconfig.json"}},
+			},
+		}})
+		if err := os.WriteFile(tspath.ResolvePath(s.cwd, "package.json"), []byte(`{"bin":"src/index.ts"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.pushDiagnostics(context.Background(), uri); err != nil {
+			t.Fatal(err)
+		}
+		published := nextTestLSPMessage(t, outgoing).AsRequest().Params.(*lsproto.PublishDiagnosticsParams)
+		if len(published.Diagnostics) != 0 {
+			t.Fatalf("initial no-BOM diagnostics = %+v, want 0", published.Diagnostics)
+		}
+		// Hold a borrow on the resident Program while flipping BOM in the editor.
+		pinnedKey := s.lintPrograms.documentPrograms[uri]
+		pinnedState := s.lintPrograms.programs[pinnedKey]
+		if pinnedState == nil {
+			t.Fatal("expected resident Program after initial pushDiagnostics")
+		}
+		pinnedState.borrowers++
+		defer func() { pinnedState.borrowers-- }()
+
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(uri, 2, withBOM)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.pushDiagnostics(context.Background(), uri); err != nil {
+			t.Fatal(err)
+		}
+		published = nextTestLSPMessage(t, outgoing).AsRequest().Params.(*lsproto.PublishDiagnosticsParams)
+		if len(published.Diagnostics) != 1 || s.diagnostics[uri][0].Message.Id != "unexpectedBOM" {
+			t.Fatalf("BOM-added diagnostics while borrowed = %+v, want 1 unexpectedBOM", published.Diagnostics)
+		}
+	})
+
+	t.Run("DidClose on double-BOM document does not double-strip", func(t *testing.T) {
+		const doubleBOM = utils.BOM + utils.BOM + "export const value = 1;\n"
+		const singleBOM = utils.BOM + "export const value = 1;\n"
+		fixture := newLintProgramStoreFixture(t, doubleBOM)
+		otherPath := tspath.ResolvePath(filepath.Dir(fixture.sourcePath), "other.ts")
+		otherURI := documentURIFromPath(otherPath)
+		const otherText = "export const other = 2;\n"
+		if err := os.WriteFile(otherPath, []byte(otherText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[otherURI] = otherText
+
+		// Load both documents so the Program stays resident when sourceURI closes.
+		first := fixture.load(t)
+		loadOther, _, finalizeOther := fixture.request(otherURI)
+		if prog, _, err := loadOther(fixture.configPath); err != nil || prog != first {
+			t.Fatalf("load other.ts: err=%v same=%v", err, prog == first)
+		}
+		finalizeOther()
+
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+		sf := first.GetSourceFile(tspath.RootedFilePathFromAbsolute(fixture.sourcePath))
+		if sf == nil || sf.Text() != singleBOM {
+			t.Fatalf("parsed double-BOM SourceFile text = %q, want single-stripped %q", sf.Text(), singleBOM)
+		}
+
+		// Close unchanged double-BOM document: disk ReadFile strips one BOM
+		// (matching sf.Text()) and SourceHasBOM is true -> must NOT dirty state.
+		delete(fixture.server.documents, fixture.sourceURI)
+		affected := fixture.store.DidClose(fixture.sourceURI)
+		if len(affected) != 0 {
+			t.Fatalf("DidClose on unchanged double-BOM affected = %v, want empty", affected)
+		}
+		if len(state.dirtyFiles) != 0 {
+			t.Fatalf("DidClose on unchanged double-BOM dirtied state.dirtyFiles = %v", state.dirtyFiles)
+		}
+
+		// Now reopen with double BOM while disk only has single BOM, then close:
+		// reverting from double BOM (sf.Text() = singleBOM) to single BOM on disk
+		// (decoded text = no BOM) MUST dirty state.
+		if err := os.WriteFile(fixture.sourcePath, []byte(singleBOM), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[fixture.sourceURI] = doubleBOM
+		_ = fixture.store.DidOpen(fixture.sourceURI, doubleBOM, true)
+		_ = fixture.load(t)
+		state = fixture.store.programs[key]
+		delete(fixture.server.documents, fixture.sourceURI)
+		affected = fixture.store.DidClose(fixture.sourceURI)
+		if !slices.Contains(affected, otherURI) {
+			t.Fatalf("DidClose reverting double-BOM editor buffer to single-BOM disk affected = %v, want %s", affected, otherURI)
+		}
+		if len(state.dirtyFiles) != 1 {
+			t.Fatalf("DidClose reverting double-BOM to single-BOM dirtyFiles = %v, want 1", state.dirtyFiles)
+		}
+	})
+
+	t.Run("multi-file, closed-file, and edit-then-revert BOM flips while borrowed rebuild", func(t *testing.T) {
+		const indexBody = "export const index = 1;\n"
+		const otherBody = "#!/usr/bin/env node\nexport const other = 2;\n"
+		const otherWithBOM = utils.BOM + otherBody
+
+		t.Run("multi-file BOM flip while borrowed rebuilds for other target and clears on unborrowed reuse", func(t *testing.T) {
+			fixture := newLintProgramStoreFixture(t, indexBody)
+			otherPath := tspath.ResolvePath(filepath.Dir(fixture.sourcePath), "other.ts")
+			otherURI := documentURIFromPath(otherPath)
+			if err := os.WriteFile(otherPath, []byte(otherBody), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fixture.server.documents[otherURI] = otherBody
+
+			first := fixture.load(t)
+			key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+			state := fixture.store.programs[key]
+
+			loadBorrow, _, finalizeBorrow := fixture.request(fixture.sourceURI)
+			borrowed, _, err := loadBorrow(fixture.configPath)
+			if err != nil || borrowed != first || state.borrowers != 1 {
+				t.Fatalf("borrow failed: err=%v same=%v borrowers=%d", err, borrowed == first, state.borrowers)
+			}
+
+			// Flip BOM on other.ts while index.ts holds a borrow.
+			fixture.server.documents[otherURI] = otherWithBOM
+			affected := fixture.store.DidChange(otherURI, otherWithBOM)
+			if !slices.Contains(affected, fixture.sourceURI) {
+				t.Fatalf("other.ts BOM flip affected = %v, want %s", affected, fixture.sourceURI)
+			}
+			if len(state.dirtyFiles) != 0 {
+				t.Fatalf("other.ts BOM-only flip dirtied dirtyFiles = %v", state.dirtyFiles)
+			}
+			if len(state.bomDirtyFiles) != 1 {
+				t.Fatalf("other.ts BOM-only flip bomDirtyFiles = %d, want 1", len(state.bomDirtyFiles))
+			}
+
+			// Loading index.ts (whose own BOM did NOT flip) while borrowed must rebuild
+			// so rules/plugins observing other.ts see the new BOM without mutating borrowed.
+			loadIndex, _, finalizeIndex := fixture.request(fixture.sourceURI)
+			rebuilt, _, err := loadIndex(fixture.configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rebuilt == first {
+				t.Fatal("load while borrowed reused Program after sibling file BOM flip")
+			}
+			if utils.SourceHasBOM(borrowed.Host().FS(), otherPath) {
+				t.Fatal("borrowed Program observed mutated sibling BOM")
+			}
+			if !utils.SourceHasBOM(rebuilt.Host().FS(), otherPath) {
+				t.Fatal("rebuilt Program did not observe sibling BOM flip")
+			}
+			finalizeBorrow()
+			finalizeIndex()
+
+			// When unborrowed, a BOM flip records bomDirtyFiles, and the next load
+			// refreshes state.tracker.Inner and clears bomDirtyFiles in place.
+			newState := fixture.store.programs[key]
+			if newState == nil || newState.program != rebuilt {
+				t.Fatal("expected rebuilt Program to be resident")
+			}
+			fixture.server.documents[otherURI] = otherBody
+			_ = fixture.store.DidChange(otherURI, otherBody)
+			if len(newState.bomDirtyFiles) != 1 {
+				t.Fatalf("unborrowed BOM flip bomDirtyFiles = %d, want 1", len(newState.bomDirtyFiles))
+			}
+			reused := fixture.load(t)
+			if reused != rebuilt {
+				t.Fatal("unborrowed BOM-only flip unexpectedly rebuilt Program")
+			}
+			if len(newState.bomDirtyFiles) != 0 {
+				t.Fatalf("unborrowed reuse did not clear bomDirtyFiles: %d", len(newState.bomDirtyFiles))
+			}
+			if utils.SourceHasBOM(reused.Host().FS(), otherPath) {
+				t.Fatal("unborrowed reuse retained stale sibling BOM")
+			}
+		})
+
+		t.Run("closed-file BOM flip while borrowed rebuilds", func(t *testing.T) {
+			fixture := newLintProgramStoreFixture(t, indexBody)
+			otherPath := tspath.ResolvePath(filepath.Dir(fixture.sourcePath), "other.ts")
+			otherURI := documentURIFromPath(otherPath)
+			// Disk has BOM, open editor buffer has no BOM.
+			if err := os.WriteFile(otherPath, []byte(otherWithBOM), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fixture.server.documents[otherURI] = otherBody
+
+			first := fixture.load(t)
+			key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+			state := fixture.store.programs[key]
+			if utils.SourceHasBOM(first.Host().FS(), otherPath) {
+				t.Fatal("initial Program should observe no-BOM editor overlay for other.ts")
+			}
+
+			loadBorrow, _, finalizeBorrow := fixture.request(fixture.sourceURI)
+			borrowed, _, err := loadBorrow(fixture.configPath)
+			if err != nil || borrowed != first || state.borrowers != 1 {
+				t.Fatalf("borrow failed: err=%v same=%v borrowers=%d", err, borrowed == first, state.borrowers)
+			}
+
+			// Close other.ts so its effective content reverts to disk (same text, BOM=true).
+			delete(fixture.server.documents, otherURI)
+			affected := fixture.store.DidClose(otherURI)
+			if !slices.Contains(affected, fixture.sourceURI) {
+				t.Fatalf("DidClose BOM flip affected = %v, want %s", affected, fixture.sourceURI)
+			}
+			if len(state.dirtyFiles) != 0 || len(state.bomDirtyFiles) != 1 {
+				t.Fatalf("DidClose BOM flip dirtyFiles=%d bomDirtyFiles=%d, want 0 and 1", len(state.dirtyFiles), len(state.bomDirtyFiles))
+			}
+
+			loadOtherClosed, _, finalizeOtherClosed := fixture.request(otherURI)
+			rebuilt, _, err := loadOtherClosed(fixture.configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rebuilt == first {
+				t.Fatal("load while borrowed reused Program after closed-file BOM flip")
+			}
+			if utils.SourceHasBOM(borrowed.Host().FS(), otherPath) {
+				t.Fatal("borrowed Program observed mutated BOM after DidClose")
+			}
+			if !utils.SourceHasBOM(rebuilt.Host().FS(), otherPath) {
+				t.Fatal("rebuilt Program did not observe disk BOM after DidClose")
+			}
+			finalizeBorrow()
+			finalizeOtherClosed()
+		})
+
+		t.Run("edit-then-revert with BOM flip while borrowed rebuilds", func(t *testing.T) {
+			fixture := newLintProgramStoreFixture(t, indexBody)
+			otherPath := tspath.ResolvePath(filepath.Dir(fixture.sourcePath), "other.ts")
+			otherURI := documentURIFromPath(otherPath)
+			if err := os.WriteFile(otherPath, []byte(otherBody), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fixture.server.documents[otherURI] = otherBody
+
+			first := fixture.load(t)
+			key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+			state := fixture.store.programs[key]
+
+			loadBorrow, _, finalizeBorrow := fixture.request(fixture.sourceURI)
+			borrowed, _, err := loadBorrow(fixture.configPath)
+			if err != nil || borrowed != first || state.borrowers != 1 {
+				t.Fatalf("borrow failed: err=%v same=%v borrowers=%d", err, borrowed == first, state.borrowers)
+			}
+
+			// Edit text so other.ts enters dirtyFiles, then revert text while adding a BOM.
+			edited := otherBody + "// temporary edit\n"
+			fixture.server.documents[otherURI] = edited
+			_ = fixture.store.DidChange(otherURI, edited)
+			if len(state.dirtyFiles) != 1 || len(state.bomDirtyFiles) != 0 {
+				t.Fatalf("after text edit dirtyFiles=%d bomDirtyFiles=%d, want 1 and 0", len(state.dirtyFiles), len(state.bomDirtyFiles))
+			}
+
+			fixture.server.documents[otherURI] = otherWithBOM
+			affected := fixture.store.DidChange(otherURI, otherWithBOM)
+			if !slices.Contains(affected, fixture.sourceURI) {
+				t.Fatalf("edit-then-revert BOM flip affected = %v, want %s", affected, fixture.sourceURI)
+			}
+			if len(state.dirtyFiles) != 0 || len(state.bomDirtyFiles) != 1 {
+				t.Fatalf("after edit-then-revert with BOM flip dirtyFiles=%d bomDirtyFiles=%d, want 0 and 1", len(state.dirtyFiles), len(state.bomDirtyFiles))
+			}
+
+			loadIndex, _, finalizeIndex := fixture.request(fixture.sourceURI)
+			rebuilt, _, err := loadIndex(fixture.configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rebuilt == first {
+				t.Fatal("load while borrowed reused Program after edit-then-revert BOM flip")
+			}
+			if utils.SourceHasBOM(borrowed.Host().FS(), otherPath) {
+				t.Fatal("borrowed Program observed mutated BOM")
+			}
+			if !utils.SourceHasBOM(rebuilt.Host().FS(), otherPath) {
+				t.Fatal("rebuilt Program did not observe edit-then-revert BOM flip")
+			}
+			finalizeBorrow()
+			finalizeIndex()
+		})
+	})
+}
+
+type nonComparableValueFS struct {
+	vfs.FS
+	tags []string
+}
+
+func TestEventPathIdentityDetachFSWithNonComparableFS(t *testing.T) {
+	t.Parallel()
+
+	baseFS := nonComparableValueFS{FS: osvfs.FS(), tags: []string{"custom"}}
+	otherFS := nonComparableValueFS{FS: osvfs.FS(), tags: []string{"other"}}
+
+	id := newEventPathIdentity("/tmp/example.ts", baseFS)
+	detached := id.detachFS(baseFS)
+	if detached == nil {
+		t.Fatal("detachFS returned nil")
+	}
+	if _, ok := detached.fs.(nonComparableValueFS); !ok {
+		t.Fatalf("detachFS lost baseFS type: %T", detached.fs)
+	}
+	detachedOther := id.detachFS(otherFS)
+	if detachedOther == nil || detachedOther == id {
+		t.Fatalf("detachFS with distinct non-comparable FS must clone identity")
+	}
+}
+
+func TestLintProgramStoreUnownedFinalizePendingBorrowedUpdatesAndMetadataBound(t *testing.T) {
+	type cachedExtKey struct{ path string }
+
+	readCachedExternal := func(prog *compiler.Program, path string) string {
+		wrapped := lintprogram.NewFromCompiler(prog)
+		return lintprogram.CachedByFS(wrapped, cachedExtKey{path: path}, func() string {
+			rooted := tspath.RootedFilePathFromAbsolute(path)
+			text, ok := prog.Host().FS().ReadFile(rooted)
+			if !ok {
+				return "<missing>"
+			}
+			return text
+		})
+	}
+
+	t.Run("unowned finalize drains tracker and evicts poisoned state with pendingBorrowedUpdates", func(t *testing.T) {
+		fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+		extPath := tspath.ResolvePath(fixture.server.cwd, "unowned-ext.ts")
+		extURI := documentURIFromPath(extPath)
+		const v1 = "export const ext = 'v1';\n"
+		const v2 = "export const ext = 'v2';\n"
+		if err := os.WriteFile(extPath, []byte(v1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[extURI] = v1
+
+		first := fixture.load(t)
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+		if state == nil {
+			t.Fatal("expected resident Program")
+		}
+
+		// Borrow the resident Program.
+		loadBorrow, _, finalizeBorrow := fixture.request(fixture.sourceURI)
+		borrowed, _, err := loadBorrow(fixture.configPath)
+		if err != nil || borrowed != first || state.borrowers != 1 {
+			t.Fatalf("borrow failed: err=%v same=%v borrowers=%d", err, borrowed == first, state.borrowers)
+		}
+
+		// Edit external.ts while borrowed, then perform a late read that
+		// caches stale v1 on cacheForCompiler(borrowed).
+		fixture.server.documents[extURI] = v2
+		_ = fixture.store.DidChange(extURI, v2)
+		if got := readCachedExternal(borrowed, extPath); got != v1 {
+			t.Fatalf("frozen borrowed late read = %q, want %q", got, v1)
+		}
+
+		// Close the owning document before finalize so !updateOwner && !hasProgramOwner(usedKey).
+		// Also seed projectMetadata to verify matchedPending cleans it up.
+		fixture.store.projectMetadata[fixture.configPath] = cachedProjectMetadata{
+			metadata: state.metadata,
+		}
+		delete(fixture.server.documents, fixture.sourceURI)
+		delete(fixture.store.documentPrograms, fixture.sourceURI)
+
+		finalizeBorrow()
+
+		if len(state.pendingBorrowedUpdates) != 0 {
+			t.Fatalf("pendingBorrowedUpdates not cleared: %d", len(state.pendingBorrowedUpdates))
+		}
+		if _, stillResident := fixture.store.programs[key]; stillResident {
+			t.Fatal("poisoned unowned Program was not evicted on finalize")
+		}
+		if _, stillMeta := fixture.store.projectMetadata[fixture.configPath]; stillMeta {
+			t.Fatal("stale projectMetadata survived unowned pendingBorrowedUpdates eviction")
+		}
+
+		// Reopen the document and verify it loads a fresh Program seeing v2.
+		fixture.server.documents[fixture.sourceURI] = "export const value = 1;\n"
+		reloaded := fixture.load(t)
+		if reloaded == first {
+			t.Fatal("expected fresh Program after unowned finalize eviction")
+		}
+		if got := readCachedExternal(reloaded, extPath); got != v2 {
+			t.Fatalf("reloaded CachedByFS = %q, want %q", got, v2)
+		}
+	})
+
+	t.Run("overlapping load while borrowed with pendingBorrowedUpdates rebuilds instead of reusing stale snapshot", func(t *testing.T) {
+		fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+		otherPath := tspath.ResolvePath(filepath.Dir(fixture.sourcePath), "other.ts")
+		otherURI := documentURIFromPath(otherPath)
+		if err := os.WriteFile(otherPath, []byte("export const other = 2;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[otherURI] = "export const other = 2;\n"
+
+		extPath := tspath.ResolvePath(fixture.server.cwd, "overlap-ext.ts")
+		extURI := documentURIFromPath(extPath)
+		const v1 = "export const ext = 'v1';\n"
+		const v2 = "export const ext = 'v2';\n"
+		if err := os.WriteFile(extPath, []byte(v1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[extURI] = v1
+
+		first := fixture.load(t)
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+
+		loadFirst, _, finalizeFirst := fixture.request(fixture.sourceURI)
+		borrowed, _, err := loadFirst(fixture.configPath)
+		if err != nil || borrowed != first || state.borrowers != 1 {
+			t.Fatalf("borrow failed: err=%v same=%v borrowers=%d", err, borrowed == first, state.borrowers)
+		}
+
+		// Edit external.ts while borrowed (before either borrower reads it),
+		// then have Borrower 1 read stale v1 onto cacheForCompiler(first).
+		fixture.server.documents[extURI] = v2
+		_ = fixture.store.DidChange(extURI, v2)
+		if len(state.pendingBorrowedUpdates) == 0 {
+			t.Fatal("expected pendingBorrowedUpdates to record external edit")
+		}
+		if got := readCachedExternal(borrowed, extPath); got != v1 {
+			t.Fatalf("borrowed CachedByFS = %q, want %q", got, v1)
+		}
+
+		// Overlapping Borrower 2 must rebuild instead of reusing frozen state.
+		loadSecond, _, finalizeSecond := fixture.request(otherURI)
+		second, _, err := loadSecond(fixture.configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if second == first || second.Host() == first.Host() {
+			t.Fatal("overlapping load reused borrowed Program with pendingBorrowedUpdates")
+		}
+		if got := readCachedExternal(second, extPath); got != v2 {
+			t.Fatalf("overlapping load CachedByFS = %q, want %q", got, v2)
+		}
+		if got := readCachedExternal(borrowed, extPath); got != v1 {
+			t.Fatalf("original borrower snapshot mutated: %q, want %q", got, v1)
+		}
+		finalizeSecond()
+		finalizeFirst()
+
+		// Defense-in-depth: an unborrowed state with leftover pendingBorrowedUpdates
+		// must also rebuild instead of being reused.
+		curState := fixture.store.programs[key]
+		if curState == nil || curState.borrowers != 0 {
+			t.Fatalf("expected unborrowed resident state, got %+v", curState)
+		}
+		curState.recordPendingBorrowedUpdate(newEventPathIdentity(extPath, fixture.server.fs), false)
+		rebuilt := fixture.load(t)
+		if rebuilt == second {
+			t.Fatal("unborrowed state with pendingBorrowedUpdates was reused instead of rebuilt")
+		}
+	})
+
+	t.Run("finalize matchedPending requeues diagnostics for affected open owners", func(t *testing.T) {
+		fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+		fixture.server.initialized = true
+		otherPath := tspath.ResolvePath(filepath.Dir(fixture.sourcePath), "other.ts")
+		otherURI := documentURIFromPath(otherPath)
+		if err := os.WriteFile(otherPath, []byte("export const other = 2;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[otherURI] = "export const other = 2;\n"
+
+		extPath := tspath.ResolvePath(fixture.server.cwd, "requeue-ext.ts")
+		extURI := documentURIFromPath(extPath)
+		const v1 = "export const ext = 'v1';\n"
+		const v2 = "export const ext = 'v2';\n"
+		if err := os.WriteFile(extPath, []byte(v1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[extURI] = v1
+
+		first := fixture.load(t)
+		loadOther, _, finalizeOther := fixture.request(otherURI)
+		if prog, _, err := loadOther(fixture.configPath); err != nil || prog != first {
+			t.Fatalf("load other.ts: err=%v same=%v", err, prog == first)
+		}
+		finalizeOther()
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+		if fixture.store.documentPrograms[fixture.sourceURI] != key || fixture.store.documentPrograms[otherURI] != key {
+			t.Fatalf("expected both documents to own %s", key)
+		}
+		clear(fixture.server.lintSchedule.pending)
+
+		loadBorrow, _, finalizeBorrow := fixture.request(fixture.sourceURI)
+		borrowed, _, err := loadBorrow(fixture.configPath)
+		if err != nil || borrowed != first || state.borrowers != 1 {
+			t.Fatalf("borrow failed: err=%v same=%v borrowers=%d", err, borrowed == first, state.borrowers)
+		}
+
+		fixture.server.documents[extURI] = v2
+		_ = fixture.store.DidChange(extURI, v2)
+		if got := readCachedExternal(borrowed, extPath); got != v1 {
+			t.Fatalf("borrowed CachedByFS = %q, want %q", got, v1)
+		}
+
+		finalizeBorrow()
+
+		if _, stillResident := fixture.store.programs[key]; stillResident {
+			t.Fatal("finalize did not evict matchedPending Program")
+		}
+		for _, wantURI := range []lsproto.DocumentUri{fixture.sourceURI, otherURI} {
+			entry, queued := fixture.server.lintSchedule.pending[wantURI]
+			if !queued || !entry.due.IsZero() {
+				t.Fatalf("affected owner %s was not immediately queued after matchedPending eviction (queued=%v due=%v)", wantURI, queued, entry.due)
+			}
+		}
+	})
+
+	t.Run("canceled finalize with ctx.Err still evicts poisoned still-owned state and requeues owners", func(t *testing.T) {
+		fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+		fixture.server.initialized = true
+		fixture.server.dispatchCtx = nil
+		fixture.server.backgroundCtx = nil
+		otherPath := tspath.ResolvePath(filepath.Dir(fixture.sourcePath), "other.ts")
+		otherURI := documentURIFromPath(otherPath)
+		if err := os.WriteFile(otherPath, []byte("export const other = 2;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[otherURI] = "export const other = 2;\n"
+
+		extPath := tspath.ResolvePath(fixture.server.cwd, "canceled-ext.ts")
+		extURI := documentURIFromPath(extPath)
+		const v1 = "export const ext = 'v1';\n"
+		const v2 = "export const ext = 'v2';\n"
+		if err := os.WriteFile(extPath, []byte(v1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[extURI] = v1
+
+		first := fixture.load(t)
+		loadOther, _, finalizeOther := fixture.request(otherURI)
+		if prog, _, err := loadOther(fixture.configPath); err != nil || prog != first {
+			t.Fatalf("load other.ts: err=%v same=%v", err, prog == first)
+		}
+		finalizeOther()
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+		clear(fixture.server.lintSchedule.pending)
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		loader, loadMetadata, finalizeBorrow := fixture.store.Request(
+			reqCtx,
+			fixture.sourceURI,
+			lspConfigTarget(fixture.sourcePath, fixture.server.cwd, fixture.server.fs),
+		)
+		meta, _, err := loadMetadata(fixture.configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		borrowed, _, err := loader(meta)
+		if err != nil || borrowed != first || state.borrowers != 1 {
+			t.Fatalf("borrow failed: err=%v same=%v borrowers=%d", err, borrowed == first, state.borrowers)
+		}
+
+		// Edit external.ts while borrowed, perform a late read that poisons
+		// cacheForCompiler(first), then cancel reqCtx before finalize().
+		fixture.server.documents[extURI] = v2
+		_ = fixture.store.DidChange(extURI, v2)
+		if got := readCachedExternal(borrowed, extPath); got != v1 {
+			t.Fatalf("borrowed CachedByFS = %q, want %q", got, v1)
+		}
+		cancel()
+
+		finalizeBorrow()
+
+		if state.borrowers != 0 {
+			t.Fatalf("borrowers after canceled finalize = %d, want 0", state.borrowers)
+		}
+		if len(state.pendingBorrowedUpdates) != 0 {
+			t.Fatalf("pendingBorrowedUpdates after canceled finalize = %d, want 0", len(state.pendingBorrowedUpdates))
+		}
+		if _, stillResident := fixture.store.programs[key]; stillResident {
+			t.Fatal("canceled finalize left poisoned still-owned Program resident")
+		}
+		for _, wantURI := range []lsproto.DocumentUri{fixture.sourceURI, otherURI} {
+			entry, queued := fixture.server.lintSchedule.pending[wantURI]
+			if !queued || !entry.due.IsZero() {
+				t.Fatalf("affected owner %s was not queued after canceled matchedPending eviction (queued=%v due=%v)", wantURI, queued, entry.due)
+			}
+		}
+
+		// Reloading otherURI must build a fresh Program seeing v2.
+		loadFreshOther, _, finalizeFreshOther := fixture.request(otherURI)
+		reloaded, _, err := loadFreshOther(fixture.configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer finalizeFreshOther()
+		if reloaded == first {
+			t.Fatal("expected fresh Program after canceled matchedPending eviction")
+		}
+		if got := readCachedExternal(reloaded, extPath); got != v2 {
+			t.Fatalf("reloaded CachedByFS = %q, want %q", got, v2)
+		}
+	})
+
+	t.Run("replaced borrowed state finalize requeues stale borrowers without evicting replacement or deleting metadata", func(t *testing.T) {
+		fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+		fixture.server.initialized = true
+		otherPath := tspath.ResolvePath(filepath.Dir(fixture.sourcePath), "other.ts")
+		otherURI := documentURIFromPath(otherPath)
+		thirdPath := tspath.ResolvePath(filepath.Dir(fixture.sourcePath), "third.ts")
+		thirdURI := documentURIFromPath(thirdPath)
+		if err := os.WriteFile(otherPath, []byte("export const other = 2;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(thirdPath, []byte("export const third = 3;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[otherURI] = "export const other = 2;\n"
+		fixture.server.documents[thirdURI] = "export const third = 3;\n"
+
+		extPath := tspath.ResolvePath(fixture.server.cwd, "replaced-ext.ts")
+		extURI := documentURIFromPath(extPath)
+		const v1 = "export const ext = 'v1';\n"
+		const v2 = "export const ext = 'v2';\n"
+		if err := os.WriteFile(extPath, []byte(v1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[extURI] = v1
+
+		first := fixture.load(t)
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state1 := fixture.store.programs[key]
+
+		// Two overlapping borrowers (sourceURI and thirdURI) share state1.
+		loadA, _, finalizeA := fixture.request(fixture.sourceURI)
+		borrowedA, _, err := loadA(fixture.configPath)
+		if err != nil || borrowedA != first || state1.borrowers != 1 {
+			t.Fatalf("borrow A failed: err=%v same=%v borrowers=%d", err, borrowedA == first, state1.borrowers)
+		}
+		loadA2, _, finalizeA2 := fixture.request(thirdURI)
+		borrowedA2, _, err := loadA2(fixture.configPath)
+		if err != nil || borrowedA2 != first || state1.borrowers != 2 {
+			t.Fatalf("borrow A2 failed: err=%v same=%v borrowers=%d", err, borrowedA2 == first, state1.borrowers)
+		}
+
+		// External file changes while state1 is borrowed; borrower A reads stale v1.
+		fixture.server.documents[extURI] = v2
+		_ = fixture.store.DidChange(extURI, v2)
+		if got := readCachedExternal(borrowedA, extPath); got != v1 {
+			t.Fatalf("borrowed A CachedByFS = %q, want %q", got, v1)
+		}
+
+		// docB calls load(), triggering rebuild() that replaces programs[key] with state2.
+		loadB, _, finalizeB := fixture.request(otherURI)
+		second, _, err := loadB(fixture.configPath)
+		if err != nil || second == first {
+			t.Fatalf("docB did not rebuild replacement Program: err=%v same=%v", err, second == first)
+		}
+		finalizeB()
+		state2 := fixture.store.programs[key]
+		if state2 == nil || state2 == state1 || state2.program != second {
+			t.Fatalf("expected state2 resident at %s", key)
+		}
+		// Seed projectMetadata to verify finalizing state1 does not delete state2's metadata.
+		fixture.store.projectMetadata[fixture.configPath] = cachedProjectMetadata{
+			metadata: state2.metadata,
+		}
+		clear(fixture.server.lintSchedule.pending)
+
+		// Borrower A finalizes first while A2 is still borrowing state1:
+		// must requeue sourceURI without clearing pendingBorrowedUpdates or harming state2.
+		finalizeA()
+		if state1.borrowers != 1 {
+			t.Fatalf("state1 borrowers after finalizeA = %d, want 1", state1.borrowers)
+		}
+		if len(state1.pendingBorrowedUpdates) == 0 {
+			t.Fatal("finalizeA prematurely cleared pendingBorrowedUpdates while another borrower remained on state1")
+		}
+		if entry, queued := fixture.server.lintSchedule.pending[fixture.sourceURI]; !queued || !entry.due.IsZero() {
+			t.Fatalf("stale borrower sourceURI was not requeued on replaced state1 finalize (queued=%v due=%v)", queued, entry.due)
+		}
+		if fixture.store.programs[key] != state2 {
+			t.Fatal("finalizing replaced state1 evicted state2")
+		}
+		if meta, ok := fixture.store.projectMetadata[fixture.configPath]; !ok || meta.metadata != state2.metadata {
+			t.Fatal("finalizing replaced state1 deleted state2's projectMetadata")
+		}
+
+		// Clear pending and finalize remaining borrower A2: must requeue thirdURI,
+		// clear state1.pendingBorrowedUpdates, and still preserve state2 + metadata.
+		clear(fixture.server.lintSchedule.pending)
+		finalizeA2()
+		if state1.borrowers != 0 || len(state1.pendingBorrowedUpdates) != 0 {
+			t.Fatalf("after finalizeA2 borrowers=%d pending=%d, want 0 and 0", state1.borrowers, len(state1.pendingBorrowedUpdates))
+		}
+		if entry, queued := fixture.server.lintSchedule.pending[thirdURI]; !queued || !entry.due.IsZero() {
+			t.Fatalf("second stale borrower thirdURI was not requeued on replaced state1 finalize (queued=%v due=%v)", queued, entry.due)
+		}
+		if fixture.store.programs[key] != state2 {
+			t.Fatal("finalizing last borrower on replaced state1 evicted state2")
+		}
+		if meta, ok := fixture.store.projectMetadata[fixture.configPath]; !ok || meta.metadata != state2.metadata {
+			t.Fatal("finalizing last borrower on replaced state1 deleted state2's projectMetadata")
+		}
+	})
+
+	t.Run("canceled finalize with unmatched pendingBorrowedUpdates preserves tracker SeenFiles for watcher coverage", func(t *testing.T) {
+		fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+		fixture.server.dispatchCtx = nil
+		fixture.server.backgroundCtx = nil
+		otherPath := tspath.ResolvePath(filepath.Dir(fixture.sourcePath), "other.ts")
+		otherURI := documentURIFromPath(otherPath)
+		if err := os.WriteFile(otherPath, []byte("export const other = 2;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[otherURI] = "export const other = 2;\n"
+
+		unrelatedPath := tspath.ResolvePath(fixture.server.cwd, "unrelated.ts")
+		unrelatedURI := documentURIFromPath(unrelatedPath)
+		if err := os.WriteFile(unrelatedPath, []byte("export const u = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixture.server.documents[unrelatedURI] = "export const u = 1;\n"
+
+		outsideDir := tspath.NormalizePath(t.TempDir())
+		outsideFile := tspath.ResolvePath(outsideDir, "dep.ts")
+		if err := os.WriteFile(outsideFile, []byte("export const dep = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outsideRealDir := outsideDir
+		if realPath := fixture.server.fs.Realpath(tspath.RootedPathFromAbsolute(outsideDir)); realPath != "" {
+			outsideRealDir = tspath.NormalizePath(realPath.AsString())
+		}
+
+		// Load both documents so otherURI keeps key owned after sourceURI's canceled finalize.
+		first := fixture.load(t)
+		loadOther, _, finalizeOther := fixture.request(otherURI)
+		if prog, _, err := loadOther(fixture.configPath); err != nil || prog != first {
+			t.Fatalf("load other.ts: err=%v same=%v", err, prog == first)
+		}
+		finalizeOther()
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+
+		var watchedOutside bool
+		fixture.store.coverage.watchFiles = func(_ context.Context, _ project.WatcherID, watchers []*lsproto.FileSystemWatcher) error {
+			for _, watcher := range watchers {
+				glob := strings.ToLower(project.FileSystemWatcherGlobString(watcher))
+				if strings.Contains(glob, strings.ToLower(outsideDir)) || strings.Contains(glob, strings.ToLower(outsideRealDir)) {
+					watchedOutside = true
+				}
+			}
+			return nil
+		}
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		loader, loadMetadata, finalizeBorrow := fixture.store.Request(
+			reqCtx,
+			fixture.sourceURI,
+			lspConfigTarget(fixture.sourcePath, fixture.server.cwd, fixture.server.fs),
+		)
+		meta, _, err := loadMetadata(fixture.configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		borrowed, _, err := loader(meta)
+		if err != nil || borrowed != first || state.borrowers != 1 {
+			t.Fatalf("borrow failed: err=%v same=%v borrowers=%d", err, borrowed == first, state.borrowers)
+		}
+
+		// Unrelated edit populates pendingBorrowedUpdates; borrower reads an unwatched
+		// outside-workspace file; then reqCtx cancels before finalize().
+		fixture.server.documents[unrelatedURI] = "export const u = 2;\n"
+		_ = fixture.store.DidChange(unrelatedURI, "export const u = 2;\n")
+		if _, ok := borrowed.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(outsideFile)); !ok {
+			t.Fatal("failed to read outsideFile through borrowed tracker")
+		}
+		cancel()
+
+		finalizeBorrow()
+
+		if state.borrowers != 0 || len(state.pendingBorrowedUpdates) != 0 {
+			t.Fatalf("after canceled finalize borrowers=%d pending=%d, want 0 and 0", state.borrowers, len(state.pendingBorrowedUpdates))
+		}
+		if fixture.store.programs[key] != state {
+			t.Fatal("unmatched canceled finalize evicted still-owned Program")
+		}
+		if !state.tracker.SeenFiles.Has(tspath.RootedPathFromAbsolute(outsideFile)) {
+			t.Fatal("canceled finalize drained tracker.SeenFiles and lost unwatched outsideFile")
+		}
+		if watchedOutside {
+			t.Fatal("canceled finalize unexpectedly registered watcher while canceled")
+		}
+
+		// A subsequent live load+finalize on otherURI must still cover outsideDir.
+		loadLive, _, finalizeLive := fixture.request(otherURI)
+		reused, _, err := loadLive(fixture.configPath)
+		if err != nil || reused != first {
+			t.Fatalf("subsequent live load did not reuse state: err=%v same=%v", err, reused == first)
+		}
+		finalizeLive()
+		if !watchedOutside {
+			t.Fatal("subsequent live finalize did not register watcher coverage for outsideDir")
+		}
+	})
+
+	t.Run("clean reuse updates state.overlayFS so closed unrelated buffers are released", func(t *testing.T) {
+		fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+		otherPath := tspath.ResolvePath(fixture.server.cwd, "other-closed.ts")
+		otherURI := documentURIFromPath(otherPath)
+		fixture.server.documents[otherURI] = "export const transient = 'large-buffer';\n"
+
+		first := fixture.load(t)
+		key := lintProgramLexicalPathID(fixture.configPath, fixture.server.fs)
+		state := fixture.store.programs[key]
+		if state == nil || state.overlayFS == nil {
+			t.Fatal("expected resident state with overlayFS")
+		}
+		normOther := hostfs.NormalizeAbsoluteDrive(tspath.NormalizePath(otherPath))
+		if _, has := state.overlayFS.overlayFiles[normOther]; !has {
+			t.Fatal("expected initial overlayFS to include open unrelated buffer")
+		}
+
+		delete(fixture.server.documents, otherURI)
+		reused := fixture.load(t)
+		if reused != first {
+			t.Fatal("expected clean Program reuse")
+		}
+		if _, has := state.overlayFS.overlayFiles[normOther]; has {
+			t.Fatal("clean reuse retained closed unrelated document buffer in state.overlayFS")
+		}
+	})
+
+	t.Run("prune bounds projectMetadata via LRU while tabs stay open", func(t *testing.T) {
+		fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+		_ = fixture.load(t)
+		fixture.store.maxProjectMetadata = 3
+
+		for i := range 5 {
+			cfg := fmt.Sprintf("/repo/pkg-%d/tsconfig.json", i)
+			fixture.store.accessSeq++
+			fixture.store.projectMetadata[cfg] = cachedProjectMetadata{
+				metadata: &lintProjectMetadata{configPath: cfg},
+				lastUsed: fixture.store.accessSeq,
+			}
+		}
+		// Touch pkg-0 so it becomes the most recently used.
+		fixture.store.accessSeq++
+		pkg0 := fixture.store.projectMetadata["/repo/pkg-0/tsconfig.json"]
+		pkg0.lastUsed = fixture.store.accessSeq
+		fixture.store.projectMetadata["/repo/pkg-0/tsconfig.json"] = pkg0
+
+		fixture.store.prune()
+
+		if got := len(fixture.store.projectMetadata); got != 3 {
+			t.Fatalf("len(projectMetadata) after prune = %d, want 3", got)
+		}
+		for _, wantKept := range []string{
+			"/repo/pkg-0/tsconfig.json",
+			"/repo/pkg-4/tsconfig.json",
+			"/repo/pkg-3/tsconfig.json",
+		} {
+			if _, ok := fixture.store.projectMetadata[wantKept]; !ok {
+				t.Fatalf("expected MRU metadata %q to be retained", wantKept)
+			}
+		}
+		for _, wantEvicted := range []string{
+			"/repo/pkg-1/tsconfig.json",
+			"/repo/pkg-2/tsconfig.json",
+		} {
+			if _, ok := fixture.store.projectMetadata[wantEvicted]; ok {
+				t.Fatalf("expected LRU metadata %q to be evicted", wantEvicted)
+			}
+		}
+	})
+}
+
+func TestLintProgramStoreBorrowedSymlinkReadInvalidatesOnTargetEdit(t *testing.T) {
+	for _, order := range []string{"before", "after"} {
+		t.Run(order, func(t *testing.T) {
+			f := newLintProgramStoreFixture(t, "export const value = 1;\n")
+			s := f.server
+			s.fs = osvfs.FS()
+			s.lintPrograms = f.store
+			s.initialized = true
+
+			realName := tspath.ResolvePath(s.cwd, "external.ts")
+			alias := tspath.ResolvePath(s.cwd, "external-link.ts")
+			realURI := documentURIFromPath(realName)
+			const v1 = "export const ext = 1;"
+			const v2 = "export const ext = 2;"
+			if err := os.WriteFile(realName, []byte(v1), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realName, alias); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			s.documents[realURI] = v1
+
+			p1 := f.load(t)
+			key := f.store.documentPrograms[f.sourceURI]
+			state := f.store.programs[key]
+
+			load, _, finalize := f.request(f.sourceURI)
+			borrowed, _, err := load(f.configPath)
+			if err != nil || borrowed != p1 {
+				t.Fatalf("borrow failed: err=%v same=%v", err, borrowed == p1)
+			}
+
+			type cachedExtKey struct{ path string }
+			readCached := func(prog *compiler.Program) string {
+				return lintprogram.CachedByFS(lintprogram.NewFromCompiler(prog), cachedExtKey{alias}, func() string {
+					got, ok := prog.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(alias))
+					if !ok {
+						t.Fatalf("failed to read %q from program host FS", alias)
+					}
+					return got
+				})
+			}
+
+			if order == "before" {
+				if got := readCached(borrowed); got != v1 {
+					t.Fatalf("before-edit CachedByFS = %q, want %q", got, v1)
+				}
+			}
+			if err := s.handleDidChange(context.Background(), makeDidChangeParams(realURI, 2, v2)); err != nil {
+				t.Fatal(err)
+			}
+			if order == "after" {
+				if len(state.pendingBorrowedUpdates) == 0 {
+					t.Fatal("expected pendingBorrowedUpdates to record external edit")
+				}
+				if got := readCached(borrowed); got != v1 {
+					t.Fatalf("after-edit borrowed CachedByFS = %q, want %q", got, v1)
+				}
+			}
+
+			finalize()
+
+			if f.store.programs[key] == state {
+				t.Fatalf("%s: poisoned Program remained resident after symlink read + target edit", order)
+			}
+			if _, queued := s.lintSchedule.pending[f.sourceURI]; !queued {
+				t.Fatalf("%s: owner %s was not queued for refresh", order, f.sourceURI)
+			}
+
+			next := f.load(t)
+			if next == p1 {
+				t.Fatalf("%s: reused poisoned Program", order)
+			}
+			actual, ok := next.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(alias))
+			if !ok || actual != v2 {
+				t.Fatalf("%s: next host ReadFile = (%q, %v), want %q", order, actual, ok, v2)
+			}
+			if cached := readCached(next); cached != v2 {
+				t.Fatalf("%s: next CachedByFS = %q, want %q", order, cached, v2)
+			}
+		})
+	}
+}
+
+func TestLintProgramStoreIncrementalDeclarationWeightTriggersEviction(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+	f.server.fs = osvfs.FS()
+	const entry = "import type { Item } from './types';\nexport type T = Item;\n"
+	const dts = "export interface Item { id: number; }\n"
+	const configJSON = `{"compilerOptions":{"noLib":true,"moduleResolution":"bundler","types":[]},"files":["a.ts"]}`
+
+	var otherWeight int
+	for _, pkg := range []string{"b", "c"} {
+		cfg := f.writeFile(t, pkg+"/tsconfig.json", configJSON)
+		src := f.writeFile(t, pkg+"/a.ts", "export const x = 1;")
+		f.server.documents[documentURIFromPath(src)] = "export const x = 1;"
+		otherWeight += lspProgramMemoryWeight(f.load(t, cfg, src))
+	}
+	cfg := f.writeFile(t, "a/tsconfig.json", configJSON)
+	src := f.writeFile(t, "a/a.ts", entry)
+	dep := f.writeFile(t, "a/types.d.ts", dts)
+	depURI := documentURIFromPath(dep)
+	f.server.documents[documentURIFromPath(src)] = entry
+	f.server.documents[depURI] = dts
+
+	first := f.load(t, cfg, src)
+	key := lintProgramLexicalPathID(cfg, f.server.fs)
+	state := f.store.programs[key]
+	startWeight := state.memoryWeight
+	f.store.memoryBudget = otherWeight + startWeight
+	if len(f.store.programs) != 3 {
+		t.Fatalf("initial resident programs = %d, want 3", len(f.store.programs))
+	}
+
+	var grown strings.Builder
+	grown.WriteString(dts)
+	for i := range 5000 {
+		fmt.Fprintf(&grown, "export declare const field%d: number;\n", i)
+	}
+	f.server.documents[depURI] = grown.String()
+	f.store.DidChange(depURI, grown.String())
+	if len(state.dirtyFiles) != 1 {
+		t.Fatalf("dirtyFiles = %v, want 1", state.dirtyFiles)
+	}
+
+	next := f.load(t, cfg, src)
+	if next == first || f.store.programs[key] != state {
+		t.Fatal("expected graph-preserving incremental update on resident state")
+	}
+	actualWeight := lspProgramMemoryWeight(next)
+	if actualWeight <= startWeight {
+		t.Fatalf("expected declaration growth to increase measured weight: start=%d actual=%d", startWeight, actualWeight)
+	}
+	if state.memoryWeight != actualWeight {
+		t.Fatalf("state.memoryWeight = %d, want %d after incremental declaration edit", state.memoryWeight, actualWeight)
+	}
+	if len(f.store.programs) != 2 {
+		t.Fatalf("resident programs = %d, want 2 after weight exceeded budget %d", len(f.store.programs), f.store.memoryBudget)
+	}
+}
+
+func TestLintProgramStorePrunesClosedAndTransferredOwnerDocGenerations(t *testing.T) {
+	f := newLintProgramStoreFixture(t, "export const main = 1;\n")
+	s := f.server
+	s.fs = osvfs.FS()
+	s.initialized = true
+	s.lintPrograms = f.store
+	const count = 24
+	const text = "export const item = 1;\n"
+	s.outgoingQueue = make(chan *lsproto.Message, count+4)
+
+	var files []string
+	for i := range count {
+		p := tspath.ResolvePath(s.cwd, fmt.Sprintf("src/item%d.ts", i))
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, p)
+	}
+
+	first := f.load(t)
+	key := f.store.documentPrograms[f.sourceURI]
+	state := f.store.programs[key]
+
+	// Open, lint, and close 24 files while keeping main open.
+	for _, path := range files {
+		uri := documentURIFromPath(path)
+		if err := s.handleDidOpen(t.Context(), &lsproto.DidOpenTextDocumentParams{
+			TextDocument: &lsproto.TextDocumentItem{Uri: uri, Text: text},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		load, _, release := f.request(uri)
+		program, _, err := load(f.configPath)
+		if err != nil || program != first {
+			t.Fatalf("expected shared program, got err=%v same=%v", err, program == first)
+		}
+		release()
+		genBeforeClose := s.docGeneration[uri]
+		if err := s.handleDidClose(t.Context(), &lsproto.DidCloseTextDocumentParams{
+			TextDocument: lsproto.TextDocumentIdentifier{Uri: uri},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Server's monotonic document generation counter must be preserved.
+		if s.docGeneration[uri] <= genBeforeClose {
+			t.Fatalf("DidClose did not preserve monotonic docGeneration for %s: before=%d after=%d", uri, genBeforeClose, s.docGeneration[uri])
+		}
+	}
+
+	if f.store.programs[key] != state || state.borrowers != 0 || len(f.store.documentPrograms) != 1 {
+		t.Fatalf("unexpected residency: same=%v borrowers=%d owners=%d", f.store.programs[key] == state, state.borrowers, len(f.store.documentPrograms))
+	}
+	if got := len(state.ownerDocGenerations); got != 1 {
+		t.Fatalf("ownerDocGenerations len = %d, want 1 (open=%d owners=%d borrowers=%d)",
+			got, len(s.documents), len(f.store.documentPrograms), state.borrowers)
+	}
+
+	// Closing a peer while another document holds a borrow must prune the closed
+	// peer once the active borrow finishes.
+	peerURI := documentURIFromPath(files[0])
+	if err := s.handleDidOpen(t.Context(), &lsproto.DidOpenTextDocumentParams{
+		TextDocument: &lsproto.TextDocumentItem{Uri: peerURI, Text: text},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loadPeer, _, releasePeer := f.request(peerURI)
+	if prog, _, err := loadPeer(f.configPath); err != nil || prog != first {
+		t.Fatalf("peer load failed: err=%v same=%v", err, prog == first)
+	}
+	releasePeer()
+	if got := len(state.ownerDocGenerations); got != 2 {
+		t.Fatalf("ownerDocGenerations with open peer = %d, want 2", got)
+	}
+
+	loadMain, _, releaseMain := f.request(f.sourceURI)
+	if prog, _, err := loadMain(f.configPath); err != nil || prog != first || state.borrowers != 1 {
+		t.Fatalf("main borrow failed: err=%v same=%v borrowers=%d", err, prog == first, state.borrowers)
+	}
+	if err := s.handleDidClose(t.Context(), &lsproto.DidCloseTextDocumentParams{
+		TextDocument: lsproto.TextDocumentIdentifier{Uri: peerURI},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	releaseMain()
+	if got := len(state.ownerDocGenerations); got != 1 {
+		t.Fatalf("ownerDocGenerations after borrowed peer close + finalize = %d, want 1", got)
+	}
+
+	// Transferring an open document to another tsconfig removes it from the old
+	// program's ownerDocGenerations.
+	otherConfig := tspath.ResolvePath(s.cwd, "tsconfig.other.json")
+	if err := os.WriteFile(otherConfig, []byte(`{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handleDidOpen(t.Context(), &lsproto.DidOpenTextDocumentParams{
+		TextDocument: &lsproto.TextDocumentItem{Uri: peerURI, Text: text},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loadPeerA, _, releasePeerA := f.request(peerURI)
+	if prog, _, err := loadPeerA(f.configPath); err != nil || prog != first {
+		t.Fatalf("peer load on config A failed: err=%v same=%v", err, prog == first)
+	}
+	releasePeerA()
+	if got := len(state.ownerDocGenerations); got != 2 {
+		t.Fatalf("ownerDocGenerations before transfer = %d, want 2", got)
+	}
+
+	loadPeerB, _, releasePeerB := f.request(peerURI)
+	if _, _, err := loadPeerB(otherConfig); err != nil {
+		t.Fatalf("peer load on config B failed: %v", err)
+	}
+	releasePeerB()
+	if got := len(state.ownerDocGenerations); got != 1 {
+		t.Fatalf("ownerDocGenerations on old program after transfer = %d, want 1", got)
+	}
+	if _, stillTracked := state.ownerDocGenerations[peerURI]; stillTracked {
+		t.Fatal("transferred document remained in old program's ownerDocGenerations")
+	}
+}
+
+func TestLintProgramStoreReplacedStateContinuity(t *testing.T) {
+	t.Run("secondary replacement state1 to state2 to state3 invalidates original owner on late external edit", func(t *testing.T) {
+		f := newLintProgramStoreFixture(t, "export const a = 1;\n")
+		s := f.server
+		s.fs = osvfs.FS()
+		s.initialized = true
+		s.lintPrograms = f.store
+
+		pathB := tspath.ResolvePath(s.cwd, "src/b.ts")
+		pathC := tspath.ResolvePath(s.cwd, "src/c.ts")
+		unrelated1 := tspath.ResolvePath(s.cwd, "unrelated1.ts")
+		unrelated2 := tspath.ResolvePath(s.cwd, "unrelated2.ts")
+		lateExt := tspath.ResolvePath(s.cwd, "late-external.ts")
+		for p, content := range map[string]string{
+			pathB:      "export const b = 1;\n",
+			pathC:      "export const c = 1;\n",
+			unrelated1: "export const u1 = 1;\n",
+			unrelated2: "export const u2 = 1;\n",
+			lateExt:    "export const ext = 1;\n",
+		} {
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		uriA := f.sourceURI
+		uriB := documentURIFromPath(pathB)
+		uriC := documentURIFromPath(pathC)
+		u1URI := documentURIFromPath(unrelated1)
+		u2URI := documentURIFromPath(unrelated2)
+		extURI := documentURIFromPath(lateExt)
+		s.documents[uriB] = "export const b = 1;\n"
+		s.documents[uriC] = "export const c = 1;\n"
+		s.documents[u1URI] = "export const u1 = 1;\n"
+		s.documents[u2URI] = "export const u2 = 1;\n"
+		s.documents[extURI] = "export const ext = 1;\n"
+
+		// All three documents initially own key on state1 at gen 1.
+		s.docGeneration[uriA] = 1
+		s.docGeneration[uriB] = 1
+		s.docGeneration[uriC] = 1
+		p1 := f.load(t)
+		for _, uri := range []lsproto.DocumentUri{uriB, uriC} {
+			load, _, release := f.request(uri)
+			if prog, _, err := load(f.configPath); err != nil || prog != p1 {
+				t.Fatalf("initial load %s failed: err=%v same=%v", uri, err, prog == p1)
+			}
+			release()
+		}
+		key := f.store.documentPrograms[uriA]
+		state1 := f.store.programs[key]
+
+		// A borrows state1; unrelated1 edit causes B (gen 2) to replace programs[key] = state2.
+		loadA, _, releaseA := f.request(uriA)
+		borrowedA, _, err := loadA(f.configPath)
+		if err != nil || borrowedA != p1 {
+			t.Fatalf("borrow A failed: err=%v same=%v", err, borrowedA == p1)
+		}
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(u1URI, 2, "export const u1 = 2;\n")); err != nil {
+			t.Fatal(err)
+		}
+		s.docGeneration[uriB] = 2
+		loadB1, _, releaseB1 := f.request(uriB)
+		p2, _, err := loadB1(f.configPath)
+		if err != nil || p2 == p1 {
+			t.Fatalf("expected state2 replacement, err=%v same=%v", err, p2 == p1)
+		}
+		releaseB1()
+		state2 := f.store.programs[key]
+
+		// A reads late-external.ts from state1 and finishes cleanly, carrying both
+		// late-external.ts and A's (uriA -> gen 1) into state2.
+		if _, ok := borrowedA.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(lateExt)); !ok {
+			t.Fatal("failed to read late-external.ts from state1")
+		}
+		releaseA()
+		if got, ok := state2.ownerDocGenerations[uriA]; !ok || got != 1 {
+			t.Fatalf("state2 did not inherit uriA ownerDocGeneration: ok=%v gen=%d", ok, got)
+		}
+
+		// B borrows state2; unrelated2 edit causes C (gen 2) to replace programs[key] = state3.
+		loadB2, _, releaseB2 := f.request(uriB)
+		borrowedB, _, err := loadB2(f.configPath)
+		if err != nil || borrowedB != p2 {
+			t.Fatalf("borrow B on state2 failed: err=%v same=%v", err, borrowedB == p2)
+		}
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(u2URI, 2, "export const u2 = 2;\n")); err != nil {
+			t.Fatal(err)
+		}
+		s.docGeneration[uriC] = 2
+		loadC, _, releaseC := f.request(uriC)
+		p3, _, err := loadC(f.configPath)
+		if err != nil || p3 == p2 {
+			t.Fatalf("expected state3 replacement, err=%v same=%v", err, p3 == p2)
+		}
+		releaseC()
+		clear(s.lintSchedule.pending)
+
+		// Now late-external.ts changes while B still holds detached state2:
+		// because rebuild() snapshotted state2's inherited seenFiles into state3
+		// and detachedBorrowed checks immediate matches, uriA is invalidated
+		// immediately even before B releases state2.
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(extURI, 2, "export const ext = 2;\n")); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.docGeneration[uriA]; got != 2 {
+			t.Fatalf("uriA docGeneration immediately after late-external.ts edit = %d, want 2", got)
+		}
+		if _, queued := s.lintSchedule.pending[uriA]; !queued {
+			t.Fatal("uriA was not queued immediately after state1->state2->state3 late external edit")
+		}
+		releaseB2()
+		if state1.borrowers != 0 || state2.borrowers != 0 {
+			t.Fatalf("expected zero borrowers on old states: state1=%d state2=%d", state1.borrowers, state2.borrowers)
+		}
+
+		// Also verify the late-read-after-replacement path where state3 never saw
+		// late-external2.ts, while detached state2 inherited uriA's ownerDocGeneration:
+		// releaseB3 must invalidate both uriA and uriB while leaving fresh uriC untouched.
+		lateExt2 := tspath.ResolvePath(s.cwd, "late-external2.ts")
+		if err := os.WriteFile(lateExt2, []byte("export const ext2 = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ext2URI := documentURIFromPath(lateExt2)
+		s.documents[ext2URI] = "export const ext2 = 1;\n"
+
+		s.docGeneration[uriA] = 10
+		s.docGeneration[uriB] = 10
+		s.docGeneration[uriC] = 10
+		pA := f.load(t)
+		for _, uri := range []lsproto.DocumentUri{uriB, uriC} {
+			load, _, release := f.request(uri)
+			if prog, _, err := load(f.configPath); err != nil || prog != pA {
+				t.Fatalf("reload %s failed: err=%v same=%v", uri, err, prog == pA)
+			}
+			release()
+		}
+		loadA2, _, releaseA2 := f.request(uriA)
+		borrowedA2, _, err := loadA2(f.configPath)
+		if err != nil || borrowedA2 != pA {
+			t.Fatalf("borrow A2 failed: err=%v", err)
+		}
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(u1URI, 3, "export const u1 = 3;\n")); err != nil {
+			t.Fatal(err)
+		}
+		s.docGeneration[uriB] = 11
+		loadB3, _, releaseB3 := f.request(uriB)
+		pB3, _, err := loadB3(f.configPath)
+		if err != nil || pB3 == pA {
+			t.Fatalf("expected second-gen replacement, err=%v", err)
+		}
+		releaseB3()
+		releaseA2() // carries uriA (gen 10) into stateB3
+
+		loadB4, _, releaseB4 := f.request(uriB)
+		borrowedB4, _, err := loadB4(f.configPath)
+		if err != nil || borrowedB4 != pB3 {
+			t.Fatalf("borrow B4 failed: err=%v", err)
+		}
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(u2URI, 3, "export const u2 = 3;\n")); err != nil {
+			t.Fatal(err)
+		}
+		s.docGeneration[uriC] = 11
+		loadC2, _, releaseC2 := f.request(uriC)
+		pC2, _, err := loadC2(f.configPath)
+		if err != nil || pC2 == pB3 {
+			t.Fatalf("expected third-gen replacement, err=%v", err)
+		}
+		releaseC2()
+		clear(s.lintSchedule.pending)
+
+		// Edit late-external2.ts BEFORE B4 reads it on detached stateB3; stateC2 never saw it.
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(ext2URI, 2, "export const ext2 = 2;\n")); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := borrowedB4.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(lateExt2)); !ok {
+			t.Fatal("failed late read of late-external2.ts on detached stateB3")
+		}
+		releaseB4()
+
+		if got := s.docGeneration[uriA]; got != 11 {
+			t.Fatalf("inherited uriA docGeneration after detached late read = %d, want 11", got)
+		}
+		if _, queued := s.lintSchedule.pending[uriA]; !queued {
+			t.Fatal("inherited uriA was not queued after detached late read")
+		}
+		if got := s.docGeneration[uriB]; got != 12 {
+			t.Fatalf("uriB docGeneration after detached late read = %d, want 12", got)
+		}
+		if got := s.docGeneration[uriC]; got != 11 {
+			t.Fatalf("uriC on unaffected fresh stateC2 was unexpectedly invalidated: docGeneration = %d, want 11", got)
+		}
+	})
+
+	t.Run("peer borrowers on replaced state1 both invalidated when coverage expands or fails", func(t *testing.T) {
+		for _, mode := range []string{"added", "unsafe"} {
+			t.Run(mode, func(t *testing.T) {
+				f := newLintProgramStoreFixture(t, "export const a1 = 1;\n")
+				s := f.server
+				s.fs = osvfs.FS()
+				s.initialized = true
+				s.lintPrograms = f.store
+
+				pathA2 := tspath.ResolvePath(s.cwd, "src/a2.ts")
+				pathB := tspath.ResolvePath(s.cwd, "src/b.ts")
+				unrelated := tspath.ResolvePath(s.cwd, "unrelated.ts")
+				outsideDir := tspath.NormalizePath(t.TempDir())
+				outsideFile := tspath.ResolvePath(outsideDir, "dep.ts")
+				for p, content := range map[string]string{
+					pathA2:      "export const a2 = 1;\n",
+					pathB:       "export const b = 1;\n",
+					unrelated:   "export const u = 1;\n",
+					outsideFile: "export const ext = 1;\n",
+				} {
+					if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				uriA1 := f.sourceURI
+				uriA2 := documentURIFromPath(pathA2)
+				uriB := documentURIFromPath(pathB)
+				uURI := documentURIFromPath(unrelated)
+				s.documents[uriA2] = "export const a2 = 1;\n"
+				s.documents[uriB] = "export const b = 1;\n"
+				s.documents[uURI] = "export const u = 1;\n"
+
+				s.docGeneration[uriA1] = 1
+				s.docGeneration[uriA2] = 1
+				s.docGeneration[uriB] = 1
+				p1 := f.load(t)
+				for _, uri := range []lsproto.DocumentUri{uriA2, uriB} {
+					load, _, release := f.request(uri)
+					if prog, _, err := load(f.configPath); err != nil || prog != p1 {
+						t.Fatalf("initial load %s failed: err=%v same=%v", uri, err, prog == p1)
+					}
+					release()
+				}
+				key := f.store.documentPrograms[uriA1]
+				state1 := f.store.programs[key]
+
+				// A1 and A2 concurrently borrow state1; unrelated edit causes B (gen 2) to replace state1 with state2.
+				loadA1, _, releaseA1 := f.request(uriA1)
+				borrowedA1, _, err := loadA1(f.configPath)
+				if err != nil || borrowedA1 != p1 {
+					t.Fatalf("borrow A1 failed: err=%v", err)
+				}
+				loadA2, _, releaseA2 := f.request(uriA2)
+				borrowedA2, _, err := loadA2(f.configPath)
+				if err != nil || borrowedA2 != p1 || state1.borrowers != 2 {
+					t.Fatalf("borrow A2 failed: err=%v borrowers=%d", err, state1.borrowers)
+				}
+				if err := s.handleDidChange(context.Background(), makeDidChangeParams(uURI, 2, "export const u = 2;\n")); err != nil {
+					t.Fatal(err)
+				}
+				s.docGeneration[uriB] = 2
+				loadB, _, releaseB := f.request(uriB)
+				p2, _, err := loadB(f.configPath)
+				if err != nil || p2 == p1 {
+					t.Fatalf("expected state2 replacement, err=%v same=%v", err, p2 == p1)
+				}
+				releaseB()
+				clear(s.lintSchedule.pending)
+
+				// Both A1 and A2 observe the unwatched outside file through state1.
+				if _, ok := borrowedA1.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(outsideFile)); !ok {
+					t.Fatal("failed to read outsideFile through state1")
+				}
+				if mode == "unsafe" {
+					f.store.coverage.watchFiles = func(context.Context, project.WatcherID, []*lsproto.FileSystemWatcher) error {
+						return errors.New("watch failed")
+					}
+				}
+
+				// A1 releases first while A2 is still borrowing state1: ensureCoverage
+				// returns added=true (or safe=false), so BOTH A1 and A2 must be invalidated.
+				releaseA1()
+
+				for _, wantURI := range []lsproto.DocumentUri{uriA1, uriA2} {
+					if got := s.docGeneration[wantURI]; got != 2 {
+						t.Fatalf("%s: %s docGeneration after A1 release = %d, want 2", mode, wantURI, got)
+					}
+					if _, queued := s.lintSchedule.pending[wantURI]; !queued {
+						t.Fatalf("%s: %s was not queued after A1 release", mode, wantURI)
+					}
+				}
+				if mode == "added" && s.docGeneration[uriB] != 2 {
+					t.Fatalf("added: uriB on fresh state2 was unexpectedly invalidated: gen=%d", s.docGeneration[uriB])
+				}
+				releaseA2()
+			})
+		}
+	})
+
+	t.Run("first-lint borrower on evicted state with no resident or evicted carrier is invalidated", func(t *testing.T) {
+		f := newLintProgramStoreFixture(t, "export const b = 1;\n")
+		s := f.server
+		s.fs = osvfs.FS()
+		s.initialized = true
+		s.lintPrograms = f.store
+
+		pathA := tspath.ResolvePath(s.cwd, "src/first-lint.ts")
+		lateExt := tspath.ResolvePath(s.cwd, "late-ext.ts")
+		for p, content := range map[string]string{
+			pathA:   "export const a = 1;\n",
+			lateExt: "export const ext = 1;\n",
+		} {
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		uriB := f.sourceURI
+		uriA := documentURIFromPath(pathA)
+		s.documents[uriA] = "export const a = 1;\n"
+
+		s.docGeneration[uriB] = 1
+		p1 := f.load(t)
+		key := f.store.documentPrograms[uriB]
+
+		// A is on its first lint (documentPrograms[uriA] == ""), borrows state1.
+		s.docGeneration[uriA] = 1
+		loadA, _, releaseA := f.request(uriA)
+		borrowedA, _, err := loadA(f.configPath)
+		if err != nil || borrowedA != p1 {
+			t.Fatalf("borrow A failed: err=%v same=%v", err, borrowedA == p1)
+		}
+		if f.store.documentPrograms[uriA] != "" {
+			t.Fatalf("expected uriA to have no prior owner, got %q", f.store.documentPrograms[uriA])
+		}
+		if _, ok := borrowedA.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(lateExt)); !ok {
+			t.Fatal("failed to read late-ext.ts")
+		}
+
+		// Evict state1 without leaving either programs[key] or evictedPrograms[key].
+		f.store.removeResidentProgram(key)
+		delete(f.store.evictedPrograms, key)
+		clear(s.lintSchedule.pending)
+
+		releaseA()
+
+		for _, wantURI := range []lsproto.DocumentUri{uriA, uriB} {
+			if got := s.docGeneration[wantURI]; got != 2 {
+				t.Fatalf("%s docGeneration = %d, want 2", wantURI, got)
+			}
+			if _, queued := s.lintSchedule.pending[wantURI]; !queued {
+				t.Fatalf("%s was not queued when no resident or evicted carrier existed", wantURI)
+			}
+		}
+	})
+
+	t.Run("LRU eviction to evictedPrograms preserves carried lookups and owner generations across rebuild", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		s := f.server
+		s.fs = osvfs.FS()
+		s.initialized = true
+		f.store.maxPrograms = 1
+
+		cfgA := f.writeFile(t, "pkg-a/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		pathA := f.writeFile(t, "pkg-a/src/a.ts", "export const a = 1;\n")
+		pathB := f.writeFile(t, "pkg-a/src/b.ts", "export const b = 1;\n")
+		unrelated := f.writeFile(t, "unrelated.ts", "export const u = 1;\n")
+		lateExt := f.writeFile(t, "late-external.ts", "export const ext = 1;\n")
+
+		cfgOther := f.writeFile(t, "pkg-other/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		pathOther := f.writeFile(t, "pkg-other/src/index.ts", "export const other = 1;\n")
+
+		uriA := documentURIFromPath(pathA)
+		uriB := documentURIFromPath(pathB)
+		uriOther := documentURIFromPath(pathOther)
+		uURI := documentURIFromPath(unrelated)
+		extURI := documentURIFromPath(lateExt)
+		s.documents[uriA] = "export const a = 1;\n"
+		s.documents[uriB] = "export const b = 1;\n"
+		s.documents[uriOther] = "export const other = 1;\n"
+		s.documents[uURI] = "export const u = 1;\n"
+		s.documents[extURI] = "export const ext = 1;\n"
+
+		requestDoc := func(uri lsproto.DocumentUri, cfg string) (*compiler.Program, func()) {
+			t.Helper()
+			loader, loadMeta, finalize := f.store.Request(
+				context.Background(),
+				uri,
+				lspConfigTarget(uriToPath(uri), f.root, s.fs),
+			)
+			meta, ok, err := loadMeta(cfg)
+			if err != nil || !ok {
+				t.Fatalf("loadMeta(%s): ok=%v err=%v", cfg, ok, err)
+			}
+			prog, sf, err := loader(meta)
+			if err != nil || sf == nil {
+				t.Fatalf("load(%s, %s): sf=%v err=%v", cfg, uri, sf, err)
+			}
+			return prog, finalize
+		}
+
+		// Load A and B onto state1 for pkg-a.
+		s.docGeneration[uriA] = 1
+		s.docGeneration[uriB] = 1
+		p1, finInitA := requestDoc(uriA, cfgA)
+		finInitA()
+		p1B, finInitB := requestDoc(uriB, cfgA)
+		if p1B != p1 {
+			t.Fatal("expected shared state1 for pkg-a")
+		}
+		finInitB()
+		keyA := f.store.documentPrograms[uriA]
+
+		// A borrows state1; unrelated edit causes B (gen 2) to replace programs[keyA] = state2.
+		borrowedA, releaseA := requestDoc(uriA, cfgA)
+		if borrowedA != p1 {
+			t.Fatal("expected A to borrow state1")
+		}
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(uURI, 2, "export const u = 2;\n")); err != nil {
+			t.Fatal(err)
+		}
+		s.docGeneration[uriB] = 2
+		p2, releaseB := requestDoc(uriB, cfgA)
+		if p2 == p1 {
+			t.Fatal("expected state2 replacement")
+		}
+		releaseB()
+
+		// Loading pkg-other with maxPrograms=1 evicts idle state2 into evictedPrograms[keyA].
+		s.docGeneration[uriOther] = 1
+		_, releaseOther := requestDoc(uriOther, cfgOther)
+		releaseOther()
+		if f.store.programs[keyA] != nil || f.store.evictedPrograms[keyA] == nil {
+			t.Fatal("expected state2 to be LRU-evicted into evictedPrograms[keyA]")
+		}
+
+		// A reads late-external.ts from detached state1 and finishes cleanly, carrying
+		// late-external.ts and A's (uriA -> gen 1) into evictedPrograms[keyA].
+		if _, ok := borrowedA.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(lateExt)); !ok {
+			t.Fatal("failed to read late-external.ts from state1")
+		}
+		releaseA()
+
+		// B (gen 3) rebuilds state3 for pkg-a: must inherit evictedPrograms[keyA]'s
+		// carried sourcePaths and ownerDocGenerations (uriA -> gen 1).
+		s.docGeneration[uriB] = 3
+		p3, releaseB3 := requestDoc(uriB, cfgA)
+		releaseB3()
+		state3 := f.store.programs[keyA]
+		if state3 == nil || state3.program != p3 || f.store.evictedPrograms[keyA] != nil {
+			t.Fatal("expected state3 resident and evictedPrograms[keyA] consumed")
+		}
+		if got, ok := state3.ownerDocGenerations[uriA]; !ok || got != 1 {
+			t.Fatalf("state3 did not inherit uriA ownerDocGeneration across evictedPrograms rebuild: ok=%v gen=%d", ok, got)
+		}
+		clear(s.lintSchedule.pending)
+
+		// Editing late-external.ts must evict state3 and invalidate/queue uriA.
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(extURI, 2, "export const ext = 2;\n")); err != nil {
+			t.Fatal(err)
+		}
+		if f.store.programs[keyA] != nil {
+			t.Fatal("state3 was not evicted when inherited late-external.ts changed")
+		}
+		if got := s.docGeneration[uriA]; got != 2 {
+			t.Fatalf("uriA docGeneration after inherited late-external.ts edit = %d, want 2", got)
+		}
+		if _, queued := s.lintSchedule.pending[uriA]; !queued {
+			t.Fatal("uriA was not scheduled for refresh after inherited late-external.ts edit")
+		}
+	})
+
+	t.Run("rebuild replacing borrowed state with unwatched external read covers and invalidates completed owner while peer stays active", func(t *testing.T) {
+		f := newLintProgramStoreFixture(t, "export const a = 1;\n")
+		s := f.server
+		s.fs = osvfs.FS()
+		s.initialized = true
+		s.lintPrograms = f.store
+
+		pathB := tspath.ResolvePath(s.cwd, "src/b.ts")
+		pathC := tspath.ResolvePath(s.cwd, "src/c.ts")
+		unrelated := tspath.ResolvePath(s.cwd, "unrelated.ts")
+		outsideDir := tspath.NormalizePath(t.TempDir())
+		outsideFile := tspath.ResolvePath(outsideDir, "dep.ts")
+		for p, content := range map[string]string{
+			pathB:       "export const b = 1;\n",
+			pathC:       "export const c = 1;\n",
+			unrelated:   "export const u = 1;\n",
+			outsideFile: "export const ext = 1;\n",
+		} {
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		uriA := f.sourceURI
+		uriB := documentURIFromPath(pathB)
+		uriC := documentURIFromPath(pathC)
+		uURI := documentURIFromPath(unrelated)
+		s.documents[uriB] = "export const b = 1;\n"
+		s.documents[uriC] = "export const c = 1;\n"
+		s.documents[uURI] = "export const u = 1;\n"
+
+		s.docGeneration[uriA] = 1
+		s.docGeneration[uriB] = 1
+		s.docGeneration[uriC] = 1
+		p1 := f.load(t)
+		for _, uri := range []lsproto.DocumentUri{uriB, uriC} {
+			load, _, release := f.request(uri)
+			if prog, _, err := load(f.configPath); err != nil || prog != p1 {
+				t.Fatalf("initial load %s failed: err=%v same=%v", uri, err, prog == p1)
+			}
+			release()
+		}
+		key := f.store.documentPrograms[uriA]
+		state1 := f.store.programs[key]
+
+		var watchedOutside bool
+		outsideRealDir := outsideDir
+		if realPath := s.fs.Realpath(tspath.RootedPathFromAbsolute(outsideDir)); realPath != "" {
+			outsideRealDir = tspath.NormalizePath(realPath.AsString())
+		}
+		f.store.coverage.watchFiles = func(_ context.Context, _ project.WatcherID, watchers []*lsproto.FileSystemWatcher) error {
+			for _, watcher := range watchers {
+				glob := strings.ToLower(project.FileSystemWatcherGlobString(watcher))
+				if strings.Contains(glob, strings.ToLower(outsideDir)) || strings.Contains(glob, strings.ToLower(outsideRealDir)) {
+					watchedOutside = true
+				}
+			}
+			return nil
+		}
+
+		// A and B concurrently borrow state1; unrelated edit queues pendingBorrowedUpdates.
+		loadA, _, releaseA := f.request(uriA)
+		borrowedA, _, err := loadA(f.configPath)
+		if err != nil || borrowedA != p1 {
+			t.Fatalf("borrow A failed: err=%v", err)
+		}
+		loadB, _, releaseB := f.request(uriB)
+		borrowedB, _, err := loadB(f.configPath)
+		if err != nil || borrowedB != p1 || state1.borrowers != 2 {
+			t.Fatalf("borrow B failed: err=%v borrowers=%d", err, state1.borrowers)
+		}
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(uURI, 2, "export const u = 2;\n")); err != nil {
+			t.Fatal(err)
+		}
+
+		// A reads unwatched outsideFile and finishes while B still borrows state1.
+		if _, ok := borrowedA.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(outsideFile)); !ok {
+			t.Fatal("failed to read outsideFile from state1")
+		}
+		releaseA()
+		if state1.borrowers != 1 {
+			t.Fatalf("borrowers after releaseA = %d, want 1", state1.borrowers)
+		}
+		clear(s.lintSchedule.pending)
+
+		// C (gen 2) triggers rebuild() while B is still active on state1:
+		// must register watcher for outsideDir and immediately invalidate A (and B),
+		// while leaving C's fresh state2 untouched.
+		s.docGeneration[uriC] = 2
+		loadC, _, releaseC := f.request(uriC)
+		p2, _, err := loadC(f.configPath)
+		if err != nil || p2 == p1 {
+			t.Fatalf("expected C to rebuild state2: err=%v same=%v", err, p2 == p1)
+		}
+		releaseC()
+
+		if !watchedOutside {
+			t.Fatal("rebuild replacing borrowed state1 did not register watcher coverage for unwatched outsideFile")
+		}
+		for _, wantURI := range []lsproto.DocumentUri{uriA, uriB} {
+			if got := s.docGeneration[wantURI]; got != 2 {
+				t.Fatalf("%s docGeneration after rebuild = %d, want 2", wantURI, got)
+			}
+			if _, queued := s.lintSchedule.pending[wantURI]; !queued {
+				t.Fatalf("%s was not queued after rebuild covered unwatched outsideFile", wantURI)
+			}
+		}
+		if got := s.docGeneration[uriC]; got != 2 {
+			t.Fatalf("rebuilding caller uriC was unexpectedly invalidated: docGeneration = %d, want 2", got)
+		}
+		if f.store.programs[key] == nil || f.store.programs[key].program != p2 {
+			t.Fatal("expected fresh state2 to remain resident at key")
+		}
+		releaseB()
+	})
+
+	t.Run("store Invalidate preserves newer generations and clears diagnosticInputs for in-flight borrowers", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		s := f.server
+		s.fs = osvfs.FS()
+		s.initialized = true
+
+		cfgA := f.writeFile(t, "pkg-a/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		pathA1 := f.writeFile(t, "pkg-a/src/a1.ts", "export const a1 = 1;\n")
+		pathA2 := f.writeFile(t, "pkg-a/src/a2.ts", "export const a2 = 1;\n")
+		dep := f.writeFile(t, "late-ext.ts", "export const ext = 1;\n")
+
+		cfgB := f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		pathB := f.writeFile(t, "pkg-b/src/b.ts", "export const b = 1;\n")
+
+		uriA1 := documentURIFromPath(pathA1)
+		uriA2 := documentURIFromPath(pathA2)
+		uriB := documentURIFromPath(pathB)
+		depURI := documentURIFromPath(dep)
+		s.documents[uriA1] = "export const a1 = 1;\n"
+		s.documents[uriA2] = "export const a2 = 1;\n"
+		s.documents[uriB] = "export const b = 1;\n"
+		s.documents[depURI] = "export const ext = 1;\n"
+
+		requestDoc := func(uri lsproto.DocumentUri, cfg string) (*compiler.Program, func()) {
+			t.Helper()
+			loader, loadMeta, finalize := f.store.Request(
+				context.Background(),
+				uri,
+				lspConfigTarget(uriToPath(uri), f.root, s.fs),
+			)
+			meta, ok, err := loadMeta(cfg)
+			if err != nil || !ok {
+				t.Fatalf("loadMeta(%s): ok=%v err=%v", cfg, ok, err)
+			}
+			prog, sf, err := loader(meta)
+			if err != nil || sf == nil {
+				t.Fatalf("load(%s, %s): sf=%v err=%v", cfg, uri, sf, err)
+			}
+			return prog, finalize
+		}
+
+		// Project A: a1 (gen 1) and a2 (gen 1) share stateA; then a2 advances to gen 2.
+		// Project B: b (gen 1) borrows stateB with NO pending edit yet, and has a stale diagnosticInputs entry.
+		s.docGeneration[uriA1] = 1
+		s.docGeneration[uriA2] = 1
+		s.docGeneration[uriB] = 1
+		_, finA1 := requestDoc(uriA1, cfgA)
+		finA1()
+		_, finA2 := requestDoc(uriA2, cfgA)
+		finA2()
+		_, finB := requestDoc(uriB, cfgB)
+		finB()
+
+		_, releaseA1 := requestDoc(uriA1, cfgA)
+		_, releaseB := requestDoc(uriB, cfgB)
+		// Advance a2 to a newer generation that does not match stateA.ownerDocGenerations[uriA2] (1).
+		s.docGeneration[uriA2] = 2
+
+		// Record a pending edit on stateA only (not stateB).
+		stateA := f.store.programs[f.store.documentPrograms[uriA1]]
+		stateA.recordPendingBorrowedUpdate(newEventPathIdentity(dep, s.fs), false)
+
+		// Seed a narrow diagnosticInputs entry on uriB that does NOT include dep.
+		s.diagnosticInputs = map[lsproto.DocumentUri]lintProgramLookups{
+			uriB: {seenFiles: []string{pathB}},
+		}
+		clear(s.lintSchedule.pending)
+
+		// Trigger Invalidate (e.g. from another project's watcher rejection).
+		f.store.Invalidate()
+
+		// a1 (gen 1 on stateA with pendingBorrowedUpdates) must be invalidated and queued.
+		if got := s.docGeneration[uriA1]; got != 2 {
+			t.Fatalf("uriA1 docGeneration after Invalidate = %d, want 2", got)
+		}
+		if _, queued := s.lintSchedule.pending[uriA1]; !queued {
+			t.Fatal("uriA1 with pendingBorrowedUpdates was not queued on Invalidate")
+		}
+		// a2 moved to newer gen 2: must NOT be spuriously invalidated.
+		if got := s.docGeneration[uriA2]; got != 2 {
+			t.Fatalf("newer generation uriA2 was spuriously invalidated: docGeneration = %d, want 2", got)
+		}
+		// b (in-flight borrower without pending edit) keeps gen 1, but its stale
+		// diagnosticInputs entry is cleared so a subsequent edit to dep conservatively invalidates b.
+		if got := s.docGeneration[uriB]; got != 1 {
+			t.Fatalf("in-flight uriB without pending edit was spuriously bumped to %d, want 1", got)
+		}
+		if _, stillCached := s.diagnosticInputs[uriB]; stillCached {
+			t.Fatal("stale diagnosticInputs entry for in-flight borrower uriB survived Invalidate")
+		}
+
+		// Subsequent edit to dep after Invalidate must conservatively invalidate uriB.
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(depURI, 2, "export const ext = 2;\n")); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.docGeneration[uriB]; got != 2 {
+			t.Fatalf("post-Invalidate edit did not conservatively invalidate uriB: docGeneration = %d, want 2", got)
+		}
+		if _, queued := s.lintSchedule.pending[uriB]; !queued {
+			t.Fatal("post-Invalidate edit did not schedule refresh for uriB")
+		}
+		releaseA1()
+		releaseB()
+	})
 }

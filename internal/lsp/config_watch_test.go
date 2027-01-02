@@ -78,7 +78,9 @@ func TestHandleDidChangeWatchedFilesInvalidatesTypeInfoForTSConfigVariants(t *te
 			s.fs = &mockFS{files: map[string]bool{}}
 			s.cwd = "/project"
 			s.lintPrograms = newLintProgramStore(s)
-			s.lintPrograms.projectMetadata["/project/old-tsconfig.json"] = &lintProjectMetadata{}
+			s.lintPrograms.projectMetadata["/project/old-tsconfig.json"] = cachedProjectMetadata{
+				metadata: &lintProjectMetadata{},
+			}
 
 			if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
 				Changes: []*lsproto.FileEvent{{Uri: uri, Type: lsproto.FileChangeTypeChanged}},
@@ -353,5 +355,64 @@ func TestDispatchLoopRefreshRelintsDocuments(t *testing.T) {
 	case <-queue:
 		t.Fatal("published diagnostics for non-TS file")
 	default:
+	}
+}
+
+func TestHandleDidChangeWatchedFilesFullRefreshClearsFileConfigResolverTargetCaches(t *testing.T) {
+	fixture := newLintProgramStoreFixture(t, "export const value = 1;\n")
+	countingFS := &realpathCountingFS{FS: fixture.server.fs}
+	s := fixture.server
+	s.fs = countingFS
+	s.lintPrograms = fixture.store
+
+	entries := config.RslintConfig{{Rules: config.Rules{"no-console": "error"}}}
+	installJSConfigsForTest(s, map[string]config.RslintConfig{s.cwd: entries})
+	s.fallbackFileConfigResolver = config.NewFileConfigResolverWithFS(entries, s.cwd, countingFS, s.currentRuleCatalog())
+
+	resolver := s.jsFileConfigResolvers[s.cwd]
+	if resolver == nil {
+		t.Fatal("expected jsFileConfigResolver for cwd")
+	}
+
+	// Use a path outside s.cwd so cache misses trigger Realpath through countingFS
+	// while cached filePlans hits perform zero Realpath queries.
+	outsideTarget := config.PathIdentity{Path: tspath.ResolvePath(tspath.NormalizePath(t.TempDir()), "outside.ts")}
+	countingFS.calls.Store(0)
+	_ = resolver.ResolveTarget(outsideTarget)
+	if calls := countingFS.calls.Load(); calls == 0 {
+		t.Fatal("initial jsFileConfigResolver ResolveTarget did not query VFS Realpath")
+	}
+	countingFS.calls.Store(0)
+	_ = s.fallbackFileConfigResolver.ResolveTarget(outsideTarget)
+	if calls := countingFS.calls.Load(); calls == 0 {
+		t.Fatal("initial fallbackFileConfigResolver ResolveTarget did not query VFS Realpath")
+	}
+
+	// Second lookup must hit cached filePlans with zero Realpath queries.
+	countingFS.calls.Store(0)
+	_ = resolver.ResolveTarget(outsideTarget)
+	_ = s.fallbackFileConfigResolver.ResolveTarget(outsideTarget)
+	if calls := countingFS.calls.Load(); calls != 0 {
+		t.Fatalf("cached ResolveTarget made %d Realpath calls, want 0", calls)
+	}
+
+	// Trigger a non-tsconfig watched file event that causes update.fullRefresh = true.
+	otherURI := documentURIFromPath(tspath.ResolvePath(s.cwd, "external-new.ts"))
+	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+		Changes: []*lsproto.FileEvent{{Uri: otherURI, Type: lsproto.FileChangeTypeCreated}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both resolvers must re-resolve through the VFS after cache invalidation.
+	countingFS.calls.Store(0)
+	_ = resolver.ResolveTarget(outsideTarget)
+	if calls := countingFS.calls.Load(); calls == 0 {
+		t.Fatal("jsFileConfigResolver target cache was not cleared on watched-file fullRefresh")
+	}
+	countingFS.calls.Store(0)
+	_ = s.fallbackFileConfigResolver.ResolveTarget(outsideTarget)
+	if calls := countingFS.calls.Load(); calls == 0 {
+		t.Fatal("fallbackFileConfigResolver target cache was not cleared on watched-file fullRefresh")
 	}
 }

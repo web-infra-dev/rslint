@@ -756,7 +756,7 @@ func dirMatchesBaseLexicallyForSharing(dirPath string, base configTargetBase) bo
 		return true
 	}
 	if isWithinNormalizedBaseFast(dirPath, base.physicalDirectory) {
-		return !isStrictNormalizedDescendant(base.directory, dirPath)
+		return !isPathWithinNormalizedRoot(base.directory, dirPath)
 	}
 	return false
 }
@@ -800,6 +800,13 @@ func (resolver *configTargetResolver) directoryBlockKey(
 func isStrictNormalizedDescendant(path, root string) bool {
 	if root == "" || len(path) <= len(root) {
 		return false
+	}
+	if path[0] != '/' || root[0] != '/' {
+		path = hostfs.NormalizeAbsoluteDrive(path)
+		root = hostfs.NormalizeAbsoluteDrive(root)
+		if len(path) <= len(root) {
+			return false
+		}
 	}
 	if root[len(root)-1] == '/' {
 		return strings.HasPrefix(path, root)

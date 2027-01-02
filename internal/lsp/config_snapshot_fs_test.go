@@ -106,18 +106,15 @@ func TestLSPVFSWrappersPropagateHasOverlayPackageJSON(t *testing.T) {
 	var (
 		nilSnapshot *configSnapshotFS
 		nilFrozen   *frozenLintTargetOverlayFS
-		nilCached   *cachedLintQueryFS
 		nilTracking *lintTrackingFS
 	)
 	for _, candidate := range []vfs.FS{
 		nilSnapshot,
 		nilFrozen,
-		nilCached,
 		nilTracking,
 		&lintTrackingFS{},
 		newConfigSnapshotFS(plainOverlay),
 		newFrozenLintTargetOverlayFS(base, plainFiles, tgt),
-		newCachedLintQueryFS(plainOverlay),
 		newCachedLintTargetOverlayFS(base, plainFiles, tgt),
 		newLintTrackingFS(newFrozenLintTargetOverlayFS(base, plainFiles, tgt)),
 	} {
@@ -132,7 +129,6 @@ func TestLSPVFSWrappersPropagateHasOverlayPackageJSON(t *testing.T) {
 	}{
 		{"configSnapshotFS", newConfigSnapshotFS(pkgOverlay)},
 		{"frozenLintTargetOverlayFS", newFrozenLintTargetOverlayFS(base, pkgFiles, tgt)},
-		{"cachedLintQueryFS", newCachedLintQueryFS(pkgOverlay)},
 		{"cachedLintTargetOverlayFS", newCachedLintTargetOverlayFS(base, pkgFiles, tgt)},
 		{"lintTrackingFS", newLintTrackingFS(newFrozenLintTargetOverlayFS(base, pkgFiles, tgt))},
 		{"nested_stack", newConfigSnapshotFS(newLintTrackingFS(newCachedLintTargetOverlayFS(base, pkgFiles, tgt)))},
@@ -154,7 +150,6 @@ func TestLSPVFSWrappersPropagateHasOverlayPackageJSON(t *testing.T) {
 	for _, candidate := range []vfs.FS{
 		newConfigSnapshotFS(plainOverlay),
 		newFrozenLintTargetOverlayFS(base, plainFiles, tgt),
-		newCachedLintQueryFS(plainOverlay),
 		newCachedLintTargetOverlayFS(base, plainFiles, tgt),
 		newLintTrackingFS(newFrozenLintTargetOverlayFS(base, plainFiles, tgt)),
 	} {
@@ -166,11 +161,10 @@ func TestLSPVFSWrappersPropagateHasOverlayPackageJSON(t *testing.T) {
 	for _, candidate := range []vfs.FS{
 		nilSnapshot,
 		nilFrozen,
-		nilCached,
 		nilTracking,
 		&lintTrackingFS{},
 		newConfigSnapshotFS(base),
-		newCachedLintQueryFS(base),
+		newCachedLintTargetOverlayFS(base, nil, tgt),
 		newLintTrackingFS(base),
 	} {
 		if hostfs.HasVirtualOverlayEntries(candidate) {
@@ -187,20 +181,20 @@ func TestLSPVFSWrappersPropagateHasOverlayPackageJSON(t *testing.T) {
 		}
 	}
 
-	// configSnapshotFS and cachedLintQueryFS serve already-cached listings without
-	// triggering cold reads and stay bounded on cycles.
+	// configSnapshotFS and cachedLintTargetOverlayFS serve already-cached
+	// listings without triggering cold reads and stay bounded on cycles.
 	dir, ok := hostfs.RootedDirectoryPath(tspath.NormalizePath(t.TempDir()))
 	if !ok {
 		t.Fatal("expected valid rooted temp dir")
 	}
-	cachedQuery := newCachedLintQueryFS(base)
-	snap := newConfigSnapshotFS(cachedQuery)
+	cachedOverlay := newCachedLintTargetOverlayFS(base, nil, tgt)
+	snap := newConfigSnapshotFS(cachedOverlay)
 	if _, hit := hostfs.CachedAccessibleEntriesWithCompleteness(snap, dir); hit {
-		t.Fatal("cold configSnapshotFS(cachedLintQueryFS) must report cache miss")
+		t.Fatal("cold configSnapshotFS(cachedLintTargetOverlayFS) must report cache miss")
 	}
-	_ = cachedQuery.GetAccessibleEntriesWithCompleteness(dir)
+	_ = hostfs.GetAccessibleEntriesWithCompleteness(cachedOverlay, dir)
 	if _, hit := hostfs.CachedAccessibleEntriesWithCompleteness(snap, dir); !hit {
-		t.Fatal("warm configSnapshotFS(cachedLintQueryFS) must report cache hit")
+		t.Fatal("warm configSnapshotFS(cachedLintTargetOverlayFS) must report cache hit")
 	}
 	if _, hit := hostfs.CachedAccessibleEntriesWithCompleteness(selfSnap, dir); hit {
 		t.Fatal("cyclic configSnapshotFS must terminate and report cache miss")

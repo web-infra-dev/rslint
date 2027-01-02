@@ -2228,3 +2228,597 @@ func TestEditorPluginDiagnosticsAndFixAllPreserveJSXScope(t *testing.T) {
 	}
 	assertPragma(t, "fixAll", fixAllScope)
 }
+
+func TestDispatchLoopDropsStaleTypedPluginResultAfterMatchedLateDependencyUpdate(t *testing.T) {
+	for _, order := range []string{
+		"before dispatch",
+		"other project watch succeeds",
+		"other project watch fails",
+		"during release drain",
+		"after replacement",
+		"queued edit without replacement",
+		"queued edit with replacement",
+		"queued edit with overlapping peer and no replacement",
+		"queued edit with overlapping peer and replacement",
+		"edit after publication with replacement",
+	} {
+		t.Run(order, func(t *testing.T) {
+			const text = "export const value = 1;\n"
+			otherProject := strings.HasPrefix(order, "other project watch ")
+			projects := config.ProjectPaths{"./tsconfig.json"}
+			if otherProject {
+				projects = append(projects, "./tsconfig.b.json")
+			}
+			s, uri, queue := newPushDiagnosticsPluginFixture(t, text, config.RslintConfig{{
+				Plugins: []string{"progressive"},
+				Rules:   config.Rules{"progressive/check": "error"},
+				LanguageOptions: &config.LanguageOptions{
+					ParserOptions: &config.ParserOptions{Project: projects},
+				},
+			}})
+			s.fs = osvfs.FS()
+			s.generationReleaseReady = make(chan struct{}, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			dep := tspath.ResolvePath(s.cwd, "late-external.ts")
+			depURI := documentURIFromPath(dep)
+			const oldContent = "export const ext = 1;"
+			const newContent = "export const ext = 2;"
+			if err := os.WriteFile(dep, []byte(oldContent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			s.documents[depURI] = oldContent
+
+			fixture := &lintProgramStoreFixture{
+				server:     s,
+				store:      s.lintPrograms,
+				configPath: tspath.ResolvePath(s.cwd, "tsconfig.json"),
+				sourceURI:  uri,
+			}
+			queuedEdit := strings.HasPrefix(order, "queued edit")
+			afterPublication := order == "edit after publication with replacement"
+			overlap := strings.HasPrefix(order, "queued edit with overlapping peer")
+			replace := order == "after replacement" ||
+				order == "queued edit with replacement" ||
+				order == "queued edit with overlapping peer and replacement" ||
+				afterPublication
+			var heldURI, peerURI, unrelatedURI lsproto.DocumentUri
+			if overlap {
+				held := tspath.ResolvePath(s.cwd, "src/held.ts")
+				if err := os.WriteFile(held, []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				heldURI = documentURIFromPath(held)
+				s.documents[heldURI] = text
+			}
+			if replace || queuedEdit {
+				for _, rel := range []string{"src/peer.ts", "unrelated.ts"} {
+					name := tspath.ResolvePath(s.cwd, rel)
+					if err := os.WriteFile(name, []byte(text), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					u := documentURIFromPath(name)
+					s.documents[u] = text
+					if rel == "src/peer.ts" {
+						peerURI = u
+					} else {
+						unrelatedURI = u
+					}
+				}
+			}
+
+			// B owns a separate program on the same server. Its typed worker
+			// reads a file outside the workspace and remains active.
+			var bURI, bPeerURI lsproto.DocumentUri
+			var readOutside func() bool
+			bStarted := make(chan bool, 1)
+			var bOnce sync.Once
+			if otherProject {
+				cfg := tspath.ResolvePath(s.cwd, "tsconfig.b.json")
+				b := tspath.ResolvePath(s.cwd, "b.ts")
+				peer := tspath.ResolvePath(s.cwd, "b-peer.ts")
+				outside := tspath.ResolvePath(tspath.NormalizePath(t.TempDir()), "outside.ts")
+				for name, content := range map[string]string{
+					cfg: `{"compilerOptions":{"noLib":true},"files":["b.ts","b-peer.ts"]}`,
+					b:   text, peer: text, outside: text,
+				} {
+					if err := os.WriteFile(name, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				bURI, bPeerURI = documentURIFromPath(b), documentURIFromPath(peer)
+				s.documents[bURI], s.documents[bPeerURI] = text, text
+				load, _, release := fixture.request(bURI)
+				initial, sf, err := load(cfg)
+				if err != nil || sf == nil {
+					t.Fatalf("load project B: %v", err)
+				}
+				release()
+				readOutside = func() bool {
+					_, ok := initial.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(outside))
+					return ok
+				}
+			}
+			firstProg := fixture.load(t)
+			key := s.lintPrograms.documentPrograms[uri]
+
+			// Give both files established ownership before their overlapping lints.
+			heldStarted := make(chan bool, 1)
+			if overlap {
+				load, _, release := fixture.request(heldURI)
+				if prog, _, err := load(fixture.configPath); err != nil || prog != firstProg {
+					t.Fatalf("expected a shared program, err=%v", err)
+				}
+				release()
+			}
+			started := make(chan bool, 1)
+			proceed := make(chan struct{})
+			var firstRunOnce sync.Once
+			s.eslintPluginDispatch = func(dispatchCtx context.Context, request linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+				if len(request.Files) == 0 {
+					return &linter.EslintPluginLintResult{}, nil
+				}
+				if overlap && tspath.GetBaseFileName(request.Files[0].Path) == "held.ts" {
+					select {
+					case heldStarted <- request.Files[0].TypeServices != nil:
+					default:
+					}
+					<-dispatchCtx.Done()
+					return nil, dispatchCtx.Err()
+				}
+				if otherProject && tspath.GetBaseFileName(request.Files[0].Path) == "b.ts" {
+					bOnce.Do(func() {
+						bStarted <- request.Files[0].TypeServices != nil && readOutside()
+					})
+					<-dispatchCtx.Done()
+					return nil, dispatchCtx.Err()
+				}
+				var msg string
+				isFirst := false
+				firstRunOnce.Do(func() {
+					isFirst = true
+					started <- request.Files[0].TypeServices != nil
+					select {
+					case <-proceed:
+					case <-dispatchCtx.Done():
+						return
+					}
+					msg, _ = firstProg.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(dep))
+				})
+				if !isFirst {
+					msg = newContent
+				}
+				entry := linter.EslintPluginFileResult{FilePath: request.Files[0].Path}
+				if msg != "" {
+					entry.Diagnostics = []linter.EslintPluginDiagnostic{{
+						RuleName: "progressive/check",
+						Message:  msg,
+						StartPos: 0,
+						EndPos:   6,
+					}}
+				}
+				return &linter.EslintPluginLintResult{Results: []linter.EslintPluginFileResult{entry}}, nil
+			}
+
+			if err := s.pushDiagnostics(ctx, uri); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-queue:
+			case <-ctx.Done():
+				t.Fatal("missing initial baseline diagnostic publication")
+			}
+			select {
+			case typed := <-started:
+				if !typed {
+					t.Fatal("expected typed plugin request")
+				}
+			case <-ctx.Done():
+				t.Fatal("plugin worker did not start")
+			}
+
+			state := s.lintPrograms.programs[key]
+			if state == nil || state.program != firstProg || state.borrowers == 0 {
+				t.Fatal("expected retained typed borrow")
+			}
+			s.inflightPluginDispatchMu.Lock()
+			handle := s.inflightPluginDispatch[uri]
+			s.inflightPluginDispatchMu.Unlock()
+
+			finishWorker := func() {
+				close(proceed)
+				select {
+				case <-handle.done:
+				case <-ctx.Done():
+					t.Error("plugin worker did not finish")
+				}
+			}
+			if overlap {
+				if err := s.pushDiagnostics(ctx, heldURI); err != nil {
+					t.Fatal(err)
+				}
+				defer s.cancelInflightPluginDispatch(heldURI)
+				select {
+				case typed := <-heldStarted:
+					if !typed || state.borrowers != 2 {
+						t.Fatalf("expected two typed borrowers, got %d", state.borrowers)
+					}
+				case <-ctx.Done():
+					t.Fatal("second plugin did not start")
+				}
+				<-queue // second file's baseline
+			}
+			if replace || queuedEdit {
+				// An unrelated edit prevents reusing this borrowed program for another owner,
+				// detaching state while uri's worker still holds its borrow.
+				if err := s.handleDidChange(ctx, makeDidChangeParams(unrelatedURI, 2, text+"// unrelated")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if overlap {
+				// The first result is buffered. Preparing a third file drains its
+				// release before rebuilding, with the second worker still active.
+				finishWorker()
+				if replace {
+					delete(s.lintSchedule.pending, peerURI)
+					s.pendingDiagnosticResult = s.prepareDiagnostics(ctx, peerURI)
+					if s.pendingDiagnosticResult == nil || s.lintPrograms.programs[key] == nil || s.lintPrograms.programs[key] == state {
+						t.Fatal("expected the third lint to replace the program")
+					}
+				} else {
+					s.drainGenerationReleases()
+				}
+				if state.borrowers != 1 {
+					t.Fatalf("expected a single remaining borrower, got %d", state.borrowers)
+				}
+			} else if replace {
+				loadPeer, _, releasePeer := fixture.request(peerURI)
+				replacement, _, err := loadPeer(fixture.configPath)
+				if err != nil || replacement == firstProg {
+					t.Fatalf("expected replacement program, err=%v same=%v", err, replacement == firstProg)
+				}
+				releasePeer()
+				if s.lintPrograms.programs[key] == state || state.borrowers == 0 {
+					t.Fatal("expected detached borrower after replacement")
+				}
+				if _, tracked := s.lintPrograms.detachedBorrowed[state]; !tracked {
+					t.Fatal("expected detached borrowed state to be tracked in detachedBorrowed")
+				}
+			}
+
+			if otherProject {
+				if err := s.pushDiagnostics(ctx, bURI); err != nil {
+					t.Fatal(err)
+				}
+				defer s.cancelInflightPluginDispatch(bURI)
+				select {
+				case ok := <-bStarted:
+					b := s.lintPrograms.programs[s.lintPrograms.documentPrograms[bURI]]
+					if !ok || b == nil || b == state || b.borrowers != 1 {
+						t.Fatal("expected two independent typed workers")
+					}
+				case <-ctx.Done():
+					t.Fatal("project B did not start")
+				}
+				<-queue // B's baseline
+			}
+			if !queuedEdit && !afterPublication {
+				if err := s.handleDidChange(ctx, makeDidChangeParams(depURI, 2, newContent)); err != nil {
+					t.Fatal(err)
+				}
+				if len(state.pendingBorrowedUpdates) == 0 {
+					t.Fatal("expected pendingBorrowedUpdates to record external edit")
+				}
+			}
+
+			if otherProject {
+				// Rebuilding B registers the outside watcher while A's edit is pending.
+				fail := order == "other project watch fails"
+				var watched bool
+				s.lintPrograms.coverage.watchFiles = func(_ context.Context, _ project.WatcherID, watchers []*lsproto.FileSystemWatcher) error {
+					watched = true
+					if fail {
+						return errors.New("watch rejected")
+					}
+					return nil
+				}
+				delete(s.lintSchedule.pending, bPeerURI)
+				s.pendingDiagnosticResult = s.prepareDiagnostics(ctx, bPeerURI)
+				if !watched || s.pendingDiagnosticResult == nil {
+					t.Fatal("project B did not request the external watcher during rebuild")
+				}
+			}
+			if order == "during release drain" {
+				// Complete the worker mid-batch inside drainGenerationReleases so its
+				// finalizer lands in generationReleases while its result lands in pluginResultCh.
+				s.queueGenerationRelease(finishWorker)
+			} else if !overlap {
+				finishWorker()
+			}
+			if order == "after replacement" {
+				s.drainGenerationReleases()
+				if _, stillTracked := s.lintPrograms.detachedBorrowed[state]; stillTracked {
+					t.Fatal("detachedBorrowed retained finished state after final borrower released")
+				}
+				if _, queued := s.lintSchedule.pending[uri]; !queued {
+					t.Fatal("owner was not queued for refresh after detached matched update")
+				}
+			}
+
+			if queuedEdit {
+				// Both the worker result and the edit are ready. Let dispatchLoop
+				// choose the order of finalization, didChange and publication.
+				if len(s.pluginResultCh) != 1 {
+					t.Fatal("expected a buffered plugin result")
+				}
+				s.requestQueue = make(chan *lsproto.RequestMessage, 1)
+				s.requestQueue <- lsproto.TextDocumentDidChangeInfo.NewNotificationMessage(
+					makeDidChangeParams(depURI, 2, newContent))
+			}
+			if afterPublication {
+				// This result is current at publication time. Editing its input
+				// afterwards must invalidate it and schedule another lint.
+				s.mergePluginDiagnostics(<-s.pluginResultCh)
+				select {
+				case msg := <-queue:
+					published := msg.AsRequest().Params.(*lsproto.PublishDiagnosticsParams)
+					if published.Uri != uri || len(published.Diagnostics) != 1 ||
+						!strings.Contains(*published.Diagnostics[0].Message.String, oldContent) {
+						t.Fatalf("expected initial value from the external file, got %+v", published)
+					}
+				case <-ctx.Done():
+					t.Fatal("expected initial plugin diagnostic")
+				}
+				gen := s.docGeneration[uri]
+				if err := s.handleDidChange(ctx, makeDidChangeParams(depURI, 2, newContent)); err != nil {
+					t.Fatal(err)
+				}
+				if _, queued := s.lintSchedule.pending[uri]; !queued || s.docGeneration[uri] == gen {
+					t.Fatalf("edit after publication: generation %d -> %d, refresh queued=%v", gen, s.docGeneration[uri], queued)
+				}
+				return
+			}
+
+			if otherProject {
+				s.drainGenerationReleases()
+			}
+			loopDone := make(chan error, 1)
+			go func() { loopDone <- s.dispatchLoop(ctx) }()
+
+			sawFresh := false
+			for !sawFresh {
+				select {
+				case msg := <-queue:
+					published := msg.AsRequest().Params.(*lsproto.PublishDiagnosticsParams)
+					if published.Uri != uri {
+						continue
+					}
+					for _, diag := range published.Diagnostics {
+						if diag.Message.String != nil && strings.Contains(*diag.Message.String, oldContent) {
+							cancel()
+							<-loopDone
+							t.Fatalf("%s: dispatch loop published stale diagnostic for %s after matched update: %q", order, published.Uri, *diag.Message.String)
+						}
+						if diag.Message.String != nil && strings.Contains(*diag.Message.String, newContent) {
+							sawFresh = true
+						}
+					}
+				case <-ctx.Done():
+					cancel()
+					<-loopDone
+					t.Fatalf("%s: timed out waiting for fresh post-refresh plugin diagnostic", order)
+				}
+			}
+			cancel()
+			<-loopDone
+		})
+	}
+}
+
+func TestOlderMatchedPendingFinalizerDoesNotDiscardNewerPluginResult(t *testing.T) {
+	const text = "export const value = 1;\n"
+	s, uri, queue := newPushDiagnosticsPluginFixture(t, text, config.RslintConfig{{
+		Plugins: []string{"progressive"},
+		Rules:   config.Rules{"progressive/check": "error"},
+		LanguageOptions: &config.LanguageOptions{
+			ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./tsconfig.json"}},
+		},
+	}})
+	s.fs = osvfs.FS()
+	s.backgroundCtx = context.Background()
+
+	dep := tspath.ResolvePath(s.cwd, "guarded-ext.ts")
+	depURI := documentURIFromPath(dep)
+	const v1 = "export const ext = 1;"
+	const v2 = "export const ext = 2;"
+	if err := os.WriteFile(dep, []byte(v1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.documents[depURI] = v1
+
+	fixture := &lintProgramStoreFixture{
+		server:     s,
+		store:      s.lintPrograms,
+		configPath: tspath.ResolvePath(s.cwd, "tsconfig.json"),
+		sourceURI:  uri,
+	}
+	state1Prog := fixture.load(t)
+	key := s.lintPrograms.documentPrograms[uri]
+	state1 := s.lintPrograms.programs[key]
+
+	// Generation 1 borrows state1, then external dep changes and generation 1 reads stale v1.
+	s.docGeneration[uri] = 1
+	loadOld, _, finalizeOld := fixture.request(uri)
+	borrowedOld, _, err := loadOld(fixture.configPath)
+	if err != nil || borrowedOld != state1Prog {
+		t.Fatalf("borrow old failed: err=%v same=%v", err, borrowedOld == state1Prog)
+	}
+	if err := s.handleDidChange(context.Background(), makeDidChangeParams(depURI, 2, v2)); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := borrowedOld.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(dep)); !ok || got != v1 {
+		t.Fatalf("borrowed old ReadFile = (%q, %v), want %q", got, ok, v1)
+	}
+
+	// Generation 2 supersedes uri and rebuilds state2 (seeing fresh v2).
+	s.docGeneration[uri] = 2
+	loadNew, _, finalizeNew := fixture.request(uri)
+	newProg, _, err := loadNew(fixture.configPath)
+	if err != nil || newProg == state1Prog {
+		t.Fatalf("expected generation 2 to rebuild state2: err=%v same=%v", err, newProg == state1Prog)
+	}
+	finalizeNew()
+	state2 := s.lintPrograms.programs[key]
+	if state2 == nil || state2 == state1 {
+		t.Fatal("expected state2 resident")
+	}
+
+	// Older generation-1 finalizer runs on replaced state1 AFTER generation 2 is active:
+	// it must NOT bump s.docGeneration[uri] or discard generation 2's valid plugin result.
+	finalizeOld()
+	if got := s.docGeneration[uri]; got != 2 {
+		t.Fatalf("older finalizer bumped newer docGeneration: got %d, want 2", got)
+	}
+	if s.lintPrograms.programs[key] != state2 {
+		t.Fatal("older finalizer evicted newer state2")
+	}
+
+	s.mergePluginDiagnostics(pluginLintResult{
+		uri:        uri,
+		generation: 2,
+		diags:      []rule.RuleDiagnostic{pluginDiag(text, "progressive/check", v2, 0, 6)},
+	})
+	select {
+	case msg := <-queue:
+		published := msg.AsRequest().Params.(*lsproto.PublishDiagnosticsParams)
+		if len(published.Diagnostics) != 1 || !strings.Contains(*published.Diagnostics[0].Message.String, v2) {
+			t.Fatalf("newer generation diagnostic = %+v, want %q", published.Diagnostics, v2)
+		}
+	default:
+		t.Fatal("newer generation plugin result was wrongly discarded by older finalizer")
+	}
+}
+
+func TestConcurrentBorrowFirstFinalizerInvalidatesOwnGenerationWhileKeepingPendingForPeer(t *testing.T) {
+	const textA = "export const a = 1;\n"
+	const textB = "export const b = 2;\n"
+	s, uriA, queue := newPushDiagnosticsPluginFixture(t, textA, config.RslintConfig{{
+		Plugins: []string{"progressive"},
+		Rules:   config.Rules{"progressive/check": "error"},
+		LanguageOptions: &config.LanguageOptions{
+			ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./tsconfig.json"}},
+		},
+	}})
+	s.fs = osvfs.FS()
+	s.backgroundCtx = context.Background()
+
+	pathB := tspath.ResolvePath(s.cwd, "src/other.ts")
+	uriB := documentURIFromPath(pathB)
+	if err := os.WriteFile(pathB, []byte(textB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.documents[uriB] = textB
+
+	dep := tspath.ResolvePath(s.cwd, "concurrent-ext.ts")
+	depURI := documentURIFromPath(dep)
+	const v1 = "export const ext = 1;"
+	const v2 = "export const ext = 2;"
+	if err := os.WriteFile(dep, []byte(v1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.documents[depURI] = v1
+
+	fixture := &lintProgramStoreFixture{
+		server:     s,
+		store:      s.lintPrograms,
+		configPath: tspath.ResolvePath(s.cwd, "tsconfig.json"),
+		sourceURI:  uriA,
+	}
+	prog := fixture.load(t)
+	loadInitB, _, finalizeInitB := fixture.request(uriB)
+	if initB, _, err := loadInitB(fixture.configPath); err != nil || initB != prog {
+		t.Fatalf("initial load B failed: err=%v same=%v", err, initB == prog)
+	}
+	finalizeInitB()
+	key := s.lintPrograms.documentPrograms[uriA]
+	state := s.lintPrograms.programs[key]
+	if s.lintPrograms.documentPrograms[uriB] != key {
+		t.Fatalf("expected uriB to own %s before concurrent borrow", key)
+	}
+
+	// Both docA (gen 1) and docB (gen 1) concurrently borrow the same non-replaced state.
+	s.docGeneration[uriA] = 1
+	s.docGeneration[uriB] = 1
+	loadA, _, finalizeA := fixture.request(uriA)
+	borrowedA, _, err := loadA(fixture.configPath)
+	if err != nil || borrowedA != prog || state.borrowers != 1 {
+		t.Fatalf("borrow A failed: err=%v same=%v borrowers=%d", err, borrowedA == prog, state.borrowers)
+	}
+	loadB, _, finalizeB := fixture.request(uriB)
+	borrowedB, _, err := loadB(fixture.configPath)
+	if err != nil || borrowedB != prog || state.borrowers != 2 {
+		t.Fatalf("borrow B failed: err=%v same=%v borrowers=%d", err, borrowedB == prog, state.borrowers)
+	}
+
+	// External file changes while both are active; docA reads stale v1 and finishes first
+	// while docB is still in flight (state is NOT replaced, borrowers drops 2 -> 1).
+	if err := s.handleDidChange(context.Background(), makeDidChangeParams(depURI, 2, v2)); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.pendingBorrowedUpdates) == 0 {
+		t.Fatal("expected pendingBorrowedUpdates to record external edit")
+	}
+	if got, ok := borrowedA.Host().FS().ReadFile(tspath.RootedFilePathFromAbsolute(dep)); !ok || got != v1 {
+		t.Fatalf("borrowed A ReadFile = (%q, %v), want %q", got, ok, v1)
+	}
+	clear(s.lintSchedule.pending)
+
+	finalizeA()
+
+	if state.borrowers != 1 {
+		t.Fatalf("borrowers after finalizeA = %d, want 1", state.borrowers)
+	}
+	if len(state.pendingBorrowedUpdates) == 0 {
+		t.Fatal("finalizeA cleared pendingBorrowedUpdates while peer borrower docB remained active")
+	}
+	if s.lintPrograms.programs[key] != state {
+		t.Fatal("finalizeA prematurely evicted non-replaced state while docB still borrowed it")
+	}
+	if got := s.docGeneration[uriA]; got != 2 {
+		t.Fatalf("docGeneration[uriA] after finalizeA = %d, want 2", got)
+	}
+	if got := s.docGeneration[uriB]; got != 1 {
+		t.Fatalf("finalizeA unexpectedly bumped peer docGeneration[uriB] to %d, want 1", got)
+	}
+	if entry, queued := s.lintSchedule.pending[uriA]; !queued || !entry.due.IsZero() {
+		t.Fatalf("docA was not immediately queued after finalizeA (queued=%v due=%v)", queued, entry.due)
+	}
+
+	// Stale generation-1 plugin result for docA must now be dropped by mergePluginDiagnostics.
+	s.mergePluginDiagnostics(pluginLintResult{
+		uri:        uriA,
+		generation: 1,
+		diags:      []rule.RuleDiagnostic{pluginDiag(textA, "progressive/check", v1, 0, 6)},
+	})
+	select {
+	case msg := <-queue:
+		t.Fatalf("mergePluginDiagnostics published stale gen-1 result for docA: %+v", msg)
+	default:
+	}
+
+	// When docB later finishes (borrowers 1 -> 0), state is evicted and docB is invalidated & queued.
+	finalizeB()
+	if state.borrowers != 0 || len(state.pendingBorrowedUpdates) != 0 {
+		t.Fatalf("after finalizeB borrowers=%d pending=%d, want 0 and 0", state.borrowers, len(state.pendingBorrowedUpdates))
+	}
+	if _, stillResident := s.lintPrograms.programs[key]; stillResident {
+		t.Fatal("finalizeB did not evict poisoned state")
+	}
+	if got := s.docGeneration[uriB]; got != 2 {
+		t.Fatalf("docGeneration[uriB] after finalizeB = %d, want 2", got)
+	}
+	if entry, queued := s.lintSchedule.pending[uriB]; !queued || !entry.due.IsZero() {
+		t.Fatalf("docB was not immediately queued after finalizeB (queued=%v due=%v)", queued, entry.due)
+	}
+}
