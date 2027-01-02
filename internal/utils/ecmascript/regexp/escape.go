@@ -5,7 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
-	"unicode/utf8"
+
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 // escapeKind says what a backslash escape names, which is what decides how the
@@ -75,7 +76,7 @@ func decodeEscape(source string, i int, ctx escapeContext) (decodedEscape, error
 	if i >= len(source) {
 		return decodedEscape{}, fmt.Errorf(`%w: \ at the end of the pattern`, ErrUnsupportedSyntax)
 	}
-	r, size := utf8.DecodeRuneInString(source[i:])
+	r, size := ecmascript.DecodeStringRune(source[i:])
 
 	switch r {
 	case 'u':
@@ -160,7 +161,7 @@ func decodeFixedHex(source string, i int, size int, digits int, ctx escapeContex
 	if ctx.unicode {
 		return decodedEscape{}, fmt.Errorf(`%w: \%.1s naming no character`, ErrUnsupportedSyntax, source[i:])
 	}
-	r, _ := utf8.DecodeRuneInString(source[i:])
+	r, _ := ecmascript.DecodeStringRune(source[i:])
 	return decodedEscape{r: r, width: size}, nil
 }
 
@@ -287,7 +288,7 @@ func scanGroups(source string, visit func(name string)) (int, bool) {
 	for i := 0; i < len(source); {
 		switch source[i] {
 		case '\\':
-			_, size := utf8.DecodeRuneInString(source[i+1:])
+			_, size := ecmascript.DecodeStringRune(source[i+1:])
 			i += 1 + size
 			continue
 		case '[':
@@ -317,7 +318,7 @@ func scanGroups(source string, visit func(name string)) (int, bool) {
 				}
 			}
 		}
-		_, size := utf8.DecodeRuneInString(source[i:])
+		_, size := ecmascript.DecodeStringRune(source[i:])
 		i += size
 	}
 	return count, named
@@ -356,7 +357,7 @@ func NormalizeAnnexBEscapesForParser(source string) (normalized string, offsets 
 			case ']':
 				inClass = false
 			}
-			_, width := utf8.DecodeRuneInString(source[i:])
+			_, width := ecmascript.DecodeStringRune(source[i:])
 			if width == 0 {
 				width = 1
 			}

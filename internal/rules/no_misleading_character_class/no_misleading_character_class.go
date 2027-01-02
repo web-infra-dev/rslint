@@ -1,4 +1,4 @@
-// cspell:ignore FFFD Dedup
+// cspell:ignore Dedup
 
 // Package no_misleading_character_class implements ESLint's
 // no-misleading-character-class rule on top of the layered regex / JS string
@@ -18,14 +18,13 @@ import (
 	_ "embed"
 	"strings"
 	"unicode"
-	"unicode/utf8"
+	"unicode/utf16"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
-	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
@@ -125,7 +124,7 @@ func handleRegexLiteral(ctx rule.RuleContext, node *ast.Node, opts ruleOptions, 
 	}
 	text := node.Text()
 	pattern, flags := utils.ExtractRegexPatternAndFlags(text)
-	if pattern == "" && flags == "" {
+	if (pattern == "" && flags == "") || !regexputil.IsValidRegexFlags(flags) {
 		return
 	}
 	rxFlags := regexputil.ParseRegexFlags(flags)
@@ -134,7 +133,7 @@ func handleRegexLiteral(ctx rule.RuleContext, node *ast.Node, opts ruleOptions, 
 	patternStart := trimmed.Pos() + 1 // skip leading "/"
 
 	matches := scanPatternForMatches(pattern, rxFlags, opts, patternStart)
-	if len(matches) == 0 {
+	if len(matches) == 0 || !regexputil.IsValidRegexPattern(pattern, rxFlags) {
 		return
 	}
 
@@ -144,7 +143,10 @@ func handleRegexLiteral(ctx rule.RuleContext, node *ast.Node, opts ruleOptions, 
 			return []rule.RuleFix{rule.RuleFixInsertAfter(node, "u")}
 		}
 	}
-	uFlagValid := uFlagValidityCheck{pattern: pattern}
+	uFlagValid := uFlagValidityCheck{
+		pattern:     pattern,
+		ecmaVersion: ctx.LanguageOptions.EffectiveECMAVersion(),
+	}
 	for _, m := range matches {
 		emitMatch(ctx, m, &uFlagValid, makeFixes)
 	}
@@ -168,7 +170,7 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int
 
 	// Determine flags first — they affect how patterns are parsed (u/v collapse).
 	flags, hasFlags, flagsKnown := readFlagsArg(args, getEval)
-	if !flagsKnown {
+	if !flagsKnown || !regexputil.IsValidRegexFlags(flags) {
 		return
 	}
 
@@ -202,10 +204,10 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int
 			return
 		}
 		patternForUFlagCheck = value
-		matches = scanStringValueForMatches(ctx, patternNode, value, rxFlags, opts)
+		matches = scanStringValueForMatches(ctx, patternNode, value, rxFlags)
 	}
 
-	if len(matches) == 0 {
+	if len(matches) == 0 || !regexputil.IsValidRegexPattern(patternForUFlagCheck, rxFlags) {
 		return
 	}
 	var makeFixes func() []rule.RuleFix
@@ -214,7 +216,10 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int
 			return buildAddUFlagFixesForCall(ctx.SourceFile, callNode, args, hasFlags)
 		}
 	}
-	uFlagValid := uFlagValidityCheck{pattern: patternForUFlagCheck}
+	uFlagValid := uFlagValidityCheck{
+		pattern:     patternForUFlagCheck,
+		ecmaVersion: ctx.LanguageOptions.EffectiveECMAVersion(),
+	}
 	for range count {
 		for _, m := range matches {
 			emitMatch(ctx, m, &uFlagValid, makeFixes)
@@ -227,11 +232,14 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int
 // literal). Matches are collapsed to at most one diagnostic per kind at the
 // full `reportNode` range, matching ESLint's whole-node fallback for the
 // identifier / substituted-template paths.
-func scanStringValueForMatches(ctx rule.RuleContext, reportNode *ast.Node, value string, flags regexputil.RegexFlags, opts ruleOptions) []foundMatch {
+//
+// ESLint's `allowEscape` is gated to syntactic regex/string/no-substitution
+// template literals, so computed expressions always run with `allowEscape: false`.
+func scanStringValueForMatches(ctx rule.RuleContext, reportNode *ast.Node, value string, flags regexputil.RegexFlags) []foundMatch {
 	// Combine adjacent raw WTF-8 surrogates (e.g. split across a JS line
 	// continuation) into astral code points while leaving raw+escaped pairs
 	// (`"\uD83D\\uDC4D"`) distinct, matching ECMAScript u/v regex semantics.
-	inner := scanPatternForMatches(ecmascript.CombineSurrogatePairs(value), flags, opts, 0)
+	inner := scanPatternForMatches(ecmascript.CombineSurrogatePairs(value), flags, ruleOptions{}, 0)
 	if len(inner) == 0 {
 		return nil
 	}
@@ -317,13 +325,21 @@ const (
 // element's byte position to translate into absolute source positions.
 func scanPatternForMatches(pattern string, flags regexputil.RegexFlags, opts ruleOptions, srcOffset int) []foundMatch {
 	var matches []foundMatch
-	regexputil.IterateRegexCharacterClasses(pattern, flags, func(start, end int) {
-		els, _, ok := regexputil.ParseRegexCharacterClassWithEnd(pattern, start, end, flags)
-		if !ok {
+	valid := true
+	ok := regexputil.IterateRegexCharacterClasses(pattern, flags, func(start, end int) {
+		if !valid {
+			return
+		}
+		els, _, classOK := regexputil.ParseRegexCharacterClassWithEnd(pattern, start, end, flags)
+		if !classOK {
+			valid = false
 			return
 		}
 		matches = append(matches, runDetectorsOnElements(els, flags, opts, srcOffset, pattern)...)
 	})
+	if !ok || !valid {
+		return nil
+	}
 	return matches
 }
 
@@ -353,29 +369,38 @@ func scanTemplateLiteralForMatches(ctx rule.RuleContext, node *ast.Node, flags r
 // (which are byte offsets within the resolved string) back through the unit
 // table into absolute source positions.
 //
-// Important: the resolved string we feed the regex parser is built from the
-// units' values — we encode each unit as UTF-8 (substituting 0xFFFD for lone
-// surrogate values, which simplifies byte handling without losing structural
-// information since the regex parser only needs `[`, `]`, `\`, etc. to
-// recognize structure).
+// Lone UTF-16 surrogates are preserved in WTF-8 via ecmascript.StringFromCodeUnits
+// (and adjacent raw surrogate pairs are combined under u/v mode) so regexputil
+// sees exact code-unit / code-point values, including for character-class range
+// ordering.
 func scanLiteralUnitsForMatches(units []utils.StringCodeUnit, nodeText string, flags regexputil.RegexFlags, opts ruleOptions, nodeStart int) []foundMatch {
 	// Build resolved-bytes buffer + byte→unit index map.
 	var sb strings.Builder
 	byteToUnit := make([]int, 0, len(units)*2)
-	for i, u := range units {
-		// Encode using UTF-8; surrogate halves can't be encoded as legal UTF-8
-		// so we substitute the replacement character. The regex scanner cares
-		// about `[` `]` `\` `^` `-` `&` and digits — none of those are
-		// surrogates — so this substitution is safe for structural parsing.
+	for i := 0; i < len(units); i++ {
+		u := units[i]
 		writeStart := sb.Len()
+		if flags.UV() && u.Value >= 0xD800 && u.Value <= 0xDBFF &&
+			i+1 < len(units) && units[i+1].Value >= 0xDC00 && units[i+1].Value <= 0xDFFF {
+			sb.WriteRune(utf16.DecodeRune(rune(u.Value), rune(units[i+1].Value)))
+			// Map leading UTF-8 bytes to the high surrogate and the final byte to
+			// the low surrogate so litElementSourceSpan/elementUnitRange span [i, i+1].
+			writeEnd := sb.Len()
+			for b := writeStart; b < writeEnd-1; b++ {
+				byteToUnit = append(byteToUnit, i)
+			}
+			byteToUnit = append(byteToUnit, i+1)
+			i++
+			continue
+		}
 		switch {
 		case u.Value <= 0x7F:
 			sb.WriteByte(byte(u.Value))
 		case u.Value <= 0xFFFF && (u.Value < 0xD800 || u.Value > 0xDFFF):
 			sb.WriteRune(rune(u.Value))
 		default:
-			// Lone surrogate — use replacement character (3 bytes).
-			sb.WriteRune('\uFFFD')
+			// Lone surrogate — preserve exact 0xD800..0xDFFF value in WTF-8.
+			sb.WriteString(ecmascript.StringFromCodeUnits([]uint16{uint16(u.Value)}))
 		}
 		writeEnd := sb.Len()
 		// Record the unit index for each resolved byte produced.
@@ -387,13 +412,21 @@ func scanLiteralUnitsForMatches(units []utils.StringCodeUnit, nodeText string, f
 	resolved := sb.String()
 
 	var matches []foundMatch
-	regexputil.IterateRegexCharacterClasses(resolved, flags, func(start, end int) {
-		els, _, ok := regexputil.ParseRegexCharacterClassWithEnd(resolved, start, end, flags)
-		if !ok {
+	valid := true
+	ok := regexputil.IterateRegexCharacterClasses(resolved, flags, func(start, end int) {
+		if !valid {
+			return
+		}
+		els, _, classOK := regexputil.ParseRegexCharacterClassWithEnd(resolved, start, end, flags)
+		if !classOK {
+			valid = false
 			return
 		}
 		matches = append(matches, runDetectorsOnLiteralElements(els, units, byteToUnit, nodeText, flags, opts, nodeStart)...)
 	})
+	if !ok || !valid {
+		return nil
+	}
 	return matches
 }
 
@@ -404,12 +437,14 @@ func scanLiteralUnitsForMatches(units []utils.StringCodeUnit, nodeText string, f
 // runDetectorsOnElements produces detector matches from char-class elements
 // where the elements' Start/End are byte offsets in the regex pattern source
 // (with `srcOffset` to apply for absolute position).
-//
-// Under non-u/v mode, raw astral characters in the pattern are split into
-// surrogate-pair regexChars (one element → two units) so the detectors see
-// what the JS regex engine sees.
 func runDetectorsOnElements(els []regexputil.RegexCharElement, flags regexputil.RegexFlags, opts ruleOptions, srcOffset int, pattern string) []foundMatch {
-	transformed := make([]regexChar, 0, transformedElementCapacity(els, !flags.UV()))
+	transformed := make([]regexChar, 0, transformedElementCapacity(els))
+	patternSlice := func(start, end int) string {
+		if start >= 0 && start <= end && end <= len(pattern) {
+			return pattern[start:end]
+		}
+		return ""
+	}
 	for _, e := range els {
 		if e.Kind == regexputil.RegexCharBreaker {
 			transformed = append(transformed, regexChar{
@@ -417,34 +452,24 @@ func runDetectorsOnElements(els []regexputil.RegexCharElement, flags regexputil.
 			})
 			continue
 		}
-		raw := ""
-		if e.Start >= 0 && e.End <= len(pattern) {
-			raw = pattern[e.Start:e.End]
-		}
 		if e.Kind == regexputil.RegexCharRange {
+			minEnd := e.MinEnd
+			if minEnd == 0 {
+				minEnd = e.End
+			}
+			maxStart := e.MaxStart
+			if maxStart == 0 {
+				maxStart = e.Start
+			}
 			transformed = append(transformed,
-				makeRegexChar(e.Value, e.IsUBrace, srcOffset+e.Start, srcOffset+e.End, raw),
+				makeRegexChar(e.Value, e.IsUBrace, srcOffset+e.Start, srcOffset+minEnd, patternSlice(e.Start, minEnd)),
 				rangeBoundaryMarker(),
-				makeRegexChar(e.Max, e.MaxIsUBrace, srcOffset+e.Start, srcOffset+e.End, raw),
+				makeRegexChar(e.Max, e.MaxIsUBrace, srcOffset+maxStart, srcOffset+e.End, patternSlice(maxStart, e.End)),
 			)
 		} else {
-			// Under non-u/v mode, an astral code point (raw or via `\` + astral
-			// identity escape) is seen by the JS regex engine as a surrogate
-			// pair. Split so detectors see both halves. `\uHHHH\uHHHH` does not
-			// reach here as an astral single — layer 2 collapses it only under
-			// u/v mode, so under non-u it arrives as two separate BMP elements.
-			splitAstral := !flags.UV() && e.Value > 0xFFFF
-			if splitAstral {
-				hi, lo := splitSurrogatePair(e.Value)
-				transformed = append(transformed,
-					regexChar{value: hi, srcStart: srcOffset + e.Start, srcEnd: srcOffset + e.End, raw: raw},
-					regexChar{value: lo, srcStart: srcOffset + e.Start, srcEnd: srcOffset + e.End, raw: raw},
-				)
-			} else {
-				transformed = append(transformed,
-					regexChar{value: e.Value, srcStart: srcOffset + e.Start, srcEnd: srcOffset + e.End, isUBrace: e.IsUBrace, raw: raw},
-				)
-			}
+			transformed = append(transformed,
+				regexChar{value: e.Value, srcStart: srcOffset + e.Start, srcEnd: srcOffset + e.End, isUBrace: e.IsUBrace, raw: patternSlice(e.Start, e.End)},
+			)
 		}
 	}
 	return runDetectorsOnChars(transformed, flags, opts)
@@ -456,119 +481,73 @@ func makeRegexChar(value uint32, isUBrace bool, srcStart, srcEnd int, raw string
 	}
 }
 
-func splitSurrogatePair(cp uint32) (hi, lo uint32) {
-	cp -= 0x10000
-	return 0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)
-}
-
 // runDetectorsOnLiteralElements is the variant for string-literal patterns.
-// The element values come from the resolved-bytes parser, where lone
-// surrogates were encoded as U+FFFD; we recover the original surrogate
-// values via the units table. We also recover the raw source text for each
-// element (so allowEscape can compare it to the cooked value).
+// Because scanLiteralUnitsForMatches preserves lone surrogates in WTF-8 (and
+// combines raw pairs under u/v), e.Value and e.Max already carry exact values.
+// We map spans back through units to recover exact source positions and raw
+// source text (for allowEscape).
 func runDetectorsOnLiteralElements(els []regexputil.RegexCharElement, units []utils.StringCodeUnit, byteToUnit []int, nodeText string, flags regexputil.RegexFlags, opts ruleOptions, nodeStart int) []foundMatch {
-	transformed := make([]regexChar, 0, transformedElementCapacity(els, false))
+	transformed := make([]regexChar, 0, transformedElementCapacity(els))
 	for _, e := range els {
 		if e.Kind == regexputil.RegexCharBreaker {
-			s, en := litElementSourceSpan(e, units, byteToUnit, nodeStart)
+			s, en := litByteRangeSourceSpan(e.Start, e.End, units, byteToUnit, nodeStart)
 			transformed = append(transformed, regexChar{value: sentinelBreaker, srcStart: s, srcEnd: en})
 			continue
 		}
-		// Each element spans 1+ resolved bytes. If it spans exactly one
-		// codeUnit (the typical case for raw chars and lone surrogates), we
-		// recover the unit's value directly. If it spans multiple units (an
-		// escape parsed from string content like `\x41`, which would only
-		// happen if the user double-escaped), use e.Value.
-		startUnitIdx, endUnitIdx := elementUnitRange(e, byteToUnit)
-		minVal, maxVal := e.Value, e.Max
-		if e.Kind == regexputil.RegexCharSingle && startUnitIdx >= 0 && endUnitIdx >= 0 {
-			switch {
-			case startUnitIdx == endUnitIdx:
-				// Single resolved code unit — its value is the source of truth.
-				minVal = units[startUnitIdx].Value
-			case isSurrogateValue(units[endUnitIdx].Value):
-				// Multi-byte escape whose trailing unit is a lone surrogate
-				// — i.e., `\<high>` or `\<low>` identity escape in the
-				// resolved string. The parser reported U+FFFD (our placeholder)
-				// as the value; the correct one is the unit's original value.
-				minVal = units[endUnitIdx].Value
-			}
-		}
-		s, en := litElementSourceSpan(e, units, byteToUnit, nodeStart)
-		raw := ""
-		if startUnitIdx >= 0 && endUnitIdx >= 0 && startUnitIdx < len(units) && endUnitIdx < len(units) {
-			raw = nodeText[units[startUnitIdx].Start:units[endUnitIdx].End]
-		}
 		if e.Kind == regexputil.RegexCharRange {
+			minEnd := e.MinEnd
+			if minEnd == 0 {
+				minEnd = e.End
+			}
+			maxStart := e.MaxStart
+			if maxStart == 0 {
+				maxStart = e.Start
+			}
+			minS, minEn, minRaw := litByteRangeSpanAndRaw(e.Start, minEnd, units, byteToUnit, nodeText, nodeStart)
+			maxS, maxEn, maxRaw := litByteRangeSpanAndRaw(maxStart, e.End, units, byteToUnit, nodeText, nodeStart)
 			transformed = append(transformed,
-				regexChar{value: minVal, srcStart: s, srcEnd: en, isUBrace: e.IsUBrace, raw: raw},
+				regexChar{value: e.Value, srcStart: minS, srcEnd: minEn, isUBrace: e.IsUBrace, raw: minRaw},
 				rangeBoundaryMarker(),
-				regexChar{value: maxVal, srcStart: s, srcEnd: en, isUBrace: e.MaxIsUBrace, raw: raw},
+				regexChar{value: e.Max, srcStart: maxS, srcEnd: maxEn, isUBrace: e.MaxIsUBrace, raw: maxRaw},
 			)
 		} else {
+			s, en, raw := litByteRangeSpanAndRaw(e.Start, e.End, units, byteToUnit, nodeText, nodeStart)
 			transformed = append(transformed,
-				regexChar{value: minVal, srcStart: s, srcEnd: en, isUBrace: e.IsUBrace, raw: raw},
+				regexChar{value: e.Value, srcStart: s, srcEnd: en, isUBrace: e.IsUBrace, raw: raw},
 			)
 		}
-	}
-	if flags.UV() {
-		transformed = collapseSurrogatePairs(transformed)
 	}
 	return runDetectorsOnChars(transformed, flags, opts)
 }
 
-func transformedElementCapacity(els []regexputil.RegexCharElement, splitAstral bool) int {
+func transformedElementCapacity(els []regexputil.RegexCharElement) int {
 	capacity := len(els)
 	for _, element := range els {
 		if element.Kind == regexputil.RegexCharRange {
 			capacity += 2 // min, boundary, max replace one input element
-		} else if splitAstral && element.Kind == regexputil.RegexCharSingle && element.Value > 0xFFFF {
-			capacity++ // one astral input expands to a surrogate pair
 		}
 	}
 	return capacity
 }
 
-// collapseSurrogatePairs combines two consecutive non-`\u{}` surrogate-pair
-// regexChars into one astral entry, matching what regexpp does under the
-// u/v flag.
-func collapseSurrogatePairs(chars []regexChar) []regexChar {
-	out := chars[:0]
-	for i := 0; i < len(chars); i++ {
-		c := chars[i]
-		if i+1 < len(chars) {
-			n := chars[i+1]
-			if c.value >= 0xD800 && c.value <= 0xDBFF &&
-				n.value >= 0xDC00 && n.value <= 0xDFFF &&
-				!c.isUBrace && !n.isUBrace {
-				cp := 0x10000 + (c.value-0xD800)*0x400 + (n.value - 0xDC00)
-				out = append(out, regexChar{
-					value: cp, srcStart: c.srcStart, srcEnd: n.srcEnd,
-					raw: c.raw + n.raw,
-				})
-				i++
-				continue
-			}
-		}
-		out = append(out, c)
-	}
-	return out
-}
-
-func litElementSourceSpan(e regexputil.RegexCharElement, units []utils.StringCodeUnit, byteToUnit []int, nodeStart int) (int, int) {
-	if e.Start >= len(byteToUnit) || e.End-1 >= len(byteToUnit) || e.End-1 < 0 {
+func litByteRangeSourceSpan(start, end int, units []utils.StringCodeUnit, byteToUnit []int, nodeStart int) (int, int) {
+	if start < 0 || start >= len(byteToUnit) || end-1 >= len(byteToUnit) || end-1 < 0 {
 		return nodeStart, nodeStart
 	}
-	return nodeStart + units[byteToUnit[e.Start]].Start, nodeStart + units[byteToUnit[e.End-1]].End
+	return nodeStart + units[byteToUnit[start]].Start, nodeStart + units[byteToUnit[end-1]].End
 }
 
-// elementUnitRange returns the [startUnit, endUnit] inclusive index pair the
-// element spans within the codeUnits table. Returns (-1, -1) on out-of-range.
-func elementUnitRange(e regexputil.RegexCharElement, byteToUnit []int) (int, int) {
-	if e.Start < 0 || e.End <= 0 || e.End-1 >= len(byteToUnit) {
-		return -1, -1
+func litByteRangeSpanAndRaw(start, end int, units []utils.StringCodeUnit, byteToUnit []int, nodeText string, nodeStart int) (int, int, string) {
+	s, en := litByteRangeSourceSpan(start, end, units, byteToUnit, nodeStart)
+	if start < 0 || end <= 0 || start >= len(byteToUnit) || end-1 >= len(byteToUnit) {
+		return s, en, ""
 	}
-	return byteToUnit[e.Start], byteToUnit[e.End-1]
+	startUnitIdx, endUnitIdx := byteToUnit[start], byteToUnit[end-1]
+	raw := ""
+	if startUnitIdx >= 0 && endUnitIdx >= 0 && startUnitIdx < len(units) && endUnitIdx < len(units) {
+		raw = nodeText[units[startUnitIdx].Start:units[endUnitIdx].End]
+	}
+	return s, en, raw
 }
 
 // rangeBoundaryMarker returns a sentinel regexChar that splits sequences but
@@ -709,50 +688,38 @@ func isRegionalIndicatorSymbol(cp uint32) bool {
 	return cp >= 0x1F1E6 && cp <= 0x1F1FF
 }
 
-// isAcceptableEscape mirrors ESLint's checkForAcceptableEscape: the source
-// form starts with `\` and ends with a character whose semantic UTF-16 code
-// unit does NOT match the resolved value. (This is how `allowEscape` filters
-// out the "escaped" half of a pair.)
+// isAcceptableEscape mirrors ESLint's checkForAcceptableEscape:
 //
-// Two subtleties on top of a straight last-rune comparison:
+//	if (!charSource.startsWith("\\")) return false;
+//	const match = /(?<=^\\+).$/su.exec(charSource);
+//	return match?.[0] !== String.fromCodePoint(char.value);
 //
-//   - When the char's value is a lone surrogate, ESLint works in JS UTF-16 and
-//     its `.source` already reflects a single UTF-16 code unit (either the
-//     lone surrogate for identity-escape-of-raw-astral, or the hex sequence
-//     for `\uHHHH`). An identity-escape source form (`\` + one rune) means
-//     the "last code unit" IS the surrogate itself, i.e., the element is
-//     NOT acceptable. Hex-escape source forms (`\uHHHH`, `\u{H}`) end in a
-//     hex digit or `}`, which is never equal to a surrogate value, so they
-//     remain acceptable.
+// A backslash escape is acceptable under `allowEscape: true` unless it is an
+// identity escape (`\`+ followed by a single character equal to the resolved
+// value, including `\\` -> `\`, or an identity escape of a raw astral/surrogate
+// character whose UTF-16 code unit matches `c.value`). A standalone `\` (from
+// Annex B `\c` without a valid control letter) has length 1, so ESLint's
+// lookbehind regex does not match and returns `true`.
 func isAcceptableEscape(c *regexChar) bool {
-	if c == nil || c.raw == "" {
+	if c == nil || c.raw == "" || c.raw[0] != '\\' {
 		return false
 	}
-	if !strings.HasPrefix(c.raw, "\\") {
-		return false
+	if len(c.raw) == 1 {
+		return true
 	}
-	// Special case: lone-surrogate value written as an identity escape
-	// (`\<rune>`). The source representation IS that surrogate in JS UTF-16
-	// terms, so it's not an alternative form.
-	if isSurrogateValue(c.value) && isIdentityEscapeForm(c.raw) {
-		return false
+	rest := strings.TrimLeft(c.raw, "\\")
+	if rest == "" {
+		return c.value != '\\'
 	}
-	lastRune, _ := utf8.DecodeLastRuneInString(c.raw)
-	if lastRune == utf8.RuneError {
-		return false
+	r, size := ecmascript.DecodeStringRune(rest)
+	if size != len(rest) {
+		return true
 	}
-	return uint32(lastRune) != c.value
-}
-
-// isIdentityEscapeForm reports whether `raw` is of the form `\<one-rune>`
-// (a single backslash followed by exactly one UTF-8-encoded character).
-func isIdentityEscapeForm(raw string) bool {
-	if len(raw) < 2 || raw[0] != '\\' {
-		return false
+	if r > 0xFFFF && isSurrogateValue(c.value) {
+		hi, lo := utf16.EncodeRune(r)
+		return c.value != uint32(hi) && c.value != uint32(lo)
 	}
-	rest := raw[1:]
-	_, w := utf8.DecodeRuneInString(rest)
-	return w == len(rest)
+	return uint32(r) != c.value
 }
 
 // ---------------------------------------------------------------------------
@@ -760,14 +727,15 @@ func isIdentityEscapeForm(raw string) bool {
 // ---------------------------------------------------------------------------
 
 type uFlagValidityCheck struct {
-	pattern string
-	checked bool
-	valid   bool
+	pattern     string
+	ecmaVersion int
+	checked     bool
+	valid       bool
 }
 
 func (c *uFlagValidityCheck) isValid() bool {
 	if !c.checked {
-		c.valid = patternValidWithUFlag(c.pattern)
+		c.valid = patternValidWithUFlag(c.pattern, c.ecmaVersion)
 		c.checked = true
 	}
 	return c.valid
@@ -813,93 +781,11 @@ func messageDescriptionFor(kind string) string {
 	return ""
 }
 
-// ---------------------------------------------------------------------------
-// patternValidWithUFlag — heuristic
-// ---------------------------------------------------------------------------
-
 // patternValidWithUFlag reports whether adding the `u` flag would keep the
-// pattern syntactically valid. Used to decide whether the
-// `suggestUnicodeFlag` fix is safe to offer.
-//
-// We combine two checks — the pattern is valid iff BOTH accept it:
-//
-//   - regexp2 compile with ECMAScript+Unicode: catches structural errors
-//     (unbalanced brackets, bad quantifiers, truncated hex escapes) that
-//     would reject the pattern under any engine.
-//   - A narrow ES-u-mode identity-escape check: ECMAScript under `u` rejects
-//     identity escapes on letters/digits (`\a`, `\z`, `\9`, etc.), which
-//     regexp2 accepts because its .NET lineage is laxer there.
-//
-// This combination catches all the cases in ESLint's test suite that should
-// suppress the suggestion without special-casing.
-func patternValidWithUFlag(pattern string) bool {
-	if hasInvalidIdentityEscapeForUFlag(pattern) {
-		return false
-	}
-	return esregexp.Validate(pattern, "u") == nil
-}
-
-// hasInvalidIdentityEscapeForUFlag reports whether the pattern contains an
-// escape that is illegal under the `u` flag.
-//
-// Under u, the only valid escapes are the recognized ones (\d, \w, \s, \b,
-// \B, \n, \t, …), hex forms (\xHH, \uHHHH, \u{H}), control escapes (\cX),
-// backreferences (\k<name>, \0..\9), property classes (\p{}, \P{}), and
-// identity escapes whose target is a SyntaxCharacter (`^ $ \ . * + ? ( )
-// [ ] { } |`) or `/`. Everything else is a syntax error. This function is
-// conservative: when in doubt it reports true (i.e. suppresses the fix),
-// which preserves safety of the auto-suggested `u` flag.
-func hasInvalidIdentityEscapeForUFlag(pattern string) bool {
-	i := 0
-	for i < len(pattern) {
-		c := pattern[i]
-		if c != '\\' || i+1 >= len(pattern) {
-			i++
-			continue
-		}
-		next := pattern[i+1]
-		switch next {
-		// Recognized character escapes (single-char).
-		case 'b', 'B', 'd', 'D', 'f', 'n', 'r', 's', 'S', 't', 'v', 'w', 'W',
-			'0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-			'k', 'p', 'P', 'q':
-			i += 2
-		// Identity escapes of syntax characters (plus `/`) — the only
-		// non-escape-letter identities legal under u.
-		case '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/':
-			i += 2
-		case 'c':
-			i += 3
-		case 'x':
-			if i+3 < len(pattern) && utils.IsHexDigit(pattern[i+2]) && utils.IsHexDigit(pattern[i+3]) {
-				i += 4
-			} else {
-				return true
-			}
-		case 'u':
-			if i+2 < len(pattern) && pattern[i+2] == '{' {
-				closeRel := strings.IndexByte(pattern[i+3:], '}')
-				if closeRel < 0 {
-					return true
-				}
-				hex := pattern[i+3 : i+3+closeRel]
-				if !utils.AllHexDigits(hex) {
-					return true
-				}
-				i += 3 + closeRel + 1
-			} else if i+5 < len(pattern) && utils.AllHexDigits(pattern[i+2:i+6]) {
-				i += 6
-			} else {
-				return true
-			}
-		default:
-			// Any other char after `\` is an invalid identity escape under u:
-			// non-syntax ASCII letters (`\a`, `\z`), non-ASCII chars like
-			// `\👍`, etc. Conservative: treat as invalid.
-			return true
-		}
-	}
-	return false
+// pattern syntactically valid for the configured ECMAScript edition. Used to
+// decide whether the `suggestUnicodeFlag` fix is safe to offer.
+func patternValidWithUFlag(pattern string, ecmaVersion int) bool {
+	return regexputil.IsValidRegexPatternForECMAVersion(pattern, regexputil.RegexFlags{Unicode: true}, ecmaVersion)
 }
 
 // ---------------------------------------------------------------------------

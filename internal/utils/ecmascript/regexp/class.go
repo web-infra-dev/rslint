@@ -7,7 +7,10 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 // classAtomKind says what one member of a character class is. Keeping the four
@@ -117,12 +120,12 @@ func readClass(source string) (body string, negated bool, width int, err error) 
 	for i < len(source) {
 		switch source[i] {
 		case '\\':
-			_, size := utf8.DecodeRuneInString(source[i+1:])
+			_, size := ecmascript.DecodeStringRune(source[i+1:])
 			i += 1 + size
 		case ']':
 			return source[start:i], negated, i + 1, nil
 		default:
-			_, size := utf8.DecodeRuneInString(source[i:])
+			_, size := ecmascript.DecodeStringRune(source[i:])
 			i += size
 		}
 	}
@@ -137,13 +140,25 @@ func classAtoms(body string, options rewriteOptions, ctx escapeContext) ([]class
 	atoms := []classAtom{}
 	exact := true
 
+	appendRuneAtom := func(r rune) {
+		if options.validateOnly && !ctx.unicode && r > 0xFFFF {
+			// In non-unicode ECMAScript mode, supplementary characters inside
+			// a character class are two UTF-16 code-unit atoms (so `[😀-\uFFFF]`
+			// is `[0xD83D, 0xDE00-\uFFFF]` and `[😀-😁]` is out of order).
+			hi, lo := utf16.EncodeRune(r)
+			atoms = append(atoms, classAtom{kind: classRune, lo: hi}, classAtom{kind: classRune, lo: lo})
+			return
+		}
+		atoms = append(atoms, classAtom{kind: classRune, lo: r})
+	}
+
 	for i := 0; i < len(body); {
-		r, size := utf8.DecodeRuneInString(body[i:])
+		r, size := ecmascript.DecodeStringRune(body[i:])
 		if r != '\\' {
 			if r == '-' {
 				atoms = append(atoms, classAtom{kind: classDash, lo: '-'})
 			} else {
-				atoms = append(atoms, classAtom{kind: classRune, lo: r})
+				appendRuneAtom(r)
 			}
 			i += size
 			continue
@@ -170,7 +185,7 @@ func classAtoms(body string, options rewriteOptions, ctx escapeContext) ([]class
 				atoms = append(atoms, classAtom{kind: classSet, text: body[i:end]})
 			}
 		default:
-			atoms = append(atoms, classAtom{kind: classRune, lo: escape.r})
+			appendRuneAtom(escape.r)
 		}
 		i = end
 	}
@@ -203,6 +218,12 @@ func joinRanges(atoms []classAtom, options rewriteOptions) ([]classAtom, error) 
 			if options.unicode {
 				return nil, fmt.Errorf("%w: a set at the end of a character range", ErrUnsupportedSyntax)
 			}
+			// Annex B `ClassAtom - ClassAtom` with a set on either side consumes
+			// all three atoms as literal members before continuing `ClassRanges`,
+			// so `[\d-z-a]` reads `\d`, `-`, `z`, `-`, `a` (never `z-a`).
+			joined = append(joined, lo, atoms[i+1], hi)
+			i += 2
+			continue
 		}
 		joined = append(joined, atoms[i])
 	}

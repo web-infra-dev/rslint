@@ -1277,7 +1277,7 @@ func TestNoMisleadingCharacterClassRule(t *testing.T) {
 			},
 			// ---- Set subtraction LHS has misleading sequence ----
 			{
-				Code: `var r = /[🇯🇵--X]/v`,
+				Code: `var r = /[[🇯🇵]--X]/v`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "regionalIndicatorSymbol"},
 				},
@@ -1499,33 +1499,6 @@ func TestRunDetectorsOnCharsParity(t *testing.T) {
 				assertDetectorParity(t, chars, flags, allowEscape)
 			}
 		}
-	}
-}
-
-func TestCollapseSurrogatePairsInPlace(t *testing.T) {
-	input := []regexChar{
-		{value: 0xD83D, srcStart: 0, srcEnd: 6, raw: `\uD83D`},
-		{value: 0xDC4D, srcStart: 6, srcEnd: 12, raw: `\uDC4D`},
-		{value: 'A', srcStart: 12, srcEnd: 13, raw: "A"},
-		{value: 0xD83C, srcStart: 13, srcEnd: 19, raw: `\uD83C`},
-		{value: 0xDDEF, srcStart: 19, srcEnd: 25, raw: `\uDDEF`},
-		{value: 0xD83D, srcStart: 25, srcEnd: 34, raw: `\u{D83D}`, isUBrace: true},
-		{value: 0xDC4D, srcStart: 34, srcEnd: 40, raw: `\uDC4D`},
-	}
-	first := &input[0]
-	got := collapseSurrogatePairs(input)
-	want := []regexChar{
-		{value: 0x1F44D, srcStart: 0, srcEnd: 12, raw: `\uD83D\uDC4D`},
-		{value: 'A', srcStart: 12, srcEnd: 13, raw: "A"},
-		{value: 0x1F1EF, srcStart: 13, srcEnd: 25, raw: `\uD83C\uDDEF`},
-		{value: 0xD83D, srcStart: 25, srcEnd: 34, raw: `\u{D83D}`, isUBrace: true},
-		{value: 0xDC4D, srcStart: 34, srcEnd: 40, raw: `\uDC4D`},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("collapsed chars = %+v, want %+v", got, want)
-	}
-	if len(got) > 0 && &got[0] != first {
-		t.Fatal("collapseSurrogatePairs allocated a new backing slice")
 	}
 }
 

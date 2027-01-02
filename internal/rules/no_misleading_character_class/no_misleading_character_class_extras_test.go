@@ -31,6 +31,112 @@ RegExp(patterns[0]);`},
 		// JS line-continuation surrogate pair and regex-escaped pair are valid under `u`.
 		{Code: "const p = \"[\\uD83D\\\n\\uDC4D]\"; new RegExp(p, \"u\");"},
 		{Code: `const p = "[\\uD83D\\uDC4D]"; new RegExp(p, "u");`},
+		// ES2024 v-flag `\q{...}` with inner `\u{...}` or escaped `\}` must not terminate early.
+		{Code: `/[\q{\u{1F468}\u{200D}\u{1F469}}]/v;`},
+		{Code: `/[\q{\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F466}}]/v;`},
+		{Code: `/[\q{a\}👶🏻}]/v;`},
+		{Code: `/[\q{\u{41}\u{1F476}\u{1F3FB}}]/v;`},
+		{Code: `/[\q{a\}🇯🇵|\u{1F468}\u{200D}\u{1F469}}]/v;`},
+		{Code: `new RegExp("[\\q{\\u{1F468}\\u{200D}\\u{1F469}\\u{200D}\\u{1F466}}]", "v");`},
+		{Code: `new RegExp("[\\q{a\\}👶🏻}]", "v");`},
+		// Annex B character-class escape breaks combining sequence after `\d`.
+		{Code: `/[A-\d\u0301]/;`},
+		// Invalid under `u`/`v` mode: `\c` without ASCII letter, `\q` under `u`,
+		// or character-class escapes in ranges must be skipped cleanly.
+		{Code: `/[😀\c]/u;`},
+		{Code: `/[\c😀]/u;`},
+		{Code: `/[\q{👶🏻}]/u;`},
+		{Code: `/[a-\d👶🏻]/u;`},
+		{Code: `/[\d-z👶🏻]/u;`},
+		{Code: `/[a-\d👶🏻]/v;`},
+		{Code: `/[\d-z👶🏻]/v;`},
+		// Invalid unescaped ClassSetSyntaxCharacters and reserved double punctuators
+		// inside v-flag `\q{...}` must be skipped cleanly.
+		{Code: `/[\q{ab|c]d}👶🏻]/v;`},
+		{Code: `/[\q{a-b}👶🏻]/v;`},
+		{Code: `/[\q{a&&b}👶🏻]/v;`},
+		{Code: `/[\q{a..b}👶🏻]/v;`},
+		{Code: `/[\q{a!!b}👶🏻]/v;`},
+		{Code: `/[\q{a^^b}👶🏻]/v;`},
+		// `\q` outside class (u/v), `\q` in u class, bare `\q` in v class, and
+		// bare `\p`/`\P` under u/v must abort scanning before later classes.
+		{Code: `/\q{a}[👶🏻]/v;`},
+		{Code: `/\q[👶🏻]/u;`},
+		{Code: `/\q[👶🏻]/v;`},
+		{Code: `/[\q{a}][👶🏻]/u;`},
+		{Code: `/[\q][👶🏻]/v;`},
+		{Code: `/\p[👶🏻]/u;`},
+		{Code: `/[\p][👶🏻]/u;`},
+		// Out-of-order ranges (regex literals and string literals with WTF-8 surrogates).
+		{Code: `/[z-a😀]/;`},
+		{Code: `/[a-\c😀]/;`},
+		{Code: `/[a--b😀]/;`},
+		{Code: `new RegExp("[\uDC00-\uD800😀]");`},
+		{Code: `new RegExp("[🚀-👍👶🏻]", "u");`},
+		// Invalid ES2024 v-flag ClassSetExpression and ClassSetCharacter forms.
+		{Code: `/[🇯🇵--X]/v;`},
+		{Code: `/[a-b--[👶🏻]]/v;`},
+		{Code: `/[a-z--[aeiou]👶🏻]/v;`},
+		{Code: `/[ab--c👶🏻]/v;`},
+		{Code: `/[a--bc👶🏻]/v;`},
+		{Code: `/[a--[b]&&[👶🏻]]/v;`},
+		{Code: `/[!-&&b👶🏻]/v;`},
+		{Code: `/[!!👶🏻]/v;`},
+		{Code: `/[a-(👶🏻]/v;`},
+		// Out-of-range / overflowing `\u{...}` escapes under u/v.
+		{Code: `/[\u{110000}👶🏻]/u;`},
+		{Code: `/[\u{100000061}👶🏻]/u;`},
+		// Additional invalid patterns/flags caught by lazy IsValidRegexPattern/IsValidRegexFlags gating.
+		{Code: `/[^\q{ab}👶🏻]/v;`},
+		{Code: `/[\a👶🏻]/u;`},
+		{Code: `/([👶🏻]/;`},
+		{Code: `new RegExp("[👶🏻]", "uv");`},
+		// Duplicate flags throw SyntaxError in ECMAScript/Node.js RegExp constructor.
+		{Code: `new RegExp("[👶🏻]", "uu");`},
+		// Legacy non-unicode `[😀-😁]` splits to `[0xD83D, 0xDE00-0xD83D, 0xDE01]` (out of order).
+		{Code: `/[😀-😁][👍]/;`},
+		// Escaped range Min endpoint `\x30` / `\\x30` (whose final byte `'0'`
+		// equals its resolved value 0x30) is an acceptable escape under
+		// `allowEscape: true` next to a raw U+200D ZWJ.
+		{
+			Code:    "/[A\u200D\\x30-\\x39]/u;",
+			Options: map[string]any{"allowEscape": true},
+		},
+		{
+			Code:    "new RegExp(\"[A\u200D\\\\x30-\\\\x39]\", \"u\");",
+			Options: map[string]any{"allowEscape": true},
+		},
+		// Direct template / parenthesized string literals preserve `allowEscape: true`.
+		{
+			Code:    "new RegExp(`[A\u200D\\\\x30]`, \"u\");",
+			Options: map[string]any{"allowEscape": true},
+		},
+		{
+			Code:    "new RegExp((\"[A\u200D\\\\x30]\"), \"u\");",
+			Options: map[string]any{"allowEscape": true},
+		},
+		// Annex B standalone `\` before `c` (and `\u005c` / `\x5c` string escapes)
+		// are acceptable escapes under `allowEscape: true` (matching ESLint).
+		{
+			Code:    "/[A\u200D\\c]/;",
+			Options: map[string]any{"allowEscape": true},
+		},
+		{
+			Code:    "/[A\u200D\\c!]/;",
+			Options: map[string]any{"allowEscape": true},
+		},
+		{
+			Code:    "/[A\u200D\\c-z]/;",
+			Options: map[string]any{"allowEscape": true},
+		},
+		{
+			Code:    "new RegExp(\"[A\u200D\\u005cc]\");",
+			Options: map[string]any{"allowEscape": true},
+		},
+		{
+			Code:    "new RegExp(\"[A\u200D\\x5cc]\");",
+			Options: map[string]any{"allowEscape": true},
+		},
 	}, []rule_tester.InvalidTestCase{
 		// Non-instantiated namespace declarations create lexical variables in
 		// @typescript-eslint/scope-manager, so aliases assigned to them are tracked.
@@ -252,6 +358,526 @@ RegExp(patterns[0]);`},
 				Column:    22,
 				EndLine:   3,
 				EndColumn: 23,
+			}},
+		},
+		// Annex B `\c` not followed by [A-Za-z0-9_] stands as literal `\` + `c`
+		// without swallowing `]` or splitting a multi-byte UTF-8 character.
+		{
+			Code: `/[😀\c]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `/[\c😀]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `/[\c\u0301]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "combiningClass",
+				Line:      1,
+				Column:    4,
+				EndLine:   1,
+				EndColumn: 11,
+			}},
+		},
+		{
+			Code: `/[😀\c0]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `/[😀\c_]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `/[😀\cA]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `/[😀\cA]/u`,
+				}},
+			}},
+		},
+		{
+			Code: `new RegExp("[😀\\c]")`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `new RegExp("[\\c😀]")`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		// v-flag `\q{...}` with inner `\u{...}`, `\}`, or `\\}` closes at the
+		// true matching brace so subsequent misleading elements are still caught.
+		{
+			Code: `/[\q{\u{1F468}\u{200D}\u{1F469}}👶🏻]/v`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "emojiModifier",
+			}},
+		},
+		{
+			Code: `/[\q{a\}b}👶🏻]/v`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "emojiModifier",
+			}},
+		},
+		{
+			Code: `/[\q{a\\}👶🏻]/v`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "emojiModifier",
+			}},
+		},
+		// Annex B ranges involving character-class escapes (`a-\d`, `a-\w`, `a-\s`,
+		// `\d-z`) parse as literal elements plus literal `-`, not syntax errors.
+		{
+			Code: `/[a-\d😀]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `/[a-\w😀]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `/[a-\s😀]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `/[\d-z😀]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `/[😀-\d]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `/[\d-\u0301]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "combiningClass",
+				Line:      1,
+				Column:    5,
+				EndLine:   1,
+				EndColumn: 12,
+			}},
+		},
+		{
+			Code: `/[\d-A-\u0301]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "combiningClass",
+				Line:      1,
+				Column:    7,
+				EndLine:   1,
+				EndColumn: 14,
+			}},
+		},
+		{
+			Code: `new RegExp("[a-\\d😀]")`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `new RegExp("[\\d-z😀]")`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		// Single or escaped ampersands inside `\q{...}` remain valid v-flag syntax.
+		{
+			Code: `/[\q{&|&}👶🏻]/v`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "emojiModifier",
+			}},
+		},
+		{
+			Code: `/[\q{\&&}👶🏻]/v`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "emojiModifier",
+			}},
+		},
+		{
+			Code: `/[\q{&\&}👶🏻]/v`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "emojiModifier",
+			}},
+		},
+		// Outside a character class, Annex B `\c0` stands as literal `\`, `c`, `0`
+		// before the subsequent character class (and suppresses `u` suggestion).
+		{
+			Code: `/\c0[😀]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		// WTF-8 lone surrogates in string literals preserve exact 0xD800..0xDFFF
+		// ordering so valid `[\uD83D-\uE000]` and u-mode astral `[👍-🚀]` parse.
+		{
+			Code: `new RegExp("[\uD83D-\uE000😀]")`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `new RegExp("[\uD83D-\uE000😀]", "u")`,
+				}},
+			}},
+		},
+		{
+			Code: `new RegExp("[👍-🚀👶🏻]", "u")`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "emojiModifier",
+			}},
+		},
+		// Inline string literal with raw high surrogate + regex-escaped low surrogate
+		// stays separate under `u`/`v` mode (matching ECMAScript & ESLint).
+		{
+			Code: `new RegExp("[\uD83C\\uDDEF]", "u")`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		// Escaped quotes `\'` and `\"` are illegal under `u`/`v`, so `suggestUnicodeFlag`
+		// must be suppressed, whereas unescaped `'` keeps the `u` suggestion.
+		{
+			Code: `/[😀\']/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `/[😀\"]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `/[😀']/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `/[😀']/u`,
+				}},
+			}},
+		},
+		// Raw lone surrogates must never merge with adjacent `\uHHHH` escapes under `u`:
+		// - `[\u{10000}-\uD800` + raw `\uDC00]` is reversed (`0x10000 > 0xD800`) under `u` -> no suggestion.
+		// - `[` + raw `\uD800` + `\uDC00-\uFFFF][👶🏻]` is valid under `u` -> reports both.
+		{
+			Code: `new RegExp("[\\u{10000}-\\uD800\uDC00]")`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code: `new RegExp("[\uD800\\uDC00-\\uFFFF][👶🏻]", "u")`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "surrogatePairWithoutUFlag"},
+				{MessageId: "emojiModifier"},
+			},
+		},
+		// Annex B legacy octal range `\000-\037` must not abort on digit `'0' > 0x00`.
+		{
+			Code: `/[\000-\037][😀]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		// Annex B `[\d-z-a]` consumes `\d-z` as a triple, so `-a` is literal (not reversed `z-a`).
+		{
+			Code: `/[\d-z-a][😀]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		// Legacy non-unicode `[😀-\uFFFF]` splits to `[0xD83D, 0xDE00-\uFFFF]` (valid in legacy,
+		// reversed under `u` -> reports on both classes with no `u` suggestion).
+		{
+			Code: `/[😀-\uFFFF][👍]/`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "surrogatePairWithoutUFlag"},
+				{MessageId: "surrogatePairWithoutUFlag"},
+			},
+		},
+		// ECMAScript-valid large quantifiers (> math.MaxInt32) must not be rejected as syntax errors.
+		{
+			Code: `/[😀]{2147483648}/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `/[😀]{2147483648}/u`,
+				}},
+			}},
+		},
+		// `suggestUnicodeFlag` must respect the configured `ecmaVersion` so adding
+		// `u` cannot turn legacy `\p{...}` into an unsupported ES2018 escape.
+		{
+			Code:            `/[😀]\p{ASCII}/`,
+			LanguageOptions: rule.LanguageOptions{ECMAVersion: 2017},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		{
+			Code:            `/[😀]\p{ASCII}/`,
+			LanguageOptions: rule.LanguageOptions{ECMAVersion: 2018},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `/[😀]\p{ASCII}/u`,
+				}},
+			}},
+		},
+		{
+			Code:            `new RegExp("[😀]\\p{ASCII}")`,
+			LanguageOptions: rule.LanguageOptions{ECMAVersion: 2017},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+			}},
+		},
+		// Separate source spans for range Min and Max endpoints keep exact
+		// diagnostic locations and prevent an escaped Min from hiding a raw Max
+		// under `allowEscape: true`.
+		{
+			Code:    `/[\x41-😀]/`,
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Line:      1,
+				Column:    8,
+				EndLine:   1,
+				EndColumn: 10,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `/[\x41-😀]/u`,
+				}},
+			}},
+		},
+		{
+			Code: `/[a-😀]/`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Line:      1,
+				Column:    5,
+				EndLine:   1,
+				EndColumn: 7,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `/[a-😀]/u`,
+				}},
+			}},
+		},
+		{
+			Code: `new RegExp("[a-😀]")`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Line:      1,
+				Column:    16,
+				EndLine:   1,
+				EndColumn: 18,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `new RegExp("[a-😀]", "u")`,
+				}},
+			}},
+		},
+		{
+			Code:    `new RegExp("[\\x41-😀]")`,
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Line:      1,
+				Column:    20,
+				EndLine:   1,
+				EndColumn: 22,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `new RegExp("[\\x41-😀]", "u")`,
+				}},
+			}},
+		},
+		{
+			Code:    `/[😀-\uFFFF]/`,
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Line:      1,
+				Column:    3,
+				EndLine:   1,
+				EndColumn: 5,
+			}},
+		},
+		{
+			Code:    "/[A\u200D0-9]/u",
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "zwj",
+				Line:      1,
+				Column:    3,
+				EndLine:   1,
+				EndColumn: 6,
+			}},
+		},
+		{
+			Code:    "new RegExp(\"[A\u200D0-9]\", \"u\")",
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "zwj",
+				Line:      1,
+				Column:    14,
+				EndLine:   1,
+				EndColumn: 17,
+			}},
+		},
+		// Computed expressions never apply `allowEscape` filtering (matching ESLint).
+		{
+			Code:    "const pattern = \"[A\u200D\\\\x30]\"; new RegExp(pattern, \"u\");",
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "zwj",
+				Line:      1,
+				Column:    41,
+				EndLine:   1,
+				EndColumn: 48,
+			}},
+		},
+		{
+			Code:    "new RegExp(\"[A\u200D\" + \"\\\\x30]\", \"u\");",
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "zwj",
+				Line:      1,
+				Column:    12,
+				EndLine:   1,
+				EndColumn: 28,
+			}},
+		},
+		{
+			Code:    "new RegExp(String.raw`[A\u200D\\x30]`, \"u\");",
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "zwj",
+				Line:      1,
+				Column:    12,
+				EndLine:   1,
+				EndColumn: 32,
+			}},
+		},
+		{
+			Code:    "const x = \"\\\\x30\"; new RegExp(`[A\u200D${x}]`, \"u\");",
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "zwj",
+				Line:      1,
+				Column:    31,
+				EndLine:   1,
+				EndColumn: 41,
+			}},
+		},
+		// Multi-backslash identity escapes (`\\`, string `"\\c"`, `"\\\\"`) and
+		// identity-escaped raw astrals remain reported under `allowEscape: true`,
+		// and Annex B `\c` stays reported under `allowEscape: false`.
+		{
+			Code:    "/[A\u200D\\\\]/;",
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "zwj",
+				Line:      1,
+				Column:    3,
+				EndLine:   1,
+				EndColumn: 7,
+			}},
+		},
+		{
+			Code:    "new RegExp(\"[A\u200D\\\\c]\");",
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "zwj",
+				Line:      1,
+				Column:    14,
+				EndLine:   1,
+				EndColumn: 18,
+			}},
+		},
+		{
+			Code:    "new RegExp(\"[A\u200D\\\\\\\\]\");",
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "zwj",
+				Line:      1,
+				Column:    14,
+				EndLine:   1,
+				EndColumn: 20,
+			}},
+		},
+		{
+			Code:    "/[A\u200D\\😀]/;",
+			Options: map[string]any{"allowEscape": true},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "surrogatePairWithoutUFlag",
+					Line:      1,
+					Column:    5,
+					EndLine:   1,
+					EndColumn: 8,
+				},
+				{
+					MessageId: "zwj",
+					Line:      1,
+					Column:    3,
+					EndLine:   1,
+					EndColumn: 8,
+				},
+			},
+		},
+		{
+			Code: "/[A\u200D\\c]/;",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "zwj",
+				Line:      1,
+				Column:    3,
+				EndLine:   1,
+				EndColumn: 6,
+			}},
+		},
+		// Valid ES2024 v-flag ClassSetExpression forms containing misleading classes.
+		{
+			Code: `/[[a-z]--[👶🏻]]/v`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "emojiModifier",
+			}},
+		},
+		{
+			Code: `/[a&&[👶🏻]]/v`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "emojiModifier",
+			}},
+		},
+		{
+			Code: `/[a-b[👶🏻]]/v`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "emojiModifier",
 			}},
 		},
 	})

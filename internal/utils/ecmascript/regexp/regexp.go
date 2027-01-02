@@ -160,12 +160,12 @@ func Compile(source string, flags string) (*RegExp, error) {
 // shared pattern cache. Use it for validation-only checks on source patterns
 // so they neither contend on the cache mutex nor evict reused rule patterns.
 func Validate(source string, flags string) error {
-	_, _, _, _, err := compileBackend(source, flags)
+	_, _, _, _, err := compileBackend(source, flags, true)
 	return err
 }
 
 func compilePattern(key patternKey) (*compiledPattern, error) {
-	rewritten, options, captures, re, err := compileBackend(key.source, key.flags)
+	rewritten, options, captures, re, err := compileBackend(key.source, key.flags, false)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +175,7 @@ func compilePattern(key patternKey) (*compiledPattern, error) {
 	return pattern, nil
 }
 
-func compileBackend(source string, flags string) (string, regexp2.RegexOptions, captureLayout, *regexp2.Regexp, error) {
+func compileBackend(source string, flags string, validateOnly bool) (string, regexp2.RegexOptions, captureLayout, *regexp2.Regexp, error) {
 	set, err := parseFlags(flags)
 	if err != nil {
 		return "", 0, captureLayout{}, nil, err
@@ -186,10 +186,11 @@ func compileBackend(source string, flags string) (string, regexp2.RegexOptions, 
 		return "", 0, captureLayout{}, nil, err
 	}
 	rewritten, exact, err := rewrite(source, rewriteOptions{
-		multiline:  set.multiline,
-		dotAll:     set.dotAll,
-		ignoreCase: set.ignoreCase,
-		unicode:    set.unicode,
+		multiline:    set.multiline,
+		dotAll:       set.dotAll,
+		ignoreCase:   set.ignoreCase,
+		unicode:      set.unicode,
+		validateOnly: validateOnly,
 	}, captures)
 	if err != nil {
 		return "", 0, captureLayout{}, nil, err

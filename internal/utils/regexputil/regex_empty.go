@@ -323,7 +323,7 @@ func classContainsQString(body string, flags RegexFlags) bool {
 			if strings.HasPrefix(body[i:], `\q{`) {
 				return true
 			}
-			step, ok := SkipPatternEscape(body, i, flags)
+			step, ok := skipEscape(body, i, flags, true)
 			if !ok {
 				return true
 			}
