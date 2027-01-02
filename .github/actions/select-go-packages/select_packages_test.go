@@ -119,7 +119,9 @@ func sampleGraph() []goPackage {
 		pkg("internal/utils/regexputil", withImports("internal/rule")),
 		pkg("internal/linter", withImports("internal/rule"), withTestImports("internal/plugins/import/rules/no_cycle")),
 		pkg("internal/rule_tester", withImports("internal/linter", "internal/rule")),
-		pkg("internal/plugins/typescript/rules/fixtures"),
+		pkg("internal/plugins/typescript/rules/fixtures",
+			withEmbeds("tsconfig.json"),
+		),
 		pkg("internal/rules/no_lonely_if",
 			withImports("internal/rule"),
 			withTestImports("internal/rule_tester", "internal/plugins/typescript/rules/fixtures"),
@@ -394,12 +396,40 @@ func TestSelectTestPackages(t *testing.T) {
 			},
 		},
 		{
-			name:    "test embedded fixture outside testdata selects owning package and dependents",
-			changed: []string{"internal/rules/grouped_accessor_pairs/grouped_accessor_pairs_upstream.json"},
+			name:    "non-test embedded schema propagates to downstream dependents",
+			changed: []string{"internal/rules/no_lonely_if/no_lonely_if.schema.json"},
 			want: []string{
 				testModPath + "/cmd/rslint",
 				testModPath + "/internal/rules",
+				testModPath + "/internal/rules/no_lonely_if",
+			},
+		},
+		{
+			name:    "test embedded fixture outside testdata selects owning package only",
+			changed: []string{"internal/rules/grouped_accessor_pairs/grouped_accessor_pairs_upstream.json"},
+			want: []string{
 				testModPath + "/internal/rules/grouped_accessor_pairs",
+			},
+		},
+		{
+			name:    "xtest embedded fixture outside testdata selects owning package only",
+			changed: []string{"internal/plugins/typescript/rules/no_namespace/no_namespace_upstream.json"},
+			want: []string{
+				testModPath + "/internal/plugins/typescript/rules/no_namespace",
+			},
+		},
+		{
+			name:    "test-only go file edit in shared package selects owning package only",
+			changed: []string{"internal/rules/no_shadow/no_shadow_test.go"},
+			want: []string{
+				testModPath + "/internal/rules/no_shadow",
+			},
+		},
+		{
+			name:    "testdata fixture edit in shared package selects owning package only",
+			changed: []string{"internal/rules/no_shadow/testdata/case.ts"},
+			want: []string{
+				testModPath + "/internal/rules/no_shadow",
 			},
 		},
 		{
@@ -410,6 +440,40 @@ func TestSelectTestPackages(t *testing.T) {
 				testModPath + "/internal/plugins/typescript/rules/no_namespace",
 				testModPath + "/internal/plugins/typescript/rules/no_shadow",
 				testModPath + "/internal/rules/no_lonely_if",
+			},
+		},
+		{
+			name:    "fixtures package non-test embedded file selects all test dependents",
+			changed: []string{"internal/plugins/typescript/rules/fixtures/tsconfig.json"},
+			want: []string{
+				testModPath + "/internal/plugins/typescript/rules/fixtures",
+				testModPath + "/internal/plugins/typescript/rules/no_namespace",
+				testModPath + "/internal/plugins/typescript/rules/no_shadow",
+				testModPath + "/internal/rules/no_lonely_if",
+			},
+		},
+		{
+			name:    "non-test edit propagates to both production and test-only importers",
+			changed: []string{"internal/plugins/import/rules/no_cycle/no_cycle.go"},
+			want: []string{
+				testModPath + "/cmd/rslint",
+				testModPath + "/internal/linter",
+				testModPath + "/internal/plugins/import",
+				testModPath + "/internal/plugins/import/rules/no_cycle",
+				testModPath + "/internal/rules",
+			},
+		},
+		{
+			name: "combined test-only and prod edits keep test-only seed local",
+			changed: []string{
+				"internal/rules/no_shadow/no_shadow_test.go",
+				"internal/rules/no_lonely_if/no_lonely_if.schema.json",
+			},
+			want: []string{
+				testModPath + "/cmd/rslint",
+				testModPath + "/internal/rules",
+				testModPath + "/internal/rules/no_lonely_if",
+				testModPath + "/internal/rules/no_shadow",
 			},
 		},
 	}
