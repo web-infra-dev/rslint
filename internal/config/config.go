@@ -1262,6 +1262,26 @@ func ExtractLanguageOptions(langOpts *LanguageOptions) rule.LanguageOptions {
 	if sourceType, ok := langOpts.Raw["sourceType"].(string); ok && rule.IsValidSourceType(sourceType) {
 		result.SourceType = sourceType
 	}
+	if parserOpts, ok := langOpts.Raw["parserOptions"].(map[string]any); ok {
+		if value, present := parserOpts["jsxPragma"]; present {
+			switch v := value.(type) {
+			case nil:
+				result.JSXPragmaSet = true
+			case string:
+				result.JSXPragma = v
+				result.JSXPragmaSet = true
+			}
+		}
+		if value, present := parserOpts["jsxFragmentName"]; present {
+			switch v := value.(type) {
+			case nil:
+				result.JSXFragmentNameSet = true
+			case string:
+				result.JSXFragmentName = v
+				result.JSXFragmentNameSet = true
+			}
+		}
+	}
 	return result
 }
 

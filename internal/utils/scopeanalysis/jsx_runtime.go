@@ -78,7 +78,7 @@ func parseJSXName(raw string) jsxName {
 // fallback.
 func JSXRuntimeFor(ctx rule.RuleContext) JSXRuntime {
 	return rule.CachedByFile(ctx, jsxRuntimeKey{}, func() JSXRuntime {
-		return resolveJSXRuntime(compilerOptionsFor(ctx), ctx.SourceFile, ctx.Settings, true, false)
+		return resolveJSXRuntimeWithLanguageOptions(compilerOptionsFor(ctx), ctx.SourceFile, ctx.Settings, ctx.LanguageOptions, true, false)
 	})
 }
 
@@ -132,6 +132,17 @@ func resolveJSXRuntime(
 	preferCompiler bool,
 	requireExplicitClassic bool,
 ) JSXRuntime {
+	return resolveJSXRuntimeWithLanguageOptions(opts, file, settings, rule.LanguageOptions{}, preferCompiler, requireExplicitClassic)
+}
+
+func resolveJSXRuntimeWithLanguageOptions(
+	opts *core.CompilerOptions,
+	file *ast.SourceFile,
+	settings map[string]interface{},
+	langOpts rule.LanguageOptions,
+	preferCompiler bool,
+	requireExplicitClassic bool,
+) JSXRuntime {
 	if opts == nil {
 		opts = &core.CompilerOptions{}
 	}
@@ -139,8 +150,10 @@ func resolveJSXRuntime(
 	preserveConstEnums := opts.ShouldPreserveConstEnums()
 
 	var reactSettings map[string]interface{}
+	var parserJSX rule.LanguageOptions
 	if !preferCompiler || !hasExplicitCompilerJSX(opts) {
 		reactSettings, _ = settings["react"].(map[string]interface{})
+		parserJSX = langOpts
 	}
 	setting := func(name string) string {
 		value, _ := reactSettings[name].(string)
@@ -149,6 +162,10 @@ func resolveJSXRuntime(
 	factoryPragma := parseJSXName(jsxPragmaArg(file, "jsx"))
 	fragmentPragma := jsxPragma(file, "jsxfrag")
 	fragmentName := parseJSXName(ast.GetPragmaArgument(fragmentPragma, "factory"))
+	parserFactory := parseJSXName(parserJSX.JSXPragma)
+	parserFragment := parseJSXName(parserJSX.JSXFragmentName)
+	parserAutomatic := parserJSX.JSXPragmaSet && parserJSX.JSXPragma == ""
+	parserFragmentDisabled := parserJSX.JSXFragmentNameSet && parserJSX.JSXFragmentName == ""
 	factorySetting := parseJSXName(setting("pragma"))
 	fragmentSetting := parseJSXName(setting("fragment"))
 
@@ -167,12 +184,15 @@ func resolveJSXRuntime(
 		case jsxPragma(file, "jsximportsource") != nil:
 			runtime = "automatic"
 			compilerOrFileAutomatic = true
+		case parserAutomatic && !hasFileFactory:
+			runtime = "automatic"
 		case settingRuntime == "classic" || settingRuntime == "automatic":
 			runtime = settingRuntime
 		case compilerAutomatic:
 			runtime = "automatic"
 			compilerOrFileAutomatic = true
 		case hasFileFactory || opts.Jsx == core.JsxEmitReact ||
+			parserFactory.root != "" || parserFragment.root != "" ||
 			factorySetting.root != "" || fragmentSetting.root != "" ||
 			opts.JsxFactory != "" || opts.JsxFragmentFactory != "" || opts.ReactNamespace != "":
 			runtime = "classic"
@@ -193,12 +213,14 @@ func resolveJSXRuntime(
 	}
 
 	// In classic/preserved/syntax-only modes, per-file `@jsx` and `@jsxFrag`
-	// directives override settings and compiler options (matching TypeScript
-	// checker's getJsxNamespace and getJsxFragmentFactoryEntity). An
-	// unparseable `@jsx` falls back to settings, then compiler options; when
-	// `jsxFactory` is specified (even if unparseable), TypeScript ignores
-	// `reactNamespace` (TS5053) and falls back to `"React"`. Any `@jsxFrag`
-	// suppresses `settings.react.fragment` and `jsxFragmentFactory`.
+	// directives override parserOptions, settings, and compiler options
+	// (matching TypeScript checker's getJsxNamespace and
+	// getJsxFragmentFactoryEntity). An unparseable `@jsx` falls back to
+	// parserOptions, settings, then compiler options; when `jsxFactory` is
+	// specified (even if unparseable), TypeScript ignores `reactNamespace`
+	// (TS5053) and falls back to `"React"`. Any `@jsxFrag` suppresses
+	// `parserOptions.jsxFragmentName`, `settings.react.fragment`, and
+	// `jsxFragmentFactory`.
 	namespace := JSXFactoryRoot(opts.ReactNamespace)
 	if namespace == "" {
 		namespace = "React"
@@ -207,13 +229,17 @@ func resolveJSXRuntime(
 	if opts.JsxFactory != "" {
 		compilerFactory = firstJSXName(parseJSXName(opts.JsxFactory), jsxName{root: "React"})
 	}
-	factory := firstJSXName(factoryPragma, factorySetting, compilerFactory)
+	factory := firstJSXName(factoryPragma, parserFactory, factorySetting, compilerFactory)
 
 	fragment := fragmentName
 	if fragmentPragma == nil {
-		fragment = firstJSXName(fragmentSetting, parseJSXName(opts.JsxFragmentFactory))
+		if parserFragmentDisabled {
+			fragment = jsxName{}
+		} else {
+			fragment = firstJSXName(parserFragment, fragmentSetting, parseJSXName(opts.JsxFragmentFactory))
+		}
 	}
-	if fragment.root == "" && factory.root != namespace {
+	if fragment.root == "" && !parserFragmentDisabled && factory.root != namespace {
 		// Under classic emit without an explicit fragment factory, TypeScript
 		// emits `factory(<namespace>.Fragment, null)`.
 		fragment.root = namespace
@@ -471,7 +497,7 @@ func ClassicJSXRuntimeWithReactSettings(ctx rule.RuleContext) JSXRuntime {
 		return JSXRuntime{}
 	}
 	return rule.CachedByFile(ctx, classicJSXRuntimeKey{}, func() JSXRuntime {
-		return resolveJSXRuntime(compilerOptionsFor(ctx), file, ctx.Settings, false, true)
+		return resolveJSXRuntimeWithLanguageOptions(compilerOptionsFor(ctx), file, ctx.Settings, ctx.LanguageOptions, false, true)
 	})
 }
 
