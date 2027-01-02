@@ -8794,3 +8794,291 @@ func (c *prewarmProbeContext) Err() error {
 	}
 	return c.Context.Err()
 }
+
+func TestTypeCheckAndRootNativeWorkerGrantsRespectCPUBudget(t *testing.T) {
+	t.Run("prewarm worker grants respect GOMAXPROCS across single load and owner-leased loads", func(t *testing.T) {
+		previous := runtime.GOMAXPROCS(3)
+		defer runtime.GOMAXPROCS(previous)
+		oldMem := hostMemoryLimit
+		hostMemoryLimit = func() sysmem.MemoryLimit { return sysmem.MemoryLimit{Bytes: 4 << 30, Known: true} }
+		defer func() { hostMemoryLimit = oldMem }()
+
+		for _, tc := range []struct {
+			name         string
+			split, lease bool
+		}{
+			{name: "single_load"},
+			{name: "two_loads_with_owner", split: true, lease: true},
+			{name: "two_loads_without_owner", split: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a, _, _ := makeColdReclaimableTypedProgram(t, "/localA-"+tc.name, 2, 2)
+				b, _, _ := makeColdReclaimableTypedProgram(t, "/localB-"+tc.name, 2, 2)
+				var active, peak atomic.Int32
+				release := make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				defer unblock()
+				ctx := &prewarmProbeContext{
+					Context: t.Context(),
+					onPrewarm: func() {
+						n := active.Add(1)
+						defer active.Add(-1)
+						updateProgramAdmissionPeak(&peak, n)
+						if n >= 4 {
+							unblock()
+						}
+						select {
+						case <-release:
+						case <-time.After(300 * time.Millisecond):
+							unblock()
+						}
+					},
+				}
+				var closed atomic.Int32
+				load := func(progs ...*program.Program) GenerationLoad {
+					return GenerationLoad{
+						CheckerCount:  2 * len(progs),
+						RootFileCount: 2 * len(progs),
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							var closeLease ReleaseFunc
+							if tc.lease {
+								closeLease = func() { closed.Add(1) }
+							}
+							return Generation{Native: NativeGeneration{Programs: progs, TypeCheck: true}}, closeLease, nil
+						},
+					}
+				}
+				loads := []GenerationLoad{load(a, b)}
+				if tc.split {
+					loads = []GenerationLoad{load(a), load(b)}
+				}
+				if _, err := RunPipeline(
+					ctx,
+					NewLintRequest(pipelinePlanProvider{plan: GenerationPlan{Loads: loads}}, ObservationPolicy{ProgramExecution: ProgramPhases}, nil),
+				); err != nil {
+					t.Fatalf("RunPipeline: %v", err)
+				}
+				if tc.lease && closed.Load() != 2 {
+					t.Fatalf("closed %d owner leases, want 2", closed.Load())
+				}
+				if got := peak.Load(); got > 3 {
+					t.Fatalf("prewarm peak workers = %d, want <= 3", got)
+				}
+			})
+		}
+	})
+
+	t.Run("root single-Program native lint respects available CPU workers in both modes", func(t *testing.T) {
+		previous := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(previous)
+		oldMem := hostMemoryLimit
+		hostMemoryLimit = func() sysmem.MemoryLimit { return sysmem.MemoryLimit{Bytes: 4 << 30, Known: true} }
+		defer func() { hostMemoryLimit = oldMem }()
+
+		for _, mode := range []ProgramExecution{ProgramPhases, ProgramComplete} {
+			name := "ProgramPhases"
+			if mode == ProgramComplete {
+				name = "ProgramComplete"
+			}
+			t.Run(name, func(t *testing.T) {
+				// 64 roots make the one-checker load the heaviest, so admission starts it first.
+				a, first, _ := makeColdReclaimableTypedProgram(t, "/rootA-"+name, 1, 64)
+				b, second, _ := makeColdReclaimableTypedProgram(t, "/rootB-"+name, 2, 2)
+				var active, peak, completed atomic.Int32
+				busy, release := make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				defer unblock()
+				rules := func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:             "test/typed",
+						RequiresTypeInfo: true,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners {
+							if ctx.TypeChecker == nil {
+								t.Error("expected TypeChecker")
+							}
+							n := active.Add(1)
+							defer active.Add(-1)
+							defer completed.Add(1)
+							updateProgramAdmissionPeak(&peak, n)
+							if ctx.SourceFile.FileName().AsString() == first[0] {
+								close(busy)
+							}
+							if n >= 3 {
+								unblock()
+							}
+							select {
+							case <-release:
+							case <-time.After(300 * time.Millisecond):
+								unblock()
+							}
+							return nil
+						},
+					}}
+				}
+				makeLoad := func(p *program.Program, targets []string) GenerationLoad {
+					return GenerationLoad{
+						TargetCount:   len(targets),
+						RootFileCount: program.WeightedSourceFileUnits(p),
+						CheckerCount:  p.ConfiguredCheckerCount(),
+						Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+							if p == b {
+								select {
+								case <-busy:
+								case <-time.After(2 * time.Second):
+									return Generation{}, nil, errors.New("first load did not start")
+								}
+							}
+							return Generation{Native: NativeGeneration{
+								Programs:         []*program.Program{p},
+								TargetsByProgram: [][]string{targets},
+								TypeCheck:        true,
+								RulesForFile:     rules,
+							}}, nil, nil
+						},
+					}
+				}
+				loads := []GenerationLoad{makeLoad(a, first[:1]), makeLoad(b, second)}
+				if _, err := RunPipeline(
+					t.Context(),
+					NewLintRequest(pipelinePlanProvider{plan: GenerationPlan{Loads: loads}}, ObservationPolicy{ProgramExecution: mode}, nil),
+				); err != nil {
+					t.Fatalf("RunPipeline: %v", err)
+				}
+				if got := completed.Load(); got != 3 {
+					t.Fatalf("completed typed callbacks = %d, want 3", got)
+				}
+				if got := peak.Load(); got > 2 {
+					t.Fatalf("root native lint peak callbacks = %d, want <= 2", got)
+				}
+			})
+		}
+	})
+
+	t.Run("arrival-order inversion respects idle peer floor on GOMAXPROCS=2 and cleans up counters", func(t *testing.T) {
+		previous := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(previous)
+		oldMem := hostMemoryLimit
+		hostMemoryLimit = func() sysmem.MemoryLimit { return sysmem.MemoryLimit{Bytes: 4 << 30, Known: true} }
+		defer func() { hostMemoryLimit = oldMem }()
+
+		// Load A (1 checker, 64 roots) is admitted first and waits inside Acquire
+		// (workers == 0, countedIdleFloor == true) until Load B (2 checkers, 2 roots)
+		// enters native lint first. Load B must reserve 1 worker for idle Load A so
+		// when Load A subsequently enters native lint, peak overlap stays <= 2.
+		a, first, _ := makeColdReclaimableTypedProgram(t, "/invertA", 1, 64)
+		b, second, _ := makeColdReclaimableTypedProgram(t, "/invertB", 2, 2)
+		var active, peak, completed atomic.Int32
+		bEntered := make(chan struct{})
+		markBEntered := sync.OnceFunc(func() { close(bEntered) })
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+
+		rules := func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             "test/typed",
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					if ctx.TypeChecker == nil {
+						t.Error("expected TypeChecker")
+					}
+					n := active.Add(1)
+					defer active.Add(-1)
+					defer completed.Add(1)
+					updateProgramAdmissionPeak(&peak, n)
+					if ctx.SourceFile.FileName().AsString() != first[0] {
+						markBEntered()
+					}
+					if n >= 3 {
+						unblock()
+					}
+					select {
+					case <-release:
+					case <-time.After(300 * time.Millisecond):
+						unblock()
+					}
+					return nil
+				},
+			}}
+		}
+		loads := []GenerationLoad{
+			{
+				TargetCount:   1,
+				RootFileCount: program.WeightedSourceFileUnits(a),
+				CheckerCount:  a.ConfiguredCheckerCount(),
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					select {
+					case <-bEntered:
+					case <-time.After(2 * time.Second):
+						return Generation{}, nil, errors.New("second load did not enter native lint first")
+					}
+					return Generation{Native: NativeGeneration{
+						Programs:         []*program.Program{a},
+						TargetsByProgram: [][]string{first[:1]},
+						RulesForFile:     rules,
+					}}, nil, nil
+				},
+			},
+			{
+				TargetCount:   len(second),
+				RootFileCount: program.WeightedSourceFileUnits(b),
+				CheckerCount:  b.ConfiguredCheckerCount(),
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					return Generation{Native: NativeGeneration{
+						Programs:         []*program.Program{b},
+						TargetsByProgram: [][]string{second},
+						RulesForFile:     rules,
+					}}, nil, nil
+				},
+			},
+		}
+		if _, err := RunPipeline(
+			t.Context(),
+			NewLintRequest(pipelinePlanProvider{plan: GenerationPlan{Loads: loads}}, ObservationPolicy{ProgramExecution: ProgramComplete}, nil),
+		); err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+		if got := completed.Load(); got != 3 {
+			t.Fatalf("completed callbacks = %d, want 3", got)
+		}
+		if got := peak.Load(); got > 2 {
+			t.Fatalf("arrival-order inversion peak callbacks = %d, want <= 2", got)
+		}
+
+		// Verify idleProgramFloor and activeWorkers return cleanly to zero across
+		// root, child, and close transitions.
+		adm := newProgramAdmissionWithCheckerBudget(2, 2, defaultProgramMemoryBudget, 256<<20)
+		adm.mu.Lock()
+		resA := adm.reserveLocked(1, 10, false, false)
+		resB := adm.reserveLocked(2, 10, false, false)
+		gotIdleBoth := adm.idleProgramFloor
+		adm.mu.Unlock()
+		if gotIdleBoth != 2 {
+			t.Fatalf("idleProgramFloor with two idle roots = %d, want 2", gotIdleBoth)
+		}
+		if got := resB.claimShards(2); got != 1 {
+			t.Fatalf("resB.claimShards(2) with idle peer resA = %d, want 1", got)
+		}
+		resA.beginChildPrograms(1)
+		childA, err := resA.acquireChildProgram(t.Context(), nil, 2, 0, 0)
+		if err != nil {
+			t.Fatalf("acquireChildProgram: %v", err)
+		}
+		if got := childA.claimShards(2); got != 1 {
+			t.Fatalf("childA.claimShards(2) while resB holds 1 worker = %d, want 1", got)
+		}
+		childA.finishChildReleasing(false)
+		resA.endChildProgramsReleasing(false)
+		resB.done()
+		resA.close()
+		resB.close()
+
+		adm.mu.Lock()
+		gotActive := adm.activeWorkers
+		gotIdle := adm.idleProgramFloor
+		adm.mu.Unlock()
+		if gotActive != 0 || gotIdle != 0 {
+			t.Fatalf("after close: (activeWorkers=%d, idleProgramFloor=%d), want (0, 0)", gotActive, gotIdle)
+		}
+	})
+}

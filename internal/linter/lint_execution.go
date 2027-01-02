@@ -299,10 +299,24 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				tcWorkers := 0
 				if e.options.SingleThreaded {
 					tcWorkers = 1
+					if reservation != nil {
+						reservation.claimShards(1)
+					}
 				} else if reservation != nil {
 					tcWorkers = reservation.claimShards(preceding)
 				}
-				typeResults[index] = runTypeCheckForProgramWithWorkers(e.ctx, task.program, e.projectTypeCheckSources, tcWorkers)
+				func() {
+					completed := false
+					if reservation != nil {
+						defer func() {
+							if !completed {
+								reservation.releaseWorkers()
+							}
+						}()
+					}
+					typeResults[index] = runTypeCheckForProgramWithWorkers(e.ctx, task.program, e.projectTypeCheckSources, tcWorkers)
+					completed = true
+				}()
 			}
 			options := e.options
 			options.reservation = reservation
@@ -498,6 +512,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			}
 			if e.options.SingleThreaded {
 				dispatched := 0
+				defer func() { drainRemaining(dispatched) }()
 				for index := range e.programs {
 					if e.ctx != nil && e.ctx.Err() != nil {
 						break
@@ -513,11 +528,14 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 						}
 						break
 					}
-					runProgram(index, child)
-					release := !plan.reused && !plan.retainAfterNative && plan.state != nil && plan.state.remaining.Add(-1) == 0
-					child.finishChildReleasing(release)
+					func() {
+						defer func() {
+							release := !plan.reused && !plan.retainAfterNative && plan.state != nil && plan.state.remaining.Add(-1) == 0
+							child.finishChildReleasing(release)
+						}()
+						runProgram(index, child)
+					}()
 				}
-				drainRemaining(dispatched)
 			} else {
 				var wg sync.WaitGroup
 				var panics workerPanic
@@ -1116,6 +1134,8 @@ type programAdmission struct {
 	tracksPending               bool
 	pendingUnits                int
 	shards                      int
+	activeWorkers               int
+	idleProgramFloor            int
 	programs                    int
 	untypedPrograms             int
 	untypedUnits                int
@@ -1137,6 +1157,9 @@ type programReservation struct {
 	program                 *program.Program             // Program associated with this child view (nil on parent)
 	remaining               int                          // protected by admission.mu
 	retained                int                          // minimum capacity until close, protected by admission.mu
+	workers                 int                          // active CPU workers currently granted to this reservation, protected by admission.mu
+	childWorkers            int                          // sum of active child views' workers on parent, protected by admission.mu
+	countedIdleFloor        bool                         // whether this root reservation is counted in admission.idleProgramFloor, protected by admission.mu
 	childShards             int                          // sum of active child views' remaining shards, protected by admission.mu
 	pendingChildren         int                          // sibling child views not yet admitted, protected by admission.mu
 	activeChildren          int                          // sibling child views currently executing with shards > 0, protected by admission.mu
@@ -1702,7 +1725,7 @@ func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool
 	a.activeUnits++
 	a.privateMemUsed += weight
 	a.recordWavePeakMemLocked()
-	return &programReservation{
+	res := &programReservation{
 		admission:      a,
 		remaining:      estimate,
 		memWeight:      weight,
@@ -1712,6 +1735,8 @@ func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool
 		activeBuilding: tracksActiveBuild,
 		typedBuilding:  tracksTypedBuild,
 	}
+	res.updateIdleFloorLocked()
+	return res
 }
 
 // canBackfillLocked reports whether selectNextLocked may scan queue[1:] for a
@@ -1832,12 +1857,43 @@ func (a *programAdmission) notify() {
 	}
 }
 
+func (r *programReservation) updateIdleFloorLocked() {
+	if r == nil || r.parent != nil {
+		return
+	}
+	want := r.holdsProgram && r.workers == 0 && r.childWorkers == 0
+	if want && !r.countedIdleFloor {
+		r.countedIdleFloor = true
+		r.admission.idleProgramFloor++
+	} else if !want && r.countedIdleFloor {
+		r.countedIdleFloor = false
+		r.admission.idleProgramFloor--
+	}
+}
+
+func (r *programReservation) setWorkersLocked(n int) {
+	n = max(0, n)
+	delta := n - r.workers
+	if delta == 0 {
+		return
+	}
+	r.admission.activeWorkers += delta
+	r.workers = n
+	if p := r.parent; p != nil {
+		p.childWorkers += delta
+		p.updateIdleFloorLocked()
+	} else {
+		r.updateIdleFloorLocked()
+	}
+}
+
 func (r *programReservation) beginChildPrograms(count int) {
 	if r == nil {
 		return
 	}
 	a := r.admission
 	a.mu.Lock()
+	r.setWorkersLocked(0)
 	r.childShards = 0
 	r.pendingChildren = max(0, count)
 	r.activeChildren = 0
@@ -2048,7 +2104,13 @@ func (r *programReservation) acquireChildProgram(
 			grantedShards := shardEstimate
 			if grantedShards > 0 {
 				availShards := max(1, a.limit-(otherLoadShards+r.childShards))
-				grantedShards = min(grantedShards, availShards)
+				selfCommitted := 0
+				if r.countedIdleFloor {
+					selfCommitted = 1
+				}
+				otherCommitted := (a.activeWorkers + a.idleProgramFloor) - selfCommitted
+				availWorkers := max(1, a.limit-otherCommitted)
+				grantedShards = min(grantedShards, min(availShards, availWorkers))
 			}
 			child := &programReservation{
 				admission:                a,
@@ -2060,6 +2122,7 @@ func (r *programReservation) acquireChildProgram(
 				acquiredCheckerBytes:     need,
 			}
 			if grantedShards > 0 {
+				child.setWorkersLocked(grantedShards)
 				r.childShards += grantedShards
 				r.activeChildren++
 				child.countedActiveChild = true
@@ -2148,6 +2211,7 @@ func (r *programReservation) finishChildReleasing(releaseProgramBytes bool) {
 	}
 	r.childFinished = true
 	p := r.parent
+	r.setWorkersLocked(0)
 	if r.remaining > 0 {
 		p.childShards -= r.remaining
 		r.remaining = 0
@@ -2189,6 +2253,11 @@ func (r *programReservation) endChildProgramsReleasing(releaseLeftoverPrograms b
 	}
 	a := r.admission
 	a.mu.Lock()
+	if r.childWorkers > 0 {
+		a.activeWorkers -= r.childWorkers
+		r.childWorkers = 0
+	}
+	r.updateIdleFloorLocked()
 	r.childShards = 0
 	r.pendingChildren = 0
 	r.activeChildren = 0
@@ -2212,9 +2281,10 @@ func (r *programReservation) endChildProgramsReleasing(releaseLeftoverPrograms b
 	a.mu.Unlock()
 }
 
-// claimShards upgrades the reservation up to desired native worker shards using
-// currently available CPU budget without oversubscribing sibling units that are
-// already loading or linting.
+// claimShards claims active CPU worker slots up to desired within admission's
+// global CPU limit without treating retained checker capacity as a minimum
+// worker grant, while reserving a 1-worker floor for admitted peer loads that
+// are currently idle between phases or still in Acquire.
 func (r *programReservation) claimShards(desired int) int {
 	if r == nil {
 		return max(1, desired)
@@ -2222,41 +2292,62 @@ func (r *programReservation) claimShards(desired int) int {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if p := r.parent; p != nil {
-		desired = max(1, desired)
-		otherLoadShards := a.shards - p.remaining
-		maxChildShards := max(1, a.limit-otherLoadShards)
-		otherChildShards := p.childShards - r.remaining
-		avail := max(1, maxChildShards-otherChildShards)
-		granted := max(1, min(desired, avail))
-		p.childShards += granted - r.remaining
-		r.remaining = granted
-		p.reconcileChildrenLocked()
-		a.notify()
-		return granted
+	desired = max(1, desired)
+	root := r
+	if r.parent != nil {
+		root = r.parent
 	}
-	desired = max(1, max(desired, r.retained))
-	otherLoadShards := a.shards - r.remaining
-	avail := max(1, max(r.retained, a.limit-otherLoadShards))
-	granted := max(1, max(r.retained, min(desired, avail)))
-	a.shards += granted - r.remaining
-	r.remaining = granted
+	selfCommitted := r.workers
+	if root.countedIdleFloor {
+		selfCommitted = 1
+	}
+	otherCommitted := (a.activeWorkers + a.idleProgramFloor) - selfCommitted
+	availWorkers := max(1, a.limit-otherCommitted)
+	workerGrant := max(1, min(desired, availWorkers))
+	r.setWorkersLocked(workerGrant)
+	if p := r.parent; p != nil {
+		p.childShards += workerGrant - r.remaining
+		r.remaining = workerGrant
+		p.reconcileChildrenLocked()
+	} else {
+		newRem := max(workerGrant, r.retained)
+		a.shards += newRem - r.remaining
+		r.remaining = newRem
+	}
 	a.notify()
-	return granted
+	return workerGrant
 }
 
-// grantedShards returns the number of CPU shards currently held by r (or 0
-// when unscheduled). Used by type-checking workers so checker prewarming and
-// grouped file diagnostics stay within the reservation's granted parallelism.
+// releaseWorkers returns active CPU worker slots held by r without dropping
+// retained admission capacity.
+func (r *programReservation) releaseWorkers() {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	if r.workers > 0 {
+		r.setWorkersLocked(0)
+		a.notify()
+	}
+	a.mu.Unlock()
+}
+
+// grantedShards returns the number of active CPU workers currently held by r
+// (falling back to r.remaining when workers have not been explicitly claimed,
+// or 0 when unscheduled).
 func (r *programReservation) grantedShards() int {
 	if r == nil {
 		return 0
 	}
 	a := r.admission
 	a.mu.Lock()
-	shards := max(1, r.remaining)
+	shards := r.workers
+	if shards <= 0 {
+		shards = r.remaining
+	}
 	a.mu.Unlock()
-	return shards
+	return max(1, shards)
 }
 
 // ready replaces the estimate once the executor knows the actual shard groups.
@@ -2268,6 +2359,11 @@ func (r *programReservation) ready(shards int) {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if shards <= 0 {
+		r.setWorkersLocked(0)
+	} else if r.workers > shards {
+		r.setWorkersLocked(shards)
+	}
 	if p := r.parent; p != nil {
 		shards = max(0, shards)
 		p.childShards += shards - r.remaining
@@ -2289,6 +2385,9 @@ func (r *programReservation) done() {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if r.workers > 0 {
+		r.setWorkersLocked(r.workers - 1)
+	}
 	if p := r.parent; p != nil {
 		if r.remaining > 0 {
 			r.remaining--
@@ -3113,6 +3212,7 @@ func (r *programReservation) downgradeTypedAfterNativeWithShrunk(
 	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
+	r.setWorkersLocked(0)
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
@@ -3147,6 +3247,7 @@ func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
+	r.setWorkersLocked(0)
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
@@ -3167,6 +3268,7 @@ func (r *programReservation) releaseProgramSlotLocked() {
 	}
 	a := r.admission
 	r.holdsProgram = false
+	r.updateIdleFloorLocked()
 	a.programs--
 	if r.untyped {
 		a.untypedPrograms--
@@ -3200,6 +3302,7 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
+	r.setWorkersLocked(0)
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
@@ -3244,6 +3347,11 @@ func (r *programReservation) close() {
 	r.syntaxSessionClosed = true
 	prevMemUsed := a.memUsedLocked()
 	prevCheckerUsed := a.checkerMemUsed
+	r.setWorkersLocked(0)
+	if r.childWorkers > 0 {
+		a.activeWorkers -= r.childWorkers
+		r.childWorkers = 0
+	}
 	a.shards -= r.remaining
 	a.privateMemUsed -= r.memWeight + r.syntaxWeight
 	r.memWeight = 0

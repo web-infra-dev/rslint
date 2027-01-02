@@ -122,10 +122,15 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 					}
 				}
 				tcWorkers := 1
-				if !req.SingleThreaded {
+				if req.SingleThreaded {
+					req.Reservation.claimShards(1)
+				} else {
 					tcWorkers = req.Reservation.claimShards(max(1, programCheckerHint(prog)))
 				}
-				collected[progIndex] = runTypeCheckForProgramWithWorkers(ctx, prog, req.ProjectSources, tcWorkers)
+				func() {
+					defer req.Reservation.releaseWorkers()
+					collected[progIndex] = runTypeCheckForProgramWithWorkers(ctx, prog, req.ProjectSources, tcWorkers)
+				}()
 				if !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
 					req.Reservation.releaseProgramCheckerMemory(prog)
 				}
@@ -283,7 +288,9 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 					progIndex := indices[slot]
 					prog := req.Programs[progIndex]
 					req.Programs[progIndex] = nil
-					collected[progIndex] = runTypeCheckForProgramWithWorkers(ctx, prog, req.ProjectSources, reservation.grantedShards())
+					tcWorkers := reservation.claimShards(max(1, estimates[slot]))
+					defer reservation.releaseWorkers()
+					collected[progIndex] = runTypeCheckForProgramWithWorkers(ctx, prog, req.ProjectSources, tcWorkers)
 				},
 			)
 			return collected

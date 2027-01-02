@@ -696,7 +696,7 @@ func runLintRulesInProgramWithAutofix(
 			if opts.checkerFreeWorkers > 0 {
 				desired := min(len(plainTasks), min(workerCount, opts.checkerFreeWorkers))
 				workerCount = min(desired, opts.reservation.claimShards(desired))
-			} else if opts.reservation != nil && opts.reservation.parent != nil {
+			} else if opts.reservation != nil {
 				desired := min(len(plainTasks), workerCount)
 				workerCount = min(desired, opts.reservation.claimShards(desired))
 			}
@@ -739,10 +739,13 @@ func runLintRulesInProgramWithAutofix(
 		return result
 	}
 	workerCount := len(shards)
-	if !opts.SingleThreaded && opts.reservation != nil && opts.reservation.parent != nil {
+	if opts.SingleThreaded {
+		workerCount = 1
+		if opts.reservation != nil {
+			opts.reservation.claimShards(1)
+		}
+	} else if opts.reservation != nil {
 		workerCount = min(len(shards), opts.reservation.claimShards(len(shards)))
-	} else {
-		opts.reservation.ready(len(shards))
 	}
 	wg := newLintWorkGroup(opts.SingleThreaded)
 	runShard := func(shard lintShard, registeredListeners *listenerRegistry) {
