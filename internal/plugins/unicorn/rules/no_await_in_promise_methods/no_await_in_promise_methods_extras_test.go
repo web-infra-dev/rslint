@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	no_await_in_promise_methods "github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_await_in_promise_methods"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -174,7 +174,7 @@ func TestNoAwaitInPromiseMethodsEditDemand(t *testing.T) {
 		rule.EditDemandAll,
 	} {
 		var got []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     lintprogram.NewFromCompiler(program),
 			File:        sourceFile.FileName().AsString(),
 			HasTypeInfo: true,
@@ -223,7 +223,7 @@ func TestNoAwaitInPromiseMethodsEditDemand(t *testing.T) {
 		!reflect.DeepEqual(*suggestionOnly, *allSuggestions) {
 		t.Fatal("suggestion artifacts differ between suggestion-only and all demand")
 	}
-	output, _, _ := linter.ApplyRuleFixes(source, []rule.RuleSuggestion{(*allSuggestions)[0]})
+	output, _, _ := engine.ApplyRuleFixes(source, []rule.RuleSuggestion{(*allSuggestions)[0]})
 	if output != "Promise.all([promise])\n" {
 		t.Fatalf("suggestion output = %q, want %q", output, "Promise.all([promise])\n")
 	}

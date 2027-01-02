@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -262,7 +262,7 @@ func runPreferSnapshotHintSourceOnly(t *testing.T, code string, options []any, w
 	if program.CanProvideTypeChecker(program.SourceFiles()[0]) {
 		t.Fatal("expected source-only program")
 	}
-	plan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	plan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs: []*lintprogram.Program{program}, TargetsByProgram: [][]string{{name}}, SingleThreaded: true,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{Name: PreferSnapshotHintRule.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners { return PreferSnapshotHintRule.Run(ctx, options) }}}
@@ -272,12 +272,14 @@ func runPreferSnapshotHintSourceOnly(t *testing.T, code string, options []any, w
 		t.Fatal(err)
 	}
 	count := 0
-	_, err = linter.RunLinter(linter.RunLinterOptions{LintPlan: plan, SingleThreaded: true, Consumer: rule.DiagnosticConsumer{Report: func(d rule.RuleDiagnostic) {
-		count++
-		if got := code[d.Range.Pos():d.Range.End()]; got != "toMatchSnapshot" {
-			t.Errorf("unexpected diagnostic range: %q", got)
-		}
-	}}})
+	_, err = engine.RunPlan(plan, engine.RunPlanOptions{
+		Consumer: rule.DiagnosticConsumer{Report: func(d rule.RuleDiagnostic) {
+			count++
+			if got := code[d.Range.Pos():d.Range.End()]; got != "toMatchSnapshot" {
+				t.Errorf("unexpected diagnostic range: %q", got)
+			}
+		}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

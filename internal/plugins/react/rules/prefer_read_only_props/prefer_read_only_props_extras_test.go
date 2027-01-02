@@ -13,7 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -476,7 +476,7 @@ func runSourceOnlyPreferReadOnlyProps(t *testing.T, code string) []rule.RuleDiag
 	}
 
 	var diagnostics []rule.RuleDiagnostic
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{sourceProgram},
 		TargetsByProgram: [][]string{{fileName}},
 		SingleThreaded:   true,
@@ -496,9 +496,7 @@ func runSourceOnlyPreferReadOnlyProps(t *testing.T, code string) []rule.RuleDiag
 	if err != nil {
 		t.Fatalf("prepare source-only lint plan: %v", err)
 	}
-	_, err = linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{Report: func(diagnostic rule.RuleDiagnostic) {
 			diagnostics = append(diagnostics, diagnostic)
 		}},

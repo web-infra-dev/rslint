@@ -6,7 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
@@ -263,7 +263,7 @@ func TestNoCaseDeclarationsEditDemand(t *testing.T) {
 			if suggestion.Message.Id != "addBrackets" || suggestion.Message.Description != "Add {} brackets around the case block." {
 				t.Errorf("demand %d diagnostic %d has unexpected suggestion message %#v", demand, index, suggestion.Message)
 			}
-			output, _, _ := linter.ApplyRuleFixes(source, []rule.RuleSuggestion{suggestion})
+			output, _, _ := engine.ApplyRuleFixes(source, []rule.RuleSuggestion{suggestion})
 			if output != suggested {
 				t.Errorf("demand %d diagnostic %d suggestion output:\n%s\nwant:\n%s", demand, index, output, suggested)
 			}
@@ -339,7 +339,7 @@ switch (a) {
 			if diagnostic.Suggestions == nil || len(*diagnostic.Suggestions) != 1 {
 				t.Fatalf("suggestions = %#v, want one", diagnostic.Suggestions)
 			}
-			output, _, _ := linter.ApplyRuleFixes(testCase.source, []rule.RuleSuggestion{(*diagnostic.Suggestions)[0]})
+			output, _, _ := engine.ApplyRuleFixes(testCase.source, []rule.RuleSuggestion{(*diagnostic.Suggestions)[0]})
 			if output != testCase.wantSuggestion {
 				t.Errorf("suggestion output:\n%s\nwant:\n%s", output, testCase.wantSuggestion)
 			}

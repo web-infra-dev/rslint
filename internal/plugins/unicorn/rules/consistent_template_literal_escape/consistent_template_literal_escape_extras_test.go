@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/consistent_template_literal_escape"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -44,7 +44,7 @@ func TestConsistentTemplateLiteralEscapeEditDemand(t *testing.T) {
 	diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 		var got []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program),
 			File:    sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -80,7 +80,7 @@ func TestConsistentTemplateLiteralEscapeEditDemand(t *testing.T) {
 		if diagnostic.Suggestions != nil {
 			t.Errorf("demand %d produced suggestions", demand)
 		}
-		output, _, fixed := linter.ApplyRuleFixes(source, []rule.RuleDiagnostic{diagnostic})
+		output, _, fixed := engine.ApplyRuleFixes(source, []rule.RuleDiagnostic{diagnostic})
 		expected := source
 		if wantFix {
 			expected = fixedSource

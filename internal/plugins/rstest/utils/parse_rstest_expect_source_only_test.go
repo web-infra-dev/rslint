@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -98,7 +98,7 @@ function localAssertion() {
 		t.Fatal("expected a source-only Program with no TypeChecker")
 	}
 
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{sourceProgram},
 		TargetsByProgram: [][]string{{fileName}},
 		SingleThreaded:   true,
@@ -121,9 +121,7 @@ function localAssertion() {
 		text string
 	}
 	var got []reported
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{Report: func(diagnostic rule.RuleDiagnostic) {
 			got = append(got, reported{
 				pos:  diagnostic.Range.Pos(),
@@ -193,7 +191,7 @@ func sourceOnlyParsedExpectCount(t *testing.T, code string) int {
 	}
 
 	count := 0
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: program,
 		File:    fileName,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -267,7 +265,7 @@ probe();
 		t.Fatal("expected a source-only Program with no TypeChecker")
 	}
 
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{sourceProgram},
 		TargetsByProgram: [][]string{{fileName}},
 		SingleThreaded:   true,
@@ -283,9 +281,7 @@ probe();
 		t.Fatalf("PrepareLintPlan: %v", err)
 	}
 	var got []rule.RuleDiagnostic
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{Report: func(diagnostic rule.RuleDiagnostic) {
 			got = append(got, diagnostic)
 		}},

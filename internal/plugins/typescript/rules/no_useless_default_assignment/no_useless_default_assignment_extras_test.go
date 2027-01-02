@@ -16,7 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -96,7 +96,7 @@ func TestNoUselessDefaultAssignmentEditDemand(t *testing.T) {
 					}
 					continue
 				}
-				fixed, _, _ := linter.ApplyRuleFixes(c.code, diagnostics)
+				fixed, _, _ := engine.ApplyRuleFixes(c.code, diagnostics)
 				if fixed != c.fixed {
 					t.Fatalf("demand %d: fixed = %q, want %q", demand, fixed, c.fixed)
 				}

@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -52,7 +52,7 @@ func runSourceOnlyWithParseCount(
 	}
 
 	var diagnostics []rule.RuleDiagnostic
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{prog},
 		TargetsByProgram: [][]string{{filePath}},
 		SingleThreaded:   true,
@@ -71,9 +71,7 @@ func runSourceOnlyWithParseCount(
 	})
 	assert.NilError(t, err)
 	assert.Equal(t, false, lintPlan.HasSyntacticDiagnostics())
-	_, err = linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{
 			Demand: demand,
 			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
@@ -81,7 +79,7 @@ func runSourceOnlyWithParseCount(
 	})
 	assert.NilError(t, err)
 
-	output, _, _ := linter.ApplyRuleFixes(code, diagnostics)
+	output, _, _ := engine.ApplyRuleFixes(code, diagnostics)
 	return diagnostics, output, parseCount
 }
 

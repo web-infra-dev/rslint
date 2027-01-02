@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_bigint_literals"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -99,7 +99,7 @@ func checkLegacySuggestion(t *testing.T, source, replacement string) {
 	if suggestion.Message.Id != "prefer-bigint-literals/suggestion" {
 		t.Errorf("%q: unexpected suggestion ID %q", source, suggestion.Message.Id)
 	}
-	if output, _, changed := linter.ApplyRuleFixes(source, []rule.RuleSuggestion{suggestion}); !changed || output != replacement {
+	if output, _, changed := engine.ApplyRuleFixes(source, []rule.RuleSuggestion{suggestion}); !changed || output != replacement {
 		t.Errorf("%q: suggestion gives %q, want %q", source, output, replacement)
 	}
 }
@@ -168,7 +168,7 @@ func lintBigIntSource(t *testing.T, source string, languageOptions rule.Language
 	options := rule_tester.ResolveTestCaseOptions(t, bigintRule, nil)
 	return func(demand rule.EditDemand) []rule.RuleDiagnostic {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: sourceProgram,
 			File:    file,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

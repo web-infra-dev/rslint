@@ -8,7 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_iterator_zip"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -152,7 +152,7 @@ func TestPreferIteratorZipEditDemand(t *testing.T) {
 	target := prefer_iterator_zip.PreferIteratorZipRule
 	lint := func(demand rule.EditDemand) []rule.RuleDiagnostic {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: sourceProgram, File: fileName,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{Name: target.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
@@ -191,7 +191,7 @@ func TestPreferIteratorZipEditDemand(t *testing.T) {
 	if suggestion.Message.Id != "prefer-iterator-zip/suggestion" || suggestion.Message.Description != "Use `Iterator.zip(…)`." {
 		t.Errorf("unexpected suggestion message: %+v", suggestion.Message)
 	}
-	output, _, _ := linter.ApplyRuleFixes(code, []rule.RuleSuggestion{suggestion})
+	output, _, _ := engine.ApplyRuleFixes(code, []rule.RuleSuggestion{suggestion})
 	if want := `for (const [name, score] of Iterator.zip([names, scores])) { save(name, score); }` + "\n" + commentedHeader + loopBody; output != want {
 		t.Errorf("got suggestion output %q, want %q", output, want)
 	}

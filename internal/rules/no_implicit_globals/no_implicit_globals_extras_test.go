@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -843,7 +843,7 @@ func TestNoImplicitGlobalsPrecedesNoUndefAfterDestructuringWrite(t *testing.T) {
 			}
 
 			var diagnostics []rule.RuleDiagnostic
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program:     lintprogram.NewFromCompiler(program),
 				File:        sourceFile.FileName().AsString(),
 				HasTypeInfo: true,
@@ -875,7 +875,7 @@ func TestNoImplicitGlobalsPrecedesNoUndefAfterDestructuringWrite(t *testing.T) {
 				},
 			})
 
-			linter.StableSortDiagnosticsByFileAndStart(diagnostics)
+			engine.StableSortDiagnosticsByFileAndStart(diagnostics)
 			var rulesAtTarget []string
 			for _, d := range diagnostics {
 				if d.Range.Pos() == targetPos {
@@ -921,7 +921,7 @@ func TestNoImplicitGlobalsLargeComputedKeyDestructuringOrder(t *testing.T) {
 		LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 	}
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     lintprogram.NewFromCompiler(program),
 		File:        sourceFile.FileName().AsString(),
 		HasTypeInfo: true,

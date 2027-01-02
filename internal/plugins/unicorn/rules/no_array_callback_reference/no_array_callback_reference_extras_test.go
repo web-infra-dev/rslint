@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_array_callback_reference"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -480,7 +480,7 @@ func TestNoArrayCallbackReferenceEditDemand(t *testing.T) {
 			var all rule.RuleDiagnostic
 			for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: file.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: no_array_callback_reference.NoArrayCallbackReferenceRule.Name, Severity: rule.SeverityError,
@@ -527,7 +527,7 @@ func TestNoArrayCallbackReferenceEditDemand(t *testing.T) {
 						replacement = "(" + parameters + ") => { " + test.callback + "(" + parameters + "); }"
 					}
 					want := strings.Replace(test.code, "("+test.callback+")", "("+replacement+")", 1)
-					got, _, fixed := linter.ApplyRuleFixes(test.code, []rule.RuleSuggestion{suggestion})
+					got, _, fixed := engine.ApplyRuleFixes(test.code, []rule.RuleSuggestion{suggestion})
 					if !fixed || got != want {
 						t.Fatalf("suggestion output %q, want %q", got, want)
 					}
@@ -557,7 +557,7 @@ func TestNoArrayCallbackReferenceWithoutTypeChecker(t *testing.T) {
 				t.Fatal(err)
 			}
 			count := 0
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program: lintprogram.NewFromCompiler(program), File: file.FileName().AsString(),
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{Name: no_array_callback_reference.NoArrayCallbackReferenceRule.Name, Severity: rule.SeverityError,

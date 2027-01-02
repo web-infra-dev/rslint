@@ -11,7 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -284,7 +284,7 @@ namespace local { namespace it {}; it('not a registration'); }`
 	var baseline []rule.RuleDiagnostic
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: program, File: fileName,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{Name: ConsistentTestItRule.Name, Severity: rule.SeverityError,
@@ -338,7 +338,7 @@ it('after');`
 		t.Fatal("expected source-only Program")
 	}
 	var lines []int
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: program, File: fileName,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{Name: ConsistentTestItRule.Name, Severity: rule.SeverityError,
@@ -393,7 +393,7 @@ func BenchmarkConsistentTestItRegistrations(b *testing.B) {
 			b.ResetTimer()
 			for range b.N {
 				count := 0
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: program, File: fileName,
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: ConsistentTestItRule.Name, Severity: rule.SeverityError,

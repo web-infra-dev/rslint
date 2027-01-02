@@ -5,7 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/require_spread_parentheses"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -880,7 +880,7 @@ func TestRequireSpreadParenthesesEditDemand(t *testing.T) {
 				assert.Equal(t, 0, len(first.Fixes()))
 			}
 
-			output, unapplied, fixed := linter.ApplyRuleFixes(code, diagnostics)
+			output, unapplied, fixed := engine.ApplyRuleFixes(code, diagnostics)
 			assert.Equal(t, tc.wantFix, fixed)
 			if tc.wantFix {
 				assert.Equal(t, expectedFixed, output)
@@ -908,7 +908,7 @@ func runRequireSpreadParentheses(t *testing.T, code string, demand rule.EditDema
 	assert.Assert(t, sf != nil)
 
 	var diagnostics []rule.RuleDiagnostic
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(prog)},
 		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -923,9 +923,7 @@ func runRequireSpreadParentheses(t *testing.T, code string, demand rule.EditDema
 		},
 	})
 	assert.NilError(t, err)
-	_, err = linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{
 			Demand: demand,
 			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },

@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_regexp_test"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -214,7 +214,7 @@ func TestPreferRegexpTestArtifactsFollowDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: source.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: prefer_regexp_test.PreferRegexpTestRule.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
@@ -256,7 +256,7 @@ func TestPreferRegexpTestArtifactsFollowDemand(t *testing.T) {
 					fixes := slices.Clone(*diagnostic.FixesPtr)
 					diagnostic.FixesPtr = &fixes
 				}
-				output, _, _ := linter.ApplyRuleFixes(tc.code, []rule.RuleDiagnostic{diagnostic})
+				output, _, _ := engine.ApplyRuleFixes(tc.code, []rule.RuleDiagnostic{diagnostic})
 				want := tc.code
 				if wantFix || wantSuggestion {
 					want = tc.output

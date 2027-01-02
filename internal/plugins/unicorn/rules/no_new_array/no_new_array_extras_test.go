@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_new_array"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -160,7 +160,7 @@ func TestNoNewArrayEditDemand(t *testing.T) {
 	}
 	results := make(map[rule.EditDemand][]rule.RuleDiagnostic)
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program),
 			File:    sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -203,7 +203,7 @@ func TestNoNewArrayEditDemand(t *testing.T) {
 			}
 		}
 	}
-	output, _, fixed := linter.ApplyRuleFixes(source, all)
+	output, _, fixed := engine.ApplyRuleFixes(source, all)
 	if !fixed || output != "['x'];\nnew Array(...items);\nnew Array(3);" {
 		t.Fatalf("unexpected autofix output: %q", output)
 	}
@@ -217,7 +217,7 @@ func TestNoNewArrayEditDemand(t *testing.T) {
 	if suggestion.Message.Id != "spread" || suggestion.Message.Description != "Spread the argument." {
 		t.Fatalf("unexpected suggestion message: %+v", suggestion.Message)
 	}
-	output, _, fixed = linter.ApplyRuleFixes(source, []rule.RuleSuggestion{suggestion})
+	output, _, fixed = engine.ApplyRuleFixes(source, []rule.RuleSuggestion{suggestion})
 	if !fixed || output != "new Array('x');\n[...items];\nnew Array(3);" {
 		t.Fatalf("unexpected suggestion output: %q", output)
 	}

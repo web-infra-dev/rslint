@@ -10,7 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/rules/no_hooks"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -405,7 +405,7 @@ setup(() => {});
 
 	diagnosticCount := 0
 	programs := []*lintprogram.Program{program}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         programs,
 		TargetsByProgram: [][]string{{fileName}},
 		SingleThreaded:   true,
@@ -423,9 +423,7 @@ setup(() => {});
 	if err != nil {
 		t.Fatalf("PrepareLintPlan: %v", err)
 	}
-	result, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	result, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{
 			Report: func(rule.RuleDiagnostic) { diagnosticCount++ },
 		},

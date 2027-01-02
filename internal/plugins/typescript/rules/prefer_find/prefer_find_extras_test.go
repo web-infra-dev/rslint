@@ -11,7 +11,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -980,7 +980,7 @@ export function exercise(arr: number[], dict: Record<string, (v: number) => numb
 		b.Fatal(err)
 	}
 	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)},
 		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -1002,10 +1002,8 @@ export function exercise(arr: number[], dict: Record<string, (v: number) => numb
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
-			Consumer:       rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(rule.RuleDiagnostic) {}},
+		if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
+			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(rule.RuleDiagnostic) {}},
 		}); err != nil {
 			b.Fatal(err)
 		}

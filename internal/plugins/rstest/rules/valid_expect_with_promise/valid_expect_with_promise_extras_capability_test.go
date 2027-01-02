@@ -10,7 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
@@ -177,9 +177,9 @@ func TestValidExpectWithPromiseNoLib(t *testing.T) {
 	}
 }
 
-func runCapabilityRules(t *testing.T, program *lintprogram.Program, file *ast.SourceFile, rules []rule.ConfiguredRule) (*linter.LintResult, []rule.RuleDiagnostic) {
+func runCapabilityRules(t *testing.T, program *lintprogram.Program, file *ast.SourceFile, rules []rule.ConfiguredRule) (*engine.LintResult, []rule.RuleDiagnostic) {
 	t.Helper()
-	plan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	plan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs: []*lintprogram.Program{program}, TargetsByProgram: [][]string{{file.FileName().AsString()}}, SingleThreaded: true,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule { return rules },
 	})
@@ -187,7 +187,7 @@ func runCapabilityRules(t *testing.T, program *lintprogram.Program, file *ast.So
 		t.Fatal(err)
 	}
 	var diagnostics []rule.RuleDiagnostic
-	result, err := linter.RunLinter(linter.RunLinterOptions{SingleThreaded: true, LintPlan: plan,
+	result, err := engine.RunPlan(plan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }},
 	})
 	if err != nil {

@@ -10,7 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	target "github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_useless_path_segments"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -201,7 +201,7 @@ func TestNoUselessPathSegmentsEditDemand(t *testing.T) {
 				if got.FixesPtr == nil || !reflect.DeepEqual(got.FixesPtr, all.FixesPtr) {
 					t.Fatal("missing or changed fix")
 				}
-				output, _, fixed := linter.ApplyRuleFixes(tc.code, diagnostics)
+				output, _, fixed := engine.ApplyRuleFixes(tc.code, diagnostics)
 				if !fixed || output != tc.output {
 					t.Fatalf("got %q, want %q", output, tc.output)
 				}
@@ -321,7 +321,7 @@ func TestNoUselessPathSegmentsExtensionKeyNoNulCollision(t *testing.T) {
 					if len(diags) != 1 {
 						t.Fatalf("%s: got %d diagnostics, want 1 (%+v)", tc.file, len(diags), diags)
 					}
-					output, _, fixed := linter.ApplyRuleFixes(code, diags)
+					output, _, fixed := engine.ApplyRuleFixes(code, diags)
 					if !fixed || output != fixedCode {
 						t.Fatalf("%s: fixed=(%v, %q), want (true, %q)", tc.file, fixed, output, fixedCode)
 					}

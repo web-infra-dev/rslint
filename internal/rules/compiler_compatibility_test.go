@@ -16,7 +16,7 @@ import (
 	tsparser "github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -274,8 +274,8 @@ func assertValidDiagnosticRanges(t *testing.T, rawFiles map[string]string, diagn
 						idx, d.RuleName, d.FilePath, kind, fixIdx, fPos, fEnd)
 				}
 			}
-			if _, ok := linter.NormalizeRuleFixes(text, fixes); !ok {
-				t.Errorf("diagnostic[%d] (%s @ %s) %s: rejected by linter.NormalizeRuleFixes (%+v)",
+			if _, ok := engine.NormalizeRuleFixes(text, fixes); !ok {
+				t.Errorf("diagnostic[%d] (%s @ %s) %s: rejected by engine.NormalizeRuleFixes (%+v)",
 					idx, d.RuleName, d.FilePath, kind, fixes)
 			}
 		}
@@ -380,7 +380,7 @@ func assertAutofixesReparseCleanly(t *testing.T, rawFiles map[string]string, com
 			continue
 		}
 		ruleDiags := byFileRule[key]
-		fixedCode, _, applied := linter.ApplyRuleFixes(rawCode, ruleDiags)
+		fixedCode, _, applied := engine.ApplyRuleFixes(rawCode, ruleDiags)
 		if !applied {
 			t.Errorf("rule %q on %s emitted %d fixable diagnostic(s) but ApplyRuleFixes applied none",
 				key.ruleName, key.filePath, len(ruleDiags))
@@ -392,7 +392,7 @@ func assertAutofixesReparseCleanly(t *testing.T, rawFiles map[string]string, com
 		// original source (matching LSP per-diagnostic code actions) so paired
 		// diagnostics cannot mask each other's syntax errors.
 		for i, diag := range ruleDiags {
-			singleFixed, _, singleApplied := linter.ApplyRuleFixes(rawCode, []rule.RuleDiagnostic{diag})
+			singleFixed, _, singleApplied := engine.ApplyRuleFixes(rawCode, []rule.RuleDiagnostic{diag})
 			if !singleApplied {
 				t.Errorf("rule %q on %s diagnostic[%d] (%q) failed to apply individually",
 					key.ruleName, key.filePath, i, diag.Message.Id)
@@ -439,7 +439,7 @@ func assertSuggestionsReparseCleanly(
 		}
 		baseFile := tspath.GetBaseFileName(d.FilePath)
 		for sugIdx, sug := range *d.Suggestions {
-			editedCode, _, applied := linter.ApplyRuleFixes(rawCode, []rule.RuleSuggestion{sug})
+			editedCode, _, applied := engine.ApplyRuleFixes(rawCode, []rule.RuleSuggestion{sug})
 			if !applied {
 				t.Errorf("diagnostic[%d] (%s @ %s) suggestion[%d] (%q) failed to apply",
 					idx, d.RuleName, d.FilePath, sugIdx, sug.Message.Id)
@@ -646,9 +646,9 @@ func runPlanWithDemand(
 	targets []string,
 	configured []rule.ConfiguredRule,
 	demand rule.EditDemand,
-) ([]rule.RuleDiagnostic, *linter.LintResult) {
+) ([]rule.RuleDiagnostic, *engine.LintResult) {
 	t.Helper()
-	plan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	plan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*program.Program{lintProgram},
 		TargetsByProgram: [][]string{targets},
 		SingleThreaded:   true,
@@ -661,10 +661,8 @@ func runPlanWithDemand(
 		t.Fatalf("PrepareLintPlan unexpectedly saw syntactic diagnostics: %+v", plan.SyntacticDiagnostics(false))
 	}
 	var diagnostics []rule.RuleDiagnostic
-	result, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		Cwd:            cwd,
-		LintPlan:       plan,
+	result, err := engine.RunPlan(plan, engine.RunPlanOptions{
+		Cwd: cwd,
 		Consumer: rule.DiagnosticConsumer{
 			Demand: demand,
 			Report: func(d rule.RuleDiagnostic) {
@@ -688,7 +686,7 @@ func runSingleFilesWithDemand(
 ) []rule.RuleDiagnostic {
 	var diagnostics []rule.RuleDiagnostic
 	for _, target := range targets {
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:         lintProgram,
 			File:            target,
 			HasTypeInfo:     hasTypeInfo,

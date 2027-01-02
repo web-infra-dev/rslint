@@ -10,7 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_slice"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -248,7 +248,7 @@ func lintPreferStringSliceSourceOnly(t *testing.T, code, name string) []rule.Rul
 		t.Fatal(err)
 	}
 	var diagnostics []rule.RuleDiagnostic
-	plan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	plan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs: []*lintprogram.Program{program}, TargetsByProgram: [][]string{{fileName}}, SingleThreaded: true,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{Name: prefer_string_slice.PreferStringSliceRule.Name, Severity: rule.SeverityError,
@@ -264,7 +264,7 @@ func lintPreferStringSliceSourceOnly(t *testing.T, code, name string) []rule.Rul
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = linter.RunLinter(linter.RunLinterOptions{LintPlan: plan, SingleThreaded: true,
+	_, err = engine.RunPlan(plan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandAll, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }},
 	})
 	if err != nil {
@@ -290,7 +290,7 @@ func TestPreferStringSliceArtifactsFollowDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{
@@ -326,7 +326,7 @@ func TestPreferStringSliceArtifactsFollowDemand(t *testing.T) {
 				if wantFix {
 					wantOutput = tc.output
 				}
-				output, _, fixed := linter.ApplyRuleFixes(tc.source, []rule.RuleDiagnostic{diagnostic})
+				output, _, fixed := engine.ApplyRuleFixes(tc.source, []rule.RuleDiagnostic{diagnostic})
 				if output != wantOutput || fixed != wantFix {
 					t.Errorf("demand %d: unexpected autofix %q", demand, output)
 				}
@@ -401,7 +401,7 @@ func TestPreferStringSliceReviewSourceOnly(t *testing.T) {
 					t.Fatalf("unexpected diagnostic: %+v at %d:%d-%d:%d", diagnostic.Message, line+1, column+1, endLine+1, endColumn+1)
 				}
 			}
-			output, _, fixed := linter.ApplyRuleFixes(test.Code, diagnostics)
+			output, _, fixed := engine.ApplyRuleFixes(test.Code, diagnostics)
 			if output != test.Output || fixed != (test.Output != test.Code) {
 				t.Fatalf("fixed=%v, output=%q, want %q", fixed, output, test.Output)
 			}

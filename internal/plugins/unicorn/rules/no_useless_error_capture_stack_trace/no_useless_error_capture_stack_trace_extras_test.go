@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_useless_error_capture_stack_trace"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -121,7 +121,7 @@ func TestNoUselessErrorCaptureStackTraceArtifactsFollowDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: no_useless_error_capture_stack_trace.NoUselessErrorCaptureStackTraceRule.Name, Severity: rule.SeverityError,
@@ -154,7 +154,7 @@ func TestNoUselessErrorCaptureStackTraceArtifactsFollowDemand(t *testing.T) {
 				if wantFix {
 					expectedOutput = testCase.output
 				}
-				output, _, fixed := linter.ApplyRuleFixes(testCase.source, []rule.RuleDiagnostic{diagnostic})
+				output, _, fixed := engine.ApplyRuleFixes(testCase.source, []rule.RuleDiagnostic{diagnostic})
 				if output != expectedOutput || fixed != wantFix {
 					t.Errorf("demand %d: unexpected autofix %q", demand, output)
 				}
@@ -173,7 +173,7 @@ func TestNoUselessErrorCaptureStackTraceArtifactsFollowDemand(t *testing.T) {
 					if suggestion.Message.Id != expected.messageID || suggestion.Message.Description != expected.description {
 						t.Errorf("demand %d: wrong suggestion message", demand)
 					}
-					output, _, fixed := linter.ApplyRuleFixes(testCase.source, (*diagnostic.Suggestions)[index:index+1])
+					output, _, fixed := engine.ApplyRuleFixes(testCase.source, (*diagnostic.Suggestions)[index:index+1])
 					if !fixed || output != expected.output {
 						t.Errorf("demand %d: unexpected suggestion %q", demand, output)
 					}

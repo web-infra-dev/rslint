@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_reflect_apply"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -224,7 +224,7 @@ func TestPreferReflectApplyEditDemand(t *testing.T) {
 					t.Fatalf("demand %d: unexpected fixes: %+v", demand, diagnostic.FixesPtr)
 				}
 				if wantFix {
-					output, _, fixed := linter.ApplyRuleFixes(test.code, diagnostics)
+					output, _, fixed := engine.ApplyRuleFixes(test.code, diagnostics)
 					if !fixed || output != test.output {
 						t.Errorf("demand %d: fixed = %v, output = %q, want %q", demand, fixed, output, test.output)
 					}

@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_chained_comparison"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -374,7 +374,7 @@ func TestNoChainedComparisonArtifactsFollowDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: no_chained_comparison.NoChainedComparisonRule.Name, Severity: rule.SeverityError,
@@ -402,7 +402,7 @@ func TestNoChainedComparisonArtifactsFollowDemand(t *testing.T) {
 				if (diagnostic.Suggestions != nil) != wantSuggestion || (wantSuggestion && !reflect.DeepEqual(diagnostic.Suggestions, all.Suggestions)) {
 					t.Errorf("demand %d: unexpected suggestions", demand)
 				}
-				output, _, fixed := linter.ApplyRuleFixes(testCase.code, []rule.RuleDiagnostic{diagnostic})
+				output, _, fixed := engine.ApplyRuleFixes(testCase.code, []rule.RuleDiagnostic{diagnostic})
 				if fixed || output != testCase.code {
 					t.Errorf("demand %d applied a suggestion as an automatic fix", demand)
 				}
@@ -418,7 +418,7 @@ func TestNoChainedComparisonArtifactsFollowDemand(t *testing.T) {
 				}) {
 					t.Errorf("unexpected suggestion message: %#v", suggestion.Message)
 				}
-				output, _, fixed := linter.ApplyRuleFixes(testCase.code, []rule.RuleDiagnostic{{FixesPtr: &suggestion.FixesArr}})
+				output, _, fixed := engine.ApplyRuleFixes(testCase.code, []rule.RuleDiagnostic{{FixesPtr: &suggestion.FixesArr}})
 				if !fixed || output != "a < b && b < c;" {
 					t.Errorf("unexpected suggestion output: %q", output)
 				}

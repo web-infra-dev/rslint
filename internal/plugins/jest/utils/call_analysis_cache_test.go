@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/rules/no_export"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -54,7 +54,7 @@ func TestNoExportReusesCachedGlobalAliasIndex(t *testing.T) {
 		fastRejectAfterRun  bool
 	)
 
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*program.Program{prog},
 		TargetsByProgram: [][]string{{filePath}},
 		SingleThreaded:   true,
@@ -80,9 +80,7 @@ func TestNoExportReusesCachedGlobalAliasIndex(t *testing.T) {
 	}
 
 	var diagnostics []rule.RuleDiagnostic
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{
 			Report: func(diagnostic rule.RuleDiagnostic) {
 				diagnostics = append(diagnostics, diagnostic)

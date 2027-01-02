@@ -6,7 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/test_framework/padding"
@@ -96,7 +96,7 @@ func runRules(
 	for _, listener := range eofListeners {
 		listener(nil)
 	}
-	output, _, _ := linter.ApplyRuleFixes(code, diagnostics)
+	output, _, _ := engine.ApplyRuleFixes(code, diagnostics)
 	return diagnostics, output
 }
 

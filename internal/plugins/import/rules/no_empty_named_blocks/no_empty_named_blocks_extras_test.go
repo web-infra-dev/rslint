@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_empty_named_blocks"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -185,7 +185,7 @@ func TestNoEmptyNamedBlocksEditDemand(t *testing.T) {
 						if suggestion.Message.Id != "" || suggestion.Message.Description != description {
 							t.Fatalf("incorrect suggestion message: %#v", suggestion.Message)
 						}
-						output, _, _ := linter.ApplyRuleFixes(tc.code, []rule.RuleSuggestion{suggestion})
+						output, _, _ := engine.ApplyRuleFixes(tc.code, []rule.RuleSuggestion{suggestion})
 						if output != wantOutput {
 							t.Fatalf("suggestion output %q, want %q", output, wantOutput)
 						}

@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
@@ -375,7 +375,7 @@ func TestAsyncServerActionEditDemand(t *testing.T) {
 				if suggestion.Message.Id != "" || suggestion.Message.Description != test.message {
 					t.Fatalf("unexpected suggestion message: %#v", suggestion.Message)
 				}
-				output, _, _ := linter.ApplyRuleFixes(test.code, []rule.RuleSuggestion{suggestion})
+				output, _, _ := engine.ApplyRuleFixes(test.code, []rule.RuleSuggestion{suggestion})
 				if output != test.output {
 					t.Fatalf("suggestion output = %q, want %q", output, test.output)
 				}

@@ -8,7 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_math_trunc"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -115,7 +115,7 @@ items[index++] |= 0;
 	lintProgram := program.NewFromCompiler(compilerProgram)
 	results := make(map[rule.EditDemand][]rule.RuleDiagnostic)
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintProgram, File: fileName,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{
@@ -298,7 +298,7 @@ func lintMathTruncBigInt(t *testing.T, code string, typed bool) []rule.RuleDiagn
 		}
 	}
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: lintProgram, File: fileName,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{
@@ -343,7 +343,7 @@ func assertMathTruncSuggestion(t *testing.T, code string, diagnostics []rule.Rul
 	if diagnostic.Suggestions == nil || len(*diagnostic.Suggestions) != 1 {
 		t.Fatal("expected exactly one suggestion")
 	}
-	fixed, _, _ := linter.ApplyRuleFixes(code, *diagnostic.Suggestions)
+	fixed, _, _ := engine.ApplyRuleFixes(code, *diagnostic.Suggestions)
 	if fixed != output {
 		t.Fatalf("suggestion output: got %q, want %q", fixed, output)
 	}

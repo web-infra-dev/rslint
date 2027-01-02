@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -135,7 +135,7 @@ function check(s: string) {
 
 		var h *ruleHelper
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     lintprogram.NewFromCompiler(prog),
 			File:        sourceFile.FileName().AsString(),
 			HasTypeInfo: true,
@@ -228,7 +228,7 @@ function check(s: string) {
 		if h.precedingStmtChecks == 0 {
 			t.Errorf("precedingStmtChecks = 0, want > 0 when autofixes are requested")
 		}
-		fixed, _, applied := linter.ApplyRuleFixes(unsuppressedCode, diags)
+		fixed, _, applied := engine.ApplyRuleFixes(unsuppressedCode, diags)
 		if !applied {
 			t.Fatal("expected autofixes to be applied")
 		}

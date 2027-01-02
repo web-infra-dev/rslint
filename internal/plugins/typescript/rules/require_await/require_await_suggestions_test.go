@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -450,7 +450,7 @@ func TestRequireAwaitClassSuggestionSemantics(t *testing.T) {
 				t.Fatalf("same-position LSP edits start with a replacement: %#v", rawFixes[:2])
 			}
 
-			got, unapplied, fixed := linter.ApplyRuleFixes(test.source, suggestions)
+			got, unapplied, fixed := engine.ApplyRuleFixes(test.source, suggestions)
 			if !fixed || len(unapplied) != 0 {
 				t.Fatalf("suggestion application: fixed=%v, unapplied=%#v", fixed, unapplied)
 			}
@@ -508,7 +508,7 @@ func TestRequireAwaitSuggestionDemand(t *testing.T) {
 		rule.EditDemandAll,
 	} {
 		var got []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:         program,
 			File:            sourceFile.FileName().AsString(),
 			HasTypeInfo:     true,

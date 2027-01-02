@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_global_this"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -295,7 +295,7 @@ func TestPreferGlobalThisArtifactsFollowDemand(t *testing.T) {
 			}
 			results := make(map[rule.EditDemand][]rule.RuleDiagnostic)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: source.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{
@@ -335,7 +335,7 @@ func TestPreferGlobalThisArtifactsFollowDemand(t *testing.T) {
 				if demand == rule.EditDemandAutofix || demand == rule.EditDemandAll {
 					wantOutput = tc.output
 				}
-				output, _, _ := linter.ApplyRuleFixes(tc.code, diagnostics)
+				output, _, _ := engine.ApplyRuleFixes(tc.code, diagnostics)
 				if output != wantOutput {
 					t.Errorf("demand %d: got %q, want %q", demand, output, wantOutput)
 				}

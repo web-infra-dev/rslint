@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	jestRule "github.com/web-infra-dev/rslint/internal/plugins/jest/rules/prefer_comparison_matcher"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
 	rstestRule "github.com/web-infra-dev/rslint/internal/plugins/rstest/rules/prefer_comparison_matcher"
@@ -45,7 +45,7 @@ func TestPreferComparisonMatcherSourceOnlyReferences(t *testing.T) {
 				t.Fatal(err)
 			}
 			count := 0
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program: program, File: fileName,
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{Name: target.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
@@ -75,7 +75,7 @@ func TestPreferComparisonMatcherEditDemand(t *testing.T) {
 			var baseline rule.RuleDiagnostic
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: source.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: target.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners { return target.Run(ctx, nil) }}}

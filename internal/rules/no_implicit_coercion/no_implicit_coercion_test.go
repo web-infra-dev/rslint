@@ -10,7 +10,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -1342,7 +1342,7 @@ func TestNoImplicitCoercionEditDemand(t *testing.T) {
 
 	lintWithDemand := func(demand rule.EditDemand) []rule.RuleDiagnostic {
 		var got []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: sourceProgram,
 			File:    sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -1395,7 +1395,7 @@ func TestNoImplicitCoercionEditDemand(t *testing.T) {
 	if all[2].Suggestions == nil || len(*all[2].Suggestions) != 1 {
 		t.Fatalf("expected 1 suggestion for typeof+foo, got %+v", all[2].Suggestions)
 	}
-	out, _, fixed := linter.ApplyRuleFixes(source, (*all[2].Suggestions)[:1])
+	out, _, fixed := engine.ApplyRuleFixes(source, (*all[2].Suggestions)[:1])
 	if !fixed || !strings.Contains(out, "typeof Number(foo);") {
 		t.Fatalf("typeof+foo suggestion output missing spaced Number(foo): %q", out[:min(len(out), 120)])
 	}
@@ -1432,7 +1432,7 @@ func TestNoImplicitCoercionTightLogicalChainLinear(t *testing.T) {
 		var memBefore, memAfter runtime.MemStats
 		runtime.ReadMemStats(&memBefore)
 		startTime := time.Now()
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: prog,
 			File:    sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

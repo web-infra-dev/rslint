@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_unary_minus"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -266,7 +266,7 @@ func TestPreferUnaryMinusArtifactsFollowDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{
@@ -307,7 +307,7 @@ func TestPreferUnaryMinusArtifactsFollowDemand(t *testing.T) {
 				if wantFix {
 					wantOutput = tc.output
 				}
-				output, _, fixed := linter.ApplyRuleFixes(tc.source, []rule.RuleDiagnostic{diagnostic})
+				output, _, fixed := engine.ApplyRuleFixes(tc.source, []rule.RuleDiagnostic{diagnostic})
 				if output != wantOutput || fixed != wantFix {
 					t.Errorf("demand %d: unexpected autofix %q", demand, output)
 				}

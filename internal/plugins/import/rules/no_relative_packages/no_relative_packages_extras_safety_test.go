@@ -11,7 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	target "github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_relative_packages"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -182,7 +182,7 @@ func TestNoRelativePackagesVerifiedEditDemand(t *testing.T) {
 				if len(suggestions) != 1 || suggestions[0].Message.Id != "usePackageImport" || suggestions[0].Message.Description != fmt.Sprintf("Replace with package import `%s`", tc.candidate) {
 					t.Fatal("unexpected suggestion message")
 				}
-				output, _, changed := linter.ApplyRuleFixes(tc.code, suggestions)
+				output, _, changed := engine.ApplyRuleFixes(tc.code, suggestions)
 				expected := strings.Replace(tc.code, fmt.Sprintf("%q", tc.imported), fmt.Sprintf("%q", tc.candidate), 1)
 				if !changed || output != expected {
 					t.Fatalf("suggestion output %q, want %q", output, expected)

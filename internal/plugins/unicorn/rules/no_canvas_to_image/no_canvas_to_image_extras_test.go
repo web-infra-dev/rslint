@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_canvas_to_image"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -32,7 +32,7 @@ func BenchmarkNoCanvasToImageRepeatedReferences(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: program, File: source.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{
@@ -116,7 +116,7 @@ func TestNoCanvasToImageJSDocReferences(t *testing.T) {
 			for mode, program := range map[string]*lintprogram.Program{"source-only": sourceOnly, "project-backed": lintprogram.NewFromCompiler(raw)} {
 				t.Run(mode, func(t *testing.T) {
 					var diagnostics []rule.RuleDiagnostic
-					linter.LintSingleFile(linter.LintSingleFileOptions{
+					engine.LintSingleFile(engine.LintSingleFileOptions{
 						Program: program, File: source.FileName().AsString(),
 						GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 							return []rule.ConfiguredRule{{

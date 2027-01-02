@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
@@ -222,7 +222,7 @@ func TestJsxTagSpacingClosingSlashFixSafety(t *testing.T) {
 		assert.Equal(t, diagnostic.Range, core.NewTextRange(test.start, test.start+2))
 		assert.Equal(t, len(diagnostic.Fixes()), 0)
 		assert.Assert(t, diagnostic.Suggestions == nil)
-		output, _, fixed := linter.ApplyRuleFixes(test.code, diagnostics)
+		output, _, fixed := engine.ApplyRuleFixes(test.code, diagnostics)
 		assert.Equal(t, output, test.code)
 		assert.Assert(t, !fixed)
 	}

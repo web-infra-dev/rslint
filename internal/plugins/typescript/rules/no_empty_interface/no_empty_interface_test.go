@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -564,7 +564,7 @@ func lintNoEmptyInterfaceForTest(
 	demand rule.EditDemand,
 ) []rule.RuleDiagnostic {
 	diagnostics := make([]rule.RuleDiagnostic, 0, 4)
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     program,
 		File:        sourceFile.FileName().AsString(),
 		HasTypeInfo: hasTypeInfo,

@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/require_post_message_target_origin"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -113,7 +113,7 @@ func TestRequirePostMessageTargetOriginEditDemand(t *testing.T) {
 	diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 		var got []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{Name: require_post_message_target_origin.RequirePostMessageTargetOriginRule.Name, Severity: rule.SeverityError,
@@ -128,7 +128,7 @@ func TestRequirePostMessageTargetOriginEditDemand(t *testing.T) {
 			t.Fatalf("demand %d: got %d diagnostics", demand, len(got))
 		}
 		diagnostics[demand] = got[0]
-		output, _, fixed := linter.ApplyRuleFixes(source, got)
+		output, _, fixed := engine.ApplyRuleFixes(source, got)
 		if fixed || output != source {
 			t.Fatalf("demand %d: unexpected autofix %q", demand, output)
 		}
@@ -157,7 +157,7 @@ func TestRequirePostMessageTargetOriginEditDemand(t *testing.T) {
 		if !reflect.DeepEqual(suggestion.Message.Data, map[string]string{"code": origin}) {
 			t.Errorf("suggestion %d: unexpected data %#v", i, suggestion.Message.Data)
 		}
-		output, _, fixed := linter.ApplyRuleFixes(source, []rule.RuleSuggestion{suggestion})
+		output, _, fixed := engine.ApplyRuleFixes(source, []rule.RuleSuggestion{suggestion})
 		if !fixed || output != "foo.postMessage(message, "+origin+")" {
 			t.Errorf("suggestion %d: unexpected output %q", i, output)
 		}

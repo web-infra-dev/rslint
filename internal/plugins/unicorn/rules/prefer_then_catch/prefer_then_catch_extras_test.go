@@ -11,7 +11,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	prefer_then_catch "github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_then_catch"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -198,7 +198,7 @@ func TestPreferThenCatchSourceOnlyGlobalUndefined(t *testing.T) {
 				t.Fatalf("failed to create program: %v", err)
 			}
 			var got []rule.RuleDiagnostic
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program:     lintprogram.NewSourceOnlyFromCompiler(program),
 				File:        sourceFile.FileName().AsString(),
 				HasTypeInfo: false,
@@ -245,7 +245,7 @@ func TestPreferThenCatchEditDemand(t *testing.T) {
 		rule.EditDemandAll,
 	} {
 		var got []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     lintprogram.NewFromCompiler(program),
 			File:        sourceFile.FileName().AsString(),
 			HasTypeInfo: true,
@@ -294,7 +294,7 @@ func TestPreferThenCatchEditDemand(t *testing.T) {
 		!reflect.DeepEqual(*suggestionOnly, *allSuggestions) {
 		t.Fatal("suggestion artifacts differ between suggestion-only and all demand")
 	}
-	output, _, _ := linter.ApplyRuleFixes(source, []rule.RuleSuggestion{(*allSuggestions)[0]})
+	output, _, _ := engine.ApplyRuleFixes(source, []rule.RuleSuggestion{(*allSuggestions)[0]})
 	if output != "promise.then(onFulfilled).catch(onRejected);\n" {
 		t.Fatalf("suggestion output = %q, want %q", output, "promise.then(onFulfilled).catch(onRejected);\n")
 	}
@@ -315,7 +315,7 @@ func TestPreferThenCatchTypeCheckerPanicRecovery(t *testing.T) {
 	}
 
 	var got []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     lintprogram.NewFromCompiler(prog),
 		File:        sourceFile.FileName().AsString(),
 		HasTypeInfo: true,
@@ -347,7 +347,7 @@ func TestPreferThenCatchTypeCheckerPanicRecovery(t *testing.T) {
 	if got[0].Suggestions == nil || len(*got[0].Suggestions) != 1 {
 		t.Fatalf("suggestions = %+v, want 1 suggestion", got[0].Suggestions)
 	}
-	output, _, _ := linter.ApplyRuleFixes(source, []rule.RuleSuggestion{(*got[0].Suggestions)[0]})
+	output, _, _ := engine.ApplyRuleFixes(source, []rule.RuleSuggestion{(*got[0].Suggestions)[0]})
 	if output != "promise.then(onFulfilled).catch(onRejected);\n" {
 		t.Fatalf("suggestion output = %q, want %q", output, "promise.then(onFulfilled).catch(onRejected);\n")
 	}

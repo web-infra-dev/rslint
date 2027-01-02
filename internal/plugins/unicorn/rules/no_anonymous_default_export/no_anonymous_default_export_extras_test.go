@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_anonymous_default_export"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -350,7 +350,7 @@ func TestNoAnonymousDefaultExportEditDemand(t *testing.T) {
 	diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 		var got []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{Name: no_anonymous_default_export.NoAnonymousDefaultExportRule.Name, Severity: rule.SeverityError,
@@ -365,7 +365,7 @@ func TestNoAnonymousDefaultExportEditDemand(t *testing.T) {
 			t.Fatalf("demand %d: got %d diagnostics", demand, len(got))
 		}
 		diagnostics[demand] = got[0]
-		output, _, fixed := linter.ApplyRuleFixes(source, got)
+		output, _, fixed := engine.ApplyRuleFixes(source, got)
 		if fixed || output != source {
 			t.Fatalf("demand %d: unexpected autofix %q", demand, output)
 		}
@@ -389,7 +389,7 @@ func TestNoAnonymousDefaultExportEditDemand(t *testing.T) {
 	if (*suggestions)[0].Message.Description != "Name it as `foo`." {
 		t.Fatal("wrong suggestion message")
 	}
-	output, _, fixed := linter.ApplyRuleFixes(source, *suggestions)
+	output, _, fixed := engine.ApplyRuleFixes(source, *suggestions)
 	if !fixed || output != "const foo = () => {};\nexport default foo;" {
 		t.Fatalf("unexpected suggestion output %q", output)
 	}

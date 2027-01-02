@@ -6,7 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_math_constants"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -91,7 +91,7 @@ func TestPreferMathConstantsEditDemand(t *testing.T) {
 	r := prefer_math_constants.PreferMathConstantsRule
 	lint := func(demand rule.EditDemand) rule.RuleDiagnostic {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: program.NewFromCompiler(compiler), File: fileName,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{Name: r.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
@@ -115,7 +115,7 @@ func TestPreferMathConstantsEditDemand(t *testing.T) {
 	if got := suggestions[0].Message.Description; got != "Replace `.6931` with `Math.LN2`." {
 		t.Fatalf("unexpected suggestion message %q", got)
 	}
-	if output, _, applied := linter.ApplyRuleFixes(source, suggestions); !applied || output != replacement {
+	if output, _, applied := engine.ApplyRuleFixes(source, suggestions); !applied || output != replacement {
 		t.Fatalf("suggestion produced %q, want %q", output, replacement)
 	}
 	if got := lint(rule.EditDemandSuggestion); !reflect.DeepEqual(got, all) {

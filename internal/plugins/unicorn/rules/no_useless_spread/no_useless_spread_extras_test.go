@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_useless_spread"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -59,14 +59,14 @@ func TestNoUselessSpreadEditDemand(t *testing.T) {
 		}
 	}
 	want := `const x = [foo]; const y = foo.concat(bar); Object.assign(target, {...source}); new Set(...items); for (const value of [...items]) {} function* f() { yield* [...items]; }`
-	if output, _, fixed := linter.ApplyRuleFixes(source, all); !fixed || output != want {
+	if output, _, fixed := engine.ApplyRuleFixes(source, all); !fixed || output != want {
 		t.Fatalf("autofix = %q, want %q", output, want)
 	}
 	want = `const x = [...[foo]]; const y = [...foo.concat(bar)]; Object.assign(target, source); new Set(...items); for (const value of [...items]) {} function* f() { yield* [...items]; }`
 	if all[2].Suggestions == nil || len(*all[2].Suggestions) != 1 {
 		t.Fatal("expected one Object.assign suggestion")
 	}
-	if output, _, fixed := linter.ApplyRuleFixes(source, *all[2].Suggestions); !fixed || output != want {
+	if output, _, fixed := engine.ApplyRuleFixes(source, *all[2].Suggestions); !fixed || output != want {
 		t.Fatalf("suggestion = %q, want %q", output, want)
 	}
 }

@@ -9,7 +9,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_single_call"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -54,7 +54,7 @@ func TestPreferSingleCallUpstreamSourceOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 			var diagnostics []rule.RuleDiagnostic
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program: program,
 				File:    fileName,
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -91,7 +91,7 @@ func TestPreferSingleCallUpstreamSourceOnly(t *testing.T) {
 				(*diagnostic.Suggestions)[0].Message.Description != "Merge with previous one." {
 				t.Fatalf("unexpected suggestions: %+v", diagnostic.Suggestions)
 			}
-			output, unapplied, fixed := linter.ApplyRuleFixes(test.code, *diagnostic.Suggestions)
+			output, unapplied, fixed := engine.ApplyRuleFixes(test.code, *diagnostic.Suggestions)
 			if !fixed || len(unapplied) != 0 || output != test.output {
 				t.Fatalf("suggestion output = %q, want %q; unapplied: %+v", output, test.output, unapplied)
 			}

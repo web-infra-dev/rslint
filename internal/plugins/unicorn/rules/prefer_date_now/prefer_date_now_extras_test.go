@@ -6,7 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_date_now"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -110,7 +110,7 @@ func testPreferDateNowEditDemand(t *testing.T, source, fixedSource string, messa
 	diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic)
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 		var got []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: program.NewFromCompiler(compilerProgram), File: fileName,
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 				return []rule.ConfiguredRule{{
@@ -157,7 +157,7 @@ func testPreferDateNowEditDemand(t *testing.T, source, fixedSource string, messa
 	// doing so, regardless of the map's iteration order.
 	for _, demand := range []rule.EditDemand{rule.EditDemandAutofix, rule.EditDemandAll} {
 		diagnostic := diagnostics[demand]
-		output, unapplied, fixed := linter.ApplyRuleFixes(source, []rule.RuleDiagnostic{diagnostic})
+		output, unapplied, fixed := engine.ApplyRuleFixes(source, []rule.RuleDiagnostic{diagnostic})
 		if !fixed || len(unapplied) != 0 || output != fixedSource {
 			t.Errorf("demand %d: fixed = %v, unapplied = %d, output = %q", demand, fixed, len(unapplied), output)
 		}

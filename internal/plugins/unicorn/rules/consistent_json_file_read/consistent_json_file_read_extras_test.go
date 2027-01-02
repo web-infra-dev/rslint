@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/consistent_json_file_read"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -182,7 +182,7 @@ JSON.parse(fs.readFileSync(file, 'utf8'));`
 	var full []rule.RuleDiagnostic
 	for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
 		var got []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: p,
 			File:    sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -204,7 +204,7 @@ JSON.parse(fs.readFileSync(file, 'utf8'));`
 			if full[0].FixesPtr == nil || full[1].FixesPtr != nil || full[2].FixesPtr == nil {
 				t.Fatal("expected fixes for the first and third diagnostics")
 			}
-			output, _, fixed := linter.ApplyRuleFixes(code, full)
+			output, _, fixed := engine.ApplyRuleFixes(code, full)
 			if !fixed || output != wantOutput {
 				t.Fatalf("fixed output = %q, want %q", output, wantOutput)
 			}

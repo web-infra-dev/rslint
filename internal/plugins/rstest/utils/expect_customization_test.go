@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -275,7 +275,7 @@ func TestRstestExpectCustomizationLinearScaling(t *testing.T) {
 	}
 	var diagnostics []rule.RuleDiagnostic
 	start := time.Now()
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:     lintprogram.NewFromCompiler(program),
 		File:        sourceFile.FileName().AsString(),
 		HasTypeInfo: true,

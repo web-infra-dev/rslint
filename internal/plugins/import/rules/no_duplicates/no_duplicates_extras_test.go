@@ -17,7 +17,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_duplicates"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -459,7 +459,7 @@ func assertNoDuplicatesRuntimeFileResult(t *testing.T, root embedfs.Root, name, 
 		t.Fatal("test source file was not loaded with the expected content")
 	}
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: lintprogram.NewFromCompiler(program), File: filePath, HasTypeInfo: true,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{
@@ -476,7 +476,7 @@ func assertNoDuplicatesRuntimeFileResult(t *testing.T, root embedfs.Root, name, 
 	if len(diagnostics) != wantDiagnostics {
 		t.Errorf("got %d diagnostics, want %d: %#v", len(diagnostics), wantDiagnostics, diagnostics)
 	}
-	output, _, fixed := linter.ApplyRuleFixes(code, diagnostics)
+	output, _, fixed := engine.ApplyRuleFixes(code, diagnostics)
 	if output != wantOutput {
 		t.Errorf("unexpected autofix:\ngot  %q\nwant %q", output, wantOutput)
 	}
@@ -517,7 +517,7 @@ func TestNoDuplicatesEditDemand(t *testing.T) {
 		t.Helper()
 
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:         lintprogram.NewFromCompiler(program),
 			File:            sourceFile.FileName().AsString(),
 			HasTypeInfo:     true,
@@ -591,7 +591,7 @@ func TestNoDuplicatesEditDemand(t *testing.T) {
 	const unfixableCode = "import first from './shared';\nimport second from './shared';\n"
 	unfixableProgram, unfixableSourceFile := createNoDuplicatesProgram(t, "unfixable.ts", unfixableCode)
 	var unfixableDiagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:         lintprogram.NewFromCompiler(unfixableProgram),
 		File:            unfixableSourceFile.FileName().AsString(),
 		HasTypeInfo:     true,
@@ -664,7 +664,7 @@ import type { RequireType } from "conditional-package" with { "resolution-mode":
 	}
 
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program:         lintprogram.NewFromCompiler(program),
 		File:            sourceFile.FileName().AsString(),
 		HasTypeInfo:     true,

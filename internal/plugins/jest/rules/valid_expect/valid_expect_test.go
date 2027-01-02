@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/rules/valid_expect"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -4682,7 +4682,7 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 			if sourceProgram.CanProvideTypeChecker(sourceProgram.SourceFiles()[0]) {
 				t.Fatal("expected a source-only Program with no TypeChecker")
 			}
-			lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+			lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 				Programs:         []*lintprogram.Program{sourceProgram},
 				TargetsByProgram: [][]string{{fileName}},
 				SingleThreaded:   true,
@@ -4700,9 +4700,7 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 				t.Fatalf("PrepareLintPlan: %v", err)
 			}
 			var diagnostics []rule.RuleDiagnostic
-			if _, err := linter.RunLinter(linter.RunLinterOptions{
-				SingleThreaded: true,
-				LintPlan:       lintPlan,
+			if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 				Consumer: rule.DiagnosticConsumer{
 					Demand: rule.EditDemandAutofix,
 					Report: func(d rule.RuleDiagnostic) {
@@ -4726,7 +4724,7 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 				t.Fatalf("%s hasFix = %v; want %v", tc.name, gotHasFix, tc.wantHasFix)
 			}
 			if tc.wantOutput != "" {
-				output, _, applied := linter.ApplyRuleFixes(tc.code, diagnostics)
+				output, _, applied := engine.ApplyRuleFixes(tc.code, diagnostics)
 				if !applied || output != tc.wantOutput {
 					t.Fatalf("%s output = %q; want %q", tc.name, output, tc.wantOutput)
 				}
@@ -4756,7 +4754,7 @@ func TestJestValidExpectBoundedUnionTraversal(t *testing.T) {
 		reads, cleanup := sharedValidExpect.WithRawUnionMemberReadCounterForTest()
 		defer cleanup()
 		var diags []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:         lintprogram.NewFromCompiler(prog),
 			File:            sf.FileName().AsString(),
 			HasTypeInfo:     true,

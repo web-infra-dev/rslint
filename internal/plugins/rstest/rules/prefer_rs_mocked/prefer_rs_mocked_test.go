@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/rules/consistent_rstest_namespace"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -289,7 +289,7 @@ import.meta.rstest!.expect(1).toBe(1);
 			run := func(demand rule.EditDemand) rule.RuleDiagnostic {
 				t.Helper()
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program),
 					File:    sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -366,7 +366,7 @@ func TestPreferRsMockedConvergesWithConsistentNamespace(t *testing.T) {
 			t.Fatal(err)
 		}
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: lintprogram.NewFromCompiler(program),
 			File:    sourceFile.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -397,7 +397,7 @@ func TestPreferRsMockedConvergesWithConsistentNamespace(t *testing.T) {
 				},
 			},
 		})
-		fixedCode, _, fixed := linter.ApplyRuleFixes(code, diagnostics)
+		fixedCode, _, fixed := engine.ApplyRuleFixes(code, diagnostics)
 		if !fixed {
 			break
 		}
@@ -444,7 +444,7 @@ import type { Mock as ForeignMock } from './test-helpers';
 		t.Fatal("expected a source-only Program with no TypeChecker")
 	}
 
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{sourceProgram},
 		TargetsByProgram: [][]string{{fileName}},
 		SingleThreaded:   true,
@@ -467,9 +467,7 @@ import type { Mock as ForeignMock } from './test-helpers';
 		text string
 	}
 	var got []reported
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{
 			Report: func(diagnostic rule.RuleDiagnostic) {
 				got = append(got, reported{

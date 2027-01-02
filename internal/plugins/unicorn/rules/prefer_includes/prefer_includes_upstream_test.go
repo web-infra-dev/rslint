@@ -10,7 +10,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_includes"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -574,7 +574,7 @@ func testUpstreamSourceOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 			var diagnostics []rule.RuleDiagnostic
-			linter.LintSingleFile(linter.LintSingleFileOptions{
+			engine.LintSingleFile(engine.LintSingleFileOptions{
 				Program: prog,
 				File:    file,
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -600,7 +600,7 @@ func testUpstreamSourceOnly(t *testing.T) {
 				t.Fatalf("got %d diagnostics, want %d: %+v", len(diagnostics), tc.wantCount, diagnostics)
 			}
 			if tc.wantFix != "" {
-				fixed, _, _ := linter.ApplyRuleFixes(tc.code, diagnostics)
+				fixed, _, _ := engine.ApplyRuleFixes(tc.code, diagnostics)
 				if fixed != tc.wantFix {
 					t.Fatalf("got fix %q, want %q", fixed, tc.wantFix)
 				}
@@ -616,7 +616,7 @@ func testUpstreamSourceOnly(t *testing.T) {
 				if sug.Message.Id != "prefer-includes-over-some/suggestion" {
 					t.Fatalf("got suggestion messageId %q", sug.Message.Id)
 				}
-				applied, _, _ := linter.ApplyRuleFixes(tc.code, []rule.RuleDiagnostic{{FixesPtr: &sug.FixesArr}})
+				applied, _, _ := engine.ApplyRuleFixes(tc.code, []rule.RuleDiagnostic{{FixesPtr: &sug.FixesArr}})
 				if applied != tc.wantSuggestion {
 					t.Fatalf("got suggestion %q, want %q", applied, tc.wantSuggestion)
 				}

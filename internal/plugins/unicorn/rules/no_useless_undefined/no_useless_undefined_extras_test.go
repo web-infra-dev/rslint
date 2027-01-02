@@ -6,7 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_useless_undefined"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -452,7 +452,7 @@ func undefinedTestProgram(t *testing.T, name, code string) (*program.Program, st
 
 func lintUndefined(prog *program.Program, file string, demand rule.EditDemand) []rule.RuleDiagnostic {
 	var diagnostics []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: prog,
 		File:    file,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

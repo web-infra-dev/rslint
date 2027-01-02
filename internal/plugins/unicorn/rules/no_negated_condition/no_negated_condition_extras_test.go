@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_negated_condition"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -32,7 +32,7 @@ func TestNoNegatedConditionEditDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: no_negated_condition.NoNegatedConditionRule.Name, Severity: rule.SeverityError,
@@ -70,7 +70,7 @@ func TestNoNegatedConditionEditDemand(t *testing.T) {
 				if wantFix {
 					expected = testCase.output
 				}
-				output, _, fixed := linter.ApplyRuleFixes(testCase.code, []rule.RuleDiagnostic{diagnostic})
+				output, _, fixed := engine.ApplyRuleFixes(testCase.code, []rule.RuleDiagnostic{diagnostic})
 				if output != expected || fixed != wantFix {
 					t.Errorf("demand %d: got fix %q, want %q", demand, output, expected)
 				}

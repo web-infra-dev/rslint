@@ -11,7 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_set_size"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -158,7 +158,7 @@ func TestPreferSetSizeProjectFalseTypeSyntax(t *testing.T) {
 			if len(diagnostics) != 1 {
 				t.Fatalf("diagnostic count = %d, want 1: %+v", len(diagnostics), diagnostics)
 			}
-			output, unapplied, fixed := linter.ApplyRuleFixes(test.code, diagnostics)
+			output, unapplied, fixed := engine.ApplyRuleFixes(test.code, diagnostics)
 			if !fixed || len(unapplied) != 0 || output != test.output {
 				t.Fatalf("source-only output = %q, fixed=%t, unapplied=%+v; want %q", output, fixed, unapplied, test.output)
 			}
@@ -194,7 +194,7 @@ func TestPreferSetSizeSharedAliasGraphs(t *testing.T) {
 		if len(diagnostics) != 1 {
 			t.Fatalf("diagnostic count = %d, want 1: %+v", len(diagnostics), diagnostics)
 		}
-		output, unapplied, fixed := linter.ApplyRuleFixes(code, diagnostics)
+		output, unapplied, fixed := engine.ApplyRuleFixes(code, diagnostics)
 		if !fixed || len(unapplied) != 0 || output != prefix+"set.size; }" {
 			t.Fatalf("output = %q, fixed=%t, unapplied=%+v", output, fixed, unapplied)
 		}
@@ -220,7 +220,7 @@ func lintPreferSetSizeProjectFalse(t *testing.T, code string) []rule.RuleDiagnos
 	}
 
 	diagnostics := []rule.RuleDiagnostic{}
-	linter.LintSingleFile(linter.LintSingleFileOptions{
+	engine.LintSingleFile(engine.LintSingleFileOptions{
 		Program: program,
 		File:    fileName,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {

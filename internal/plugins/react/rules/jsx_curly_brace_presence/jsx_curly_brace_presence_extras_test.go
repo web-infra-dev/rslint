@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
@@ -154,7 +154,7 @@ func TestJsxCurlyBracePresenceEditDemand(t *testing.T) {
 					t.Fatal("autofix-only rule materialized suggestions")
 				}
 			}
-			output, _, fixed := linter.ApplyRuleFixes(testCase.code, []rule.RuleDiagnostic{allEdits})
+			output, _, fixed := engine.ApplyRuleFixes(testCase.code, []rule.RuleDiagnostic{allEdits})
 			if !fixed || output != testCase.wantOutput {
 				t.Errorf("fixed output = %q, %v; want %q, true", output, fixed, testCase.wantOutput)
 			}

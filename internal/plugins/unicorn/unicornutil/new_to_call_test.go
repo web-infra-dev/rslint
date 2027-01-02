@@ -6,7 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -101,7 +101,7 @@ func TestNewExpressionToCallFixesOperandGrouping(t *testing.T) {
 			if len(fixes) == 0 {
 				t.Fatal("expected constructor-to-call fixes")
 			}
-			output, _, _ := linter.ApplyRuleFixes(test.code, []rule.RuleSuggestion{{FixesArr: fixes}})
+			output, _, _ := engine.ApplyRuleFixes(test.code, []rule.RuleSuggestion{{FixesArr: fixes}})
 			if output != test.output {
 				t.Fatalf("output = %q, want %q", output, test.output)
 			}

@@ -10,7 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_leading_empty_lines"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -352,7 +352,7 @@ func TestNoLeadingEmptyLinesInlineComments(t *testing.T) {
 			assert.Equal(t, 0, d.Range.Pos())
 			assert.Equal(t, 1, d.Range.End())
 
-			output, unapplied, fixed := linter.ApplyRuleFixes(tc.code, diagnostics)
+			output, unapplied, fixed := engine.ApplyRuleFixes(tc.code, diagnostics)
 			assert.Equal(t, true, fixed)
 			assert.Equal(t, 0, len(unapplied))
 			assert.Equal(t, tc.wantOutput, output)
@@ -420,7 +420,7 @@ func TestNoLeadingEmptyLinesEditDemand(t *testing.T) {
 				assert.Equal(t, 0, len(d.Fixes()))
 			}
 
-			output, unapplied, fixed := linter.ApplyRuleFixes(code, diagnostics)
+			output, unapplied, fixed := engine.ApplyRuleFixes(code, diagnostics)
 			assert.Equal(t, tc.wantFix, fixed)
 			if tc.wantFix {
 				assert.Equal(t, 0, len(unapplied))
@@ -489,7 +489,7 @@ func TestNoLeadingEmptyLinesWithUnicodeBom(t *testing.T) {
 						},
 					}
 				})
-				next, _, fixed := linter.ApplyRuleFixes(code, diagnostics)
+				next, _, fixed := engine.ApplyRuleFixes(code, diagnostics)
 				if !fixed {
 					assert.Equal(t, 0, len(diagnostics))
 					break
@@ -525,7 +525,7 @@ func TestNoLeadingEmptyLinesDiskBOM(t *testing.T) {
 		assert.Assert(t, sf != nil)
 
 		var diagnostics []rule.RuleDiagnostic
-		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 			Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(prog)},
 			TargetsByProgram: [][]string{{sf.FileName().AsString()}},
 			SingleThreaded:   true,
@@ -540,9 +540,7 @@ func TestNoLeadingEmptyLinesDiskBOM(t *testing.T) {
 			},
 		})
 		assert.NilError(t, err)
-		_, err = linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Demand: rule.EditDemandAll,
 				Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
@@ -559,7 +557,7 @@ func TestNoLeadingEmptyLinesDiskBOM(t *testing.T) {
 	assert.Equal(t, 1, len(diagnostics))
 	assert.Equal(t, initial, restored)
 
-	fixedText, unapplied, fixed := linter.ApplyRuleFixes(restored, diagnostics)
+	fixedText, unapplied, fixed := engine.ApplyRuleFixes(restored, diagnostics)
 	assert.Equal(t, true, fixed)
 	assert.Equal(t, 0, len(unapplied))
 	assert.Equal(t, expected, fixedText)
@@ -605,16 +603,14 @@ func runWithRules(
 
 	var diagnostics []rule.RuleDiagnostic
 	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         programs,
 		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
 		SingleThreaded:   true,
 		GetRulesForFile:  getRules,
 	})
 	assert.NilError(t, err)
-	_, err = linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{
 			Demand: demand,
 			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },

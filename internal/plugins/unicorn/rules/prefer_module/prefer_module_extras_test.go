@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_module"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -635,7 +635,7 @@ func TestPreferModuleArtifactsFollowDemand(t *testing.T) {
 				}
 			}
 			if test.output != "" {
-				output, _, fixed := linter.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{all})
+				output, _, fixed := engine.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{all})
 				if !fixed || output != test.output {
 					t.Errorf("autofix = %q, want %q", output, test.output)
 				}

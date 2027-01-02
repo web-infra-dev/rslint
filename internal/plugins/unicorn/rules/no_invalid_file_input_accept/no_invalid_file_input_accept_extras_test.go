@@ -6,7 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_invalid_file_input_accept"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -104,7 +104,7 @@ func TestNoInvalidFileInputAcceptEditDemand(t *testing.T) {
 		t.Fatal(err)
 	}
 	lintRule := no_invalid_file_input_accept.NoInvalidFileInputAcceptRule
-	options := linter.LintSingleFileOptions{
+	options := engine.LintSingleFileOptions{
 		Program: program.NewFromCompiler(compiler),
 		File:    file,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -120,7 +120,7 @@ func TestNoInvalidFileInputAcceptEditDemand(t *testing.T) {
 		options.Consumer = rule.DiagnosticConsumer{Demand: demand, Report: func(diagnostic rule.RuleDiagnostic) {
 			diagnostics = append(diagnostics, diagnostic)
 		}}
-		linter.LintSingleFile(options)
+		engine.LintSingleFile(options)
 		if len(diagnostics) != 2 {
 			t.Fatalf("demand %d: got %d diagnostics, want 2", demand, len(diagnostics))
 		}

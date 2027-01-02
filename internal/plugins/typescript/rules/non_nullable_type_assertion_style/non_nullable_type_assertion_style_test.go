@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -580,7 +580,7 @@ const suppressed = maybe as string;
 
 		var diagnostics []rule.RuleDiagnostic
 		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
-		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 			Programs:         programs,
 			TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 			SingleThreaded:   true,
@@ -598,9 +598,7 @@ const suppressed = maybe as string;
 		if err != nil {
 			t.Fatalf("PrepareLintPlan: %v", err)
 		}
-		_, err = linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Demand: demand,
 				Report: func(diagnostic rule.RuleDiagnostic) {
@@ -661,7 +659,7 @@ const suppressed = maybe as string;
 		}
 	}
 
-	fixed, unapplied, changed := linter.ApplyRuleFixes(source, diagnostics[rule.EditDemandAll])
+	fixed, unapplied, changed := engine.ApplyRuleFixes(source, diagnostics[rule.EditDemandAll])
 	if !changed || len(unapplied) != 0 {
 		t.Fatalf("ApplyRuleFixes changed=%v unapplied=%d", changed, len(unapplied))
 	}

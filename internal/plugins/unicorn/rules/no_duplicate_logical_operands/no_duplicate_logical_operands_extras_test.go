@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_duplicate_logical_operands"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -181,7 +181,7 @@ func TestNoDuplicateLogicalOperandsEditDemand(t *testing.T) {
 			diagnostics := make(map[rule.EditDemand]rule.RuleDiagnostic, 4)
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var got []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: source.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{
@@ -207,7 +207,7 @@ func TestNoDuplicateLogicalOperandsEditDemand(t *testing.T) {
 					if diagnostic.FixesPtr == nil || len(*diagnostic.FixesPtr) != 1 || !reflect.DeepEqual(diagnostic.FixesPtr, all.FixesPtr) {
 						t.Fatalf("demand %d: inconsistent autofixes", demand)
 					}
-					output, _, fixed := linter.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{diagnostic})
+					output, _, fixed := engine.ApplyRuleFixes(test.code, []rule.RuleDiagnostic{diagnostic})
 					if !fixed || output != test.output {
 						t.Errorf("demand %d: unexpected autofix %q", demand, output)
 					}
@@ -227,7 +227,7 @@ func TestNoDuplicateLogicalOperandsEditDemand(t *testing.T) {
 				if suggestion.Message.Id != suggestionID || suggestion.Message.Description != "Remove the duplicate operand." {
 					t.Errorf("demand %d: wrong suggestion message %+v", demand, suggestion.Message)
 				}
-				output, _, fixed := linter.ApplyRuleFixes(test.code, []rule.RuleSuggestion{suggestion})
+				output, _, fixed := engine.ApplyRuleFixes(test.code, []rule.RuleSuggestion{suggestion})
 				if !fixed || output != test.output {
 					t.Errorf("demand %d: unexpected suggestion output %q", demand, output)
 				}

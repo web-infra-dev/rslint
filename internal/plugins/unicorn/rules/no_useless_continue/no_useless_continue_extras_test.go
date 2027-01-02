@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_useless_continue"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -101,7 +101,7 @@ func TestNoUselessContinueEditDemand(t *testing.T) {
 			var autofix *rule.RuleDiagnostic
 			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: lintprogram.NewFromCompiler(program), File: sourceFile.FileName().AsString(),
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: ruleName, Severity: rule.SeverityError,
@@ -144,7 +144,7 @@ func TestNoUselessContinueEditDemand(t *testing.T) {
 				if wantFix {
 					wantOutput = testCase.output
 				}
-				output, _, fixed := linter.ApplyRuleFixes(testCase.source, diagnostics)
+				output, _, fixed := engine.ApplyRuleFixes(testCase.source, diagnostics)
 				if output != wantOutput || fixed != wantFix {
 					t.Errorf("demand %d: got fix %q (%t), want %q (%t)", demand, output, fixed, wantOutput, wantFix)
 				}

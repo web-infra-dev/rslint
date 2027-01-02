@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -545,7 +545,7 @@ func TestNoDeprecatedDoesNotParseUnrelatedJSDoc(t *testing.T) {
 		}
 
 		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
-		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 			Programs:         programs,
 			TargetsByProgram: [][]string{{sf.FileName().AsString()}},
 			SingleThreaded:   true,
@@ -564,9 +564,7 @@ func TestNoDeprecatedDoesNotParseUnrelatedJSDoc(t *testing.T) {
 		}
 
 		diagCount := 0
-		if _, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Report: func(rule.RuleDiagnostic) {
 					diagCount++
@@ -2089,7 +2087,7 @@ function legacyLocal(x: number): number { return x; }
 		b.Fatal("failed to resolve main.tsx")
 	}
 	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         programs,
 		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -2107,10 +2105,8 @@ function legacyLocal(x: number): number { return x; }
 		b.Fatalf("PrepareLintPlan: %v", err)
 	}
 
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
-		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+	if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
+		Consumer: rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
 	}); err != nil {
 		b.Fatalf("warmup RunLinter: %v", err)
 	}
@@ -2119,9 +2115,7 @@ function legacyLocal(x: number): number { return x; }
 	b.ResetTimer()
 	for b.Loop() {
 		count := 0
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		_, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Report: func(_ rule.RuleDiagnostic) {
 					count++
@@ -2154,7 +2148,7 @@ func benchmarkNoDeprecatedSingleFile(b *testing.B, source string, wantDiagnostic
 		b.Fatal("failed to resolve main.ts")
 	}
 	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         programs,
 		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -2172,10 +2166,8 @@ func benchmarkNoDeprecatedSingleFile(b *testing.B, source string, wantDiagnostic
 		b.Fatalf("PrepareLintPlan: %v", err)
 	}
 
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
-		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+	if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
+		Consumer: rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
 	}); err != nil {
 		b.Fatalf("warmup RunLinter: %v", err)
 	}
@@ -2184,9 +2176,7 @@ func benchmarkNoDeprecatedSingleFile(b *testing.B, source string, wantDiagnostic
 	b.ResetTimer()
 	for b.Loop() {
 		count := 0
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		_, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Report: func(_ rule.RuleDiagnostic) {
 					count++
@@ -2771,7 +2761,7 @@ void view;
 			t.Fatalf("expected 0 JSDoc comments parsed before lint, got %d", before)
 		}
 		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
-		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 			Programs:         programs,
 			TargetsByProgram: [][]string{{mainSF.FileName().AsString()}},
 			SingleThreaded:   true,
@@ -2789,10 +2779,8 @@ void view;
 			t.Fatalf("PrepareLintPlan: %v", err)
 		}
 		diagCount := 0
-		if _, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
-			Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) { diagCount++ }},
+		if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
+			Consumer: rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) { diagCount++ }},
 		}); err != nil {
 			t.Fatalf("RunLinter: %v", err)
 		}
@@ -3684,7 +3672,7 @@ void el;
 		}
 		var capturedCache *noDeprecatedCheckerCache
 		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
-		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 			Programs:         programs,
 			TargetsByProgram: [][]string{{sf.FileName().AsString()}},
 			SingleThreaded:   true,
@@ -3705,10 +3693,8 @@ void el;
 		if err != nil {
 			t.Fatalf("PrepareLintPlan: %v", err)
 		}
-		if _, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
-			Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+		if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
+			Consumer: rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
 		}); err != nil {
 			t.Fatalf("RunLinter: %v", err)
 		}
@@ -3786,7 +3772,7 @@ void result;
 		}
 		var capturedCache *noDeprecatedCheckerCache
 		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
-		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 			Programs:         programs,
 			TargetsByProgram: [][]string{{sf.FileName().AsString()}},
 			SingleThreaded:   true,
@@ -3806,9 +3792,7 @@ void result;
 			t.Fatalf("PrepareLintPlan: %v", err)
 		}
 		diagCount := 0
-		if _, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Report: func(rule.RuleDiagnostic) { diagCount++ },
 			},
@@ -4011,7 +3995,7 @@ void [a, b, c];
 		}
 		var capturedCache *noDeprecatedCheckerCache
 		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
-		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 			Programs:         programs,
 			TargetsByProgram: [][]string{{sf.FileName().AsString()}},
 			SingleThreaded:   true,
@@ -4031,9 +4015,7 @@ void [a, b, c];
 			t.Fatalf("PrepareLintPlan: %v", err)
 		}
 		diagCount := 0
-		if _, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
+		if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
 			Consumer: rule.DiagnosticConsumer{
 				Report: func(rule.RuleDiagnostic) { diagCount++ },
 			},

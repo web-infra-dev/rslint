@@ -5,7 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -334,7 +334,7 @@ func TestUnicodeBomEditDemand(t *testing.T) {
 				assert.Equal(t, 0, len(fixes))
 			}
 
-			output, _, fixed := linter.ApplyRuleFixes(code, diagnostics)
+			output, _, fixed := engine.ApplyRuleFixes(code, diagnostics)
 			assert.Equal(t, demand.wantFix, fixed)
 			if demand.wantFix {
 				assert.Equal(t, withoutBOM, output, "the fix removes the mark")
@@ -362,7 +362,7 @@ func runUnicodeBom(t *testing.T, code string, demand rule.EditDemand) []rule.Rul
 
 	var diagnostics []rule.RuleDiagnostic
 	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(program)}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         programs,
 		TargetsByProgram: [][]string{{program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath)).FileName().AsString()}},
 		SingleThreaded:   true,
@@ -377,9 +377,7 @@ func runUnicodeBom(t *testing.T, code string, demand rule.EditDemand) []rule.Rul
 		},
 	})
 	assert.NilError(t, err)
-	_, err = linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
+	_, err = engine.RunPlan(lintPlan, engine.RunPlanOptions{
 		Consumer: rule.DiagnosticConsumer{
 			Demand: demand,
 			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },

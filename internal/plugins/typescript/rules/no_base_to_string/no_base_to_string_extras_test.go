@@ -13,7 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -270,7 +270,7 @@ func TestNoBaseToStringNoLibCustomPrimitives(t *testing.T) {
 			t.Fatal("missing use.ts source file")
 		}
 		var got []diagPos
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     lintprogram.NewFromCompiler(compilerProgram),
 			File:        sourceFile.FileName().AsString(),
 			HasTypeInfo: true,
@@ -456,7 +456,7 @@ func TestNoBaseToStringNoLibArrayWithoutNumberIndex(t *testing.T) {
 			t.Fatal("missing use.ts source file")
 		}
 		var ids []string
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     lintprogram.NewFromCompiler(compilerProgram),
 			File:        sourceFile.FileName().AsString(),
 			HasTypeInfo: true,
@@ -627,7 +627,7 @@ export function exercise(n: number, s: string, flag: boolean, c: Custom): string
 		b.Fatal(err)
 	}
 	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+	lintPlan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)},
 		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
 		SingleThreaded:   true,
@@ -649,10 +649,8 @@ export function exercise(n: number, s: string, flag: boolean, c: Custom): string
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
-			Consumer:       rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(rule.RuleDiagnostic) {}},
+		if _, err := engine.RunPlan(lintPlan, engine.RunPlanOptions{
+			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(rule.RuleDiagnostic) {}},
 		}); err != nil {
 			b.Fatal(err)
 		}

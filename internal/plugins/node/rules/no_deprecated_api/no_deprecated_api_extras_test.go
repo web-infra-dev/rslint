@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -816,7 +816,7 @@ func TestNoDeprecatedAPILazyVersionAndConcurrency(t *testing.T) {
 				var reads lintprogram.ExternalReadTracker
 				p := lintprogram.NewFromCompiler(raw).WithExternalReadTracker(&reads)
 				reports := 0
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program: p,
 					File:    sf.FileName().AsString(),
 					Cwd:     p.CurrentDirectory(),
@@ -885,7 +885,7 @@ export * from "crypto";
 				defer wg.Done()
 				for range 5 {
 					count := 0
-					linter.LintSingleFile(linter.LintSingleFileOptions{
+					engine.LintSingleFile(engine.LintSingleFileOptions{
 						Program: p,
 						File:    fileName,
 						Cwd:     p.CurrentDirectory(),

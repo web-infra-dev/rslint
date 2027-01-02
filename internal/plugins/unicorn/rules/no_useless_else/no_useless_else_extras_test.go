@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_useless_else"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -439,7 +439,7 @@ func TestNoUselessElseEditDemand(t *testing.T) {
 	var baseline rule.RuleDiagnostic
 	for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program: program,
 			File:    file.FileName().AsString(),
 			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
@@ -473,7 +473,7 @@ func TestNoUselessElseEditDemand(t *testing.T) {
 				t.Errorf("demand %d: got fixes %v, want %v", demand, got.Fixes(), baseline.Fixes())
 			}
 		}
-		output, _, applied := linter.ApplyRuleFixes(source, diagnostics)
+		output, _, applied := engine.ApplyRuleFixes(source, diagnostics)
 		if applied != wantFix || output != want {
 			t.Errorf("demand %d: got %q (%t), want %q (%t)", demand, output, applied, want, wantFix)
 		}

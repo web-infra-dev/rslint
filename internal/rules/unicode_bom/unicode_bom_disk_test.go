@@ -15,6 +15,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
@@ -157,7 +158,7 @@ func TestUnicodeBomFixRewritesFile(t *testing.T) {
 	assert.Equal(t, 1, len(diagnostics))
 
 	original := sourcebom.BOM + diagnostics[0].SourceFile.Text()
-	fixed, _, wasFixed := linter.ApplyRuleFixes(original, diagnostics)
+	fixed, _, wasFixed := engine.ApplyRuleFixes(original, diagnostics)
 	assert.Assert(t, wasFixed, "the diagnostic must carry an applicable fix")
 	assert.NilError(t, os.WriteFile(filePath, []byte(fixed), 0o644))
 

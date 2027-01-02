@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -134,7 +134,7 @@ func TestDisplayNameExtrasPragma(t *testing.T) {
 					t.Fatal(err)
 				}
 				var diagnostics []rule.RuleDiagnostic
-				plan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+				plan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 					Programs: []*lintprogram.Program{program}, TargetsByProgram: [][]string{{fileName}}, SingleThreaded: true,
 					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 						return []rule.ConfiguredRule{{Name: DisplayNameRule.Name, Severity: rule.SeverityError,
@@ -150,7 +150,7 @@ func TestDisplayNameExtrasPragma(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, err = linter.RunLinter(linter.RunLinterOptions{SingleThreaded: true, LintPlan: plan,
+				_, err = engine.RunPlan(plan, engine.RunPlanOptions{
 					Consumer: rule.DiagnosticConsumer{Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }},
 				})
 				if err != nil {
@@ -221,7 +221,7 @@ func TestDisplayNameLazyTopBindingsFallback(t *testing.T) {
 			}
 			var walker *nodeWalker
 			var diagnostics []rule.RuleDiagnostic
-			plan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+			plan, err := engine.PrepareLintPlan(engine.PrepareLintPlanOptions{
 				Programs:         []*lintprogram.Program{program},
 				TargetsByProgram: [][]string{{fileName}},
 				SingleThreaded:   true,
@@ -254,10 +254,8 @@ func TestDisplayNameLazyTopBindingsFallback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := linter.RunLinter(linter.RunLinterOptions{
-				SingleThreaded: true,
-				LintPlan:       plan,
-				Consumer:       rule.DiagnosticConsumer{Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }},
+			if _, err := engine.RunPlan(plan, engine.RunPlanOptions{
+				Consumer: rule.DiagnosticConsumer{Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }},
 			}); err != nil {
 				t.Fatal(err)
 			}

@@ -20,6 +20,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -1853,7 +1854,7 @@ tag` + "`hello ${anyVal}`" + `;
 		}
 
 		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     lintprogram.NewFromCompiler(compilerProgram),
 			File:        sourceFile.FileName().AsString(),
 			HasTypeInfo: true,
@@ -1883,7 +1884,7 @@ tag` + "`hello ${anyVal}`" + `;
 		// Sanity check: the same code with the real signature resolver still
 		// reports unsafeArraySpread for `fn(...anyArr)`.
 		var realDiagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     lintprogram.NewFromCompiler(compilerProgram),
 			File:        sourceFile.FileName().AsString(),
 			HasTypeInfo: true,
@@ -1968,7 +1969,7 @@ super(a);
 			t.Fatal("missing source file")
 		}
 
-		linter.LintSingleFile(linter.LintSingleFileOptions{
+		engine.LintSingleFile(engine.LintSingleFileOptions{
 			Program:     lintprogram.NewFromCompiler(compilerProgram),
 			File:        sourceFile.FileName().AsString(),
 			HasTypeInfo: true,

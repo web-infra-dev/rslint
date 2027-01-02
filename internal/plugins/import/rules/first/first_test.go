@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/linter/engine"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/first"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -723,7 +723,7 @@ func TestFirstEditDemand(t *testing.T) {
 				t.Helper()
 
 				var diagnostics []rule.RuleDiagnostic
-				linter.LintSingleFile(linter.LintSingleFileOptions{
+				engine.LintSingleFile(engine.LintSingleFileOptions{
 					Program:         lintprogram.NewFromCompiler(program),
 					File:            sourceFile.FileName().AsString(),
 					HasTypeInfo:     true,
