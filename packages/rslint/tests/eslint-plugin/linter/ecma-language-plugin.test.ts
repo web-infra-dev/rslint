@@ -1333,6 +1333,125 @@ describe('Global bindings and prepared rule isolation', () => {
         prepMergeOrder,
       ).diagnostics[0]?.message,
     ).toBe('true|strict');
+
+    // Top-level `meta.schema` getter runs lazily AFTER merging defaultOptions
+    // and only ONCE per rule across files (matching ESLint Config._getRuleValidator).
+    const makeLazySchemaRule = () => {
+      let lazyMode = 'loose';
+      let schemaReads = 0;
+      const order: string[] = [];
+      const rule = {
+        meta: {
+          get schema() {
+            schemaReads++;
+            order.push('schema');
+            return [
+              {
+                type: 'object',
+                properties: {
+                  mode: { type: 'string', default: lazyMode },
+                },
+              },
+            ];
+          },
+          defaultOptions: [
+            {
+              get enabled() {
+                order.push('enabled');
+                lazyMode = 'strict';
+                return true;
+              },
+            },
+          ],
+        },
+        create(ctx: {
+          options: Array<{ enabled?: boolean; mode?: string }>;
+          report: (d: {
+            loc: { line: number; column: number };
+            message: string;
+          }) => void;
+        }) {
+          ctx.report({
+            loc: { line: 1, column: 0 },
+            message: `${ctx.options[0]?.enabled}|${ctx.options[0]?.mode}`,
+          });
+          return {};
+        },
+      };
+      return {
+        rule,
+        getSchemaReads: () => schemaReads,
+        order,
+      };
+    };
+
+    const lazyViaContext = makeLazySchemaRule();
+    const prepLazySchema = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/lazy-schema': { options: [{}] } } },
+      {
+        plugins: [],
+        rules: new Map([['test/lazy-schema', lazyViaContext.rule]]),
+      },
+    );
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'a.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepLazySchema,
+      ).diagnostics[0]?.message,
+    ).toBe('true|strict');
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'b.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepLazySchema,
+      ).diagnostics[0]?.message,
+    ).toBe('true|strict');
+    expect(lazyViaContext.getSchemaReads()).toBe(1);
+    expect(lazyViaContext.order.slice(0, 2)).toEqual(['enabled', 'schema']);
+
+    const lazyViaLintFile = makeLazySchemaRule();
+    const lazyPlugin = {
+      plugins: [],
+      rules: new Map([['test/lazy-schema', lazyViaLintFile.rule]]),
+    };
+    const lazyRules = { 'test/lazy-schema': { options: [{}] } };
+    expect(
+      lintFile(
+        {
+          filePath: 'a.js',
+          cwd: '/workspace',
+          frame,
+          rules: lazyRules,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        lazyPlugin,
+      ).diagnostics[0]?.message,
+    ).toBe('true|strict');
+    expect(
+      lintFile(
+        {
+          filePath: 'b.js',
+          cwd: '/workspace',
+          frame,
+          rules: lazyRules,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        lazyPlugin,
+      ).diagnostics[0]?.message,
+    ).toBe('true|strict');
+    expect(lazyViaLintFile.getSchemaReads()).toBe(1);
+    expect(lazyViaLintFile.order.slice(0, 2)).toEqual(['enabled', 'schema']);
   });
 
   test('short-file cancellation inside Program listener discards diagnostics and fixes and sets cancelled: true', () => {

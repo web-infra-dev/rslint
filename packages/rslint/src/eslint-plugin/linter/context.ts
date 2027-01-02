@@ -28,7 +28,10 @@
  */
 
 import { SHARED_FIXER } from './fixer.js';
-import { applyOptionDefaults, type RuleSchema } from './options-defaults.js';
+import {
+  applyOptionDefaults,
+  type RuleSchemaSource,
+} from './options-defaults.js';
 import type { SourceCode } from '../source-code/source-code.js';
 import type { ESTreeNode, GlobalsConfig } from '../../languages/js/types.js';
 import {
@@ -104,8 +107,8 @@ export interface CreateContextOptions {
   sharedJsonOptions?: boolean;
   /** True when `userOptions` was already verified pure plain JSON at prepare time. */
   plainUserOptions?: boolean;
-  /** rule.meta.schema for default-filling user options. */
-  schema?: RuleSchema;
+  /** rule.meta.schema (or lazy getter) for default-filling user options. */
+  schema?: RuleSchemaSource;
   /** Owning rule object used to scope cached compiled schema defaults (ESLint parity). */
   schemaCacheOwner?: object;
   /**

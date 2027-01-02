@@ -77,6 +77,8 @@ const taCopyWithin = intrinsic<
 export type RuleSchema =
   readonly RuleSchemaEntry[] | RuleSchemaEntry | undefined | null;
 
+export type RuleSchemaSource = RuleSchema | (() => RuleSchema);
+
 export interface RuleSchemaEntry {
   type?: string;
   default?: unknown;
@@ -751,9 +753,27 @@ const isPlainObj = (v: unknown): v is ObjRec => {
   return p === Object.prototype || p === null;
 };
 
+function resolveCompiledRuleSchema(
+  schema: RuleSchemaSource,
+  schemaCacheOwner?: object,
+): CompiledRuleSchema {
+  if (schemaCacheOwner !== undefined) {
+    const hit = ruleSchemaCache.get(schemaCacheOwner);
+    if (hit !== undefined) return hit;
+  }
+  const raw = typeof schema === 'function' ? schema() : schema;
+  if (raw == null || typeof raw !== 'object') {
+    if (schemaCacheOwner !== undefined) {
+      ruleSchemaCache.set(schemaCacheOwner, EMPTY_COMPILED_SCHEMA);
+    }
+    return EMPTY_COMPILED_SCHEMA;
+  }
+  return getOrCompileRuleSchema(schemaCacheOwner ?? raw, raw);
+}
+
 export function applyOptionDefaults(
   userOptions: readonly unknown[] | undefined,
-  schema: RuleSchema,
+  schema: RuleSchemaSource,
   defaultOptions?: readonly unknown[],
   sharedJsonOptions = false,
   plainUserOptions = false,
@@ -763,9 +783,7 @@ export function applyOptionDefaults(
     Array.isArray(defaultOptions) && defaultOptions.length > 0;
   const userLen = userOptions ? userOptions.length : 0;
   if (userLen === 0 && !hasDefaults) {
-    if (schema != null && typeof schema === 'object') {
-      getOrCompileRuleSchema(schemaCacheOwner ?? schema, schema);
-    }
+    resolveCompiledRuleSchema(schema, schemaCacheOwner);
     return [];
   }
 
@@ -794,14 +812,8 @@ export function applyOptionDefaults(
     }
   }
 
-  const compiled =
-    (schemaCacheOwner !== undefined
-      ? ruleSchemaCache.get(schemaCacheOwner)
-      : undefined) ??
-    (schema != null && typeof schema === 'object'
-      ? getOrCompileRuleSchema(schemaCacheOwner ?? schema, schema)
-      : undefined);
-  if (compiled !== undefined && compiled.kind !== 'none') {
+  const compiled = resolveCompiledRuleSchema(schema, schemaCacheOwner);
+  if (compiled.kind !== 'none') {
     for (let i = 0; i < ua.length; i++) {
       const slot = ua[i];
       if (isObj(slot)) {
