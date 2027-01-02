@@ -10,6 +10,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
+	"github.com/web-infra-dev/rslint/internal/utils/identifiersafety"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -132,7 +134,7 @@ func reportAssignmentsWithFastPath(ctx *rule.RuleContext, collector *assignments
 		}
 	}
 
-	jsx := scopeanalysis.ClassicJSXRuntimeWithReactSettings(*ctx)
+	jsx := jsxruntime.ClassicJSXRuntimeWithReactSettings(*ctx)
 	collector.collectClassicJSXFactoryReads(ctx, jsx)
 	collector.collectRemainingReads(ctx)
 
@@ -303,7 +305,7 @@ func analyzeRoot(
 	ctx *rule.RuleContext,
 	root *ast.Node,
 	symbols []*assignedSymbol,
-	jsx scopeanalysis.JSXRuntime,
+	jsx jsxruntime.JSXRuntime,
 ) []*ast.Node {
 	readNodes := make(map[*ast.Node]int, len(symbols))
 	writes := make([]cfg.VariableWrite, 0, len(symbols))
@@ -317,7 +319,7 @@ func analyzeRoot(
 		}
 	}
 
-	checker := scopeanalysis.NewIdentifierSafety(ctx, root)
+	checker := identifiersafety.NewIdentifierSafety(ctx, root)
 	reports := cfg.DeadWrites(root, readNodes, writes, len(symbols), &cfg.DeadWriteOptions{
 		Emit:  checker.EmitOptions(jsx),
 		Read:  checker.SafeRead,
@@ -414,7 +416,7 @@ func collectLocallyExportedSymbols(ctx *rule.RuleContext) map[*ast.Symbol]bool {
 // `JsxSelfClosingElement`, `JsxFragment`, and `JsxOpeningFragment` for an
 // explicit fragment factory), so CFG liveness reflects classic JSX evaluation
 // order and closure capture.
-func (c *assignments) collectClassicJSXFactoryReads(ctx *rule.RuleContext, jsx scopeanalysis.JSXRuntime) {
+func (c *assignments) collectClassicJSXFactoryReads(ctx *rule.RuleContext, jsx jsxruntime.JSXRuntime) {
 	sourceFile := ctx.SourceFile
 	factory, fragment := jsx.Factory, jsx.Fragment
 	if fragment == factory {
@@ -446,7 +448,7 @@ func (c *assignments) collectClassicJSXFactoryReads(ctx *rule.RuleContext, jsx s
 	manager := scopeanalysis.Declarations(*ctx)
 	record := func(readNode *ast.Node, resolveNode *ast.Node, name string) {
 		var emitted, ambient []*scope.Variable
-		resolved := scopeanalysis.WalkJSXFactoryBindings(manager, resolveNode, name, jsx.PreserveConstEnums, func(decls []*scope.Variable, isEmitted bool) {
+		resolved := jsxruntime.WalkJSXFactoryBindings(manager, resolveNode, name, jsx.PreserveConstEnums, func(decls []*scope.Variable, isEmitted bool) {
 			if isEmitted {
 				emitted = decls
 			} else if ambient == nil {

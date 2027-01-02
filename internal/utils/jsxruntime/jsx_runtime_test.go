@@ -1,4 +1,4 @@
-package scopeanalysis
+package jsxruntime
 
 import (
 	"io/fs"
@@ -207,6 +207,9 @@ func TestResolveJSXRuntime(t *testing.T) {
 			got := ResolveJSXRuntime(tc.opts, sf)
 			if got != tc.want {
 				t.Fatalf("ResolveJSXRuntime() = %+v, want %+v", got, tc.want)
+			}
+			if got.DirectFactory() != tc.want.directFactory || got.DirectFragment() != tc.want.directFragment {
+				t.Fatalf("DirectFactory/DirectFragment = (%v, %v), want (%v, %v)", got.DirectFactory(), got.DirectFragment(), tc.want.directFactory, tc.want.directFragment)
 			}
 		})
 	}
@@ -749,6 +752,24 @@ func TestProductionRulesUseSharedJSXRuntime(t *testing.T) {
 		}
 	}
 	if len(violations) != 0 {
-		t.Fatalf("rules must resolve JSX runtime/factories through scopeanalysis instead of reading compiler JSX fields directly:\n  %s", strings.Join(violations, "\n  "))
+		t.Fatalf("rules must resolve JSX runtime/factories through jsxruntime instead of reading compiler JSX fields directly:\n  %s", strings.Join(violations, "\n  "))
+	}
+}
+
+func moduleRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("could not find go.mod")
+		}
+		dir = parent
 	}
 }

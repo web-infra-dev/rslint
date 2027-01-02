@@ -6,7 +6,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
@@ -509,7 +509,7 @@ func (state *blockScopedVarState) addTSXFactoryReferences() {
 		return
 	}
 
-	jsx := scopeanalysis.JSXRuntimeFor(state.ctx)
+	jsx := jsxruntime.JSXRuntimeFor(state.ctx)
 	if jsx.Automatic {
 		return
 	}

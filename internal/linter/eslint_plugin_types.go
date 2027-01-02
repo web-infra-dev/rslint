@@ -19,7 +19,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
-	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/web-infra-dev/rslint/internal/utils/pluginscope"
 )
 
 // The opaque session and binding identify the actual Program without loading
@@ -587,7 +587,7 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 			isolatedDeclarations := !syntaxOnly && options != nil && options.IsolatedDeclarations.IsTrue()
 			var scopeLibs []string
 			if !syntaxOnly {
-				scopeLibs = scopeanalysis.ResolveScopeLibs(options)
+				scopeLibs = pluginscope.ResolveScopeLibs(options)
 			}
 			var (
 				sessionProg     *program.Program
@@ -649,7 +649,7 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 					needsResolve := item.input.Scope == nil || !item.input.Scope.TypeScript ||
 						(item.file != nil && item.file.LanguageVariant == core.LanguageVariantJSX && (options == nil || options.ConfigFilePath == ""))
 					if needsResolve {
-						item.input.Scope = scopeanalysis.ResolvePluginScopeWithLibs(options, item.file, true, scopeLibs)
+						item.input.Scope = pluginscope.ResolvePluginScopeWithLibs(options, item.file, true, scopeLibs)
 					} else {
 						item.input.Scope.Lib = scopeLibs
 					}

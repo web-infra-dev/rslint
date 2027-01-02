@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -109,7 +110,7 @@ func UnusedVariables(ctx rule.RuleContext) *UnusedVariablesIndex {
 		manager := scopeanalysis.Get(ctx, scope.Options{CollectReferences: true})
 		collected := CollectBaseUnusedVariables(manager, nil)
 		if ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX {
-			if jsx := scopeanalysis.JSXRuntimeFor(ctx); !jsx.Automatic {
+			if jsx := jsxruntime.JSXRuntimeFor(ctx); !jsx.Automatic {
 				markClassicJSXFactoryUses(ctx, manager, collected, jsx, true, nil, nil)
 			}
 		}
@@ -302,7 +303,7 @@ func MarkClassicJSXFactoryUses(
 	ctx rule.RuleContext,
 	manager *scope.Manager,
 	collected *CollectedVariables,
-	jsx scopeanalysis.JSXRuntime,
+	jsx jsxruntime.JSXRuntime,
 	hasTrackableUnresolved func(name string) bool,
 	markUnresolved func(name string),
 ) {
@@ -313,7 +314,7 @@ func markClassicJSXFactoryUses(
 	ctx rule.RuleContext,
 	manager *scope.Manager,
 	collected *CollectedVariables,
-	jsx scopeanalysis.JSXRuntime,
+	jsx jsxruntime.JSXRuntime,
 	strictMergedTypeValue bool,
 	hasTrackableUnresolved func(name string) bool,
 	markUnresolved func(name string),
@@ -357,7 +358,7 @@ func markClassicJSXFactoryUses(
 
 	markInScope := func(node *ast.Node, name string) int {
 		marked := 0
-		resolved := scopeanalysis.WalkJSXFactoryBindings(manager, node, name, jsx.PreserveConstEnums, func(decls []*scope.Variable, _ bool) {
+		resolved := jsxruntime.WalkJSXFactoryBindings(manager, node, name, jsx.PreserveConstEnums, func(decls []*scope.Variable, _ bool) {
 			if len(decls) == 0 {
 				return
 			}
@@ -368,7 +369,7 @@ func markClassicJSXFactoryUses(
 			// A lint-only factory name cannot turn a type-only import into
 			// a value read. Its module may still supply global JSX declarations.
 			if IsImportedAsType(lv) && jsx.Configured && ctx.TypeChecker != nil &&
-				!scopeanalysis.CompilerReadsJSXImport(ctx, node, decls[0]) {
+				!jsxruntime.CompilerReadsJSXImport(ctx, node, decls[0]) {
 				lv.KeepJSXImport = true
 				return
 			}

@@ -16,6 +16,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -608,7 +609,7 @@ func automaticJSXModuleImports(ctx rule.RuleContext) ([]*ast.Node, bool) {
 	// the JSX file with `jsx: "react-jsx"` and `moduleDetection: "legacy"`
 	// unless the file itself forces `@jsxRuntime classic`, so withhold `--fix`
 	// removal of the final external-module marker while keeping suggestions.
-	compiler := scopeanalysis.CompilerJSXRuntimeFor(ctx)
+	compiler := jsxruntime.CompilerJSXRuntimeFor(ctx)
 	if !compiler.Automatic {
 		if compiler.Configured || ast.GetPragmaArgument(ast.GetPragmaFromSourceFile(file, "jsxruntime"), "factory") == "classic" {
 			return nil, false

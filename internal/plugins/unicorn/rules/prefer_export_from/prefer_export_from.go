@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -100,7 +101,7 @@ var PreferExportFromRule = rule.Rule{
 					if len(matches) == 0 {
 						return
 					}
-					var compilerJSX *scopeanalysis.JSXRuntime
+					var compilerJSX *jsxruntime.JSXRuntime
 					var getJSDocRefs func() *scopeanalysis.JSDocBindingIndex
 					if wantsEdits {
 						file, opts := ctx.SourceFile, program.FromContext(&ctx).Options()
@@ -124,7 +125,7 @@ var PreferExportFromRule = rule.Rule{
 							return jsdocRefs
 						}
 						if len(jsxNodes) > 0 {
-							runtime := scopeanalysis.CompilerJSXRuntimeFor(ctx)
+							runtime := jsxruntime.CompilerJSXRuntimeFor(ctx)
 							compilerJSX = &runtime
 						}
 					}
@@ -374,14 +375,14 @@ func appendReexports(ctx *rule.RuleContext, matches []reexport, bindings []*scop
 // JSX can use a local factory without spelling its name at the use site.
 // Resolve each site so an earlier shadowed factory cannot hide a later use.
 func addJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, nodes []*ast.Node, jsxUses map[*scope.Variable]jsxUse) {
-	jsx := scopeanalysis.JSXRuntimeFor(ctx)
+	jsx := jsxruntime.JSXRuntimeFor(ctx)
 	if !jsx.Automatic {
 		factory, fragment := jsx.Factory, jsx.Fragment
 		if fragment == factory {
 			fragment = ""
 		}
 		mark := func(node *ast.Node, name string) {
-			decls, _ := scopeanalysis.ResolveJSXFactoryBinding(manager, node, name, jsx.PreserveConstEnums)
+			decls, _ := jsxruntime.ResolveJSXFactoryBinding(manager, node, name, jsx.PreserveConstEnums)
 			for _, binding := range decls {
 				if binding.IsValueBinding {
 					if jsxUses[binding] == compilerValueUse {
@@ -390,7 +391,7 @@ func addJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, nodes []*as
 					jsxUses[binding] = implicitJSXUse
 					// The checker credits the additional factory of a fragment
 					// and type-only re-exports without retaining their imports.
-					if scopeanalysis.CompilerReadsJSXImport(ctx, node, binding) &&
+					if jsxruntime.CompilerReadsJSXImport(ctx, node, binding) &&
 						ctx.TypeChecker.GetJsxNamespace(node) == binding.Name {
 						alias := ctx.TypeChecker.GetSymbolAtLocation(binding.ID)
 						if alias != nil && ctx.TypeChecker.GetTypeOnlyAliasDeclaration(alias) == nil {
@@ -414,7 +415,7 @@ func addJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, nodes []*as
 	// Under `jsx: "preserve"` / `"react-native"` with `settings.react`, removing
 	// a local import that supplies TypeScript's `JSX` type namespace (for
 	// example `React.JSX`) breaks type-checking with `TS7026`.
-	typeNS := scopeanalysis.JSXTypeNamespaceFor(ctx)
+	typeNS := jsxruntime.JSXTypeNamespaceFor(ctx)
 	if typeNS == "" {
 		return
 	}
@@ -434,7 +435,7 @@ func addJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, nodes []*as
 		return
 	}
 	for _, node := range nodes {
-		sym := scopeanalysis.ResolveJSXTypeNamespaceBinding(ctx.TypeChecker, node, typeNS)
+		sym := jsxruntime.ResolveJSXTypeNamespaceBinding(ctx.TypeChecker, node, typeNS)
 		if sym == nil {
 			continue
 		}
@@ -469,7 +470,7 @@ func reportReexport(
 	match reexport,
 	requests *moduleRequests,
 	hasDirectEval bool,
-	compilerJSX *scopeanalysis.JSXRuntime,
+	compilerJSX *jsxruntime.JSXRuntime,
 	hasJSXFragment bool,
 	getJSDocRefs func() *scopeanalysis.JSDocBindingIndex,
 ) {

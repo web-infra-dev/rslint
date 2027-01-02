@@ -12,8 +12,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
-	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 //go:embed no_unused_vars.schema.json
@@ -2218,7 +2218,7 @@ func collectLocalExportTargets(refs *rule.RefStore, node *ast.Node, targets map[
 //   - localExportTargets: local symbols consumed by named export declarations
 //   - globalRefsByName: references to tracked inline-global names that are not
 //     shadowed by a local declaration
-func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*ast.Symbol][]*ast.Node, writeRefs map[*ast.Symbol][]*ast.Node, localExportTargets map[*ast.Symbol]bool, globalRefsByName map[string][]*ast.Node, jsxFactories scopeanalysis.JSXRuntime) {
+func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*ast.Symbol][]*ast.Node, writeRefs map[*ast.Symbol][]*ast.Node, localExportTargets map[*ast.Symbol]bool, globalRefsByName map[string][]*ast.Node, jsxFactories jsxruntime.JSXRuntime) {
 	sf := sourceFile.AsSourceFile()
 	addUsage := func(sym *ast.Symbol, node *ast.Node) {
 		if sym == nil {
@@ -2611,7 +2611,7 @@ func newRule() rule.Rule {
 				reporter:           reporter,
 			}
 			collected := false
-			jsxFactories := scopeanalysis.ClassicJSXRuntimeWithReactSettings(ruleCtx)
+			jsxFactories := jsxruntime.ClassicJSXRuntimeWithReactSettings(ruleCtx)
 
 			seenWithoutBodyFuncSymbols := make(map[*ast.Symbol]bool)
 

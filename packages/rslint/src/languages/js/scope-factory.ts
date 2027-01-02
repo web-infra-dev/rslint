@@ -147,7 +147,7 @@ const TS_EXT = new Set(['.ts', '.tsx', '.mts', '.cts']);
 /**
  * Fallback extension check for standalone JS callers that do not pass Go's
  * authoritative `useTsScope` flag. Production runs receive `scope.typescript`
- * directly from Go (`scopeanalysis.ResolvePluginScope`).
+ * directly from Go (`pluginscope.ResolvePluginScope`).
  */
 export function shouldUseTsScopeManager(filePath: string): boolean {
   const dot = filePath.lastIndexOf('.');

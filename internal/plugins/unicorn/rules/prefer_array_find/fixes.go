@@ -18,6 +18,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
@@ -1211,7 +1212,7 @@ func isImplicitJSXName(ctx rule.RuleContext, candidate string) bool {
 		ctx.SourceFile.AsNode().SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
 		return false
 	}
-	jsx := scopeanalysis.JSXRuntimeFor(ctx)
+	jsx := jsxruntime.JSXRuntimeFor(ctx)
 	if jsx.Automatic {
 		return false
 	}

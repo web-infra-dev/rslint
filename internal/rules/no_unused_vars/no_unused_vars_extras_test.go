@@ -16,7 +16,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 )
 
 func TestNoUnusedVarsExtras(t *testing.T) {
@@ -929,7 +929,7 @@ func TestNoUnusedVarsRepeatedVarDeclFallbackLinearStorage(t *testing.T) {
 		localExportTargets: make(map[*ast.Symbol]bool),
 		seenMergedSymbols:  make(map[*ast.Symbol]bool),
 	}
-	collectSymbolUsages(nil, sf.AsNode(), ac.allUsages, ac.writeRefs, ac.localExportTargets, nil, scopeanalysis.JSXRuntime{})
+	collectSymbolUsages(nil, sf.AsNode(), ac.allUsages, ac.writeRefs, ac.localExportTargets, nil, jsxruntime.JSXRuntime{})
 
 	runDecl := sf.Statements.Nodes[0]
 	if got := ac.usagesForDefinition(runDecl, "run"); len(got) != 0 {
