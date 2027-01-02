@@ -1,6 +1,10 @@
 package utils
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/web-infra-dev/rslint/internal/rule"
+)
 
 func TestNormalizeGlobalAccess(t *testing.T) {
 	tests := []struct {
@@ -47,9 +51,9 @@ func TestNormalizeInlineGlobalAccess(t *testing.T) {
 		{"bar", true, GlobalAccessUnset, false},
 	}
 	for _, test := range tests {
-		got, ok := NormalizeInlineGlobalAccess(test.setting, test.hasSetting)
+		got, ok := rule.NormalizeInlineGlobalAccess(test.setting, test.hasSetting)
 		if got != test.want || ok != test.ok {
-			t.Errorf("NormalizeInlineGlobalAccess(%q, %t) = (%v, %t), want (%v, %t)", test.setting, test.hasSetting, got, ok, test.want, test.ok)
+			t.Errorf("rule.NormalizeInlineGlobalAccess(%q, %t) = (%v, %t), want (%v, %t)", test.setting, test.hasSetting, got, ok, test.want, test.ok)
 		}
 	}
 }

@@ -55,9 +55,11 @@ var builtinVersionLabels = func() []string {
 // builtinNodeCanonicalNames stores the normalized (node:-stripped) dotted path
 // for every node in the static tree, used to filter ignored APIs at compile time.
 var (
-	builtinNodeCanonicalNames []string
-	builtinNodeChildren       [][]uint16
-	builtinCyclePrefixes      []string
+	builtinNodeCanonicalNames     []string
+	builtinNodeChildren           [][]uint16
+	builtinCyclePrefixes          []string
+	allNodeBuiltinGlobalPreFilter []string
+	allNodeBuiltinModules         map[string]struct{}
 )
 
 func init() {
@@ -66,6 +68,11 @@ func init() {
 	builtinNodeCanonicalNames = make([]string, len(builtinNodes))
 	builtinNodeCanonicalNames[2] = "import.meta"
 	builtinNodeChildren = make([][]uint16, len(builtinNodes))
+	globalRoots := map[string]struct{}{
+		"require": {},
+		"process": {},
+	}
+	allNodeBuiltinModules = map[string]struct{}{}
 	for i := 3; i < len(builtinNodes); i++ {
 		node := builtinNodes[i]
 		builtinNodeChildren[node.parent] = append(builtinNodeChildren[node.parent], uint16(i))
@@ -77,15 +84,48 @@ func init() {
 			rawPaths[i] = parentPath + "." + text
 		}
 		builtinNodeCanonicalNames[i] = strings.TrimPrefix(rawPaths[i], "node:")
+		switch node.parent {
+		case 0:
+			globalRoots[text] = struct{}{}
+		case 1:
+			allNodeBuiltinModules[text] = struct{}{}
+		}
 	}
 	seenPrefixes := map[string]struct{}{}
 	for _, alias := range builtinAliases {
+		switch alias.parent {
+		case 0:
+			globalRoots[builtinTexts[alias.text]] = struct{}{}
+		case 1:
+			allNodeBuiltinModules[builtinTexts[alias.text]] = struct{}{}
+		}
 		prefix := builtinNodeCanonicalNames[alias.parent] + "." + builtinTexts[alias.text]
 		if _, exists := seenPrefixes[prefix]; !exists {
 			seenPrefixes[prefix] = struct{}{}
 			builtinCyclePrefixes = append(builtinCyclePrefixes, prefix)
 		}
 	}
+	for _, g := range referencetracker.GlobalObjectNames {
+		delete(globalRoots, g)
+	}
+	allNodeBuiltinGlobalPreFilter = make([]string, 0, len(referencetracker.GlobalObjectNames)+len(globalRoots))
+	allNodeBuiltinGlobalPreFilter = append(allNodeBuiltinGlobalPreFilter, referencetracker.GlobalObjectNames[:]...)
+	allNodeBuiltinGlobalPreFilter = append(allNodeBuiltinGlobalPreFilter, slices.Sorted(maps.Keys(globalRoots))...)
+}
+
+func fileHasStaticNodeBuiltinImport(ctx rule.RuleContext) bool {
+	for _, stmt := range ctx.SourceFile.Statements.Nodes {
+		if stmt.Kind != ast.KindImportDeclaration && stmt.Kind != ast.KindExportDeclaration {
+			continue
+		}
+		source := ast.GetExternalModuleName(stmt)
+		if source != nil && source.Kind == ast.KindStringLiteral {
+			if _, ok := allNodeBuiltinModules[source.Text()]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type builtinAvail struct {
@@ -410,7 +450,15 @@ var NodeBuiltinsRule = rule.Rule{
 		if len(options) > 0 {
 			opts, _ = options[0].(map[string]any)
 		}
-		version := nodeutil.ConfiguredNodeVersion(ctx, opts)
+		version, hasExplicit := nodeutil.ExplicitNodeVersion(ctx, opts)
+		if !hasExplicit {
+			if ctx.SourceFile.Flags&ast.NodeFlagsPossiblyContainsImportMeta == 0 &&
+				!nodeutil.MayHaveAnyDeclaredGlobal(ctx, allNodeBuiltinGlobalPreFilter) &&
+				!fileHasStaticNodeBuiltinImport(ctx) {
+				return nil
+			}
+			version = nodeutil.ConfiguredNodeVersion(ctx, opts)
+		}
 		allowExperimental, _ := opts["allowExperimental"].(bool)
 		ignores, _ := opts["ignores"].([]any)
 		compiled := getCompiledBuiltinSpecs(version, allowExperimental, ignores)

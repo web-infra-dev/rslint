@@ -63,6 +63,7 @@ type canonicalKey struct {
 type blockScopedVarState struct {
 	ctx                        rule.RuleContext
 	resolver                   binder.NameResolver
+	resolverReady              bool
 	canonical                  map[canonicalKey]*ast.Symbol
 	groups                     map[*ast.Symbol]*varGroup
 	groupOrder                 []*varGroup
@@ -87,18 +88,8 @@ func run(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		return nil
 	}
 
-	options := &core.CompilerOptions{}
-	if sourceProgram := program.FromContext(&ctx); sourceProgram != nil {
-		options = sourceProgram.Options()
-	}
-	resolver := binder.NameResolver{CompilerOptions: options}
-	if ctx.SourceFile.IsBound() && ast.IsGlobalSourceFile(ctx.SourceFile.AsNode()) {
-		resolver.Globals = ctx.SourceFile.Locals
-	}
-
 	state := &blockScopedVarState{
-		ctx:      ctx,
-		resolver: resolver,
+		ctx: ctx,
 	}
 	listeners := rule.RuleListeners{
 		ast.KindVariableDeclarationList:        state.collectVariableDeclarationList,
@@ -266,6 +257,17 @@ func (state *blockScopedVarState) canonicalSymbol(identifier *ast.Node, name str
 func (state *blockScopedVarState) resolve(location *ast.Node, name string, meaning ast.SymbolFlags) *ast.Symbol {
 	if location == nil || name == "" {
 		return nil
+	}
+	if !state.resolverReady {
+		state.resolverReady = true
+		options := &core.CompilerOptions{}
+		if sourceProgram := program.FromContext(&state.ctx); sourceProgram != nil {
+			options = sourceProgram.Options()
+		}
+		state.resolver = binder.NameResolver{CompilerOptions: options}
+		if state.ctx.SourceFile.IsBound() && ast.IsGlobalSourceFile(state.ctx.SourceFile.AsNode()) {
+			state.resolver.Globals = state.ctx.SourceFile.Locals
+		}
 	}
 	return state.resolver.Resolve(location, name, meaning, nil, false, false)
 }

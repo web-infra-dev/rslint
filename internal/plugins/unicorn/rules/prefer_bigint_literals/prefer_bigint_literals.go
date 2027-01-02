@@ -31,22 +31,28 @@ var PreferBigIntLiteralsRule = rule.Rule{
 		if ctx.LanguageOptions.EffectiveECMAVersion() < 2020 || !ctx.Globals.Access("BigInt").IsDeclared() {
 			return nil
 		}
-		if !ast.IsInJSFile(ctx.SourceFile.AsNode()) {
-			if options := program.FromContext(&ctx).Options(); options != nil && options.GetEmitScriptTarget() < core.ScriptTargetES2020 {
-				return nil
-			}
-		}
 		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
+		targetChecked := ast.IsInJSFile(ruleCtx.SourceFile.AsNode())
+		targetSupportsBigInt := true
+		supportsBigIntTarget := func() bool {
+			if !targetChecked {
+				targetChecked = true
+				if options := program.FromContext(&ruleCtx).Options(); options != nil && options.GetEmitScriptTarget() < core.ScriptTargetES2020 {
+					targetSupportsBigInt = false
+				}
+			}
+			return targetSupportsBigInt
+		}
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				checkCall(&ruleCtx, node)
+				checkCall(&ruleCtx, node, supportsBigIntTarget)
 			},
 		}
 	},
 }
 
-func checkCall(ctx *rule.RuleContext, node *ast.Node) {
+func checkCall(ctx *rule.RuleContext, node *ast.Node, supportsBigIntTarget func() bool) {
 	call := node.AsCallExpression()
 	arguments := node.Arguments()
 	if call.QuestionDotToken != nil || len(arguments) != 1 || ast.IsSpreadElement(arguments[0]) ||
@@ -61,7 +67,7 @@ func checkCall(ctx *rule.RuleContext, node *ast.Node) {
 	}
 
 	literal, suggest := bigintLiteral(ctx.SourceFile, utils.ESTreeRuntimeExpression(arguments[0]))
-	if literal == "" {
+	if literal == "" || !supportsBigIntTarget() {
 		return
 	}
 	span := utils.TrimNodeTextRange(ctx.SourceFile, node)

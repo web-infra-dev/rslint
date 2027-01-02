@@ -281,12 +281,12 @@ type regExpConstructorCache struct {
 	hasOpaqueExportAssign bool
 }
 
-func (cache *regExpConstructorCache) isShadowed(sf *ast.SourceFile, ident *ast.Node, name string) bool {
-	if sf == nil || cache == nil {
+func (cache *regExpConstructorCache) isShadowed(ctx rule.RuleContext, ident *ast.Node, name string) bool {
+	if ctx.SourceFile == nil || cache == nil {
 		return utils.IsShadowed(ident, name)
 	}
 	if cache.shadowCache == nil {
-		cache.shadowCache = utils.NewShadowCache(sf)
+		cache.shadowCache = utils.ShadowCacheFor(ctx)
 	}
 	return cache.shadowCache.IsShadowed(ident, name)
 }
@@ -809,7 +809,7 @@ func isRegExpGlobalReference(ctx rule.RuleContext, identifier *ast.Node, cache *
 			return !utils.IsValueSymbolDeclaredInFile(symbol, ctx.SourceFile)
 		}
 	}
-	return !cache.isShadowed(ctx.SourceFile, identifier, identifier.AsIdentifier().Text)
+	return !cache.isShadowed(ctx, identifier, identifier.AsIdentifier().Text)
 }
 
 // checkRegex parses the pattern and reports useless backreferences. `node` is

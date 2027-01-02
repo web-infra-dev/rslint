@@ -265,7 +265,7 @@ var NoGlobalAssignRule = rule.Rule{
 				return utils.IsShadowed(node, name)
 			}
 			if shadows == nil {
-				shadows = utils.NewShadowCache(ctx.SourceFile)
+				shadows = utils.ShadowCacheFor(ctx)
 			}
 			return shadows.IsShadowed(node, name)
 		}

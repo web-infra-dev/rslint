@@ -332,3 +332,59 @@ func TestNoUselessPathSegmentsExtensionKeyNoNulCollision(t *testing.T) {
 		})
 	}
 }
+
+func TestNoUselessPathSegmentsEnvironmentCache(t *testing.T) {
+	const code = `import "./lib/index.ts";`
+	fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+		"/env-cache/a.ts":         code,
+		"/env-cache/b.ts":         code,
+		"/env-cache/lib/index.ts": `export const x = 1;`,
+	})
+	p, err := program.NewFromRoots(program.RootOptions{
+		Host:            hostfs.CreateCompilerHost("/env-cache", fs),
+		CompilerOptions: program.SourceOnlyCompilerOptions(),
+		RootFileNames:   []string{"/env-cache/a.ts", "/env-cache/b.ts"},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := rule_tester.ResolveTestCaseOptions(t, &target.NoUselessPathSegmentsRule, map[string]any{"noUselessIndex": true})
+
+	runFile := func(file string, settings map[string]any, env *rule.RuleEnvironment) []rule.RuleDiagnostic {
+		var diags []rule.RuleDiagnostic
+		sf := p.GetSourceFile(file)
+		ctx := program.BindContext(rule.RuleContext{SourceFile: sf, Settings: settings}, p).
+			WithFileCache(rule.NewFileCacheWithEnvironment("/env-cache", env)).
+			WithReporter(target.NoUselessPathSegmentsRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+				diags = append(diags, d)
+			})
+		listeners := target.NoUselessPathSegmentsRule.Run(ctx, opts)
+		for _, stmt := range sf.Statements.Nodes {
+			if fn := listeners[stmt.Kind]; fn != nil {
+				fn(stmt)
+			}
+		}
+		return diags
+	}
+
+	// Bound environment with Settings caches the compiled index matcher on the environment.
+	tsEnv := &rule.RuleEnvironment{Settings: map[string]any{"import/extensions": []any{".ts"}}}
+	if diags := runFile("/env-cache/a.ts", tsEnv.Settings, tsEnv); len(diags) != 1 {
+		t.Fatalf("a.ts with env .ts: got %d diagnostics, want 1", len(diags))
+	}
+	if diags := runFile("/env-cache/b.ts", tsEnv.Settings, tsEnv); len(diags) != 1 {
+		t.Fatalf("b.ts with env .ts: got %d diagnostics, want 1", len(diags))
+	}
+
+	// Bound environment with nil Settings must not cache mutable ctx.Settings onto env.
+	nilSettingsEnv := &rule.RuleEnvironment{}
+	mutableSettings := map[string]any{"import/extensions": []any{".ts"}}
+	if diags := runFile("/env-cache/a.ts", mutableSettings, nilSettingsEnv); len(diags) != 1 {
+		t.Fatalf("mutable first call (.ts): got %d diagnostics, want 1", len(diags))
+	}
+	mutableSettings["import/extensions"] = []any{".js"}
+	if diags := runFile("/env-cache/a.ts", mutableSettings, nilSettingsEnv); len(diags) != 0 {
+		t.Fatalf("mutable second call (.js): got %d diagnostics, want 0", len(diags))
+	}
+}

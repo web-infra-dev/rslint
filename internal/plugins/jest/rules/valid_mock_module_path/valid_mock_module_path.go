@@ -203,18 +203,17 @@ var ValidMockModulePathRule = rule.Rule{
 	Name:   "jest/valid-mock-module-path",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		sourceProgram := program.FromContext(&ctx)
-		if !sourceProgram.IsValid() || ctx.SourceFile == nil {
-			return nil
-		}
-		if !jestUtils.MayContainJestUtilities(ctx) ||
+		if ctx.SourceFile == nil ||
+			!jestUtils.MayContainJestUtilities(ctx) ||
 			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "mock", "doMock") {
 			return nil
 		}
 		ruleCtx := ctx
 		analysis := jestUtils.GetJestCallAnalysis(ruleCtx)
-		moduleFileExtensions := parseModuleFileExtensions(options)
+		var moduleFileExtensions []string
 		fileName := ruleCtx.SourceFile.FileName().AsString()
+		var sourceProgram *program.Program
+		programChecked := false
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -244,6 +243,17 @@ var ValidMockModulePathRule = rule.Rule{
 					return
 				}
 				if len(arguments) > 2 && hasTrueVirtualProperty(arguments[2]) {
+					return
+				}
+
+				if !programChecked {
+					programChecked = true
+					sourceProgram = program.FromContext(&ruleCtx)
+					if sourceProgram.IsValid() {
+						moduleFileExtensions = parseModuleFileExtensions(options)
+					}
+				}
+				if !sourceProgram.IsValid() {
 					return
 				}
 

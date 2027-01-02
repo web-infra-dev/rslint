@@ -2611,12 +2611,15 @@ func newRule() rule.Rule {
 				reporter:           reporter,
 			}
 			collected := false
-			jsxFactories := jsxruntime.ClassicJSXRuntimeWithReactSettings(ruleCtx)
 
 			seenWithoutBodyFuncSymbols := make(map[*ast.Symbol]bool)
 
 			ensureCollected := func(node *ast.Node) {
 				if !collected {
+					var jsxFactories jsxruntime.JSXRuntime
+					if utils.SourceFileMayHaveJSXInContext(ruleCtx) {
+						jsxFactories = jsxruntime.ClassicJSXRuntimeWithReactSettings(ruleCtx)
+					}
 					sourceFile := ast.GetSourceFileOfNode(node)
 					collectSymbolUsages(ruleCtx.Refs, sourceFile.AsNode(), ac.allUsages, ac.writeRefs, ac.localExportTargets, ac.globalRefsByName, jsxFactories)
 					collected = true

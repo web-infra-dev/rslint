@@ -4840,7 +4840,7 @@ func TestOneShotMixedPlanSharedTargetCoherenceAndUniverseFSIsolation(t *testing.
 			t.Fatal("expected late.js to be visible only to the configured project")
 		}
 		resolve := func(p *lintprogram.Program, from string) string {
-			return moduleresolver.ResolveModule(p, "./late.js", tspath.ResolvePath(dir, from), moduleresolver.Options{})
+			return moduleresolver.Resolve(p, "./late.js", tspath.ResolvePath(dir, from), moduleresolver.Options{}).Path
 		}
 		isolated := batch0.WithSharedFSCache(lintprogram.NewSharedFSCache())
 		if got := resolve(isolated, "shared.ts"); got != "" {

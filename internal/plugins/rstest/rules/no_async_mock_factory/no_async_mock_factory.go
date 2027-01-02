@@ -108,7 +108,7 @@ var NoAsyncMockFactoryRule = rule.Rule{
 		if !sourceMayContainMockFactory(ctx) {
 			return nil
 		}
-		scan := &fileScan{ctx: ctx, shadowed: utils.NewShadowCache(ctx.SourceFile)}
+		scan := &fileScan{ctx: ctx, shadowed: utils.ShadowCacheFor(ctx)}
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				argument, member := rstestUtils.ParseModuleMockFactory(node)

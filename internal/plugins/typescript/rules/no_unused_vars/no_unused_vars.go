@@ -593,8 +593,7 @@ func (r *importRemovals) breaksAutomaticJSXModuleEdit(ctx rule.RuleContext, remo
 
 func automaticJSXModuleImports(ctx rule.RuleContext) ([]*ast.Node, bool) {
 	file := ctx.SourceFile
-	if file == nil || file.IsDeclarationFile || file.LanguageVariant != core.LanguageVariantJSX ||
-		strings.IndexByte(file.Text(), '<') < 0 ||
+	if file == nil || file.IsDeclarationFile || !utils.SourceFileMayHaveJSXInContext(ctx) ||
 		file.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
 		return nil, false
 	}

@@ -184,43 +184,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	orderedSources := []*sourceImports{}
 	var pendingValueImports []pendingValueImport
 	hasDecorator := false
-	var jsxSites []*ast.Node
-	var jsxFragmentSites []*ast.Node
-	hasJSX := false
-	hasJSXFragment := false
-	guardDecoratorMetadata := false
-	if program := lintprogram.FromContext(&ruleCtx); program != nil && program.Options() != nil {
-		compilerOptions := program.Options()
-		guardDecoratorMetadata = compilerOptions.ExperimentalDecorators.IsTrue() && compilerOptions.EmitDecoratorMetadata.IsTrue()
-	}
-	if guardDecoratorMetadata {
-		listeners[ast.KindDecorator] = func(*ast.Node) { hasDecorator = true }
-	}
-	if utils.SourceFileMayHaveJSXInContext(ruleCtx) {
-		jsx := jsxruntime.JSXRuntimeFor(ruleCtx)
-		if !jsx.Automatic {
-			listeners[ast.KindJsxElement] = func(node *ast.Node) { jsxSites = append(jsxSites, node) }
-			listeners[ast.KindJsxSelfClosingElement] = func(node *ast.Node) { jsxSites = append(jsxSites, node) }
-			listeners[ast.KindJsxFragment] = func(node *ast.Node) {
-				jsxSites = append(jsxSites, node)
-				jsxFragmentSites = append(jsxFragmentSites, node)
-			}
-		} else {
-			// Under an automatic JSX runtime (from tsconfig or file pragma),
-			// JSX never needs local factory bindings and never withholds fixes.
-			// Only syntax-only files relying on `settings.react.runtime:
-			// "automatic"` still track presence booleans to guard autofixes.
-			compilerJSX := jsxruntime.CompilerJSXRuntimeFor(ruleCtx)
-			if !compilerJSX.Configured && !compilerJSX.Automatic {
-				listeners[ast.KindJsxElement] = func(*ast.Node) { hasJSX = true }
-				listeners[ast.KindJsxSelfClosingElement] = func(*ast.Node) { hasJSX = true }
-				listeners[ast.KindJsxFragment] = func(*ast.Node) {
-					hasJSX = true
-					hasJSXFragment = true
-				}
-			}
-		}
-	}
+	listeners[ast.KindDecorator] = func(*ast.Node) { hasDecorator = true }
 
 	listeners[ast.KindImportDeclaration] = func(node *ast.Node) {
 		declaration := node.AsImportDeclaration()
@@ -268,7 +232,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 
 	listeners[ast.KindEndOfFile] = func(*ast.Node) {
-		if hasDecorator || len(pendingValueImports) == 0 {
+		if len(pendingValueImports) == 0 {
 			return
 		}
 
@@ -305,21 +269,90 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !anyReports {
 			return
 		}
+		if hasDecorator {
+			if program := lintprogram.FromContext(&ruleCtx); program != nil && program.Options() != nil {
+				compilerOptions := program.Options()
+				if compilerOptions.ExperimentalDecorators.IsTrue() && compilerOptions.EmitDecoratorMetadata.IsTrue() {
+					return
+				}
+			}
+		}
 
-		usedJSXImports := resolveImplicitJSXImportIDs(ruleCtx, orderedSources, jsxSites, jsxFragmentSites)
+		var usedJSXImports map[*ast.Node]bool
 		var unconfiguredCompilerJSX jsxruntime.JSXRuntime
 		guardUnconfiguredJSXFix := false
-		if hasJSX || len(jsxSites) > 0 {
+		hasJSX := false
+		hasJSXFragment := false
+		if utils.SourceFileMayHaveJSXInContext(ruleCtx) {
+			jsx := jsxruntime.JSXRuntimeFor(ruleCtx)
+			var factory, fragment string
+			if !jsx.Automatic {
+				factory, fragment = jsx.Factory, jsx.Fragment
+				if fragment == factory {
+					fragment = ""
+				}
+			}
 			unconfiguredCompilerJSX = jsxruntime.CompilerJSXRuntimeFor(ruleCtx)
-			guardUnconfiguredJSXFix = !unconfiguredCompilerJSX.Configured && !unconfiguredCompilerJSX.Automatic
+			checkGuard := !unconfiguredCompilerJSX.Configured && !unconfiguredCompilerJSX.Automatic
+			needFactory, needFragment, needGuard := false, false, false
+			for _, imports := range orderedSources {
+				for _, report := range imports.reports {
+					for _, specifier := range report.typeSpecifiers {
+						name := specifier.name.Text()
+						if factory != "" && name == factory {
+							needFactory = true
+						}
+						if fragment != "" && name == fragment {
+							needFragment = true
+						}
+						if checkGuard && unconfiguredCompilerJSX.MayRequireBinding(name, true) {
+							needGuard = true
+						}
+					}
+				}
+			}
+			if needFactory || needFragment || needGuard {
+				var jsxSites []*ast.Node
+				var jsxFragmentSites []*ast.Node
+				var collect func(*ast.Node) bool
+				collect = func(node *ast.Node) bool {
+					if utils.IsJSDocSyntaxNode(node) {
+						return false
+					}
+					switch node.Kind {
+					case ast.KindJsxElement, ast.KindJsxSelfClosingElement:
+						hasJSX = true
+						if needFactory {
+							jsxSites = append(jsxSites, node)
+						}
+					case ast.KindJsxFragment:
+						hasJSX = true
+						hasJSXFragment = true
+						if needFactory {
+							jsxSites = append(jsxSites, node)
+						}
+						if needFragment {
+							jsxFragmentSites = append(jsxFragmentSites, node)
+						}
+					}
+					if !needFactory && !needFragment && hasJSX && hasJSXFragment {
+						return true
+					}
+					return node.ForEachChild(collect)
+				}
+				ruleCtx.SourceFile.AsNode().ForEachChild(collect)
+				if len(jsxSites) > 0 || len(jsxFragmentSites) > 0 {
+					usedJSXImports = resolveImplicitJSXImportIDs(ruleCtx, jsx, factory, fragment, jsxSites, jsxFragmentSites)
+				}
+				guardUnconfiguredJSXFix = needGuard && hasJSX
+			}
 		}
 		withholdJSXFix := func(specifiers []importSpecifier) bool {
 			if !guardUnconfiguredJSXFix {
 				return false
 			}
-			hasFragment := hasJSXFragment || len(jsxFragmentSites) > 0
 			for _, specifier := range specifiers {
-				if unconfiguredCompilerJSX.MayRequireBinding(specifier.name.Text(), hasFragment) {
+				if unconfiguredCompilerJSX.MayRequireBinding(specifier.name.Text(), hasJSXFragment) {
 					return true
 				}
 			}
@@ -361,39 +394,12 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 
 func resolveImplicitJSXImportIDs(
 	ctx rule.RuleContext,
-	orderedSources []*sourceImports,
+	jsx jsxruntime.JSXRuntime,
+	factory string,
+	fragment string,
 	jsxSites []*ast.Node,
 	fragmentSites []*ast.Node,
 ) map[*ast.Node]bool {
-	if len(jsxSites) == 0 && len(fragmentSites) == 0 {
-		return nil
-	}
-	jsx := jsxruntime.JSXRuntimeFor(ctx)
-	if jsx.Automatic {
-		return nil
-	}
-	factory, fragment := jsx.Factory, jsx.Fragment
-	if fragment == factory {
-		fragment = ""
-	}
-	needFactory, needFragment := false, false
-	for _, imports := range orderedSources {
-		for _, report := range imports.reports {
-			for _, specifier := range report.typeSpecifiers {
-				name := specifier.name.Text()
-				if factory != "" && name == factory {
-					needFactory = true
-				}
-				if fragment != "" && name == fragment {
-					needFragment = true
-				}
-			}
-		}
-	}
-	if !needFactory && !needFragment {
-		return nil
-	}
-
 	manager := scopeanalysis.Declarations(ctx)
 	var used map[*ast.Node]bool
 	mark := func(sites []*ast.Node, name string) {
@@ -409,10 +415,10 @@ func resolveImplicitJSXImportIDs(
 			}
 		}
 	}
-	if needFactory {
+	if len(jsxSites) > 0 {
 		mark(jsxSites, factory)
 	}
-	if needFragment {
+	if len(fragmentSites) > 0 {
 		mark(fragmentSites, fragment)
 	}
 	return used

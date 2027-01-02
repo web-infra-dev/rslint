@@ -40,11 +40,18 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	opts := parseOptions(options)
 	sourceFile := ctx.SourceFile
 	text := sourceFile.Text()
+	isolatedDeclarationsChecked := false
 	isolatedDeclarations := false
-	if program := lintprogram.FromContext(&ctx); program != nil {
-		if compilerOptions := program.Options(); compilerOptions != nil {
-			isolatedDeclarations = compilerOptions.IsolatedDeclarations.IsTrue()
+	isIsolatedDeclarations := func() bool {
+		if !isolatedDeclarationsChecked {
+			isolatedDeclarationsChecked = true
+			if program := lintprogram.FromContext(&ctx); program != nil {
+				if compilerOptions := program.Options(); compilerOptions != nil {
+					isolatedDeclarations = compilerOptions.IsolatedDeclarations.IsTrue()
+				}
+			}
 		}
+		return isolatedDeclarations
 	}
 
 	checkNode := func(node, name, typeAnnotation, initializer *ast.Node) {
@@ -106,7 +113,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			})
 			return
 		}
-		if isolatedDeclarations || typeRef == nil || typeRef.TypeArguments == nil || newExpr.TypeArguments != nil {
+		if typeRef == nil || typeRef.TypeArguments == nil || newExpr.TypeArguments != nil || isIsolatedDeclarations() {
 			return
 		}
 		ctx.ReportRangeWithDeferredFixes(reportRange, rule.RuleMessage{

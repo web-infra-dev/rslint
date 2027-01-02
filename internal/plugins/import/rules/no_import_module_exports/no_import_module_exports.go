@@ -42,20 +42,8 @@ var NoImportModuleExportsRule = rule.Rule{
 	Name:   "import/no-import-module-exports",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "module", "exports") {
-			return nil
-		}
-		fileName := tspath.NormalizePath(ctx.SourceFile.FileName().AsString())
-		if p := program.FromContext(&ctx); p != nil {
-			fileName = tspath.ResolvePath(p.CurrentDirectory(), fileName)
-		}
-		exceptions := getExceptions(ctx, options)
-		for i := range exceptions {
-			if exceptions[i].Match(fileName) {
-				return nil
-			}
-		}
-		if packageEntryPoint(ctx) == fileName {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "import") ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "module", "exports") {
 			return nil
 		}
 
@@ -89,7 +77,20 @@ var NoImportModuleExportsRule = rule.Rule{
 			ast.KindPropertyAccessExpression: checkMember,
 			ast.KindElementAccessExpression:  checkMember,
 			rule.ListenerOnExit(ast.KindEndOfFile): func(_ *ast.Node) {
-				if !hasCommonJSExport {
+				if !hasCommonJSExport || len(importDeclarations) == 0 {
+					return
+				}
+				fileName := tspath.NormalizePath(ruleCtx.SourceFile.FileName().AsString())
+				if p := program.FromContext(&ruleCtx); p != nil {
+					fileName = tspath.ResolvePath(p.CurrentDirectory(), fileName)
+				}
+				exceptions := getExceptions(ruleCtx, options)
+				for i := range exceptions {
+					if exceptions[i].Match(fileName) {
+						return
+					}
+				}
+				if packageEntryPoint(ruleCtx) == fileName {
 					return
 				}
 				for _, declaration := range importDeclarations {

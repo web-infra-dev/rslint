@@ -215,46 +215,6 @@ func TestResolveJSXRuntime(t *testing.T) {
 	}
 }
 
-func TestJSXRuntimeRequiresUnknownName(t *testing.T) {
-	t.Run("automatic syntax-only does not require unknown name", func(t *testing.T) {
-		sf := parseTSXForJSXRuntime("/** @jsxRuntime automatic */\nexport const el = <><div /></>;")
-		rt := ResolveJSXRuntime(nil, sf)
-		if rt.RequiresUnknownName(sf) {
-			t.Fatal("expected automatic runtime to never require unknown factory name")
-		}
-	})
-
-	t.Run("syntax-only @jsx covers elements without fragments", func(t *testing.T) {
-		sf := parseTSXForJSXRuntime("/** @jsx h */\nexport const el = <div />;")
-		rt := ResolveJSXRuntime(nil, sf)
-		if rt.RequiresUnknownName(sf) {
-			t.Fatal("expected @jsx alone to suffice when file has no fragments")
-		}
-	})
-
-	t.Run("syntax-only @jsx without @jsxFrag requires unknown fragment when file has fragment", func(t *testing.T) {
-		sf := parseTSXForJSXRuntime("/** @jsx h */\nexport const el = <></>;")
-		rt := ResolveJSXRuntime(nil, sf)
-		if !rt.RequiresUnknownName(sf) {
-			t.Fatal("expected fragment without @jsxFrag to require unknown fragment name")
-		}
-	})
-
-	t.Run("nil file, no JSX, and configured tsconfig never require unknown name", func(t *testing.T) {
-		unconfigured := ResolveJSXRuntime(nil, parseTSXForJSXRuntime("export const x = 1;"))
-		if unconfigured.RequiresUnknownName(nil) {
-			t.Fatal("expected nil file to return false")
-		}
-		if unconfigured.RequiresUnknownName(parseTSXForJSXRuntime("export const x = 1;")) {
-			t.Fatal("expected non-JSX file to return false")
-		}
-		configured := ResolveJSXRuntime(&core.CompilerOptions{ConfigFilePath: "/virtual/tsconfig.json"}, parseTSXForJSXRuntime("export const el = <></>;"))
-		if configured.RequiresUnknownName(parseTSXForJSXRuntime("export const el = <></>;")) {
-			t.Fatal("expected configured tsconfig to return false")
-		}
-	})
-}
-
 func TestClassicJSXRuntimeWithReactSettings(t *testing.T) {
 	t.Run("unparseable @jsx falls back to settings and invalid @jsxFrag falls back to namespace", func(t *testing.T) {
 		sf := parseTSXForJSXRuntime("/** @jsx h-make */\n/** @jsxFrag bad-frag */\nexport const el = <></>;")

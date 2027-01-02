@@ -570,6 +570,7 @@ type importClassifier struct {
 	ctx                   rule.RuleContext
 	settings              *import_utils.ModuleSettings
 	resolver              *import_utils.ImportResolver
+	programChecked        bool
 	canResolve            bool
 	explicitResolver      bool
 	reportedResolverError bool
@@ -579,17 +580,23 @@ type importClassifier struct {
 }
 
 func newImportClassifier(ctx rule.RuleContext) *importClassifier {
-	classifier := &importClassifier{
+	return &importClassifier{
 		ctx:              ctx,
 		settings:         import_utils.SettingsFor(ctx),
 		explicitResolver: import_utils.HasExplicitResolverSettings(ctx.Settings),
 		caseSensitive:    true,
 	}
-	if sourceProgram := program.FromContext(&ctx); sourceProgram != nil && sourceProgram.IsValid() && sourceProgram.FS() != nil {
-		classifier.caseSensitive = sourceProgram.FS().CaseSensitivity().IsCaseSensitive()
-		classifier.canResolve = ctx.SourceFile != nil && sourceProgram.OwnsSourceFile(ctx.SourceFile)
+}
+
+func (classifier *importClassifier) ensureProgram() {
+	if classifier.programChecked {
+		return
 	}
-	return classifier
+	classifier.programChecked = true
+	if sourceProgram := program.FromContext(&classifier.ctx); sourceProgram != nil && sourceProgram.IsValid() && sourceProgram.FS() != nil {
+		classifier.caseSensitive = sourceProgram.FS().CaseSensitivity().IsCaseSensitive()
+		classifier.canResolve = classifier.ctx.SourceFile != nil && sourceProgram.OwnsSourceFile(classifier.ctx.SourceFile)
+	}
 }
 
 // classify maps one written specifier to import/order's public group names.
@@ -626,6 +633,7 @@ func (classifier *importClassifier) classify(name string, specifier *ast.Node) s
 		return relativeType
 	}
 	packagePath := classifier.contextPackagePath()
+	classifier.ensureProgram()
 	if classifier.settings.IsExternalPathFromPackage(packagePath, resolvedPath, classifier.caseSensitive) {
 		return "external"
 	}
@@ -652,7 +660,11 @@ func (classifier *importClassifier) classify(name string, specifier *ast.Node) s
 }
 
 func (classifier *importClassifier) resolve(name string, specifier *ast.Node) string {
-	if !classifier.canResolve || specifier == nil || classifier.settings.IsConfiguredCoreModule(name) {
+	if specifier == nil || classifier.settings.IsConfiguredCoreModule(name) {
+		return ""
+	}
+	classifier.ensureProgram()
+	if !classifier.canResolve {
 		return ""
 	}
 	source := modules.SourceFromSpecifier(specifier)
@@ -709,7 +721,11 @@ func (classifier *importClassifier) externalResolutionCacheKey(sourceProgram *pr
 }
 
 func (classifier *importClassifier) resolveWithFS(fsys vfs.FS, name string, specifier *ast.Node) string {
-	if !classifier.canResolve || specifier == nil || classifier.settings.IsConfiguredCoreModule(name) {
+	if specifier == nil || classifier.settings.IsConfiguredCoreModule(name) {
+		return ""
+	}
+	classifier.ensureProgram()
+	if !classifier.canResolve {
 		return ""
 	}
 	source := modules.SourceFromSpecifier(specifier)

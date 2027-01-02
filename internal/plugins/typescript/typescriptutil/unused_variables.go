@@ -3,10 +3,8 @@ package typescriptutil
 import (
 	"cmp"
 	"slices"
-	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
@@ -109,7 +107,7 @@ func UnusedVariables(ctx rule.RuleContext) *UnusedVariablesIndex {
 	return rule.CachedByFile(ctx, unusedVariablesKey{}, func() *UnusedVariablesIndex {
 		manager := scopeanalysis.Get(ctx, scope.Options{CollectReferences: true})
 		collected := CollectBaseUnusedVariables(manager, nil)
-		if ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX {
+		if utils.SourceFileMayHaveJSXInContext(ctx) {
 			if jsx := jsxruntime.JSXRuntimeFor(ctx); !jsx.Automatic {
 				markClassicJSXFactoryUses(ctx, manager, collected, jsx, true, nil, nil)
 			}
@@ -319,7 +317,7 @@ func markClassicJSXFactoryUses(
 	hasTrackableUnresolved func(name string) bool,
 	markUnresolved func(name string),
 ) {
-	if !sourceFileMayContainJSX(ctx.SourceFile) {
+	if !utils.SourceFileMayHaveJSXInContext(ctx) {
 		return
 	}
 	factoryName, fragmentName := jsx.Factory, jsx.Fragment
@@ -418,14 +416,6 @@ func markClassicJSXFactoryUses(
 		return node.ForEachChild(visit)
 	}
 	ctx.SourceFile.AsNode().ForEachChild(visit)
-}
-
-// sourceFileMayContainJSX reports whether sf can contain any JSX element or
-// fragment without triggering tsgo's lazy SubtreeFacts AST walk. Every JSX
-// element or fragment requires a '<' byte (including inside erasable
-// TypeScript syntax), so a byte scan is both O(n) SIMD-fast and sound.
-func sourceFileMayContainJSX(sf *ast.SourceFile) bool {
-	return sf != nil && strings.IndexByte(sf.Text(), '<') >= 0
 }
 
 // SortClassifiedReferences orders classified references by AST position.

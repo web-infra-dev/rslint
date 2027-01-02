@@ -35,6 +35,21 @@ var supportRanges = func() map[string]npmsemver.Range {
 	return ranges
 }()
 
+var allESBuiltinPreFilter = func() []string {
+	roots := make(map[string]struct{}, len(builtins))
+	for _, builtin := range builtins {
+		root, _, _ := strings.Cut(builtin.name, ".")
+		roots[root] = struct{}{}
+	}
+	for _, g := range referencetracker.GlobalObjectNames {
+		delete(roots, g)
+	}
+	preFilter := make([]string, 0, len(referencetracker.GlobalObjectNames)+len(roots))
+	preFilter = append(preFilter, referencetracker.GlobalObjectNames[:]...)
+	preFilter = append(preFilter, slices.Sorted(maps.Keys(roots))...)
+	return preFilter
+}()
+
 type esBuiltinInfo struct {
 	name  string
 	since string
@@ -124,19 +139,27 @@ var ESBuiltinsRule = rule.Rule{
 			opts, _ = options[0].(map[string]any)
 		}
 		ignores, _ := opts["ignores"].([]any)
-		return rule.RuleListeners{rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
-			version := nodeutil.ConfiguredNodeVersion(ctx, opts)
-			compiled := getCompiledESBuiltins(version, ignores)
-			if compiled.globals == nil || !nodeutil.MayHaveAnyDeclaredGlobal(ctx, compiled.preFilter) {
-				return
+		version, hasExplicit := nodeutil.ExplicitNodeVersion(ctx, opts)
+		if !hasExplicit {
+			if !nodeutil.MayHaveAnyDeclaredGlobal(ctx, allESBuiltinPreFilter) {
+				return nil
 			}
-			versionRaw := version.Raw()
+			version = nodeutil.ConfiguredNodeVersion(ctx, opts)
+		}
+		compiled := getCompiledESBuiltins(version, ignores)
+		if compiled.globals == nil || !nodeutil.MayHaveAnyDeclaredGlobal(ctx, compiled.preFilter) {
+			return nil
+		}
+		// Copy after early exits so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		versionRaw := version.Raw()
+		return rule.RuleListeners{rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 			type diagnostic struct {
 				node    *ast.Node
 				message rule.RuleMessage
 			}
 			var diagnostics []diagnostic
-			referencetracker.NewSpecTracker(referencetracker.New(ctx), func(ev referencetracker.Event[*esBuiltinInfo]) {
+			referencetracker.NewSpecTracker(referencetracker.New(ruleCtx), func(ev referencetracker.Event[*esBuiltinInfo]) {
 				info := ev.Value
 				// JSDoc type nodes are comments to the upstream JavaScript parser.
 				if info == nil || utils.IsJSDocSyntaxNode(ev.Node) {
@@ -153,7 +176,7 @@ var ESBuiltinsRule = rule.Rule{
 				return cmp.Or(cmp.Compare(a.node.Pos(), b.node.Pos()), cmp.Compare(a.node.End(), b.node.End()))
 			})
 			for _, diagnostic := range diagnostics {
-				ctx.ReportNode(diagnostic.node, diagnostic.message)
+				ruleCtx.ReportNode(diagnostic.node, diagnostic.message)
 			}
 		}}
 	},

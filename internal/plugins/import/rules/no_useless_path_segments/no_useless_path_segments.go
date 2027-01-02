@@ -10,7 +10,6 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
-	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -43,20 +42,36 @@ var (
 	defaultIndexPattern   = esregexp.MustCompile(indexPatternSource(defaultFileExtensions), "")
 )
 
-type indexPatternKey string
+type indexPatternEnvKey struct{}
+
+type compiledIndexMatcher struct {
+	extensions []string
+	pattern    *esregexp.RegExp
+}
+
+func compileIndexMatcher(settings map[string]any) compiledIndexMatcher {
+	if settings["import/extensions"] == nil && settings["import/parsers"] == nil {
+		return compiledIndexMatcher{extensions: defaultFileExtensions, pattern: defaultIndexPattern}
+	}
+	extensions := import_utils.FileExtensions(settings)
+	extensions = extensions[:len(extensions):len(extensions)]
+	// Match the upstream pattern, including settings-authored regex syntax.
+	re, _ := esregexp.Compile(indexPatternSource(extensions), "")
+	return compiledIndexMatcher{extensions: extensions, pattern: re}
+}
 
 func indexMatcherForSettings(ctx rule.RuleContext) ([]string, *esregexp.RegExp) {
 	if ctx.Settings["import/extensions"] == nil && ctx.Settings["import/parsers"] == nil {
 		return defaultFileExtensions, defaultIndexPattern
 	}
-	extensions := import_utils.FileExtensions(ctx.Settings)
-	key := indexPatternKey(import_utils.EncodeStringSliceKey(extensions))
-	pattern := program.CachedByProgram(ctx, key, func() *esregexp.RegExp {
-		// Match the upstream pattern, including settings-authored regex syntax.
-		re, _ := esregexp.Compile(indexPatternSource(extensions), "")
-		return re
-	})
-	return extensions, pattern
+	if env := ctx.Environment(); env != nil && env.Settings != nil {
+		entry := rule.CachedByEnvironment(ctx, indexPatternEnvKey{}, func() compiledIndexMatcher {
+			return compileIndexMatcher(env.Settings)
+		})
+		return entry.extensions, entry.pattern
+	}
+	entry := compileIndexMatcher(ctx.Settings)
+	return entry.extensions, entry.pattern
 }
 
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-useless-path-segments.js

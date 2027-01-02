@@ -17,8 +17,3 @@ const (
 func NormalizeGlobalAccess(value any) (access GlobalAccess, ok bool) {
 	return rule.NormalizeGlobalAccess(value)
 }
-
-// NormalizeInlineGlobalAccess forwards to [rule.NormalizeInlineGlobalAccess].
-func NormalizeInlineGlobalAccess(setting string, hasSetting bool) (access GlobalAccess, ok bool) {
-	return rule.NormalizeInlineGlobalAccess(setting, hasSetting)
-}

@@ -463,8 +463,11 @@ func isDefaultLibCollectionOwner(owner *ast.Symbol) bool {
 // without runtime constructors (ArrayLike, ReadonlySetLike, CSSNumericType),
 // mapped/anonymous types (Pick<Set<number>, "size">), and any/unknown.
 func isKnownCollectionForProperty(ctx rule.RuleContext, receiver *ast.Node, property string) bool {
+	if ctx.TypeChecker == nil || receiver == nil {
+		return false
+	}
 	prog := lintprogram.FromContext(&ctx)
-	if ctx.TypeChecker == nil || prog == nil || receiver == nil {
+	if prog == nil {
 		return false
 	}
 	t := ctx.TypeChecker.GetTypeAtLocation(receiver)

@@ -23,13 +23,8 @@ var NoExtraneousRequireRule = rule.Rule{
 		if !nodeutil.MayHaveRequireInContext(ctx) {
 			return nil
 		}
-		p := program.FromContext(&ctx)
 		fileName := ctx.SourceFile.FileName().AsString()
-		if p == nil || fileName == "<input>" {
-			return nil
-		}
-		pkg := packagejson.FindNearestValid(p, fileName)
-		if pkg == nil {
+		if fileName == "<input>" {
 			return nil
 		}
 		var opts map[string]any
@@ -40,7 +35,10 @@ var NoExtraneousRequireRule = rule.Rule{
 		ruleCtx := ctx
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
-				allowed := nodeutil.StringListSetting("allowModules", opts, ruleCtx.Settings)
+				var p *program.Program
+				var pkg *packagejson.Package
+				var allowed []string
+				pkgChecked := false
 				var resolution *moduleresolver.PreparedOptions
 				targets := map[string]string{}
 				for _, target := range nodeutil.CollectRequireTargets(ruleCtx) {
@@ -49,8 +47,23 @@ var NoExtraneousRequireRule = rule.Rule{
 					if !found {
 						var resource string
 						name, resource = nodeutil.ImportModuleName(specifier)
-						if name != "" && (nodeutil.AllowsDependency(p, pkg, name) || slices.Contains(allowed, name) || nodeutil.HasTypeScriptAlias(p, fileName, resource)) {
-							name = ""
+						if name != "" {
+							if !pkgChecked {
+								pkgChecked = true
+								p = program.FromContext(&ruleCtx)
+								if p != nil {
+									pkg = packagejson.FindNearestValid(p, fileName)
+								}
+								if pkg != nil {
+									allowed = nodeutil.StringListSetting("allowModules", opts, ruleCtx.Settings)
+								}
+							}
+							if p == nil || pkg == nil {
+								return
+							}
+							if nodeutil.AllowsDependency(p, pkg, name) || slices.Contains(allowed, name) || nodeutil.HasTypeScriptAlias(p, fileName, resource) {
+								name = ""
+							}
 						}
 						if name != "" {
 							if resolution == nil {

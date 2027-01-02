@@ -1070,12 +1070,7 @@ func (r *nameReplacements) replacementForIdentifier(node *ast.Node, replacement 
 }
 
 func (r *nameReplacements) rangeContainsComment(textRange core.TextRange) bool {
-	comments := r.ctx.Comments.All()
-	index := sort.Search(len(comments), func(index int) bool {
-		return comments[index].End() > textRange.Pos()
-	})
-	for ; index < len(comments) && comments[index].Pos() < textRange.End(); index++ {
-		comment := comments[index]
+	for _, comment := range r.ctx.Comments.InRange(textRange.Pos(), textRange.End()) {
 		if comment.Pos() >= textRange.Pos() && comment.End() <= textRange.End() {
 			return true
 		}

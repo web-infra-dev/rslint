@@ -56,9 +56,9 @@ type packageNodeVersion struct {
 	ok      bool
 }
 
-// ConfiguredNodeVersion follows options, settings.n, settings.node, package
-// engines.node, devEngines.runtime, then the upstream >=16.0.0 fallback.
-func ConfiguredNodeVersion(ctx rule.RuleContext, options map[string]any) npmsemver.Range {
+// ExplicitNodeVersion returns the configured Node version from rule options,
+// settings.n, or settings.node without observing Program or reading package.json.
+func ExplicitNodeVersion(ctx rule.RuleContext, options map[string]any) (npmsemver.Range, bool) {
 	var candidates [3]any
 	candidates[0] = options["version"]
 	if n, ok := ctx.Settings["n"].(map[string]any); ok {
@@ -76,8 +76,17 @@ func ConfiguredNodeVersion(ctx rule.RuleContext, options map[string]any) npmsemv
 			text = ecmascript.JSONValueToString(raw)
 		}
 		if version, ok := parseCachedNodeVersion(text); ok {
-			return version
+			return version, true
 		}
+	}
+	return npmsemver.Range{}, false
+}
+
+// ConfiguredNodeVersion follows options, settings.n, settings.node, package
+// engines.node, devEngines.runtime, then the upstream >=16.0.0 fallback.
+func ConfiguredNodeVersion(ctx rule.RuleContext, options map[string]any) npmsemver.Range {
+	if version, ok := ExplicitNodeVersion(ctx, options); ok {
+		return version
 	}
 	if p := program.FromContext(&ctx); p != nil {
 		if pkg := packagejson.FindNearestValid(p, ctx.SourceFile.FileName().AsString()); pkg != nil {

@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // Message Builder
@@ -33,15 +34,13 @@ var allDeprecations = []deprecation{
 	{"jest.genMockFromModule", "jest.createMockFromModule", 26},
 }
 
-func deprecatedFunctions(jestVersion int) map[string]string {
-	m := make(map[string]string)
+var allDeprecationsByName = func() map[string]deprecation {
+	m := make(map[string]deprecation, len(allDeprecations))
 	for _, d := range allDeprecations {
-		if jestVersion >= d.minJestMajor {
-			m[d.deprecated] = d.replacement
-		}
+		m[d.deprecated] = d
 	}
 	return m
-}
+}()
 
 // bracketStyleCalleeReplacement rewrites a dotted replacement callee for call sites that
 // used a string-literal property (e.g. jest['resetModules'] vs jest.resetModules).
@@ -66,11 +65,19 @@ var NoDeprecatedFunctionsRule = rule.Rule{
 	Name:   "jest/no-deprecated-functions",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		depMap := deprecatedFunctions(utils.JestVersionMajor(utils.GetJestVersion(ctx)))
-		if len(depMap) == 0 {
+		if !internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, "jest", "require") {
 			return nil
 		}
 		ruleCtx := ctx
+		jestVersionLoaded := false
+		jestMajor := 0
+		getJestMajor := func() int {
+			if !jestVersionLoaded {
+				jestVersionLoaded = true
+				jestMajor = utils.JestVersionMajor(utils.GetJestVersion(ruleCtx))
+			}
+			return jestMajor
+		}
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -101,10 +108,11 @@ var NoDeprecatedFunctionsRule = rule.Rule{
 				}
 
 				chain := utils.JoinJestFnMemberEntries(entries)
-				replacement, ok := depMap[chain]
-				if !ok {
+				dep, ok := allDeprecationsByName[chain]
+				if !ok || getJestMajor() < dep.minJestMajor {
 					return
 				}
+				replacement := dep.replacement
 
 				ruleCtx.ReportNodeWithDeferredFixes(
 					callee,

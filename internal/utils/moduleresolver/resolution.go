@@ -87,20 +87,6 @@ type Result struct {
 // target file does not exist on disk.
 func (r Result) MissingExport() bool { return r.missingExport }
 
-// ResolveModule resolves a runtime package through this generation's FS.
-// It does not load the result into the Program or fall back to @types packages.
-func ResolveModule(p *program.Program, name, containingFile string, options Options) string {
-	resolved, _ := ResolveModuleWithError(p, name, containingFile, options)
-	return resolved
-}
-
-// ResolveModuleWithError also preserves the resolution failure for missing
-// module diagnostics. Package traversal and exports selection still use tsgo.
-func ResolveModuleWithError(p *program.Program, name, containingFile string, options Options) (string, string) {
-	result := Resolve(p, name, containingFile, options)
-	return result.Path, result.Error
-}
-
 // Resolve caches runtime lookup within the immutable Program generation.
 // It neither loads source files nor consults plugin settings.
 func Resolve(p *program.Program, name, containingFile string, options Options) Result {

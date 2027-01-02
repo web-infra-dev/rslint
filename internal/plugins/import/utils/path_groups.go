@@ -88,12 +88,6 @@ func pathGroupOptions(raw any) minimatch3.Options {
 	return options
 }
 
-// NewPathGroupMatcher shares import/order and import/extensions' minimatch
-// options. An omitted options object disables comments; an explicit {} does not.
-func NewPathGroupMatcher(pattern string, raw any) *minimatch3.Matcher {
-	return minimatch3.New(pattern, pathGroupOptions(raw))
-}
-
 // CompilePathGroupGlob compiles a pathGroups/pathGroupOverrides glob respecting
 // the option-cache admission cap.
 func CompilePathGroupGlob(pattern string, raw any) CompiledGlob {

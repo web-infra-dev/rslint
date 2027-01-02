@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -172,11 +173,11 @@ func TestResolveModuleGenerationAndOptions(t *testing.T) {
 		{"conditional", moduleresolver.Options{Conditions: []string{}}, ""},
 		{"conditional", moduleresolver.Options{Conditions: []string{"types"}}, "/node-runtime/node_modules/conditional/index.d.ts"},
 	} {
-		if got := moduleresolver.ResolveModule(p, test.name, "/node-runtime/input.js", test.options); got != test.want {
-			t.Errorf("moduleresolver.ResolveModule(%s, %#v) = %q, want %q", test.name, test.options, got, test.want)
+		want := moduleresolver.Resolve(p, test.name, "/node-runtime/input.js", test.options)
+		if want.Path != test.want {
+			t.Errorf("moduleresolver.Resolve(%s, %#v).Path = %q, want %q", test.name, test.options, want.Path, test.want)
 		}
 		got := moduleresolver.PrepareOptions(test.options).Resolve(preparedProgram, test.name, "/node-runtime/input.js")
-		want := moduleresolver.Resolve(p, test.name, "/node-runtime/input.js", test.options)
 		if got != want {
 			t.Errorf("prepared resolution (%s, %#v) = %+v, want %+v", test.name, test.options, got, want)
 		}
@@ -185,7 +186,7 @@ func TestResolveModuleGenerationAndOptions(t *testing.T) {
 	var group sync.WaitGroup
 	for range 8 {
 		group.Go(func() {
-			if got := moduleresolver.ResolveModule(p, "pkg", "/node-runtime/input.js", moduleresolver.Options{}); got != "/node-runtime/node_modules/pkg/index.js" {
+			if got := moduleresolver.Resolve(p, "pkg", "/node-runtime/input.js", moduleresolver.Options{}).Path; got != "/node-runtime/node_modules/pkg/index.js" {
 				t.Errorf("concurrent cached resolution = %q", got)
 			}
 			if got := prepared.Resolve(preparedProgram, "pkg", "/node-runtime/input.js"); got.Path != "/node-runtime/node_modules/pkg/index.js" {
@@ -195,13 +196,13 @@ func TestResolveModuleGenerationAndOptions(t *testing.T) {
 	}
 	group.Wait()
 	files["/node-runtime/node_modules/new-package/index.js"] = "export default 1;"
-	if got := moduleresolver.ResolveModule(p, "new-package", "/node-runtime/input.js", moduleresolver.Options{}); got != "" {
+	if got := moduleresolver.Resolve(p, "new-package", "/node-runtime/input.js", moduleresolver.Options{}).Path; got != "" {
 		t.Errorf("previous generation saw a new file: %q", got)
 	}
-	if got := moduleresolver.ResolveModule(create(), "new-package", "/node-runtime/input.js", moduleresolver.Options{}); got != "/node-runtime/node_modules/new-package/index.js" {
+	if got := moduleresolver.Resolve(create(), "new-package", "/node-runtime/input.js", moduleresolver.Options{}).Path; got != "/node-runtime/node_modules/new-package/index.js" {
 		t.Errorf("new generation did not resolve the new file: %q", got)
 	}
-	if got := moduleresolver.ResolveModule(nil, "pkg", "/input.js", moduleresolver.Options{}); got != "" {
+	if got := moduleresolver.Resolve(nil, "pkg", "/input.js", moduleresolver.Options{}).Path; got != "" {
 		t.Errorf("invalid Program resolved %q", got)
 	}
 	t.Run("Node export URL suffixes", func(t *testing.T) {
@@ -229,16 +230,16 @@ func TestResolveModuleGenerationAndOptions(t *testing.T) {
 		want := osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(target, "lib/index.js"))).AsString()
 
 		options := moduleresolver.Options{Modules: []string{"node_modules/custom"}, Aliases: []moduleresolver.Alias{{Name: "virtual", Targets: []string{"linked"}}}}
-		if got := moduleresolver.ResolveModule(p, "virtual", fileName, options); got != want {
+		if got := moduleresolver.Resolve(p, "virtual", fileName, options).Path; got != want {
 			t.Errorf("alias symlink = %q, want %q", got, want)
 		}
 		replacement := tspath.ResolvePath(root, "node_modules/pkg/index.js")
 		options.Aliases = []moduleresolver.Alias{{Name: tspath.ResolvePath(root, "node_modules/custom/linked/lib/index.js"), Targets: []string{replacement}}}
-		if got := moduleresolver.ResolveModule(p, "linked", fileName, options); got != osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(replacement)).AsString() {
+		if got := moduleresolver.Resolve(p, "linked", fileName, options).Path; got != osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(replacement)).AsString() {
 			t.Errorf("alias before symlink resolution = %q", got)
 		}
 
-		if got := moduleresolver.ResolveModule(p, "linked", fileName, moduleresolver.Options{Modules: []string{"node_modules/custom"}}); got != want {
+		if got := moduleresolver.Resolve(p, "linked", fileName, moduleresolver.Options{Modules: []string{"node_modules/custom"}}).Path; got != want {
 			t.Errorf("symlinked directory export = %q, want %q", got, want)
 		}
 	})
@@ -442,7 +443,7 @@ func TestResolverOverrides(t *testing.T) {
 			if root != "/alias-project" {
 				var options moduleresolver.Options
 				applyResolverConfig(&options, config(map[string]any{"native": strings.ReplaceAll(local, "/", `\`)}))
-				if got := moduleresolver.ResolveModule(p, "native", fileName, options); got != local {
+				if got := moduleresolver.Resolve(p, "native", fileName, options).Path; got != local {
 					t.Errorf("native path = %q, want %q", got, local)
 				}
 			}
@@ -465,7 +466,7 @@ func TestResolverOverrides(t *testing.T) {
 				if got := PreparedRequireFilePath(p, query.request, fileName, moduleresolver.PrepareOptions(options)); got != filepath.FromSlash(local)+query.suffix {
 					t.Errorf("alias query = %q", got)
 				}
-				if got := moduleresolver.ResolveModule(p, query.request, fileName, options); got != local {
+				if got := moduleresolver.Resolve(p, query.request, fileName, options).Path; got != local {
 					t.Errorf("filesystem path includes a query: %q", got)
 				}
 			}
@@ -723,12 +724,12 @@ func TestResolverEntryFields(t *testing.T) {
 					} else if tc.name == "aliasFields-backslash-subdir" {
 						want, missing = "", true
 					}
-					got, resolveError := moduleresolver.ResolveModuleWithError(p, strings.ReplaceAll(tc.request, "@ROOT@", root), tspath.ResolvePath(root, tc.file), options)
+					res := moduleresolver.Resolve(p, strings.ReplaceAll(tc.request, "@ROOT@", root), tspath.ResolvePath(root, tc.file), options)
 					if want != "" {
 						want = tspath.ResolvePath(root, want)
 					}
-					if got != want || (resolveError != "") != missing {
-						t.Errorf("moduleresolver.ResolveModule(%q, %s) = (%q, %q), want (%q, missing=%v)", tc.request, tc.config, got, resolveError, want, missing)
+					if res.Path != want || (res.Error != "") != missing {
+						t.Errorf("moduleresolver.Resolve(%q, %s) = (%q, %q), want (%q, missing=%v)", tc.request, tc.config, res.Path, res.Error, want, missing)
 					}
 				})
 			}
@@ -763,7 +764,7 @@ func TestResolverEntryFields(t *testing.T) {
 			t.Run("package context and resource suffix", func(t *testing.T) {
 				options := moduleresolver.Options{Paths: []string{tspath.ResolvePath(root, "search")}, AliasFields: [][]string{{"browser"}}}
 				fileName := tspath.ResolvePath(root, "input.js")
-				if got := moduleresolver.ResolveModule(p, "lookup", fileName, options); got != tspath.ResolvePath(root, "search/lookup.js") {
+				if got := moduleresolver.Resolve(p, "lookup", fileName, options).Path; got != tspath.ResolvePath(root, "search/lookup.js") {
 					t.Errorf("resolvePaths package alias = %q", got)
 				}
 				// Ignored targets and builtins do not prevent a later lookup
@@ -773,7 +774,7 @@ func TestResolverEntryFields(t *testing.T) {
 					if request == "ignored-file" {
 						want = "node_modules/ignored-file/index.js"
 					}
-					if got := moduleresolver.ResolveModule(p, request, fileName, options); got != tspath.ResolvePath(root, want) {
+					if got := moduleresolver.Resolve(p, request, fileName, options).Path; got != tspath.ResolvePath(root, want) {
 						t.Errorf("resolvePaths after ignored %q = %q", request, got)
 					}
 				}
@@ -781,7 +782,7 @@ func TestResolverEntryFields(t *testing.T) {
 				// Each resolvePaths directory is an independent lookup, even if
 				// an earlier directory contains a package with cyclic entries.
 				fallback := moduleresolver.Options{Paths: options.Paths, MainFields: []moduleresolver.MainField{{Name: []string{"main"}, ForceRelative: true}}}
-				if got := moduleresolver.ResolveModule(p, "fallback-pkg", fileName, fallback); got != tspath.ResolvePath(root, "node_modules/fallback-pkg/index.js") {
+				if got := moduleresolver.Resolve(p, "fallback-pkg", fileName, fallback).Path; got != tspath.ResolvePath(root, "node_modules/fallback-pkg/index.js") {
 					t.Errorf("resolvePaths after cyclic entry = %q", got)
 				}
 
@@ -822,14 +823,14 @@ func TestResolverEntryFieldSymlinks(t *testing.T) {
 		var options moduleresolver.Options
 		applyResolverConfig(&options, tc.config)
 		want := osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, tc.want))).AsString()
-		if got, err := moduleresolver.ResolveModuleWithError(p, tc.request, fileName, options); got != want || err != "" {
-			t.Errorf("symlink %q (%v) = %q, %s; want %q", tc.request, tc.config, got, err, want)
+		if res := moduleresolver.Resolve(p, tc.request, fileName, options); res.Path != want || res.Error != "" {
+			t.Errorf("symlink %q (%v) = %q, %s; want %q", tc.request, tc.config, res.Path, res.Error, want)
 		}
 	}
 	if !osvfs.FS().CaseSensitivity().IsCaseSensitive() {
 		options := moduleresolver.Options{MainFields: []moduleresolver.MainField{{Name: []string{"module"}, ForceRelative: true}}}
 		want := osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "main/module.js"))).AsString()
-		if got := moduleresolver.ResolveModule(p, "./MAIN", fileName, options); tspath.CaseInsensitive.Canonicalize(got) != tspath.CaseInsensitive.Canonicalize(want) {
+		if got := moduleresolver.Resolve(p, "./MAIN", fileName, options).Path; tspath.CaseInsensitive.Canonicalize(got) != tspath.CaseInsensitive.Canonicalize(want) {
 			t.Errorf("case-insensitive package entry = %q, want %q", got, want)
 		}
 	}
@@ -1136,5 +1137,59 @@ func TestImportResolutionOptionsPreparedCachingAndSkipRealpath(t *testing.T) {
 	}
 	if !tracker.ObservedExternalFS() {
 		t.Fatal("warm prepared PreparedImportResolveError did not propagate ObservedExternalFS")
+	}
+
+	// A bound environment with nil Settings must not cache mutable ctx.Settings
+	// onto the environment, and an environment with non-nil Settings reads
+	// env.Settings rather than mutated ctx.Settings.
+	nilSettingsEnv := &rule.RuleEnvironment{}
+	mutableSettings := map[string]any{
+		"n": map[string]any{"tryExtensions": []any{".custom1"}},
+	}
+	ctxNilEnvSettings := program.BindContext(rule.RuleContext{
+		SourceFile: p.GetSourceFile(root + "/pkg-a/src/a1.ts"),
+		Settings:   mutableSettings,
+	}, p).WithFileCache(rule.NewFileCacheWithEnvironment(root, nilSettingsEnv))
+	firstMut := PreparedImportResolutionOptions(ctxNilEnvSettings, false, nil)
+	if !slices.Equal(firstMut.Extensions(), []string{".custom1"}) {
+		t.Fatalf("first mutable extensions = %v, want [.custom1]", firstMut.Extensions())
+	}
+	mutableSettings["n"] = map[string]any{"tryExtensions": []any{".custom2"}}
+	secondMut := PreparedImportResolutionOptions(ctxNilEnvSettings, false, nil)
+	if !slices.Equal(secondMut.Extensions(), []string{".custom2"}) {
+		t.Fatalf("second mutable extensions = %v, want [.custom2]", secondMut.Extensions())
+	}
+
+	envWithSettings := &rule.RuleEnvironment{
+		Settings: map[string]any{"n": map[string]any{"tryExtensions": []any{".env-only"}}},
+	}
+	ctxEnvSettings := program.BindContext(rule.RuleContext{
+		SourceFile: p.GetSourceFile(root + "/pkg-a/src/a1.ts"),
+		Settings:   map[string]any{"n": map[string]any{"tryExtensions": []any{".ignored-ctx"}}},
+	}, p).WithFileCache(rule.NewFileCacheWithEnvironment(root, envWithSettings))
+	fromEnv := PreparedImportResolutionOptions(ctxEnvSettings, false, nil)
+	if !slices.Equal(fromEnv.Extensions(), []string{".env-only"}) {
+		t.Fatalf("env.Settings extensions = %v, want [.env-only]", fromEnv.Extensions())
+	}
+
+	// Rebuilding with a new Program generation where tsconfig.json enables
+	// allowImportingTsExtensions must not serve stale PreparedOptions from env.
+	filesGen2 := maps.Clone(files)
+	filesGen2[root+"/pkg-a/tsconfig.json"] = `{"compilerOptions":{"allowImportingTsExtensions":true}}`
+	fsGen2 := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), filesGen2)
+	pGen2, err := program.NewFromRoots(program.RootOptions{
+		Host:            hostfs.CreateCompilerHost(root, fsGen2),
+		CompilerOptions: program.SourceOnlyCompilerOptions(),
+		RootFileNames:   []string{root + "/pkg-a/src/a1.ts"},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxGen2 := program.BindContext(rule.RuleContext{SourceFile: pGen2.GetSourceFile(root + "/pkg-a/src/a1.ts")}, pGen2).
+		WithFileCache(rule.NewFileCacheWithEnvironment(root, env))
+	prepGen2 := PreparedImportResolutionOptions(ctxGen2, false, nil)
+	if prepGen2 == prepA1 || !slices.Contains(prepGen2.Extensions(), ".ts") {
+		t.Fatalf("new Program generation returned stale PreparedOptions: same=%v exts=%v", prepGen2 == prepA1, prepGen2.Extensions())
 	}
 }

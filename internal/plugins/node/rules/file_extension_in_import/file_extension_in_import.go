@@ -94,8 +94,7 @@ var FileExtensionInImportRule = rule.Rule{
 	Name:   "node/file-extension-in-import",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		p := program.FromContext(&ctx)
-		if p == nil || ctx.SourceFile == nil || strings.HasPrefix(ctx.SourceFile.FileName().AsString(), "<") {
+		if ctx.SourceFile == nil || strings.HasPrefix(ctx.SourceFile.FileName().AsString(), "<") {
 			return nil
 		}
 		defaultStyle := "always"
@@ -106,9 +105,18 @@ var FileExtensionInImportRule = rule.Rule{
 		if len(options) > 1 {
 			overrides, _ = options[1].(map[string]any)
 		}
+		var p *program.Program
+		programChecked := false
 		var resolutions [2]*moduleresolver.PreparedOptions
 		return nodeutil.VisitImports(ctx, nodeutil.ImportVisitorOptions{}, func(source *ast.Node, name string, typeOnly bool) {
 			if !tspath.PathIsRelative(name) && !strings.HasPrefix(name, "/") && !strings.HasPrefix(name, `\`) {
+				return
+			}
+			if !programChecked {
+				programChecked = true
+				p = program.FromContext(&ctx)
+			}
+			if p == nil {
 				return
 			}
 			// VisitImports already removes loader suffixes. Resolve and check only

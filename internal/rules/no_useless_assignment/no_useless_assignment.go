@@ -134,8 +134,11 @@ func reportAssignmentsWithFastPath(ctx *rule.RuleContext, collector *assignments
 		}
 	}
 
-	jsx := jsxruntime.ClassicJSXRuntimeWithReactSettings(*ctx)
-	collector.collectClassicJSXFactoryReads(ctx, jsx)
+	var jsx jsxruntime.JSXRuntime
+	if utils.SourceFileMayHaveJSXInContext(*ctx) {
+		jsx = jsxruntime.ClassicJSXRuntimeWithReactSettings(*ctx)
+		collector.collectClassicJSXFactoryReads(ctx, jsx)
+	}
 	collector.collectRemainingReads(ctx)
 
 	var reports []*ast.Node
