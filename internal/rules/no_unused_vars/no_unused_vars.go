@@ -2218,8 +2218,19 @@ func collectLocalExportTargets(refs *rule.RefStore, node *ast.Node, targets map[
 //   - localExportTargets: local symbols consumed by named export declarations
 //   - globalRefsByName: references to tracked inline-global names that are not
 //     shadowed by a local declaration
-func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*ast.Symbol][]*ast.Node, writeRefs map[*ast.Symbol][]*ast.Node, localExportTargets map[*ast.Symbol]bool, globalRefsByName map[string][]*ast.Node, jsxFactories jsxruntime.JSXRuntime) {
+func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*ast.Symbol][]*ast.Node, writeRefs map[*ast.Symbol][]*ast.Node, localExportTargets map[*ast.Symbol]bool, globalRefsByName map[string][]*ast.Node, resolveJSXFactories func() jsxruntime.JSXRuntime) {
 	sf := sourceFile.AsSourceFile()
+	var jsxFactories jsxruntime.JSXRuntime
+	jsxLoaded := false
+	ensureJSXFactories := func() jsxruntime.JSXRuntime {
+		if !jsxLoaded {
+			if resolveJSXFactories != nil {
+				jsxFactories = resolveJSXFactories()
+			}
+			jsxLoaded = true
+		}
+		return jsxFactories
+	}
 	addUsage := func(sym *ast.Symbol, node *ast.Node) {
 		if sym == nil {
 			return
@@ -2303,12 +2314,13 @@ func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*
 			collectLocalExportTargets(refs, node, localExportTargets)
 
 		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
-			markJsxFactoryUsed(node, jsxFactories.Factory)
+			markJsxFactoryUsed(node, ensureJSXFactories().Factory)
 
 		case ast.KindJsxOpeningFragment:
-			markJsxFactoryUsed(node, jsxFactories.Factory)
-			if jsxFactories.Fragment != jsxFactories.Factory {
-				markJsxFactoryUsed(node, jsxFactories.Fragment)
+			jsx := ensureJSXFactories()
+			markJsxFactoryUsed(node, jsx.Factory)
+			if jsx.Fragment != jsx.Factory {
+				markJsxFactoryUsed(node, jsx.Fragment)
 			}
 		}
 
@@ -2616,12 +2628,14 @@ func newRule() rule.Rule {
 
 			ensureCollected := func(node *ast.Node) {
 				if !collected {
-					var jsxFactories jsxruntime.JSXRuntime
+					var resolveJSXFactories func() jsxruntime.JSXRuntime
 					if utils.SourceFileMayHaveJSXInContext(ruleCtx) {
-						jsxFactories = jsxruntime.ClassicJSXRuntimeWithReactSettings(ruleCtx)
+						resolveJSXFactories = func() jsxruntime.JSXRuntime {
+							return jsxruntime.ClassicJSXRuntimeWithReactSettings(ruleCtx)
+						}
 					}
 					sourceFile := ast.GetSourceFileOfNode(node)
-					collectSymbolUsages(ruleCtx.Refs, sourceFile.AsNode(), ac.allUsages, ac.writeRefs, ac.localExportTargets, ac.globalRefsByName, jsxFactories)
+					collectSymbolUsages(ruleCtx.Refs, sourceFile.AsNode(), ac.allUsages, ac.writeRefs, ac.localExportTargets, ac.globalRefsByName, resolveJSXFactories)
 					collected = true
 				}
 			}

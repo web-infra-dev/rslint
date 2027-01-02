@@ -1045,9 +1045,6 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 		if !opts.ReportUsedIgnorePattern && lv.EslintUsed {
 			continue
 		}
-		if !hasNonGlobalScope && lv.Scope == manager.Global && isImplicitLibName(lv.Name) {
-			continue
-		}
 
 		// Mirror upstream: skip global-scope variables under vars: "local"
 		// before pattern checks and reportUsedIgnorePattern.
@@ -1057,6 +1054,10 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 
 		used := typescriptutil.IsVariableUsed(lv)
 		if used && !opts.ReportUsedIgnorePattern {
+			continue
+		}
+
+		if !hasNonGlobalScope && lv.Scope == manager.Global && isImplicitLibName(lv.Name) {
 			continue
 		}
 
@@ -1221,14 +1222,16 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 				continue
 			}
 			if ctx.Exported.Has(inlineGlobal.Name) ||
-				collected.usedInlineGlobals[inlineGlobal.Name] ||
-				isImplicitLibName(inlineGlobal.Name) {
+				collected.usedInlineGlobals[inlineGlobal.Name] {
 				continue
 			}
 			if !hasNonGlobalScope && len(manager.Global.Declarations(inlineGlobal.Name)) > 0 {
 				continue
 			}
 			if typescriptutil.HasInlineGlobalReadUse(collected.unresolvedByName[inlineGlobal.Name], globalVarScope) {
+				continue
+			}
+			if isImplicitLibName(inlineGlobal.Name) {
 				continue
 			}
 			ctx.ReportRange(inlineGlobal.NameRanges[0], buildUnusedVarMessage(inlineGlobal.Name, false, ""))

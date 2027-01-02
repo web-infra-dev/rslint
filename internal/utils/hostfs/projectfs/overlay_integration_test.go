@@ -505,14 +505,25 @@ func TestProjectFSOverlayProbeIntegration(t *testing.T) {
 				t.Fatalf("SupportsCachedDirectoryEntries(%T) = true, want false", typedNil)
 			}
 		}
-		// Non-nil wrappers with nil backing fields must not panic.
+		// Non-nil wrappers with nil backing fields fail closed without panicking,
+		// both directly and when wrapped in live or snapshotted OverlayVFS.
 		nilBackedCached := &cachedBOMSourceFS{}
 		nilBackedBundled := &bundledBOMSourceFS{}
 		nilBackedBOM := &bomTrackingDiskFS{}
-		if !hostfs.DirectoryEntriesComplete(nilBackedCached, rootedDir, sampleEntries) ||
-			!hostfs.DirectoryEntriesComplete(nilBackedBundled, rootedDir, sampleEntries) ||
-			!hostfs.DirectoryEntriesComplete(nilBackedBOM, rootedDir, sampleEntries) {
-			t.Fatal("nil-backed wrappers must preserve completeness parity without panicking")
+		mixedEntries := vfs.Entries{Files: []string{"a.ts", "virtual.ts"}}
+		for _, wrapper := range []vfs.FS{nilBackedCached, nilBackedBundled, nilBackedBOM} {
+			if hostfs.DirectoryEntriesComplete(wrapper, rootedDir, sampleEntries) {
+				t.Fatalf("DirectoryEntriesComplete(%T) = true, want false (fail closed)", wrapper)
+			}
+			liveOverlay := hostfs.NewTypedOverlayVFS(wrapper, map[string]string{
+				"/repo/pkg/virtual.ts": "",
+			})
+			if hostfs.DirectoryEntriesComplete(liveOverlay, rootedDir, mixedEntries) {
+				t.Fatalf("DirectoryEntriesComplete(liveOverlay(%T)) = true, want false", wrapper)
+			}
+			if hostfs.DirectoryEntriesComplete(liveOverlay.Snapshot(), rootedDir, mixedEntries) {
+				t.Fatalf("DirectoryEntriesComplete(snapshotOverlay(%T)) = true, want false", wrapper)
+			}
 		}
 		if hostfs.SupportsCachedDirectoryEntries(nilBackedBundled) || hostfs.SupportsCachedDirectoryEntries(nilBackedBOM) {
 			t.Fatal("nil-backed bundled/BOM wrappers must not report cached directory entries")

@@ -543,7 +543,7 @@ func (a *analyzer) resolveFunctionConsumption(
 	}
 	safety := identifiersafety.NewIdentifierSafety(&a.ctx, function.function)
 	var jsx jsxruntime.JSXRuntime
-	if internalUtils.SourceFileMayHaveJSXInContext(a.ctx) {
+	if internalUtils.SourceFileMayHaveJSXInContext(a.ctx) && function.function.SubtreeFacts()&ast.SubtreeContainsJsx != 0 {
 		jsx = jsxruntime.ClassicJSXRuntimeWithReactSettings(a.ctx)
 	}
 	var events cfg.BlockEvents[flowEvent]

@@ -823,9 +823,11 @@ func realContainingFileCached(ctx rule.RuleContext, p *program.Program, fileName
 
 func realContainingFileWithFS(fsys vfs.FS, fileName string) string {
 	dir := tspath.GetDirectoryPath(fileName)
-	if rootedDir, ok := tspath.TryRootedPathFromAbsolute(dir); ok {
-		if realDir := fsys.Realpath(rootedDir).AsString(); realDir != "" {
-			dir = realDir
+	if fsys != nil {
+		if rootedDir, ok := tspath.TryRootedPathFromAbsolute(dir); ok {
+			if realDir := fsys.Realpath(rootedDir).AsString(); realDir != "" {
+				dir = realDir
+			}
 		}
 	}
 	return tspath.ResolvePath(dir, tspath.GetBaseFileName(fileName))

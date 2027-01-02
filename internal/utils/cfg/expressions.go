@@ -803,12 +803,23 @@ func (b *Builder) nestedFunction(node *ast.Node) {
 	b.memberHeader(node)
 }
 
+func (b *Builder) ensureClassEmit() {
+	if b.emit.ResolveClassEmit != nil {
+		b.emit.AssignClassFields, b.emit.LegacyDecorators = b.emit.ResolveClassEmit()
+		b.emit.ResolveClassEmit = nil
+	}
+}
+
 func (b *Builder) classLike(node *ast.Node) {
 	class := node.ClassLikeData()
 	if class == nil {
 		return
 	}
-	legacy := b.emit.LegacyDecorators && node.SubtreeFacts()&ast.SubtreeContainsDecorators != 0
+	legacy := false
+	if node.SubtreeFacts()&ast.SubtreeContainsDecorators != 0 {
+		b.ensureClassEmit()
+		legacy = b.emit.LegacyDecorators
+	}
 	hasDecorators := !legacy && b.decoratorExpressions(node)
 	b.typeParameters(node)
 	if class.HeritageClauses != nil {
@@ -907,15 +918,25 @@ func (b *Builder) staticInitializers(members []*ast.Node, decorated bool, escape
 }
 
 func (b *Builder) staticFieldMayThrow(member *ast.Node, mayMutate bool) bool {
-	// Standard decorators can run initializers even on private storage.
-	if !b.emit.LegacyDecorators && ast.HasDecorators(member) {
-		return true
+	if ast.HasDecorators(member) {
+		b.ensureClassEmit()
+		// Standard decorators can run initializers even on private storage.
+		if !b.emit.LegacyDecorators {
+			return true
+		}
 	}
 	if ast.IsPrivateIdentifierClassElementDeclaration(member) || ast.IsAutoAccessorPropertyDeclaration(member) {
 		return false
 	}
+	if member.Initializer() == nil && !mayMutate {
+		return false
+	}
+	if member.Initializer() != nil && mayMutate {
+		return true
+	}
 	// Assignment emit skips uninitialized fields but can hit a setter.
 	// A native definition can fail if earlier code froze the class.
+	b.ensureClassEmit()
 	if b.emit.AssignClassFields {
 		return member.Initializer() != nil
 	}
@@ -939,6 +960,9 @@ func (b *Builder) staticInitializersMayThrow(members []*ast.Node, decorated bool
 	handler := probe.newBlock()
 	probe.tryStack = []*tryFrame{{catchEntry: handler}}
 	probe.staticInitializers(members[first:], decorated, handler)
+	b.emit.AssignClassFields = probe.emit.AssignClassFields
+	b.emit.LegacyDecorators = probe.emit.LegacyDecorators
+	b.emit.ResolveClassEmit = probe.emit.ResolveClassEmit
 	return handler.hasIncoming
 }
 

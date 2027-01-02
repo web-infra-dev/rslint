@@ -321,10 +321,13 @@ func Build(root *ast.Node, hooks Hooks) *Graph {
 }
 
 // EmitOptions describes the emitted operations shared by runtime analyses.
+// When ResolveClassEmit is non-nil, the builder resolves AssignClassFields and
+// LegacyDecorators lazily on the first class construct that depends on them.
 // A nil SafeJSXLookup keeps the possible throw before the JSX arguments.
 type EmitOptions struct {
 	AssignClassFields bool
 	LegacyDecorators  bool
+	ResolveClassEmit  func() (assignClassFields, legacyDecorators bool)
 	AutomaticJSX      bool
 	SafeJSXLookup     func(opening *ast.Node) bool
 }

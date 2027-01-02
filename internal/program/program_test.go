@@ -2927,6 +2927,12 @@ func TestProgramExternalReadTrackerAndCachedPropagation(t *testing.T) {
 	var selfTracker lintprogram.ExternalReadTracker
 	selfView := baseProg.WithExternalReadTracker(&selfTracker)
 	_ = selfView.Options()
+	if got, want := selfView.CaseSensitivity(), baseProg.FS().CaseSensitivity(); got != want {
+		t.Fatalf("CaseSensitivity() = %v, want %v", got, want)
+	}
+	if (*lintprogram.Program)(nil).CaseSensitivity() != tspath.CaseSensitive {
+		t.Fatal("nil Program.CaseSensitivity() must default to CaseSensitive")
+	}
 	_ = selfView.OwnsSourceFile(sfA)
 	_ = selfView.SourceFileMetadata(sfA)
 	_ = selfView.IsSourceFileDefaultLibrary(sfA)

@@ -135,7 +135,7 @@ func reportAssignmentsWithFastPath(ctx *rule.RuleContext, collector *assignments
 	}
 
 	var jsx jsxruntime.JSXRuntime
-	if utils.SourceFileMayHaveJSXInContext(*ctx) {
+	if utils.SourceFileMayHaveJSXInContext(*ctx) && ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx != 0 {
 		jsx = jsxruntime.ClassicJSXRuntimeWithReactSettings(*ctx)
 		collector.collectClassicJSXFactoryReads(ctx, jsx)
 	}

@@ -326,13 +326,6 @@ func appendReexports(ctx *rule.RuleContext, matches []reexport, bindings []*scop
 		}
 		hasUnusedBinding = hasUnusedBinding || (len(uses) == 0 && !usedInJSX)
 		soleJSXUse := jsxUses[imported]
-		if wantsEdits && (usedInJSX || !keepsImport) && !imported.IsTypeOnlyImport && slices.ContainsFunc(uses, func(use *ast.Node) bool {
-			_, exported := localExports[use]
-			return !exported && keepsRuntimeAlias(ctx, use)
-		}) {
-			soleJSXUse = noJSXUse
-			keepsImport = true
-		}
 		keepsImport = keepsImport || soleJSXUse == compilerValueUse
 		for _, use := range uses {
 			exported, ok := localExports[use]
@@ -354,12 +347,8 @@ func appendReexports(ctx *rule.RuleContext, matches []reexport, bindings []*scop
 			})
 		}
 	}
-	// Module evaluation order belongs to the whole import, including
-	// siblings whose only remaining reference can be erased.
-	if !keepsImport {
-		for i := start; i < len(matches); i++ {
-			matches[i].mayElideImport = !matches[i].removeImport || len(bindings) > 1
-		}
+	if len(matches) == start {
+		return matches
 	}
 	if !checkUsedVariables {
 		if len(matches)-start != referenceCount {
@@ -367,6 +356,40 @@ func appendReexports(ctx *rule.RuleContext, matches []reexport, bindings []*scop
 		}
 		for i := start; i < len(matches); i++ {
 			matches[i].suggest = hasUnusedBinding
+		}
+	}
+	// Defer keepsRuntimeAlias (which reads Program.Options().GetIsolatedModules())
+	// until after discarding non-re-exported groups. When !checkUsedVariables
+	// succeeds, every use across bindings is exported so no non-exported use exists.
+	if wantsEdits && checkUsedVariables {
+		for _, imported := range bindings {
+			if imported.IsTypeOnlyImport {
+				continue
+			}
+			usedInJSX := jsxUses[imported] != noJSXUse
+			if !usedInJSX && keepsImport {
+				continue
+			}
+			if slices.ContainsFunc(references[imported], func(use *ast.Node) bool {
+				_, exported := localExports[use]
+				return !exported && keepsRuntimeAlias(ctx, use)
+			}) {
+				keepsImport = true
+				if usedInJSX {
+					for i := start; i < len(matches); i++ {
+						if matches[i].imported == imported {
+							matches[i].soleJSXUse = noJSXUse
+						}
+					}
+				}
+			}
+		}
+	}
+	// Module evaluation order belongs to the whole import, including
+	// siblings whose only remaining reference can be erased.
+	if !keepsImport {
+		for i := start; i < len(matches); i++ {
+			matches[i].mayElideImport = !matches[i].removeImport || len(bindings) > 1
 		}
 	}
 	return matches

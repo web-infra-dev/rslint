@@ -2314,6 +2314,74 @@ export function double(a: number) {
 	return a * 2;
 }
 `,
+		root + "/src/generic_no_jsx.tsx": `// generic helper without JSX
+export function id<T>(x: T) {
+	return x;
+}
+`,
+		root + "/src/generic_no_jsx_unused_param.tsx": `// Select the second item.
+export function second<T>(first: T, second: T) {
+	return second;
+}
+`,
+		root + "/src/generic_no_jsx_assign.tsx": `// generic helper without JSX
+export function run<T>(flag: boolean, x: T) {
+	let y: T | number = 1;
+	y = x;
+	return flag ? y : 0;
+}
+`,
+		root + "/src/generic_no_jsx_promise.tsx": `// generic helper without JSX
+declare function expect(v: unknown): any;
+declare const p: Promise<number>;
+export function check<T>(x: T) {
+	return p.then((v) => {
+		expect(v).toBe(x);
+	});
+}
+`,
+		root + "/src/script_clean.ts": `const value = 1;
+console.log(value);
+`,
+		root + "/src/used_inline_global.ts": `/* global myGlobal */
+export const x = myGlobal;
+`,
+		root + "/src/class_clean.ts": `export class Box {
+	run(flag: boolean) {
+		let x = 1;
+		x = 2;
+		return flag ? x : 0;
+	}
+}
+export class Empty {}
+export function make(flag: boolean) {
+	class Inner {
+		static uninit: number;
+	}
+	let x = 1;
+	x = 2;
+	return flag ? [Inner, x] : [];
+}
+`,
+		root + "/src/class_promise.ts": `declare function expect(v: unknown): any;
+declare const p: Promise<number>;
+export class Suite {
+	check() {
+		return p.then((v) => {
+			expect(v).toBe(1);
+		});
+	}
+}
+`,
+		root + "/src/prefer_export_from_used.ts": `import { dep } from './dep';
+const x = dep();
+export { dep, x };
+`,
+		root + "/src/prefer_export_from_ns.ts": `import * as dep from './dep';
+const x = dep.dep();
+export default dep;
+export { x };
+`,
 		root + "/src/useless_assign.ts": `export function run(flag: boolean) {
 	let x = 1;
 	x = 2;
@@ -2368,6 +2436,7 @@ export class Box {
 `,
 		root + "/src/todo_comments.ts": `// TODO: plain note without brackets
 // TODO [2099-01-01]: far future date
+// TODO [JIRA-123]: non-date ticket reference
 export const x = 1;
 `,
 		root + "/src/bigint_clean.ts": `export type B = BigInt;
@@ -2449,10 +2518,26 @@ module.exports = fs;
 		globals  map[string]rule.GlobalAccess
 	}{
 		{name: "no-unused-vars non-JSX", ruleName: "no-unused-vars", file: "/src/clean.ts"},
+		{name: "no-unused-vars TSX generic without JSX", ruleName: "no-unused-vars", file: "/src/generic_no_jsx.tsx"},
 		{name: "ts/no-unused-vars non-JSX", ruleName: "@typescript-eslint/no-unused-vars", file: "/src/clean.ts"},
 		{name: "ts/no-unused-vars TSX without JSX", ruleName: "@typescript-eslint/no-unused-vars", file: "/src/clean.tsx"},
+		{name: "ts/no-unused-vars TSX generic without JSX", ruleName: "@typescript-eslint/no-unused-vars", file: "/src/generic_no_jsx.tsx"},
+		{name: "ts/no-unused-vars TSX generic unused leading param", ruleName: "@typescript-eslint/no-unused-vars", file: "/src/generic_no_jsx_unused_param.tsx"},
+		{
+			name:     "ts/naming-convention TSX generic unused leading param",
+			ruleName: "@typescript-eslint/naming-convention",
+			file:     "/src/generic_no_jsx_unused_param.tsx",
+			options:  []any{map[string]any{"selector": "parameter", "modifiers": []any{"unused"}, "format": []any{"camelCase"}}},
+		},
+		{name: "ts/no-unused-vars clean script", ruleName: "@typescript-eslint/no-unused-vars", file: "/src/script_clean.ts"},
+		{name: "ts/no-unused-vars script vars local", ruleName: "@typescript-eslint/no-unused-vars", file: "/src/script_clean.ts", options: []any{map[string]any{"vars": "local"}}},
+		{name: "ts/no-unused-vars used inline global", ruleName: "@typescript-eslint/no-unused-vars", file: "/src/used_inline_global.ts"},
 		{name: "no-useless-assignment non-class non-JSX", ruleName: "no-useless-assignment", file: "/src/useless_assign.ts"},
+		{name: "no-useless-assignment TSX generic without JSX", ruleName: "no-useless-assignment", file: "/src/generic_no_jsx_assign.tsx"},
+		{name: "no-useless-assignment plain class", ruleName: "no-useless-assignment", file: "/src/class_clean.ts"},
 		{name: "jest/valid-expect-in-promise non-class non-JSX", ruleName: "jest/valid-expect-in-promise", file: "/src/expect_promise.ts"},
+		{name: "jest/valid-expect-in-promise TSX generic without JSX", ruleName: "jest/valid-expect-in-promise", file: "/src/generic_no_jsx_promise.tsx"},
+		{name: "jest/valid-expect-in-promise plain class", ruleName: "jest/valid-expect-in-promise", file: "/src/class_promise.ts"},
 		{name: "jest/no-deprecated-functions no jest/require", ruleName: "jest/no-deprecated-functions", file: "/src/clean.ts"},
 		{name: "jest/no-deprecated-functions non-deprecated jest.fn", ruleName: "jest/no-deprecated-functions", file: "/src/jest_clean.ts"},
 		{name: "jest/valid-mock-module-path non-mock", ruleName: "jest/valid-mock-module-path", file: "/src/jest_clean.ts"},
@@ -2464,6 +2549,8 @@ module.exports = fs;
 		{name: "ts/consistent-type-imports TSX value import", ruleName: "@typescript-eslint/consistent-type-imports", file: "/src/type_imports_jsx.tsx"},
 		{name: "ts/consistent-type-imports decorated value import", ruleName: "@typescript-eslint/consistent-type-imports", file: "/src/type_imports_decorator.ts"},
 		{name: "unicorn/expiring-todo-comments plain and date-only", ruleName: "unicorn/expiring-todo-comments", file: "/src/todo_comments.ts"},
+		{name: "unicorn/prefer-export-from checkUsedVariables false", ruleName: "unicorn/prefer-export-from", file: "/src/prefer_export_from_used.ts", options: []any{map[string]any{"checkUsedVariables": false}}},
+		{name: "unicorn/prefer-export-from namespace default export", ruleName: "unicorn/prefer-export-from", file: "/src/prefer_export_from_ns.ts"},
 		{name: "unicorn/prefer-bigint-literals non-literal BigInt", ruleName: "unicorn/prefer-bigint-literals", file: "/src/bigint_clean.ts"},
 		{name: "node/es-builtins clean file", ruleName: "node/no-unsupported-features/es-builtins", file: "/src/clean.ts"},
 		{name: "node/es-builtins explicit version", ruleName: "node/no-unsupported-features/es-builtins", file: "/src/es_builtins_explicit.ts", options: []any{map[string]any{"version": ">=20.0.0"}}},
@@ -2488,6 +2575,8 @@ module.exports = fs;
 		},
 		{name: "import/no-extraneous-dependencies no imports", ruleName: "import/no-extraneous-dependencies", file: "/src/clean.ts"},
 		{name: "import/no-extraneous-dependencies type-only import", ruleName: "import/no-extraneous-dependencies", file: "/src/type_only_import.ts"},
+		{name: "import/no-extraneous-dependencies builtin only", ruleName: "import/no-extraneous-dependencies", file: "/src/builtin_import.ts"},
+		{name: "import/no-unresolved builtin only", ruleName: "import/no-unresolved", file: "/src/builtin_import.ts"},
 		{name: "import/order relative and builtin only", ruleName: "import/order", file: "/src/order_rel_builtin.ts"},
 		{name: "import/no-internal-modules no imports", ruleName: "import/no-internal-modules", file: "/src/clean.ts"},
 		{name: "node/file-extension-in-import no imports", ruleName: "node/file-extension-in-import", file: "/src/clean.ts"},

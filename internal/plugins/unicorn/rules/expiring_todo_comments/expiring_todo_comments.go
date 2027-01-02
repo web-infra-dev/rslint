@@ -312,26 +312,32 @@ func parseArgument(text string, hasPackage func() bool) argument {
 	if datePattern.Test(text) {
 		return argument{kind: "dates", version: text}
 	}
-	if hasPackage() {
-		// Upstream's non-Unicode \S{2,} counts UTF-16 units, so one emoji
-		// qualifies. Keep that length check outside the code-point matcher.
-		if match := captures(inclusionPattern, text); match != nil && ecmascript.StringCodeUnitCount(match[1]) >= 2 {
-			return argument{kind: "dependencies", name: ecmascript.StringTrim(text[1:]), condition: text[:1]}
+	// Upstream's non-Unicode \S{2,} counts UTF-16 units, so one emoji
+	// qualifies. Keep that length check outside the code-point matcher.
+	if match := captures(inclusionPattern, text); match != nil && ecmascript.StringCodeUnitCount(match[1]) >= 2 {
+		if !hasPackage() {
+			return argument{kind: "unknowns", name: text}
 		}
-		if match := captures(comparisonPattern, text); match != nil && ecmascript.StringCodeUnitCount(match[1]) >= 2 {
-			arg := argument{kind: "dependencies", name: match[1], condition: match[2], version: match[3]}
-			switch {
-			case arg.name == "engine:node":
-				arg.kind = "engines"
-			case strings.HasPrefix(arg.name, "engine:"):
-				return argument{kind: "unknowns", name: text}
-			case strings.HasPrefix(arg.name, "peer:"):
-				arg.kind = "peerDependencies"
-				arg.name = strings.TrimPrefix(arg.name, "peer:")
-			}
-			return arg
+		return argument{kind: "dependencies", name: ecmascript.StringTrim(text[1:]), condition: text[:1]}
+	}
+	if match := captures(comparisonPattern, text); match != nil && ecmascript.StringCodeUnitCount(match[1]) >= 2 {
+		if !hasPackage() {
+			return argument{kind: "unknowns", name: text}
 		}
-		if match := captures(packageVersionPattern, text); match != nil {
+		arg := argument{kind: "dependencies", name: match[1], condition: match[2], version: match[3]}
+		switch {
+		case arg.name == "engine:node":
+			arg.kind = "engines"
+		case strings.HasPrefix(arg.name, "engine:"):
+			return argument{kind: "unknowns", name: text}
+		case strings.HasPrefix(arg.name, "peer:"):
+			arg.kind = "peerDependencies"
+			arg.name = strings.TrimPrefix(arg.name, "peer:")
+		}
+		return arg
+	}
+	if match := captures(packageVersionPattern, text); match != nil {
+		if hasPackage() {
 			return argument{kind: "packageVersions", condition: match[1], version: match[2]}
 		}
 	}

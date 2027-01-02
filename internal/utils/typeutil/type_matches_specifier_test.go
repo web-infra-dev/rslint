@@ -736,22 +736,33 @@ const val: External = new (class {} as any)();
 	pkgSpec, ok := ParseTypeOrValueSpecifier(map[string]any{"from": "package", "name": "External", "package": "demo-pkg"})
 	assert.Assert(t, ok)
 
-	// Verify ExternalReadTracker records ObservedExternalFS on both cold build
-	// and cached hits across distinct tracked Program views.
+	// File-only TypeMatchesSomeSpecifier queries read Program.CaseSensitivity()
+	// without probing external files, so they must not poison ObservedExternalFS
+	// on either cold build or cached hits.
 	var firstTracker lintprogram.ExternalReadTracker
 	firstView := lp.WithExternalReadTracker(&firstTracker)
 	assert.Equal(t, TypeMatchesSomeSpecifier(types["Merged"], []TypeOrValueSpecifier{fileSpec}, nil, firstView), true)
-	assert.Assert(t, firstTracker.ObservedExternalFS(), "expected cold file specifier match to record ExternalFS read")
+	assert.Assert(t, !firstTracker.ObservedExternalFS(), "expected cold file specifier match not to record ExternalFS read")
 
 	var secondTracker lintprogram.ExternalReadTracker
 	secondView := lp.WithExternalReadTracker(&secondTracker)
 	assert.Equal(t, TypeMatchesSomeSpecifier(types["Merged"], []TypeOrValueSpecifier{fileSpec}, nil, secondView), true)
-	assert.Assert(t, secondTracker.ObservedExternalFS(), "expected cached file specifier hit to propagate ExternalFS read")
+	assert.Assert(t, !secondTracker.ObservedExternalFS(), "expected cached file specifier hit not to record ExternalFS read")
+
+	// Package and declaration specifiers probe external manifests/FS and must
+	// still propagate ObservedExternalFS on both cold build and cached hits.
+	var pkgColdTracker lintprogram.ExternalReadTracker
+	assert.Equal(t, TypeMatchesSomeSpecifier(types["Ext"], []TypeOrValueSpecifier{pkgSpec}, nil, lp.WithExternalReadTracker(&pkgColdTracker)), true)
+	assert.Assert(t, pkgColdTracker.ObservedExternalFS(), "expected cold package specifier match to record ExternalFS read")
+
+	var pkgWarmTracker lintprogram.ExternalReadTracker
+	assert.Equal(t, TypeMatchesSomeSpecifier(types["Ext"], []TypeOrValueSpecifier{pkgSpec}, nil, lp.WithExternalReadTracker(&pkgWarmTracker)), true)
+	assert.Assert(t, pkgWarmTracker.ObservedExternalFS(), "expected cached package specifier hit to propagate ExternalFS read")
 
 	var thirdTracker lintprogram.ExternalReadTracker
 	thirdView := lp.WithExternalReadTracker(&thirdTracker)
 	assert.Equal(t, TypeMatchesDeclarationSpecifier(types["Merged"], globSpec, thirdView), true)
-	assert.Assert(t, thirdTracker.ObservedExternalFS(), "expected cached declaration specifier hit to propagate ExternalFS read")
+	assert.Assert(t, !thirdTracker.ObservedExternalFS(), "expected local declaration specifier match not to record ExternalFS read")
 
 	// Concurrent queries on the same Program must remain race-free and deterministic.
 	var wg sync.WaitGroup
