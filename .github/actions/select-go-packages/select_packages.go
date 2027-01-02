@@ -245,23 +245,21 @@ func selectPackages(mode string, changed []string, metadata io.Reader, statFn fu
 }
 
 func selectTestTargets(graph *packageGraph, prodSeeds, testSeeds map[string]bool) []string {
-	seeds := map[string]bool{}
-	for pkg := range prodSeeds {
-		seeds[pkg] = true
-	}
-	for pkg := range testSeeds {
-		seeds[pkg] = true
-	}
-
+	// Keep test-only seeds (*_test.go, test embeds, testdata) local to their
+	// owning package; only production seeds (including shared non-test fixture
+	// packages and their //go:embed files) propagate through transitive
+	// production and test dependencies.
 	selected := []string{}
 	for _, pkg := range graph.dirToImport {
-		affected := seeds[pkg]
-		for _, dep := range graph.allDeps[pkg] {
-			// Go may name a test dependency "package [owner.test]".
-			dep, _, _ = strings.Cut(dep, " [")
-			if seeds[dep] {
-				affected = true
-				break
+		affected := prodSeeds[pkg] || testSeeds[pkg]
+		if !affected {
+			for _, dep := range graph.allDeps[pkg] {
+				// Go may name a test dependency "package [owner.test]".
+				dep, _, _ = strings.Cut(dep, " [")
+				if prodSeeds[dep] {
+					affected = true
+					break
+				}
 			}
 		}
 		if affected {
