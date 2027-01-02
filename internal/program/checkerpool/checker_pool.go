@@ -618,10 +618,10 @@ func newReclaimableCheckerPool(
 }
 
 // CachedGraphWeight returns the memoized program syntax-graph weight, computing
-// and storing it via compute outside initMu if not yet cached.
-func (p *reclaimableCheckerPool) CachedGraphWeight(compute func() int64) int64 {
+// and storing sumFileSyntaxWeight(files) outside initMu if not yet cached.
+func (p *reclaimableCheckerPool) CachedGraphWeight(files []*ast.SourceFile) int64 {
 	if p == nil {
-		return compute()
+		return sumFileSyntaxWeight(files)
 	}
 	p.initMu.Lock()
 	if p.hasGraphWeight {
@@ -631,7 +631,7 @@ func (p *reclaimableCheckerPool) CachedGraphWeight(compute func() int64) int64 {
 	}
 	p.initMu.Unlock()
 
-	weight := compute()
+	weight := sumFileSyntaxWeight(files)
 	p.initMu.Lock()
 	if !p.hasGraphWeight {
 		p.graphWeight = weight

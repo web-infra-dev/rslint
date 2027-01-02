@@ -38,7 +38,7 @@ type ReclaimableCheckerPool interface {
 	ShrinkToAnchor(anchor *ast.SourceFile) (slotsDropped int, materializedDropped int)
 	EnableNativeShardReclamation()
 	ReclaimShardChecker(file *ast.SourceFile) bool
-	CachedGraphWeight(compute func() int64) int64
+	CachedGraphWeight(files []*ast.SourceFile) int64
 }
 
 // FileSyntaxWeight returns the syntax-weight units used by checker-pool sizing
@@ -84,9 +84,7 @@ func EstimatedCheckerMemoryBytes(p *Program) (perCheckerBytes uint64, checkerCou
 	var graphWeight int64
 	if backend, ok := p.types.(*compilerBackend); ok && backend != nil {
 		if rp, ok := backend.raw.GetCheckerPool().(ReclaimableCheckerPool); ok {
-			graphWeight = rp.CachedGraphWeight(func() int64 {
-				return SumFileSyntaxWeight(files)
-			})
+			graphWeight = rp.CachedGraphWeight(files)
 		} else {
 			graphWeight = SumFileSyntaxWeight(files)
 		}
