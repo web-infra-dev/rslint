@@ -111,6 +111,7 @@ jobs:
       # package outputs are fast to build and remain part of the publish job.
       - name: Build npm package JavaScript
         run: |
+          pnpm --filter @rslint/api build
           pnpm --filter @rslint/core build:js
           pnpm --filter @rslint/wasm build:js
 

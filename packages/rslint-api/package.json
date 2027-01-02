@@ -19,6 +19,10 @@
     "build": "rs lib",
     "compile": "tsgo -p tsconfig.build.json"
   },
+  "files": [
+    "dist",
+    "!dist/**/*.tsbuildinfo"
+  ],
   "keywords": [],
   "author": "",
   "license": "MIT",
@@ -29,6 +33,11 @@
   },
   "publishConfig": {
     "access": "public",
-    "exports": null
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.mjs"
+      }
+    }
   }
 }
