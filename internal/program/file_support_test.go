@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
@@ -1024,4 +1025,90 @@ func TestPrewarmNoEmitCheckers(t *testing.T) {
 			t.Fatalf("1-slot PrewarmNoEmitCheckers materialized %d checkers, want 0", got)
 		}
 	})
+
+	t.Run("maxWorkers caps prewarm and grouped diagnostic concurrency", func(t *testing.T) {
+		const root = "/prewarm-max-workers"
+		names := make([]string, 4)
+		files := make(map[string]string, 4)
+		for i := range 4 {
+			p := tspath.ResolvePath(root, fmt.Sprintf("f%d.ts", i))
+			names[i] = p
+			files[p] = fmt.Sprintf("export const v%d: number = %q;\n", i, fmt.Sprintf("bad-%d", i))
+		}
+		opts4 := &core.CompilerOptions{SkipLibCheck: core.TSTrue, Checkers: &four}
+
+		// maxWorkers == 1 skips parallel prewarming completely.
+		lim1Raw, lim1Pool := buildReclaimable(t, root, false, opts4, files, names)
+		lim1Pool.PrewarmNoEmitCheckers(t.Context(), 1)
+		if HasInitializedReclaimableCheckersForTest(t, lim1Raw) || MaterializedReclaimableCheckerCountForTest(t, lim1Raw) != 0 {
+			t.Fatalf("PrewarmNoEmitCheckers(limit=1) initialized view=%v materialized=%d, want false/0",
+				HasInitializedReclaimableCheckersForTest(t, lim1Raw),
+				MaterializedReclaimableCheckerCountForTest(t, lim1Raw),
+			)
+		}
+		countFileDiags := func(ds []*ast.Diagnostic) int {
+			n := 0
+			for _, d := range ds {
+				if d.File() != nil {
+					n++
+				}
+			}
+			return n
+		}
+		diags1 := NewFromCompiler(lim1Raw).NoEmitDiagnosticsWithWorkers(t.Context(), 1)
+		if got := countFileDiags(diags1); got != 4 {
+			t.Fatalf("NoEmitDiagnosticsWithWorkers(1) file diags = %d (total=%d), want 4", got, len(diags1))
+		}
+
+		// maxWorkers == 2 on a 4-checker pool caps concurrent prewarm workers to 2
+		// while still materializing all 4 checker slots.
+		// PrewarmNoEmitCheckers calls ctx.Err() once on entry and once per cold
+		// slot inside the bounded work group, so counting calls after the entry
+		// check directly observes worker concurrency without matching compiler
+		// closure names.
+		lim2Raw, lim2Pool := buildReclaimable(t, root, false, opts4, files, names)
+		var calls, observed, active, peak atomic.Int32
+		probeCtx := &prewarmWorkerProbeContext{
+			Context: t.Context(),
+			onErr: func() {
+				if calls.Add(1) == 1 {
+					return
+				}
+				observed.Add(1)
+				cur := active.Add(1)
+				defer active.Add(-1)
+				for {
+					prev := peak.Load()
+					if cur <= prev || peak.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(10 * time.Millisecond)
+			},
+		}
+		lim2Pool.PrewarmNoEmitCheckers(probeCtx, 2)
+		if gotObserved := observed.Load(); gotObserved != 4 {
+			t.Fatalf("PrewarmNoEmitCheckers(limit=2) worker probe invocations = %d, want 4", gotObserved)
+		}
+		if gotPeak := peak.Load(); gotPeak < 1 || gotPeak > 2 {
+			t.Fatalf("PrewarmNoEmitCheckers(limit=2) peak workers = %d, want in [1, 2]", gotPeak)
+		}
+		if gotMat := MaterializedReclaimableCheckerCountForTest(t, lim2Raw); gotMat != 4 {
+			t.Fatalf("PrewarmNoEmitCheckers(limit=2) materialized %d checkers, want 4", gotMat)
+		}
+		diags2 := NewFromCompiler(lim2Raw).NoEmitDiagnosticsWithWorkers(t.Context(), 2)
+		if got := countFileDiags(diags2); got != 4 {
+			t.Fatalf("NoEmitDiagnosticsWithWorkers(2) file diags = %d (total=%d), want 4", got, len(diags2))
+		}
+	})
+}
+
+type prewarmWorkerProbeContext struct {
+	context.Context
+	onErr func()
+}
+
+func (c *prewarmWorkerProbeContext) Err() error {
+	c.onErr()
+	return c.Context.Err()
 }

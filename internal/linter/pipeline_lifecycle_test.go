@@ -6765,9 +6765,14 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 		distinctByProject[1] = make(map[*checker.Checker]struct{})
 
 		checkAllHeldLocked := func() {
-			if acquiredPrograms == 2 &&
-				len(distinctByProject[0]) >= configuredByProject[0] &&
-				len(distinctByProject[1]) >= configuredByProject[1] {
+			if acquiredPrograms != 2 || len(distinctByProject[0]) == 0 || len(distinctByProject[1]) == 0 {
+				return
+			}
+			// Concurrent root native workers are capped at gomaxprocs, so at
+			// most min(conf0+conf1, gomaxprocs) shards can hold the barrier
+			// simultaneously; remaining shards run once the barrier releases.
+			targetHeld := min(configuredByProject[0]+configuredByProject[1], gomaxprocs)
+			if len(distinctByProject[0])+len(distinctByProject[1]) >= targetHeld {
 				signalAllHeld()
 			}
 		}
@@ -6909,33 +6914,39 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 		case <-allShardsHeld:
 		case <-time.After(5 * time.Second):
 			unblockShards()
-			t.Fatal("both concurrent projects did not hold all configured native typed shards simultaneously")
+			t.Fatal("both concurrent projects did not overlap active native typed shards up to CPU budget")
+		}
+
+		mu.Lock()
+		held0, held1 := len(distinctByProject[0]), len(distinctByProject[1])
+		conf0, conf1 := configuredByProject[0], configuredByProject[1]
+		mu.Unlock()
+		if held0+held1 > gomaxprocs {
+			unblockShards()
+			t.Fatalf("concurrent active native shards (%d + %d) exceeded GOMAXPROCS=%d", held0, held1, gomaxprocs)
+		}
+
+		unblockShards()
+		if err := <-done; err != nil {
+			t.Fatalf("RunPipeline: %v", err)
 		}
 
 		mu.Lock()
 		live0, live1 := len(distinctByProject[0]), len(distinctByProject[1])
-		conf0, conf1 := configuredByProject[0], configuredByProject[1]
 		mu.Unlock()
 
 		estimatedBytes := uint64(live0)*perCheckerBytes(specs[0].rootCount+specs[0].extDTSCount) +
 			uint64(live1)*perCheckerBytes(specs[1].rootCount+specs[1].extDTSCount)
 		if estimatedBytes > effectiveBudget {
-			unblockShards()
 			t.Fatalf("concurrent live checkers (%d + %d -> %d MiB) exceeded checker budget %d MiB",
 				live0, live1, estimatedBytes>>20, effectiveBudget>>20)
 		}
 		if effectiveLimit.Known && !effectiveLimit.UnresolvedConstraint && effectiveLimit.Bytes == limitBytes {
 			if live0 != specs[0].wantCheckersAt2G || live1 != specs[1].wantCheckersAt2G ||
 				conf0 != specs[0].wantCheckersAt2G || conf1 != specs[1].wantCheckersAt2G {
-				unblockShards()
 				t.Fatalf("under 2 GiB / %d CPU expected (%d, %d) concurrent checkers, got live=(%d, %d) configured=(%d, %d)",
 					gomaxprocs, specs[0].wantCheckersAt2G, specs[1].wantCheckersAt2G, live0, live1, conf0, conf1)
 			}
-		}
-
-		unblockShards()
-		if err := <-done; err != nil {
-			t.Fatalf("RunPipeline: %v", err)
 		}
 	}
 

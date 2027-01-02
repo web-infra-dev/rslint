@@ -200,6 +200,12 @@ func executeObservation(
 				prepared[i].targetSyntaxBlocked = true
 				prepared[i].plugin.closeTypes()
 				prepared[i].plugin = pluginTask{}
+				prepared[i].typedPluginAnchors = nil
+				if prepared[i].native != nil && prepared[i].native.execution != nil {
+					clear(prepared[i].native.execution.retainedPluginPrograms)
+					prepared[i].native.execution.retainedPluginPrograms = nil
+					prepared[i].native.execution.retainProgramsUntilClose = prepared[i].lease.hasOwnerRelease()
+				}
 			}
 		}
 	}

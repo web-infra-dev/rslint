@@ -31,7 +31,8 @@ type lintExecution struct {
 	completePrograms         bool
 	typeCheck                bool
 	projectTypeCheckSources  bool
-	retainProgramsForPlugins bool
+	retainedPluginPrograms   []*program.Program
+	retainProgramsUntilClose bool
 }
 
 func prepareLintExecution(opts RunLinterOptions, mode ProgramExecution, projectTypeCheckSources bool) (*lintExecution, error) {
@@ -133,6 +134,8 @@ func (e *lintExecution) close() {
 	e.programs = nil
 	clear(e.typeCheckPrograms)
 	e.typeCheckPrograms = nil
+	clear(e.retainedPluginPrograms)
+	e.retainedPluginPrograms = nil
 	e.options.diagnosticCollector = nil
 	if e.autofixRecorder != nil {
 		clear(e.autofixRecorder.programSlots)
@@ -178,11 +181,31 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			}
 		}
 		if hasActiveTypeCheck {
-			if e.options.reservation != nil {
-				totalCheckerBytes, singlePerChecker := estimatedProgramsCheckerMemoryBytes(programs)
-				if err := e.options.reservation.acquireCheckerMemory(e.ctx, totalCheckerBytes, singlePerChecker); err != nil {
-					clear(programs)
-					return result, nil
+			retainsAllPrograms := e.retainProgramsUntilClose
+			var retainedPrograms []bool
+			if !retainsAllPrograms && (len(e.programs) > 0 || len(e.retainedPluginPrograms) > 0) {
+				retained := make(map[*program.Program]struct{}, len(e.programs)+len(e.retainedPluginPrograms))
+				for index, task := range e.programs {
+					if task == nil || task.program == nil {
+						continue
+					}
+					if index < len(programSlots) && programSlots[index] != nil && programSlots[index].reuseProject {
+						continue
+					}
+					retained[task.program] = struct{}{}
+				}
+				for _, prog := range e.retainedPluginPrograms {
+					if prog != nil {
+						retained[prog] = struct{}{}
+					}
+				}
+				if len(retained) > 0 {
+					retainedPrograms = make([]bool, len(programs))
+					for i, prog := range programs {
+						if prog != nil {
+							_, retainedPrograms[i] = retained[prog]
+						}
+					}
 				}
 			}
 			typeResults = runTypeCheckAcrossPrograms(typeCheckRequest{
@@ -191,7 +214,9 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				SingleThreaded:     e.options.SingleThreaded,
 				ProjectSources:     e.projectTypeCheckSources,
 				CheckCheckerBudget: e.options.reservation == nil,
-				RetainsPrograms:    len(e.programs) > 0,
+				Reservation:        e.options.reservation,
+				RetainsAllPrograms: retainsAllPrograms,
+				RetainedPrograms:   retainedPrograms,
 			})
 		} else {
 			clear(programs)
@@ -242,14 +267,28 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			// stay within the process checker memory budget.
 			preceding := e.typeCheckWork(task.program)
 			if reservation != nil {
-				perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(task.program)
-				reserveCount := configuredCount
-				if preceding == 0 {
-					reserveCount = planActiveCheckerSlotCount(task, slot, configuredCount)
-				}
-				if reserveCount > 0 && perChecker > 0 {
-					if err := reservation.acquireCheckerMemory(e.ctx, perChecker*uint64(reserveCount), perChecker); err != nil {
-						return
+				if reservation.parent == nil {
+					perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(task.program)
+					reserveCount := configuredCount
+					if preceding == 0 {
+						reserveCount = planActiveCheckerSlotCount(task, slot, configuredCount)
+					}
+					if reserveCount > 0 && perChecker > 0 {
+						reserveBytes := cappedMulUint64(reserveCount, perChecker, math.MaxUint64)
+						if err := reservation.acquireProgramCheckerMemory(e.ctx, task.program, reserveBytes, perChecker); err != nil {
+							return
+						}
+					}
+				} else if preceding == 0 && reservation.needsSlotTighten {
+					// Child admission used a cold upper bound without partitioning
+					// the checker pool. Now that this Program is admitted, resolve
+					// its exact active slots and release any excess upper-bound
+					// reservation before materializing checkers.
+					perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(task.program)
+					if perChecker > 0 && configuredCount > 1 {
+						exactSlots := planActiveCheckerSlotCount(task, slot, configuredCount)
+						exactBytes := cappedMulUint64(exactSlots, perChecker, math.MaxUint64)
+						reservation.tightenProgramCheckerMemory(exactBytes)
 					}
 				}
 			}
@@ -257,8 +296,27 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			// checkers so rule-driven out-of-order type queries cannot shift or
 			// suppress TypeScript diagnostics on the shared checker.
 			if preceding > 0 {
-				reservation.ensureAtLeast(preceding)
-				typeResults[index] = runTypeCheckForProgram(task.program, e.projectTypeCheckSources)
+				tcWorkers := 0
+				if e.options.SingleThreaded {
+					tcWorkers = 1
+					if reservation != nil {
+						reservation.claimShards(1)
+					}
+				} else if reservation != nil {
+					tcWorkers = reservation.claimShards(preceding)
+				}
+				func() {
+					completed := false
+					if reservation != nil {
+						defer func() {
+							if !completed {
+								reservation.releaseWorkers()
+							}
+						}()
+					}
+					typeResults[index] = runTypeCheckForProgramWithWorkers(e.ctx, task.program, e.projectTypeCheckSources, tcWorkers)
+					completed = true
+				}()
 			}
 			options := e.options
 			options.reservation = reservation
@@ -267,10 +325,259 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				slot.finishProgram(task.program, programResults[index].executedRules)
 			}
 		}
-		if len(e.programs) == 1 && e.options.reservation != nil {
-			// Loading already acquired this reservation. Transfer its progress
-			// notifications to the native shards instead of admitting twice.
+		if len(e.programs) == 1 && len(programs) <= 1 && e.options.reservation != nil {
+			// Loading already acquired this reservation for a single-Program
+			// generation. Transfer its progress notifications directly to the
+			// native shards instead of admitting twice. Multi-Program phased
+			// loads whose remaining native work shrank to 1 still route through
+			// the child path below so Phase 2 reacquires bounded shard capacity
+			// after Phase 1 released its child shards.
+			var singleProg *program.Program
+			if e.programs[0] != nil {
+				singleProg = e.programs[0].program
+			}
+			releaseSingleAfterNative := !e.retainProgramsUntilClose &&
+				len(e.retainedPluginPrograms) > 0 &&
+				singleProg != nil &&
+				!slices.Contains(e.retainedPluginPrograms, singleProg)
+			clear(e.retainedPluginPrograms)
+			e.retainedPluginPrograms = nil
 			runProgram(0, e.options.reservation)
+			if releaseSingleAfterNative {
+				e.options.reservation.releaseProgramCheckerMemory(singleProg)
+			}
+		} else if e.options.reservation != nil {
+			// Multi-Program GenerationLoad shares an outer admission
+			// reservation: gate each sibling Program on available shard and
+			// per-Program checker memory capacity through the outer admission
+			// controller so concurrent children never oversubscribe GOMAXPROCS
+			// or checkerMemBudget, while releasing completed Programs' checker
+			// reservations when they are not retained for plugins or an owner.
+			outer := e.options.reservation
+			type childProgramState struct {
+				remaining atomic.Int32
+				taskCount int
+				admitted  int
+				slots     activeCheckerSlotSet
+			}
+			type childProgramPlan struct {
+				shardEstimate     int
+				upperBoundSlots   int
+				perChecker        uint64
+				preceding         int
+				state             *childProgramState
+				retainAfterNative bool
+				reused            bool
+			}
+			childPlans := make([]childProgramPlan, len(e.programs))
+			anyRetainedAfterNative := e.retainProgramsUntilClose
+			{
+				var pluginRetained map[*program.Program]struct{}
+				if !e.retainProgramsUntilClose && len(e.retainedPluginPrograms) > 0 {
+					pluginRetained = make(map[*program.Program]struct{}, len(e.retainedPluginPrograms))
+					for _, prog := range e.retainedPluginPrograms {
+						if prog != nil {
+							pluginRetained[prog] = struct{}{}
+						}
+					}
+				}
+				clear(e.retainedPluginPrograms)
+				e.retainedPluginPrograms = nil
+				stateByProg := make(map[*program.Program]*childProgramState, len(e.programs))
+				for index, task := range e.programs {
+					if task == nil || task.program == nil {
+						childPlans[index].reused = true
+						continue
+					}
+					var slot *autofixProgramSlot
+					if index < len(programSlots) {
+						slot = programSlots[index]
+					}
+					if slot != nil && slot.reuseProject {
+						childPlans[index].reused = true
+						continue
+					}
+					prog := task.program
+					perChecker, configuredCount := program.EstimatedCheckerMemoryBytes(prog)
+					state := stateByProg[prog]
+					if state == nil {
+						state = &childProgramState{
+							slots: activeCheckerSlotSet{maxCount: configuredCount},
+						}
+						stateByProg[prog] = state
+					}
+					state.remaining.Add(1)
+					state.taskCount++
+					preceding := e.typeCheckWork(prog)
+					hasNativeWork := preceding > 0
+					if !hasNativeWork {
+						for fileIdx := range task.files {
+							if task.files[fileIdx].rules != nil && len(task.files[fileIdx].rules.native) > 0 {
+								hasNativeWork = true
+								break
+							}
+						}
+					}
+					shardEstimate := 0
+					if hasNativeWork {
+						shardEstimate = max(1, max(estimateProgramLintShards(task, outer.admission.limit), preceding))
+					}
+					upperBoundSlots := 0
+					if perChecker > 0 && configuredCount > 0 {
+						if preceding > 0 {
+							upperBoundSlots = configuredCount
+						} else {
+							upperBoundSlots = planActiveTypedFileUpperBound(task, slot, configuredCount)
+						}
+					}
+					retainChild := e.retainProgramsUntilClose
+					if !retainChild && pluginRetained != nil {
+						_, retainChild = pluginRetained[prog]
+					}
+					if retainChild {
+						anyRetainedAfterNative = true
+					}
+					childPlans[index] = childProgramPlan{
+						shardEstimate:     shardEstimate,
+						upperBoundSlots:   upperBoundSlots,
+						perChecker:        perChecker,
+						preceding:         preceding,
+						state:             state,
+						retainAfterNative: retainChild,
+					}
+				}
+				// Drop temporary program-keyed maps before executing children so
+				// completed Programs and their checkers become GC-eligible as soon
+				// as their budget is released.
+			}
+			admitChild := func(index int, plan childProgramPlan) (*programReservation, error) {
+				var prog *program.Program
+				if !plan.reused && e.programs[index] != nil {
+					prog = e.programs[index].program
+				}
+				var slot *autofixProgramSlot
+				if index < len(programSlots) {
+					slot = programSlots[index]
+				}
+				targetBytes := cappedMulUint64(plan.upperBoundSlots, plan.perChecker, math.MaxUint64)
+				resolvedOnDispatch := false
+				if !plan.reused && plan.state != nil && plan.perChecker > 0 && plan.state.admitted > 0 {
+					// prog is already admitted by an earlier task; resolve exact
+					// slots before acquiring any incremental checker delta.
+					if plan.preceding > 0 {
+						plan.state.slots.active = plan.state.slots.maxCount
+					} else {
+						plan.state.slots.addPlan(e.programs[index], slot)
+					}
+					targetBytes = cappedMulUint64(plan.state.slots.active, plan.perChecker, math.MaxUint64)
+					resolvedOnDispatch = true
+				}
+				child, err := outer.acquireChildProgram(e.ctx, prog, plan.shardEstimate, targetBytes, plan.perChecker)
+				if err != nil {
+					return nil, err
+				}
+				if !plan.reused && plan.state != nil {
+					plan.state.admitted++
+					if !resolvedOnDispatch && plan.perChecker > 0 {
+						if plan.state.taskCount > 1 {
+							if plan.preceding > 0 {
+								plan.state.slots.active = plan.state.slots.maxCount
+							} else {
+								plan.state.slots.addPlan(e.programs[index], slot)
+							}
+							if plan.preceding == 0 {
+								exactBytes := cappedMulUint64(plan.state.slots.active, plan.perChecker, math.MaxUint64)
+								child.tightenProgramCheckerMemory(exactBytes)
+							}
+						} else if plan.preceding == 0 && plan.upperBoundSlots > 1 && child.acquiredCheckerBytes > 0 && prog != nil && prog.HasReclaimableCheckerPool() {
+							child.needsSlotTighten = true
+						}
+					}
+				}
+				return child, nil
+			}
+			outer.beginChildPrograms(len(e.programs))
+			defer outer.endChildProgramsReleasing(!anyRetainedAfterNative)
+			drainRemaining := func(start int) {
+				for idx := start; idx < len(e.programs); idx++ {
+					plan := childPlans[idx]
+					childPlans[idx] = childProgramPlan{}
+					task := e.programs[idx]
+					e.programs[idx] = nil
+					if !plan.reused && !plan.retainAfterNative && task != nil && task.program != nil &&
+						plan.state != nil && plan.state.remaining.Add(-1) == 0 {
+						outer.releaseProgramCheckerMemory(task.program)
+					}
+				}
+			}
+			if e.options.SingleThreaded {
+				dispatched := 0
+				defer func() { drainRemaining(dispatched) }()
+				for index := range e.programs {
+					if e.ctx != nil && e.ctx.Err() != nil {
+						break
+					}
+					plan := childPlans[index]
+					childPlans[index] = childProgramPlan{}
+					dispatched = index + 1
+					child, err := admitChild(index, plan)
+					if err != nil {
+						if !plan.reused && !plan.retainAfterNative && e.programs[index] != nil && e.programs[index].program != nil &&
+							plan.state != nil && plan.state.remaining.Add(-1) == 0 {
+							outer.releaseProgramCheckerMemory(e.programs[index].program)
+						}
+						break
+					}
+					func() {
+						defer func() {
+							release := !plan.reused && !plan.retainAfterNative && plan.state != nil && plan.state.remaining.Add(-1) == 0
+							child.finishChildReleasing(release)
+						}()
+						runProgram(index, child)
+					}()
+				}
+			} else {
+				var wg sync.WaitGroup
+				var panics workerPanic
+				dispatched := 0
+				for index := range e.programs {
+					if (e.ctx != nil && e.ctx.Err() != nil) || panics.aborted.Load() {
+						break
+					}
+					plan := childPlans[index]
+					childPlans[index] = childProgramPlan{}
+					dispatched = index + 1
+					child, err := admitChild(index, plan)
+					if err != nil {
+						if !plan.reused && !plan.retainAfterNative && e.programs[index] != nil && e.programs[index].program != nil &&
+							plan.state != nil && plan.state.remaining.Add(-1) == 0 {
+							outer.releaseProgramCheckerMemory(e.programs[index].program)
+						}
+						break
+					}
+					if panics.aborted.Load() {
+						release := !plan.reused && !plan.retainAfterNative && plan.state != nil && plan.state.remaining.Add(-1) == 0
+						child.finishChildReleasing(release)
+						break
+					}
+					taskIndex := index
+					taskReused := plan.reused
+					taskRetain := plan.retainAfterNative
+					taskState := plan.state
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						defer func() {
+							release := !taskReused && !taskRetain && taskState != nil && taskState.remaining.Add(-1) == 0
+							child.finishChildReleasing(release)
+						}()
+						panics.run(func() { runProgram(taskIndex, child) })
+					}()
+				}
+				wg.Wait()
+				drainRemaining(dispatched)
+				panics.rethrow()
+			}
 		} else {
 			budget := max(1, runtime.GOMAXPROCS(0))
 			var memBudget, maxPrograms int
@@ -336,9 +643,11 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					memBudget,
 					checkerBudget,
 				)
-				if e.retainProgramsForPlugins {
+				if len(e.retainedPluginPrograms) > 0 {
 					admission.disablePipelinedGC()
 				}
+				clear(e.retainedPluginPrograms)
+				e.retainedPluginPrograms = nil
 				admission.runWithMetadata(estimates, weights, nil, untypedPrograms, runProgram)
 			} else {
 				work := newLintWorkGroup(e.options.SingleThreaded)
@@ -406,13 +715,17 @@ func planActiveTypedFileUpperBound(plan *programLintPlan, slot *autofixProgramSl
 	return activeFiles
 }
 
-func planActiveCheckerSlotCount(plan *programLintPlan, slot *autofixProgramSlot, maxCount int) int {
-	if plan == nil || !plan.program.CanProvideProgramDiagnostics() || maxCount <= 0 {
-		return 0
+type activeCheckerSlotSet struct {
+	mask      uint64
+	highSlots map[int]struct{}
+	active    int
+	maxCount  int
+}
+
+func (s *activeCheckerSlotSet) addPlan(plan *programLintPlan, slot *autofixProgramSlot) {
+	if s.active >= s.maxCount || plan == nil || !plan.program.CanProvideProgramDiagnostics() || s.maxCount <= 0 {
+		return
 	}
-	var mask uint64
-	var highSlots map[int]struct{}
-	active := 0
 	for fileIndex := range plan.files {
 		filePlan := &plan.files[fileIndex]
 		if !filePlan.hasTypeChecker || filePlan.rules == nil || len(filePlan.rules.native) == 0 {
@@ -423,63 +736,60 @@ func planActiveCheckerSlotCount(plan *programLintPlan, slot *autofixProgramSlot,
 		}
 		slotIdx, ok := plan.program.CheckerSlotForFile(filePlan.file)
 		if !ok {
-			return maxCount
+			s.active = s.maxCount
+			return
 		}
 		if slotIdx < 0 {
 			slotIdx = 0
 		}
 		if slotIdx < 64 {
 			bit := uint64(1) << uint(slotIdx)
-			if mask&bit != 0 {
+			if s.mask&bit != 0 {
 				continue
 			}
-			mask |= bit
+			s.mask |= bit
 		} else {
-			if highSlots == nil {
-				highSlots = make(map[int]struct{})
+			if s.highSlots == nil {
+				s.highSlots = make(map[int]struct{})
 			}
-			if _, exists := highSlots[slotIdx]; exists {
+			if _, exists := s.highSlots[slotIdx]; exists {
 				continue
 			}
-			highSlots[slotIdx] = struct{}{}
+			s.highSlots[slotIdx] = struct{}{}
 		}
-		active++
-		if active >= maxCount {
-			return maxCount
+		s.active++
+		if s.active >= s.maxCount {
+			s.active = s.maxCount
+			return
 		}
 	}
-	return active
 }
 
-func estimatedProgramsCheckerMemoryBytes(programs []*program.Program) (totalBytes uint64, perCheckerBytes uint64) {
-	var seen map[*program.Program]struct{}
-	if len(programs) > 1 {
-		seen = make(map[*program.Program]struct{}, len(programs))
+func planActiveCheckerSlotCount(plan *programLintPlan, slot *autofixProgramSlot, maxCount int) int {
+	slots := activeCheckerSlotSet{maxCount: maxCount}
+	slots.addPlan(plan, slot)
+	return slots.active
+}
+
+func cappedMulUint64(count int, unit, limit uint64) uint64 {
+	if count <= 0 || unit == 0 || limit == 0 {
+		return 0
 	}
-	uniqueCount := 0
-	for _, prog := range programs {
-		if prog == nil {
-			continue
-		}
-		if seen != nil {
-			if _, dup := seen[prog]; dup {
-				continue
-			}
-			seen[prog] = struct{}{}
-		}
-		perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
-		if perChecker == 0 || count == 0 {
-			continue
-		}
-		totalBytes += perChecker * uint64(count)
-		uniqueCount++
-		if uniqueCount == 1 {
-			perCheckerBytes = perChecker
-		} else {
-			perCheckerBytes = 0
-		}
+	n := uint64(count)
+	if unit > limit/n {
+		return limit
 	}
-	return totalBytes, perCheckerBytes
+	return unit * n
+}
+
+func cappedAddUint64(a, b, limit uint64) uint64 {
+	if a >= limit {
+		return limit
+	}
+	if b >= limit-a {
+		return limit
+	}
+	return a + b
 }
 
 // estimateProgramLintShards reads only the frozen native file projection. It
@@ -800,7 +1110,10 @@ type programAdmission struct {
 	memBudget                   int
 	checkerMemBudget            uint64
 	checkerMemUsed              uint64
+	checkerHolders              int
 	checkerWaiters              int
+	holdingCheckerWaiters       int
+	childWaiters                int
 	liveHeapSoftBudget          uint64
 	liveHeapHardBudget          uint64
 	heapSampler                 func() heapSample
@@ -821,6 +1134,8 @@ type programAdmission struct {
 	tracksPending               bool
 	pendingUnits                int
 	shards                      int
+	activeWorkers               int
+	idleProgramFloor            int
 	programs                    int
 	untypedPrograms             int
 	untypedUnits                int
@@ -837,25 +1152,42 @@ type programAdmission struct {
 }
 
 type programReservation struct {
-	admission           *programAdmission
-	remaining           int                          // protected by admission.mu
-	retained            int                          // minimum capacity until close, protected by admission.mu
-	memWeight           int                          // private Program or base plugin weight, protected by admission.mu
-	syntaxWeight        int                          // independent detached syntax-session AST weight, protected by admission.mu
-	pluginBaseWeight    int                          // active post-native syntax-plugin floor, protected by admission.mu
-	syntaxParsedASTs    int                          // detached ASTs parsed in syntaxSessionData, protected by admission.mu
-	checkerMemBytes     uint64                       // currently reserved checker memory bytes, protected by admission.mu
-	perCheckerBytes     uint64                       // per-checker byte cost for partial post-native shrink releases, protected by admission.mu
-	programASTs         []*ast.SourceFile            // packed full-weight [+ nil + external .d.ts] ASTs while held, protected by admission.mu
-	pluginASTs          map[*ast.SourceFile]struct{} // pending plugin input ASTs, protected by admission.mu
-	retainedASTs        []*ast.SourceFile            // post-native response ASTs retained until close, protected by admission.mu
-	pluginASTsPooled    bool                         // whether pluginASTs are registered in liveASTs, protected by admission.mu
-	syntaxSessionClosed bool                         // protected by admission.mu
-	holdsProgram        bool                         // protected by admission.mu
-	untyped             bool                         // protected by admission.mu
-	building            bool                         // protected by admission.mu
-	activeBuilding      bool                         // protected by admission.mu
-	typedBuilding       bool                         // protected by admission.mu
+	admission               *programAdmission
+	parent                  *programReservation          // non-nil for sibling program views sharing an outer load reservation
+	program                 *program.Program             // Program associated with this child view (nil on parent)
+	remaining               int                          // protected by admission.mu
+	retained                int                          // minimum capacity until close, protected by admission.mu
+	workers                 int                          // active CPU workers currently granted to this reservation, protected by admission.mu
+	childWorkers            int                          // sum of active child views' workers on parent, protected by admission.mu
+	countedIdleFloor        bool                         // whether this root reservation is counted in admission.idleProgramFloor, protected by admission.mu
+	childShards             int                          // sum of active child views' remaining shards, protected by admission.mu
+	pendingChildren         int                          // sibling child views not yet admitted, protected by admission.mu
+	activeChildren          int                          // sibling child views currently executing with shards > 0, protected by admission.mu
+	countedActiveChild    bool                         // whether this child view incremented parent.activeChildren, protected by admission.mu
+	countedActiveProgram  bool                         // whether this child view incremented parent.activeProgramChildren[program], protected by admission.mu
+	childFinished         bool                         // whether finishChildReleasing has already run for this child, protected by admission.mu
+	memWeight             int                          // private Program or base plugin weight, protected by admission.mu
+	syntaxWeight          int                          // independent detached syntax-session AST weight, protected by admission.mu
+	pluginBaseWeight      int                          // active post-native syntax-plugin floor, protected by admission.mu
+	syntaxParsedASTs      int                          // detached ASTs parsed in syntaxSessionData, protected by admission.mu
+	checkerMemBytes       uint64                       // currently reserved checker memory bytes, protected by admission.mu
+	perCheckerBytes       uint64                       // per-checker byte cost for single-program shard reclamation, protected by admission.mu
+	programCheckerBytes   map[*program.Program]uint64  // per-Program live reserved checker bytes on parent, protected by admission.mu
+	activeProgramChildren map[*program.Program]int     // active sibling child count per Program on parent, protected by admission.mu
+	holdingCheckerWaiting    bool                         // whether this reservation (holding checkerMemBytes > 0) is counted in admission.holdingCheckerWaiters
+	priorProgramCheckerBytes uint64                       // parent's pre-existing programCheckerBytes[program] when this child was admitted
+	acquiredCheckerBytes     uint64                       // incremental checker bytes added by this child's acquireChildProgram call
+	needsSlotTighten         bool                         // whether this single-task child should resolve exact slots after admission to release excess upper-bound bytes
+	programASTs             []*ast.SourceFile            // packed full-weight [+ nil + external .d.ts] ASTs while held, protected by admission.mu
+	pluginASTs              map[*ast.SourceFile]struct{} // pending plugin input ASTs, protected by admission.mu
+	retainedASTs            []*ast.SourceFile            // post-native response ASTs retained until close, protected by admission.mu
+	pluginASTsPooled        bool                         // whether pluginASTs are registered in liveASTs, protected by admission.mu
+	syntaxSessionClosed     bool                         // protected by admission.mu
+	holdsProgram            bool                         // protected by admission.mu
+	untyped                 bool                         // protected by admission.mu
+	building                bool                         // protected by admission.mu
+	activeBuilding          bool                         // protected by admission.mu
+	typedBuilding           bool                         // protected by admission.mu
 }
 
 func (a *programAdmission) memUsedLocked() int {
@@ -1036,6 +1368,7 @@ func (a *programAdmission) enableLiveHeapFeedback(
 func (a *programAdmission) disablePipelinedGC() {
 	a.mu.Lock()
 	a.pipelinedGCDisabled = true
+	a.needsDrainGC = false
 	a.mu.Unlock()
 }
 
@@ -1126,7 +1459,7 @@ func (a *programAdmission) onUnitReleasedLocked(
 		if a.liveHeapHardBudget == 0 || a.heapSampler == nil {
 			return
 		}
-		if a.drainGC != nil && !a.isLowPressureLocked(peakMem, peakChecker) {
+		if !a.pipelinedGCDisabled && a.drainGC != nil && !a.isLowPressureLocked(peakMem, peakChecker) {
 			if a.sampleLiveHeapLocked() >= a.liveHeapSoftBudget {
 				a.needsDrainGC = true
 			}
@@ -1331,6 +1664,7 @@ func (a *programAdmission) canFitLocked(weight int, thinRoot bool, untyped bool)
 		effMaxProgs = a.maxPrograms
 	}
 	if a.shards >= a.limit ||
+		a.activeWorkers+a.idleProgramFloor >= a.limit ||
 		a.programs >= effMaxProgs ||
 		a.activeUnits >= a.maxPrograms+maxDetachedPluginUnits {
 		return false
@@ -1391,7 +1725,7 @@ func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool
 	a.activeUnits++
 	a.privateMemUsed += weight
 	a.recordWavePeakMemLocked()
-	return &programReservation{
+	res := &programReservation{
 		admission:      a,
 		remaining:      estimate,
 		memWeight:      weight,
@@ -1401,6 +1735,8 @@ func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool
 		activeBuilding: tracksActiveBuild,
 		typedBuilding:  tracksTypedBuild,
 	}
+	res.updateIdleFloorLocked()
+	return res
 }
 
 // canBackfillLocked reports whether selectNextLocked may scan queue[1:] for a
@@ -1417,6 +1753,7 @@ func (a *programAdmission) canBackfillLocked(head scheduledProgramTask) bool {
 	return (!headOversized || a.programs == 0) &&
 		head.skipped < min(a.maxPrograms, maxBackfillSkips) &&
 		a.shards < a.limit &&
+		a.activeWorkers+a.idleProgramFloor < a.limit &&
 		a.programs < effMaxProgs &&
 		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
 		(a.maxActiveBuilding == 0 || a.activeBuilding < a.maxActiveBuilding)
@@ -1458,7 +1795,7 @@ func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (in
 func (a *programAdmission) acquireNext(pending *[]scheduledProgramTask) (int, *programReservation) {
 	for {
 		a.mu.Lock()
-		if a.needsDrainGC && a.activeUnits == 0 && a.drainGC != nil {
+		if !a.pipelinedGCDisabled && a.needsDrainGC && a.activeUnits == 0 && a.drainGC != nil {
 			a.needsDrainGC = false
 			drainGC := a.drainGC
 			bgRunning := a.bgGCInFlight.Load()
@@ -1470,7 +1807,7 @@ func (a *programAdmission) acquireNext(pending *[]scheduledProgramTask) (int, *p
 				// active unit was still reachable; recheck live heap now that
 				// activeUnits == 0 and run one fresh GC if pressure remains.
 				needsFreshGC := false
-				if a.activeUnits == 0 {
+				if !a.pipelinedGCDisabled && a.activeUnits == 0 {
 					if a.heapSampler != nil {
 						s, _ := a.sampleHeapLocked()
 						needsFreshGC = satSubUint64(s.liveBytes, a.heapBaseline) >= a.liveHeapSoftBudget
@@ -1512,15 +1849,432 @@ func (a *programAdmission) acquireNext(pending *[]scheduledProgramTask) (int, *p
 // notify is called with mu held. Only the dispatcher waits on changed, and a
 // buffered notification makes releases before its next wait observable.
 func (a *programAdmission) notify() {
+	if a.childWaiters > 0 && a.cond != nil {
+		a.cond.Broadcast()
+	}
 	select {
 	case a.changed <- struct{}{}:
 	default:
 	}
 }
 
-// claimShards upgrades the reservation up to desired native worker shards using
-// currently available CPU budget without oversubscribing sibling units that are
-// already loading or linting.
+func (r *programReservation) updateIdleFloorLocked() {
+	if r == nil || r.parent != nil {
+		return
+	}
+	want := r.holdsProgram && r.workers == 0 && r.childWorkers == 0
+	if want && !r.countedIdleFloor {
+		r.countedIdleFloor = true
+		r.admission.idleProgramFloor++
+	} else if !want && r.countedIdleFloor {
+		r.countedIdleFloor = false
+		r.admission.idleProgramFloor--
+	}
+}
+
+func (r *programReservation) setWorkersLocked(n int) {
+	n = max(0, n)
+	delta := n - r.workers
+	if delta == 0 {
+		return
+	}
+	r.admission.activeWorkers += delta
+	r.workers = n
+	if p := r.parent; p != nil {
+		p.childWorkers += delta
+		p.updateIdleFloorLocked()
+	} else {
+		r.updateIdleFloorLocked()
+	}
+}
+
+func (r *programReservation) beginChildPrograms(count int) {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	r.setWorkersLocked(0)
+	r.childShards = 0
+	r.pendingChildren = max(0, count)
+	r.activeChildren = 0
+	if len(r.activeProgramChildren) > 0 {
+		clear(r.activeProgramChildren)
+		r.activeProgramChildren = nil
+	}
+	r.reconcileChildrenLocked()
+	a.notify()
+	a.mu.Unlock()
+}
+
+func (r *programReservation) activeChildCheckerBytesLocked() uint64 {
+	if len(r.activeProgramChildren) == 0 || len(r.programCheckerBytes) == 0 {
+		return 0
+	}
+	var total uint64
+	for prog, count := range r.activeProgramChildren {
+		if count > 0 {
+			total = cappedAddUint64(total, r.programCheckerBytes[prog], math.MaxUint64)
+		}
+	}
+	return total
+}
+
+func (r *programReservation) addCheckerMemoryBytesLocked(delta uint64) {
+	if delta == 0 {
+		return
+	}
+	wasZero := r.checkerMemBytes == 0
+	r.checkerMemBytes += delta
+	r.admission.checkerMemUsed += delta
+	if wasZero {
+		r.admission.checkerHolders++
+	}
+	r.admission.recordWavePeakCheckerLocked()
+}
+
+func (r *programReservation) setHoldingCheckerWaitingLocked(waiting bool) {
+	a := r.admission
+	if waiting {
+		if r.checkerMemBytes > 0 && !r.holdingCheckerWaiting {
+			r.holdingCheckerWaiting = true
+			a.holdingCheckerWaiters++
+			a.cond.Broadcast()
+		}
+		return
+	}
+	if r.holdingCheckerWaiting {
+		r.holdingCheckerWaiting = false
+		a.holdingCheckerWaiters--
+	}
+}
+
+func (r *programReservation) otherActiveHoldersLocked() int {
+	a := r.admission
+	selfWaiting := 0
+	if r.holdingCheckerWaiting {
+		selfWaiting = 1
+	}
+	return (a.checkerHolders - 1) - (a.holdingCheckerWaiters - selfWaiting)
+}
+
+// canAcquireAdditionalCheckerBytesLocked reports whether r may reserve need
+// additional checker bytes now. Caller must hold a.mu.
+func (r *programReservation) canAcquireAdditionalCheckerBytesLocked(need uint64) bool {
+	a := r.admission
+	if a.checkerMemBudget == 0 || need == 0 {
+		return true
+	}
+	if need <= a.checkerMemBudget && a.checkerMemUsed <= a.checkerMemBudget-need {
+		return true
+	}
+	otherLoadsChecker := a.checkerMemUsed - r.checkerMemBytes
+	activeChildBytes := r.activeChildCheckerBytesLocked()
+	if otherLoadsChecker+activeChildBytes == 0 {
+		return true
+	}
+	// Hold-and-wait deadlock breaker: if r already holds checker memory, has no
+	// active sibling child making progress, and every other reservation holding
+	// checker memory is also blocked waiting for additional checker memory,
+	// admit r immediately to break the circular wait.
+	if r.checkerMemBytes > 0 && r.activeChildren == 0 && activeChildBytes == 0 {
+		if r.otherActiveHoldersLocked() <= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// canAcquireChildCheckerMemoryLocked gates a child Program on both its
+// incremental reservation delta (need) and its active concurrent checker
+// footprint (addedActiveCost), ensuring already-warmed/retained Programs from
+// an earlier phase (e.g. ProgramPhases TypeCheck) cannot bypass checkerMemBudget
+// concurrently while counting shared Programs once. Caller must hold a.mu.
+func (r *programReservation) canAcquireChildCheckerMemoryLocked(need uint64, addedActiveCost uint64) bool {
+	a := r.admission
+	if a.checkerMemBudget == 0 {
+		return true
+	}
+	if need > 0 && !r.canAcquireAdditionalCheckerBytesLocked(need) {
+		return false
+	}
+	if addedActiveCost == 0 {
+		return true
+	}
+	otherLoadsChecker := a.checkerMemUsed - r.checkerMemBytes
+	activeChildBytes := r.activeChildCheckerBytesLocked()
+	activeTotal := cappedAddUint64(
+		cappedAddUint64(otherLoadsChecker, activeChildBytes, math.MaxUint64),
+		addedActiveCost,
+		math.MaxUint64,
+	)
+	if activeTotal <= a.checkerMemBudget {
+		return true
+	}
+	if otherLoadsChecker == 0 && activeChildBytes == 0 {
+		return true
+	}
+	if r.checkerMemBytes > 0 && r.activeChildren == 0 && activeChildBytes == 0 {
+		if r.otherActiveHoldersLocked() <= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// acquireChildProgram gates launching one sibling Program inside a multi-Program
+// GenerationLoad on available shard and per-Program checker memory capacity.
+// Each individual Program may use the oversized-project forward-progress hatch
+// only when neither another load nor any currently executing sibling child holds
+// checker memory; shards are gated against global limit while guaranteeing at
+// least one active child on an already-admitted load.
+//
+//nolint:nilnil // A nil parent reservation keeps direct unscheduled execution.
+func (r *programReservation) acquireChildProgram(
+	ctx context.Context,
+	prog *program.Program,
+	shardEstimate int,
+	targetBytesForProg uint64,
+	perCheckerBytes uint64,
+) (*programReservation, error) {
+	if r == nil {
+		return nil, nil
+	}
+	shardEstimate = max(0, shardEstimate)
+	a := r.admission
+	a.mu.Lock()
+	var (
+		waitingChild   bool
+		waitingChecker bool
+		stopCancel     func() bool
+	)
+	defer func() {
+		r.setHoldingCheckerWaitingLocked(false)
+		if waitingChild {
+			a.childWaiters--
+		}
+		if waitingChecker {
+			a.checkerWaiters--
+			a.notify()
+		}
+		a.mu.Unlock()
+		if stopCancel != nil {
+			stopCancel()
+		}
+	}()
+
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var (
+			reserved        uint64
+			need            uint64
+			addedActiveCost uint64
+		)
+		if a.checkerMemBudget > 0 && prog != nil && targetBytesForProg > 0 {
+			reserved = r.programCheckerBytes[prog]
+			need = satSubUint64(targetBytesForProg, reserved)
+			if r.activeProgramChildren[prog] == 0 {
+				addedActiveCost = max(targetBytesForProg, reserved)
+			} else {
+				addedActiveCost = need
+			}
+		}
+		selfCommitted := 0
+		if r.countedIdleFloor {
+			selfCommitted = 1
+		}
+		otherCommitted := (a.activeWorkers + a.idleProgramFloor) - selfCommitted
+		otherLoadShards := a.shards - r.remaining
+		shardOK := shardEstimate == 0 ||
+			r.activeChildren == 0 ||
+			(otherLoadShards+r.childShards+shardEstimate <= a.limit &&
+				otherCommitted < a.limit)
+		memOK := r.canAcquireChildCheckerMemoryLocked(need, addedActiveCost)
+		if shardOK && memOK {
+			if r.pendingChildren > 0 {
+				r.pendingChildren--
+			}
+			grantedShards := shardEstimate
+			if grantedShards > 0 {
+				availShards := max(1, a.limit-(otherLoadShards+r.childShards))
+				availWorkers := max(1, a.limit-otherCommitted)
+				grantedShards = min(grantedShards, min(availShards, availWorkers))
+			}
+			child := &programReservation{
+				admission:                a,
+				parent:                   r,
+				program:                  prog,
+				remaining:                grantedShards,
+				perCheckerBytes:          perCheckerBytes,
+				priorProgramCheckerBytes: reserved,
+				acquiredCheckerBytes:     need,
+			}
+			if grantedShards > 0 {
+				child.setWorkersLocked(grantedShards)
+				r.childShards += grantedShards
+				r.activeChildren++
+				child.countedActiveChild = true
+			}
+			if prog != nil {
+				if r.activeProgramChildren == nil {
+					r.activeProgramChildren = make(map[*program.Program]int, 2)
+				}
+				r.activeProgramChildren[prog]++
+				child.countedActiveProgram = true
+			}
+			if need > 0 {
+				r.addCheckerMemoryBytesLocked(need)
+				if r.programCheckerBytes == nil {
+					r.programCheckerBytes = make(map[*program.Program]uint64, 2)
+				}
+				r.programCheckerBytes[prog] += need
+				if len(r.programCheckerBytes) == 1 && r.checkerMemBytes == r.programCheckerBytes[prog] {
+					r.perCheckerBytes = perCheckerBytes
+				} else {
+					r.perCheckerBytes = 0
+				}
+			} else if prog != nil && len(r.programCheckerBytes) == 1 &&
+				r.programCheckerBytes[prog] > 0 && r.checkerMemBytes == r.programCheckerBytes[prog] {
+				r.perCheckerBytes = perCheckerBytes
+			}
+			r.reconcileChildrenLocked()
+			a.notify()
+			return child, nil
+		}
+		if !waitingChild {
+			waitingChild = true
+			a.childWaiters++
+		}
+		if !memOK {
+			if !waitingChecker {
+				waitingChecker = true
+				a.checkerWaiters++
+			}
+			if r.checkerMemBytes > 0 && r.activeChildren == 0 && r.activeChildCheckerBytesLocked() == 0 {
+				r.setHoldingCheckerWaitingLocked(true)
+			} else {
+				r.setHoldingCheckerWaitingLocked(false)
+			}
+		} else {
+			r.setHoldingCheckerWaitingLocked(false)
+			if waitingChecker {
+				waitingChecker = false
+				a.checkerWaiters--
+				a.notify()
+			}
+		}
+		if stopCancel == nil && ctx != nil && ctx.Done() != nil {
+			stopCancel = context.AfterFunc(ctx, func() {
+				a.mu.Lock()
+				a.cond.Broadcast()
+				a.mu.Unlock()
+			})
+		}
+		a.cond.Wait()
+	}
+}
+
+func (r *programReservation) reconcileChildrenLocked() {
+	target := max(r.retained, r.childShards)
+	if r.pendingChildren > 0 {
+		target = max(target, 1)
+	}
+	r.admission.shards += target - r.remaining
+	r.remaining = target
+}
+
+func (r *programReservation) finishChild() {
+	r.finishChildReleasing(false)
+}
+
+func (r *programReservation) finishChildReleasing(releaseProgramBytes bool) {
+	if r == nil || r.parent == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.childFinished {
+		return
+	}
+	r.childFinished = true
+	p := r.parent
+	r.setWorkersLocked(0)
+	if r.remaining > 0 {
+		p.childShards -= r.remaining
+		r.remaining = 0
+	}
+	if r.countedActiveChild {
+		p.activeChildren--
+		r.countedActiveChild = false
+	}
+	if r.countedActiveProgram && r.program != nil {
+		r.countedActiveProgram = false
+		if n := p.activeProgramChildren[r.program] - 1; n <= 0 {
+			delete(p.activeProgramChildren, r.program)
+		} else {
+			p.activeProgramChildren[r.program] = n
+		}
+	}
+	if releaseProgramBytes && r.program != nil {
+		if rem := p.programCheckerBytes[r.program]; rem > 0 {
+			prevMemUsed := a.memUsedLocked()
+			prevCheckerUsed := a.checkerMemUsed
+			delete(p.programCheckerBytes, r.program)
+			if released := p.releaseCheckerMemoryBytesDeltaLocked(rem); released > 0 {
+				a.recordReleasedCheckerBytesLocked(prevMemUsed, prevCheckerUsed, released)
+			}
+		}
+	}
+	r.program = nil
+	p.reconcileChildrenLocked()
+	a.notify()
+}
+
+func (r *programReservation) endChildPrograms() {
+	r.endChildProgramsReleasing(false)
+}
+
+func (r *programReservation) endChildProgramsReleasing(releaseLeftoverPrograms bool) {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	if r.childWorkers > 0 {
+		a.activeWorkers -= r.childWorkers
+		r.childWorkers = 0
+	}
+	r.updateIdleFloorLocked()
+	r.childShards = 0
+	r.pendingChildren = 0
+	r.activeChildren = 0
+	if len(r.activeProgramChildren) > 0 {
+		clear(r.activeProgramChildren)
+		r.activeProgramChildren = nil
+	}
+	if releaseLeftoverPrograms && len(r.programCheckerBytes) > 0 {
+		var leftover uint64
+		for _, bytes := range r.programCheckerBytes {
+			leftover = cappedAddUint64(leftover, bytes, math.MaxUint64)
+		}
+		clear(r.programCheckerBytes)
+		r.programCheckerBytes = nil
+		if leftover > 0 {
+			r.releaseCheckerMemoryBytesLocked(leftover)
+		}
+	}
+	r.reconcileChildrenLocked()
+	a.notify()
+	a.mu.Unlock()
+}
+
+// claimShards claims active CPU worker slots up to desired within admission's
+// global CPU limit without treating retained checker capacity as a minimum
+// worker grant, while reserving a 1-worker floor for admitted peer loads that
+// are currently idle between phases or still in Acquire.
 func (r *programReservation) claimShards(desired int) int {
 	if r == nil {
 		return max(1, desired)
@@ -1528,13 +2282,62 @@ func (r *programReservation) claimShards(desired int) int {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	desired = max(1, max(desired, r.retained))
-	available := max(0, a.limit-a.shards)
-	granted := max(r.remaining, min(desired, r.remaining+available))
-	a.shards += granted - r.remaining
-	r.remaining = granted
+	desired = max(1, desired)
+	root := r
+	if r.parent != nil {
+		root = r.parent
+	}
+	selfCommitted := r.workers
+	if root.countedIdleFloor {
+		selfCommitted = 1
+	}
+	otherCommitted := (a.activeWorkers + a.idleProgramFloor) - selfCommitted
+	availWorkers := max(1, a.limit-otherCommitted)
+	workerGrant := max(1, min(desired, availWorkers))
+	r.setWorkersLocked(workerGrant)
+	if p := r.parent; p != nil {
+		p.childShards += workerGrant - r.remaining
+		r.remaining = workerGrant
+		p.reconcileChildrenLocked()
+	} else {
+		newRem := max(workerGrant, r.retained)
+		a.shards += newRem - r.remaining
+		r.remaining = newRem
+	}
 	a.notify()
-	return max(1, granted)
+	return workerGrant
+}
+
+// releaseWorkers returns active CPU worker slots held by r without dropping
+// retained admission capacity.
+func (r *programReservation) releaseWorkers() {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	if r.workers > 0 {
+		r.setWorkersLocked(0)
+		a.notify()
+	}
+	a.mu.Unlock()
+}
+
+// grantedShards returns the number of active CPU workers currently held by r
+// (falling back to r.remaining when workers have not been explicitly claimed,
+// or 0 when unscheduled).
+func (r *programReservation) grantedShards() int {
+	if r == nil {
+		return 0
+	}
+	a := r.admission
+	a.mu.Lock()
+	shards := r.workers
+	if shards <= 0 {
+		shards = r.remaining
+	}
+	a.mu.Unlock()
+	return max(1, shards)
 }
 
 // ready replaces the estimate once the executor knows the actual shard groups.
@@ -1546,6 +2349,19 @@ func (r *programReservation) ready(shards int) {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if shards <= 0 {
+		r.setWorkersLocked(0)
+	} else if r.workers > shards {
+		r.setWorkersLocked(shards)
+	}
+	if p := r.parent; p != nil {
+		shards = max(0, shards)
+		p.childShards += shards - r.remaining
+		r.remaining = shards
+		p.reconcileChildrenLocked()
+		a.notify()
+		return
+	}
 	shards = max(shards, r.retained)
 	a.shards += shards - r.remaining
 	r.remaining = shards
@@ -1559,6 +2375,18 @@ func (r *programReservation) done() {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if r.workers > 0 {
+		r.setWorkersLocked(r.workers - 1)
+	}
+	if p := r.parent; p != nil {
+		if r.remaining > 0 {
+			r.remaining--
+			p.childShards--
+			p.reconcileChildrenLocked()
+		}
+		a.notify()
+		return
+	}
 	if r.remaining > r.retained {
 		r.remaining--
 		a.shards--
@@ -1576,6 +2404,14 @@ func (r *programReservation) ensureAtLeast(work int) {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if p := r.parent; p != nil {
+		if r.remaining < work {
+			p.childShards += work - r.remaining
+			r.remaining = work
+			p.reconcileChildrenLocked()
+		}
+		return
+	}
 	if r.remaining < work {
 		a.shards += work - r.remaining
 		r.remaining = work
@@ -1844,66 +2680,296 @@ func (r *programReservation) acquireCheckerMemory(ctx context.Context, totalByte
 	}
 	a := r.admission
 	a.mu.Lock()
-	if a.checkerMemBudget == 0 || r.checkerMemBytes >= totalBytes {
-		if r.perCheckerBytes == 0 && perCheckerBytes > 0 {
-			r.perCheckerBytes = perCheckerBytes
+	var (
+		waitingChecker bool
+		stopCancel     func() bool
+	)
+	defer func() {
+		r.setHoldingCheckerWaitingLocked(false)
+		if waitingChecker {
+			a.checkerWaiters--
+			a.notify()
 		}
 		a.mu.Unlock()
-		return nil
-	}
-	need := totalBytes - r.checkerMemBytes
-	exceedsBudget := func() bool {
-		return a.checkerMemUsed > r.checkerMemBytes &&
-			(need > a.checkerMemBudget || a.checkerMemUsed > a.checkerMemBudget-need)
-	}
-	if exceedsBudget() {
+		if stopCancel != nil {
+			stopCancel()
+		}
+	}()
+
+	for {
+		if a.checkerMemBudget == 0 || r.checkerMemBytes >= totalBytes {
+			return nil
+		}
+		need := totalBytes - r.checkerMemBytes
+		if r.canAcquireAdditionalCheckerBytesLocked(need) {
+			r.addCheckerMemoryBytesLocked(need)
+			r.perCheckerBytes = perCheckerBytes
+			if waitingChecker {
+				a.notify()
+			}
+			return nil
+		}
 		if ctx != nil && ctx.Err() != nil {
-			a.mu.Unlock()
 			return ctx.Err()
 		}
-		a.checkerWaiters++
-		var stopCancel func() bool
-		if ctx != nil && ctx.Done() != nil {
+		if !waitingChecker {
+			waitingChecker = true
+			a.checkerWaiters++
+		}
+		if r.checkerMemBytes > 0 && r.activeChildren == 0 && r.activeChildCheckerBytesLocked() == 0 {
+			r.setHoldingCheckerWaitingLocked(true)
+		} else {
+			r.setHoldingCheckerWaitingLocked(false)
+		}
+		if stopCancel == nil && ctx != nil && ctx.Done() != nil {
 			stopCancel = context.AfterFunc(ctx, func() {
 				a.mu.Lock()
 				a.cond.Broadcast()
 				a.mu.Unlock()
 			})
 		}
-		for exceedsBudget() {
-			if ctx != nil && ctx.Err() != nil {
-				a.checkerWaiters--
-				a.notify()
-				a.mu.Unlock()
-				if stopCancel != nil {
-					stopCancel()
-				}
-				return ctx.Err()
-			}
-			a.cond.Wait()
+		a.cond.Wait()
+	}
+}
+
+// acquireProgramCheckerMemory ensures r holds at least targetBytesForProg
+// attributed to prog, waiting on admission's checker memory budget only for
+// the positive delta while preserving every other live Program's reservation.
+func (r *programReservation) acquireProgramCheckerMemory(
+	ctx context.Context,
+	prog *program.Program,
+	targetBytesForProg uint64,
+	perCheckerBytes uint64,
+) error {
+	if r == nil || prog == nil || targetBytesForProg == 0 {
+		return nil
+	}
+	a := r.admission
+	a.mu.Lock()
+	var (
+		waitingChecker bool
+		stopCancel     func() bool
+	)
+	defer func() {
+		r.setHoldingCheckerWaitingLocked(false)
+		if waitingChecker {
+			a.checkerWaiters--
+			a.notify()
 		}
-		a.checkerWaiters--
-		a.checkerMemUsed += need
-		a.recordWavePeakCheckerLocked()
-		r.checkerMemBytes = totalBytes
-		if perCheckerBytes > 0 {
-			r.perCheckerBytes = perCheckerBytes
-		}
-		a.notify()
 		a.mu.Unlock()
 		if stopCancel != nil {
 			stopCancel()
 		}
+	}()
+
+	for {
+		if a.checkerMemBudget == 0 {
+			return nil
+		}
+		if r.programCheckerBytes[prog] >= targetBytesForProg {
+			if len(r.programCheckerBytes) == 1 && r.checkerMemBytes == r.programCheckerBytes[prog] {
+				r.perCheckerBytes = perCheckerBytes
+			}
+			return nil
+		}
+		need := targetBytesForProg - r.programCheckerBytes[prog]
+		if r.canAcquireAdditionalCheckerBytesLocked(need) {
+			r.addCheckerMemoryBytesLocked(need)
+			if r.programCheckerBytes == nil {
+				r.programCheckerBytes = make(map[*program.Program]uint64, 2)
+			}
+			r.programCheckerBytes[prog] = targetBytesForProg
+			if len(r.programCheckerBytes) == 1 && r.checkerMemBytes == targetBytesForProg {
+				r.perCheckerBytes = perCheckerBytes
+			} else {
+				r.perCheckerBytes = 0
+			}
+			if waitingChecker {
+				a.notify()
+			}
+			return nil
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !waitingChecker {
+			waitingChecker = true
+			a.checkerWaiters++
+		}
+		if r.checkerMemBytes > 0 && r.activeChildren == 0 && r.activeChildCheckerBytesLocked() == 0 {
+			r.setHoldingCheckerWaitingLocked(true)
+		} else {
+			r.setHoldingCheckerWaitingLocked(false)
+		}
+		if stopCancel == nil && ctx != nil && ctx.Done() != nil {
+			stopCancel = context.AfterFunc(ctx, func() {
+				a.mu.Lock()
+				a.cond.Broadcast()
+				a.mu.Unlock()
+			})
+		}
+		a.cond.Wait()
+	}
+}
+
+// ensureProgramCheckerAnchors atomically guarantees that every typed-plugin
+// Program in anchors has at least its single-anchor checker cost reserved on r
+// without holding partial anchors across a budget wait and without disturbing
+// higher live reservations held by non-shrinkable sibling Programs.
+func (r *programReservation) ensureProgramCheckerAnchors(
+	ctx context.Context,
+	anchors []programCheckerAnchor,
+) error {
+	if r == nil || len(anchors) == 0 {
 		return nil
 	}
-	a.checkerMemUsed += need
-	a.recordWavePeakCheckerLocked()
-	r.checkerMemBytes = totalBytes
-	if perCheckerBytes > 0 {
-		r.perCheckerBytes = perCheckerBytes
+	if len(anchors) == 1 {
+		a := anchors[0]
+		if a.program == nil || a.anchorBytes == 0 {
+			return nil
+		}
+		return r.acquireProgramCheckerMemory(ctx, a.program, a.anchorBytes, a.anchorBytes)
+	}
+	targets := make(map[*program.Program]uint64, len(anchors))
+	for _, anchor := range anchors {
+		if anchor.program == nil || anchor.anchorBytes == 0 {
+			continue
+		}
+		if anchor.anchorBytes > targets[anchor.program] {
+			targets[anchor.program] = anchor.anchorBytes
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	a := r.admission
+	a.mu.Lock()
+	var (
+		waitingChecker bool
+		stopCancel     func() bool
+	)
+	defer func() {
+		r.setHoldingCheckerWaitingLocked(false)
+		if waitingChecker {
+			a.checkerWaiters--
+			a.notify()
+		}
+		a.mu.Unlock()
+		if stopCancel != nil {
+			stopCancel()
+		}
+	}()
+
+	for {
+		if a.checkerMemBudget == 0 {
+			return nil
+		}
+		var (
+			need         uint64
+			singleTarget uint64
+			missingCount int
+		)
+		for prog, target := range targets {
+			if cur := r.programCheckerBytes[prog]; cur < target {
+				need = cappedAddUint64(need, target-cur, math.MaxUint64)
+				missingCount++
+				singleTarget = target
+			}
+		}
+		if need == 0 {
+			return nil
+		}
+		if r.canAcquireAdditionalCheckerBytesLocked(need) {
+			r.addCheckerMemoryBytesLocked(need)
+			if r.programCheckerBytes == nil {
+				r.programCheckerBytes = make(map[*program.Program]uint64, len(targets))
+			}
+			for prog, target := range targets {
+				if r.programCheckerBytes[prog] < target {
+					r.programCheckerBytes[prog] = target
+				}
+			}
+			if len(r.programCheckerBytes) == 1 && missingCount == 1 && r.checkerMemBytes == singleTarget {
+				r.perCheckerBytes = singleTarget
+			} else {
+				r.perCheckerBytes = 0
+			}
+			if waitingChecker {
+				a.notify()
+			}
+			return nil
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !waitingChecker {
+			waitingChecker = true
+			a.checkerWaiters++
+		}
+		if r.checkerMemBytes > 0 && r.activeChildren == 0 && r.activeChildCheckerBytesLocked() == 0 {
+			r.setHoldingCheckerWaitingLocked(true)
+		} else {
+			r.setHoldingCheckerWaitingLocked(false)
+		}
+		if stopCancel == nil && ctx != nil && ctx.Done() != nil {
+			stopCancel = context.AfterFunc(ctx, func() {
+				a.mu.Lock()
+				a.cond.Broadcast()
+				a.mu.Unlock()
+			})
+		}
+		a.cond.Wait()
+	}
+}
+
+// tightenProgramCheckerMemory releases excess not-yet-materialized upper-bound
+// checker memory added by this child's acquireChildProgram once post-admission
+// slot resolution establishes a smaller exact slot count. It never drops below
+// priorProgramCheckerBytes (preserving earlier Phase-1 or typed-plugin
+// reservations) and does not credit GC pressure release.
+func (r *programReservation) tightenProgramCheckerMemory(exactBytes uint64) {
+	if r == nil || r.parent == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.childFinished || r.program == nil || r.acquiredCheckerBytes == 0 {
+		return
+	}
+	p := r.parent
+	cur := p.programCheckerBytes[r.program]
+	floor := max(exactBytes, r.priorProgramCheckerBytes)
+	if cur <= floor {
+		return
+	}
+	excess := min(cur-floor, r.acquiredCheckerBytes)
+	if excess == 0 {
+		return
+	}
+	if released := p.releaseCheckerMemoryBytesDeltaLocked(excess); released > 0 {
+		r.acquiredCheckerBytes = satSubUint64(r.acquiredCheckerBytes, released)
+		next := satSubUint64(cur, released)
+		if next == 0 {
+			delete(p.programCheckerBytes, r.program)
+		} else if p.checkerMemBytes > 0 {
+			p.programCheckerBytes[r.program] = next
+		}
+	}
+}
+
+func (r *programReservation) releaseProgramCheckerMemory(prog *program.Program) {
+	if r == nil || prog == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	if bytes := r.programCheckerBytes[prog]; bytes > 0 {
+		delete(r.programCheckerBytes, prog)
+		r.releaseCheckerMemoryBytesLocked(bytes)
 	}
 	a.mu.Unlock()
-	return nil
 }
 
 func (r *programReservation) releaseCheckerMemoryBytesDeltaLocked(bytes uint64) uint64 {
@@ -1914,7 +2980,16 @@ func (r *programReservation) releaseCheckerMemoryBytesDeltaLocked(bytes uint64) 
 	r.checkerMemBytes -= release
 	r.admission.checkerMemUsed -= release
 	if r.checkerMemBytes == 0 {
+		r.admission.checkerHolders--
+		if r.holdingCheckerWaiting {
+			r.holdingCheckerWaiting = false
+			r.admission.holdingCheckerWaiters--
+		}
 		r.perCheckerBytes = 0
+		if len(r.programCheckerBytes) > 0 {
+			clear(r.programCheckerBytes)
+			r.programCheckerBytes = nil
+		}
 	}
 	r.admission.cond.Broadcast()
 	r.admission.notify()
@@ -1947,17 +3022,58 @@ func (r *programReservation) releaseCheckerMemoryBytesLocked(bytes uint64) {
 	}
 }
 
-func (r *programReservation) releaseReclaimedChecker() {
-	r.releaseReclaimedCheckersRetaining(1, 0)
+func (r *programReservation) releaseCheckerBytesRetainingDeltaLocked(
+	releasedBytes uint64,
+	minRetainedCheckerBytes uint64,
+) uint64 {
+	if releasedBytes > 0 && r.checkerMemBytes > minRetainedCheckerBytes {
+		avail := r.checkerMemBytes - minRetainedCheckerBytes
+		return r.releaseCheckerMemoryBytesDeltaLocked(min(releasedBytes, avail))
+	}
+	return 0
 }
 
-func (r *programReservation) releaseReclaimedCheckersRetaining(count int, minRetainedCheckerBytes uint64) {
-	if r == nil || count <= 0 {
+func (r *programReservation) releaseReclaimedChecker() {
+	if r == nil {
 		return
 	}
 	a := r.admission
 	a.mu.Lock()
-	if release := r.releaseReclaimedCheckersDeltaLocked(count, minRetainedCheckerBytes); release > 0 {
+	target := r
+	perChecker := r.perCheckerBytes
+	if r.parent != nil {
+		target = r.parent
+		if perChecker == 0 {
+			perChecker = target.perCheckerBytes
+		}
+	}
+	var release uint64
+	if r.parent != nil && r.program != nil && len(target.programCheckerBytes) > 0 {
+		if reserved := target.programCheckerBytes[r.program]; reserved > 0 {
+			release = target.releaseCheckerMemoryBytesDeltaLocked(min(perChecker, reserved))
+			if release > 0 {
+				next := satSubUint64(reserved, release)
+				if next == 0 {
+					delete(target.programCheckerBytes, r.program)
+				} else {
+					target.programCheckerBytes[r.program] = next
+				}
+			}
+		}
+	} else {
+		release = target.releaseCheckerMemoryBytesDeltaLocked(perChecker)
+		if release > 0 && r.parent == nil && len(target.programCheckerBytes) == 1 {
+			for prog, reserved := range target.programCheckerBytes {
+				next := satSubUint64(reserved, release)
+				if next == 0 {
+					delete(target.programCheckerBytes, prog)
+				} else {
+					target.programCheckerBytes[prog] = next
+				}
+			}
+		}
+	}
+	if release > 0 {
 		prevMemUsed := a.memUsedLocked()
 		prevCheckerUsed := a.checkerMemUsed + release
 		a.recordReleasedCheckerBytesLocked(prevMemUsed, prevCheckerUsed, release)
@@ -1965,12 +3081,59 @@ func (r *programReservation) releaseReclaimedCheckersRetaining(count int, minRet
 	a.mu.Unlock()
 }
 
-func (r *programReservation) releaseReclaimedCheckersDeltaLocked(count int, minRetainedCheckerBytes uint64) uint64 {
-	if count > 0 && r.perCheckerBytes > 0 && r.checkerMemBytes > minRetainedCheckerBytes {
-		release := min(uint64(count)*r.perCheckerBytes, r.checkerMemBytes-minRetainedCheckerBytes)
-		return r.releaseCheckerMemoryBytesDeltaLocked(release)
+func (r *programReservation) releaseShrunkProgramsDeltaLocked(
+	shrinks []programCheckerShrink,
+) (totalReleased uint64, totalCredit uint64) {
+	for _, s := range shrinks {
+		if s.releasedBytes == 0 {
+			continue
+		}
+		if s.program != nil {
+			reserved := r.programCheckerBytes[s.program]
+			if reserved <= s.anchorBytes {
+				continue
+			}
+			avail := reserved - s.anchorBytes
+			actual := r.releaseCheckerMemoryBytesDeltaLocked(min(s.releasedBytes, avail))
+			if actual == 0 {
+				continue
+			}
+			next := satSubUint64(reserved, actual)
+			if next == 0 {
+				delete(r.programCheckerBytes, s.program)
+			} else {
+				r.programCheckerBytes[s.program] = next
+			}
+			totalReleased = cappedAddUint64(totalReleased, actual, math.MaxUint64)
+			totalCredit = cappedAddUint64(totalCredit, min(s.materializedBytes, actual), math.MaxUint64)
+			continue
+		}
+		actual := r.releaseCheckerBytesRetainingDeltaLocked(s.releasedBytes, s.anchorBytes)
+		if actual == 0 {
+			continue
+		}
+		totalReleased = cappedAddUint64(totalReleased, actual, math.MaxUint64)
+		totalCredit = cappedAddUint64(totalCredit, min(s.materializedBytes, actual), math.MaxUint64)
 	}
-	return 0
+	return totalReleased, totalCredit
+}
+
+func (r *programReservation) releaseReclaimedProgramCheckers(shrinks []programCheckerShrink) {
+	if r == nil || len(shrinks) == 0 {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	target := r
+	if r.parent != nil {
+		target = r.parent
+	}
+	prevMemUsed := a.memUsedLocked()
+	prevCheckerUsed := a.checkerMemUsed
+	if _, credit := target.releaseShrunkProgramsDeltaLocked(shrinks); credit > 0 {
+		a.recordReleasedCheckerBytesLocked(prevMemUsed, prevCheckerUsed, credit)
+	}
+	a.mu.Unlock()
 }
 
 func (r *programReservation) releaseAllCheckerMemory() {
@@ -1989,14 +3152,13 @@ func (r *programReservation) releaseAllCheckerMemory() {
 // keeping any sibling syntax-only cache additive, and deducting only the weight
 // of checker instances actually reclaimed.
 func (r *programReservation) downgradeTypedAfterNative(retainedShards int, reclaimedCheckerWeight int) {
-	r.downgradeTypedAfterNativeWithReclaimed(retainedShards, reclaimedCheckerWeight, 0, 0)
+	r.downgradeTypedAfterNativeWithShrunk(retainedShards, reclaimedCheckerWeight, nil)
 }
 
-func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
+func (r *programReservation) downgradeTypedAfterNativeWithShrunk(
 	retainedShards int,
 	reclaimedCheckerWeight int,
-	reclaimedCheckers int,
-	minRetainedCheckerBytes uint64,
+	shrinks []programCheckerShrink,
 ) {
 	if r == nil {
 		return
@@ -2012,6 +3174,7 @@ func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
+	r.setWorkersLocked(0)
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
@@ -2020,8 +3183,8 @@ func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 		a.privateMemUsed -= deduct
 		r.memWeight -= deduct
 	}
-	releasedChecker := r.releaseReclaimedCheckersDeltaLocked(reclaimedCheckers, minRetainedCheckerBytes)
-	a.recordReleasedCheckerBytesLocked(prevMemUsed, prevCheckerUsed, releasedChecker)
+	_, credit := r.releaseShrunkProgramsDeltaLocked(shrinks)
+	a.recordReleasedCheckerBytesLocked(prevMemUsed, prevCheckerUsed, credit)
 	a.notify()
 }
 
@@ -2031,6 +3194,7 @@ func (r *programReservation) releaseProgramSlotLocked() {
 	}
 	a := r.admission
 	r.holdsProgram = false
+	r.updateIdleFloorLocked()
 	a.programs--
 	if r.untyped {
 		a.untypedPrograms--
@@ -2064,6 +3228,7 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
+	r.setWorkersLocked(0)
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
@@ -2108,6 +3273,11 @@ func (r *programReservation) close() {
 	r.syntaxSessionClosed = true
 	prevMemUsed := a.memUsedLocked()
 	prevCheckerUsed := a.checkerMemUsed
+	r.setWorkersLocked(0)
+	if r.childWorkers > 0 {
+		a.activeWorkers -= r.childWorkers
+		r.childWorkers = 0
+	}
 	a.shards -= r.remaining
 	a.privateMemUsed -= r.memWeight + r.syntaxWeight
 	r.memWeight = 0

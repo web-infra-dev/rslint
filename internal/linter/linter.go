@@ -276,14 +276,42 @@ func newListenerRegistry() *listenerRegistry {
 	return r
 }
 
+var (
+	eofEnterKind = ast.KindEndOfFile
+	eofEnterWord = uint8(uint(eofEnterKind) >> 6)
+	eofEnterBit  = uint64(1) << (uint(eofEnterKind) & 63)
+	eofExitKind  = rule.ListenerOnExit(ast.KindEndOfFile)
+	eofExitWord  = uint8(uint(eofExitKind) >> 6)
+	eofExitBit   = uint64(1) << (uint(eofExitKind) & 63)
+)
+
 func (r *listenerRegistry) isEmpty() bool {
 	return r.activeWordsLen == 0 && len(r.overflowKinds) == 0
+}
+
+func (r *listenerRegistry) isOnlyEOF() bool {
+	if r.activeWordsLen == 0 || r.activeWordsLen > 2 || len(r.overflowKinds) != 0 {
+		return false
+	}
+	for _, word := range r.activeWords[:r.activeWordsLen] {
+		var allowed uint64
+		if word == eofEnterWord {
+			allowed |= eofEnterBit
+		}
+		if word == eofExitWord {
+			allowed |= eofExitBit
+		}
+		if r.mask[word]&^allowed != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *listenerRegistry) add(kind ast.Kind, listener func(node *ast.Node)) {
 	idx := uint(kind)
 	if idx < listenerSlotCount {
-		if idx >= uint(rule.ListenerPhaseStride) && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+		if idx >= uint(rule.ListenerPhaseStride) && kind != eofExitKind {
 			r.hasExitListeners = true
 		}
 		pageIdx := idx >> listenerPageShift
@@ -522,15 +550,22 @@ func runLintRulesInProgramWithAutofix(
 		}
 
 		if !registeredListeners.isEmpty() {
-			isJSFile := ast.IsSourceFileJS(file)
-			hasExitListeners := registeredListeners.hasExitListeners
-			registeredListeners.walker.walk(file, isJSFile, hasExitListeners)
-			// Root-level EndOfFile exit listeners do not set hasExitListeners so
-			// enter-only AST traversal stays on the fast path; dispatch them once
-			// after ForEachChild (matching the exact order of full exit traversal,
-			// since EndOfFileToken is always the final leaf child of SourceFile).
-			if !hasExitListeners && file.EndOfFileToken != nil {
-				registeredListeners.run(rule.ListenerOnExit(ast.KindEndOfFile), file.EndOfFileToken)
+			if registeredListeners.isOnlyEOF() {
+				if file.EndOfFileToken != nil {
+					registeredListeners.run(eofEnterKind, file.EndOfFileToken)
+					registeredListeners.run(eofExitKind, file.EndOfFileToken)
+				}
+			} else {
+				isJSFile := ast.IsSourceFileJS(file)
+				hasExitListeners := registeredListeners.hasExitListeners
+				registeredListeners.walker.walk(file, isJSFile, hasExitListeners)
+				// Root-level EndOfFile exit listeners do not set hasExitListeners so
+				// enter-only AST traversal stays on the fast path; dispatch them once
+				// after ForEachChild (matching the exact order of full exit traversal,
+				// since EndOfFileToken is always the final leaf child of SourceFile).
+				if !hasExitListeners && file.EndOfFileToken != nil {
+					registeredListeners.run(eofExitKind, file.EndOfFileToken)
+				}
 			}
 		}
 		if tracker != nil {
@@ -659,8 +694,11 @@ func runLintRulesInProgramWithAutofix(
 			}
 			workerCount := checkerFreeLintWorkerCountByWeight(len(plainTasks), totalWeight, runtime.GOMAXPROCS(0))
 			if opts.checkerFreeWorkers > 0 {
-				desired := min(workerCount, opts.checkerFreeWorkers)
-				workerCount = opts.reservation.claimShards(min(len(plainTasks), desired))
+				desired := min(len(plainTasks), min(workerCount, opts.checkerFreeWorkers))
+				workerCount = min(desired, opts.reservation.claimShards(desired))
+			} else if opts.reservation != nil {
+				desired := min(len(plainTasks), workerCount)
+				workerCount = min(desired, opts.reservation.claimShards(desired))
 			}
 			if workerCount < 2 {
 				shards = append(shards, lintShard{files: plainTasks})
@@ -696,67 +734,99 @@ func runLintRulesInProgramWithAutofix(
 		shards = append(shards, lintShard{hasChecker: chk != nil, files: tasks})
 	}
 	clear(checkerGroups)
-	opts.reservation.ready(len(shards))
+	if len(shards) == 0 {
+		opts.reservation.ready(0)
+		return result
+	}
+	workerCount := len(shards)
+	if opts.SingleThreaded {
+		workerCount = 1
+		if opts.reservation != nil {
+			opts.reservation.claimShards(1)
+		}
+	} else if opts.reservation != nil {
+		workerCount = min(len(shards), opts.reservation.claimShards(len(shards)))
+	}
 	wg := newLintWorkGroup(opts.SingleThreaded)
-	for i := range shards {
-		shard := shards[i]
-		hasChecker := shard.hasChecker
-		shards[i] = lintShard{}
-		wg.Queue(func() {
-			defer opts.reservation.done()
-			registeredListeners := newListenerRegistry()
-			if pool := shard.stealPool; pool != nil {
-				shardConsumer := consumer
-				var shardBuf shardDiagnosticBuffer
-				if pool.collect {
-					shardBuf.collector = opts.diagnosticCollector
-					shardConsumer = shardBuf.consumer(consumer.Demand)
-				}
-				for !wg.panics.aborted.Load() {
-					idx := int(pool.next.Add(1) - 1)
-					if idx >= len(pool.ordered) {
-						break
-					}
-					item := pool.ordered[idx]
-					if pool.collect {
-						start := len(shardBuf.batch)
-						lintFile(item.fileIndex, nil, nil, registeredListeners, shardConsumer)
-						if end := len(shardBuf.batch); end > start {
-							pool.perTask[item.origPos] = shardBuf.batch[start:end:end]
-						}
-					} else {
-						lintFile(item.fileIndex, nil, nil, registeredListeners, shardConsumer)
-					}
-				}
-				return
-			}
+	runShard := func(shard lintShard, registeredListeners *listenerRegistry) {
+		if pool := shard.stealPool; pool != nil {
 			shardConsumer := consumer
 			var shardBuf shardDiagnosticBuffer
-			if opts.diagnosticCollector != nil {
+			if pool.collect {
 				shardBuf.collector = opts.diagnosticCollector
 				shardConsumer = shardBuf.consumer(consumer.Demand)
-				defer shardBuf.flush()
 			}
-			var chk *checker.Checker
-			var checkerCache *rule.CheckerCache
-			if hasChecker {
-				shardFile := filesToLint[shard.files[0]].file
-				var done func()
-				chk, done = sourceProgram.TypeCheckerForFileExclusive(ctx, shardFile)
-				checkerCache = rule.NewCheckerCache(chk)
-				defer func() {
-					checkerCache = nil
-					chk = nil
-					done()
-					if sourceProgram.ReclaimNativeShardChecker(shardFile) {
-						opts.reservation.releaseReclaimedChecker()
+			for !wg.panics.aborted.Load() {
+				idx := int(pool.next.Add(1) - 1)
+				if idx >= len(pool.ordered) {
+					break
+				}
+				item := pool.ordered[idx]
+				if pool.collect {
+					start := len(shardBuf.batch)
+					lintFile(item.fileIndex, nil, nil, registeredListeners, shardConsumer)
+					if end := len(shardBuf.batch); end > start {
+						pool.perTask[item.origPos] = shardBuf.batch[start:end:end]
 					}
-				}()
+				} else {
+					lintFile(item.fileIndex, nil, nil, registeredListeners, shardConsumer)
+				}
 			}
-			for _, fileIndex := range shard.files {
-				lintFile(fileIndex, chk, checkerCache, registeredListeners, shardConsumer)
-			}
-		})
+			return
+		}
+		shardConsumer := consumer
+		var shardBuf shardDiagnosticBuffer
+		if opts.diagnosticCollector != nil {
+			shardBuf.collector = opts.diagnosticCollector
+			shardConsumer = shardBuf.consumer(consumer.Demand)
+			defer shardBuf.flush()
+		}
+		var chk *checker.Checker
+		var checkerCache *rule.CheckerCache
+		if shard.hasChecker {
+			shardFile := filesToLint[shard.files[0]].file
+			var done func()
+			chk, done = sourceProgram.TypeCheckerForFileExclusive(ctx, shardFile)
+			checkerCache = rule.NewCheckerCache(chk)
+			defer func() {
+				checkerCache = nil
+				chk = nil
+				done()
+				if sourceProgram.ReclaimNativeShardChecker(shardFile) {
+					opts.reservation.releaseReclaimedChecker()
+				}
+			}()
+		}
+		for _, fileIndex := range shard.files {
+			lintFile(fileIndex, chk, checkerCache, registeredListeners, shardConsumer)
+		}
+	}
+	if workerCount < len(shards) {
+		var nextShard atomic.Int32
+		for range workerCount {
+			wg.Queue(func() {
+				defer opts.reservation.done()
+				registeredListeners := newListenerRegistry()
+				for !wg.panics.aborted.Load() {
+					idx := int(nextShard.Add(1) - 1)
+					if idx >= len(shards) {
+						break
+					}
+					shard := shards[idx]
+					shards[idx] = lintShard{}
+					runShard(shard, registeredListeners)
+				}
+			})
+		}
+	} else {
+		for i := range shards {
+			shard := shards[i]
+			shards[i] = lintShard{}
+			wg.Queue(func() {
+				defer opts.reservation.done()
+				runShard(shard, newListenerRegistry())
+			})
+		}
 	}
 	wg.RunAndWait()
 	for _, pool := range stealPools {

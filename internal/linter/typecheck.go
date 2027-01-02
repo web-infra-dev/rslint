@@ -6,6 +6,8 @@ import (
 	"math"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
@@ -22,12 +24,17 @@ type typeCheckRequest struct {
 	SingleThreaded     bool
 	ProjectSources     bool
 	CheckCheckerBudget bool
-	// RetainsPrograms indicates that prepared Programs and their warmed
-	// checkers remain retained for a subsequent phase (such as Phase-2 native
-	// lint under ProgramPhases / --fix --type-check), so closing a Phase-1
-	// reservation does not release checker memory and must not trigger
-	// pipelined background GC.
-	RetainsPrograms bool
+	Reservation        *programReservation
+	// RetainsAllPrograms indicates that every prepared Program and its warmed
+	// checkers remain retained past the type-check phase (for example, for
+	// downstream typed plugins or an owner lease).
+	RetainsAllPrograms bool
+	// RetainedPrograms, when non-empty, marks individual Programs slice
+	// indices that have a downstream consumer (such as Phase-2 native lint
+	// under ProgramPhases / --fix --type-check). Programs whose entry is false
+	// (such as zero-target projects) release their checker reservation as soon
+	// as their type-check finishes.
+	RetainedPrograms []bool
 }
 
 // runTypeCheckAcrossPrograms runs program-scoped semantic diagnostics
@@ -67,6 +74,152 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 		} else {
 			req.Programs[i] = nil
 		}
+	}
+	shouldRetain := func(progIndex int) bool {
+		return req.RetainsAllPrograms || (progIndex >= 0 && progIndex < len(req.RetainedPrograms) && req.RetainedPrograms[progIndex])
+	}
+	anyRetained := req.RetainsAllPrograms
+	if !anyRetained {
+		for _, progIndex := range indices {
+			if shouldRetain(progIndex) {
+				anyRetained = true
+				break
+			}
+		}
+	}
+	if req.Reservation != nil {
+		if len(indices) == 0 {
+			return collected
+		}
+		if len(indices) == 1 || req.SingleThreaded {
+			remainingBySlot := make([]int, len(indices))
+			{
+				lastSlotByProg := make(map[*program.Program]int, len(indices))
+				for slot, progIndex := range indices {
+					lastSlotByProg[req.Programs[progIndex]] = slot
+				}
+				for _, lastSlot := range lastSlotByProg {
+					remainingBySlot[lastSlot] = 1
+				}
+			}
+			slot := 0
+			for ; slot < len(indices); slot++ {
+				if ctx.Err() != nil {
+					break
+				}
+				progIndex := indices[slot]
+				prog := req.Programs[progIndex]
+				req.Programs[progIndex] = nil
+				perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
+				cost := cappedMulUint64(count, perChecker, math.MaxUint64)
+				if cost > 0 {
+					if err := req.Reservation.acquireProgramCheckerMemory(ctx, prog, cost, perChecker); err != nil {
+						if !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
+							req.Reservation.releaseProgramCheckerMemory(prog)
+						}
+						slot++
+						break
+					}
+				}
+				tcWorkers := 1
+				if req.SingleThreaded {
+					req.Reservation.claimShards(1)
+				} else {
+					tcWorkers = req.Reservation.claimShards(max(1, programCheckerHint(prog)))
+				}
+				func() {
+					defer req.Reservation.releaseWorkers()
+					collected[progIndex] = runTypeCheckForProgramWithWorkers(ctx, prog, req.ProjectSources, tcWorkers)
+				}()
+				if !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
+					req.Reservation.releaseProgramCheckerMemory(prog)
+				}
+			}
+			for ; slot < len(indices); slot++ {
+				progIndex := indices[slot]
+				prog := req.Programs[progIndex]
+				req.Programs[progIndex] = nil
+				if prog != nil && !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
+					req.Reservation.releaseProgramCheckerMemory(prog)
+				}
+			}
+			return collected
+		}
+		outer := req.Reservation
+		counters := make([]*atomic.Int32, len(indices))
+		{
+			remainingByProg := make(map[*program.Program]*atomic.Int32, len(indices))
+			for slot, progIndex := range indices {
+				prog := req.Programs[progIndex]
+				counter := remainingByProg[prog]
+				if counter == nil {
+					counter = &atomic.Int32{}
+					remainingByProg[prog] = counter
+				}
+				counter.Add(1)
+				counters[slot] = counter
+			}
+		}
+		outer.beginChildPrograms(len(indices))
+		defer outer.endChildProgramsReleasing(!anyRetained)
+		var wg sync.WaitGroup
+		var panics workerPanic
+		dispatched := 0
+		for slot, progIndex := range indices {
+			if ctx.Err() != nil || panics.aborted.Load() {
+				break
+			}
+			prog := req.Programs[progIndex]
+			req.Programs[progIndex] = nil
+			counter := counters[slot]
+			counters[slot] = nil
+			dispatched = slot + 1
+			perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
+			cost := cappedMulUint64(count, perChecker, math.MaxUint64)
+			checkers := max(1, programCheckerHint(prog))
+			child, err := outer.acquireChildProgram(ctx, prog, checkers, cost, perChecker)
+			if err != nil {
+				if !shouldRetain(progIndex) && counter.Add(-1) == 0 {
+					outer.releaseProgramCheckerMemory(prog)
+				}
+				break
+			}
+			if panics.aborted.Load() {
+				child.finishChildReleasing(!shouldRetain(progIndex) && counter.Add(-1) == 0)
+				break
+			}
+			programIndex := progIndex
+			programRef := prog
+			tcWorkers := child.grantedShards()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() {
+					release := !shouldRetain(programIndex) && counter.Add(-1) == 0
+					child.finishChildReleasing(release)
+				}()
+				panics.run(func() {
+					defer func() { programRef = nil }()
+					if ctx.Err() != nil {
+						return
+					}
+					collected[programIndex] = runTypeCheckForProgramWithWorkers(ctx, programRef, req.ProjectSources, tcWorkers)
+				})
+			}()
+		}
+		wg.Wait()
+		for slot := dispatched; slot < len(indices); slot++ {
+			progIndex := indices[slot]
+			prog := req.Programs[progIndex]
+			req.Programs[progIndex] = nil
+			counter := counters[slot]
+			counters[slot] = nil
+			if prog != nil && counter != nil && !shouldRetain(progIndex) && counter.Add(-1) == 0 {
+				outer.releaseProgramCheckerMemory(prog)
+			}
+		}
+		panics.rethrow()
+		return collected
 	}
 	if !req.SingleThreaded && len(indices) > 1 {
 		budget := max(1, runtime.GOMAXPROCS(0))
@@ -117,7 +270,7 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 				memBudget,
 				checkerBudget,
 			)
-			if req.RetainsPrograms {
+			if anyRetained {
 				admission.disablePipelinedGC()
 			}
 			admission.run(
@@ -135,13 +288,19 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 					progIndex := indices[slot]
 					prog := req.Programs[progIndex]
 					req.Programs[progIndex] = nil
-					collected[progIndex] = runTypeCheckForProgramWithContext(ctx, prog, req.ProjectSources)
+					tcWorkers := reservation.claimShards(max(1, estimates[slot]))
+					defer reservation.releaseWorkers()
+					collected[progIndex] = runTypeCheckForProgramWithWorkers(ctx, prog, req.ProjectSources, tcWorkers)
 				},
 			)
 			return collected
 		}
 	}
 	wg := newLintWorkGroup(req.SingleThreaded)
+	directWorkers := 0
+	if req.SingleThreaded {
+		directWorkers = 1
+	}
 	for _, progIndex := range indices {
 		if ctx.Err() != nil {
 			break
@@ -153,7 +312,7 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			if ctx.Err() != nil {
 				return
 			}
-			collected[programIndex] = runTypeCheckForProgramWithContext(ctx, program, req.ProjectSources)
+			collected[programIndex] = runTypeCheckForProgramWithWorkers(ctx, program, req.ProjectSources, directWorkers)
 		})
 	}
 	wg.RunAndWait()
@@ -182,17 +341,17 @@ type collectedTypeCheckDiagnostic struct {
 }
 
 func runTypeCheckForProgram(prog *program.Program, projectSources bool) []collectedTypeCheckDiagnostic {
-	return runTypeCheckForProgramWithContext(context.Background(), prog, projectSources)
+	return runTypeCheckForProgramWithWorkers(context.Background(), prog, projectSources, 0)
 }
 
-func runTypeCheckForProgramWithContext(ctx context.Context, prog *program.Program, projectSources bool) []collectedTypeCheckDiagnostic {
+func runTypeCheckForProgramWithWorkers(ctx context.Context, prog *program.Program, projectSources bool, maxWorkers int) []collectedTypeCheckDiagnostic {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
 		return nil
 	}
-	diags := prog.NoEmitDiagnostics(ctx)
+	diags := prog.NoEmitDiagnosticsWithWorkers(ctx, maxWorkers)
 	collected := make([]collectedTypeCheckDiagnostic, 0, len(diags))
 	pathCache := newTypeCheckPathCache(prog)
 	relatedIdentityPath := func(file *ast.SourceFile) string {

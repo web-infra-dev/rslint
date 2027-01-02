@@ -952,8 +952,12 @@ func (p *reclaimableCheckerPool) GetGlobalDiagnostics() []*ast.Diagnostic {
 // declaration-only slots cold (collectGroupedFileDiagnostics initializes any
 // remaining declaration-only slots in parallel if the declaration pass runs)
 // and keeping standalone GetGlobalDiagnostics single-slot lazy.
-func (p *reclaimableCheckerPool) PrewarmNoEmitCheckers(ctx context.Context) {
-	if p == nil || p.program.SingleThreaded() || (ctx != nil && ctx.Err() != nil) {
+func (p *reclaimableCheckerPool) PrewarmNoEmitCheckers(ctx context.Context, maxWorkers ...int) {
+	limit := 0
+	if len(maxWorkers) > 0 {
+		limit = maxWorkers[0]
+	}
+	if p == nil || p.program.SingleThreaded() || limit == 1 || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 	v := p.view.Load()
@@ -1004,7 +1008,7 @@ func (p *reclaimableCheckerPool) PrewarmNoEmitCheckers(ctx context.Context) {
 	if len(coldSlots) <= 1 {
 		return
 	}
-	wg := core.NewWorkGroup(0)
+	wg := core.NewWorkGroup(max(0, limit))
 	for _, slot := range coldSlots {
 		wg.Queue(func() {
 			if ctx != nil && ctx.Err() != nil {
@@ -1025,9 +1029,14 @@ func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 	files []*ast.SourceFile,
 	skip func(*ast.SourceFile) bool,
 	collect func(context.Context, *ast.SourceFile) []*ast.Diagnostic,
+	maxWorkers ...int,
 ) []*ast.Diagnostic {
 	if len(files) == 0 || (ctx != nil && ctx.Err() != nil) {
 		return nil
+	}
+	limit := 0
+	if len(maxWorkers) > 0 {
+		limit = maxWorkers[0]
 	}
 	hasEligible := false
 	for _, sf := range files {
@@ -1044,7 +1053,7 @@ func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 		v = p.initOrLoadView()
 	}
 	slotCount := max(1, len(v.slots))
-	if slotCount <= 1 || p.program.SingleThreaded() {
+	if slotCount <= 1 || p.program.SingleThreaded() || limit == 1 {
 		var perFile [][]*ast.Diagnostic
 		for _, sf := range files {
 			if ctx != nil && ctx.Err() != nil {
@@ -1077,14 +1086,16 @@ func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 		}
 		groups[idx] = append(groups[idx], indexedFile{index: i, file: sf})
 	}
-	wg := core.NewWorkGroup(0)
+	nonEmpty := make([][]indexedFile, 0, slotCount)
 	for _, group := range groups {
-		if len(group) == 0 {
-			continue
+		if len(group) > 0 {
+			nonEmpty = append(nonEmpty, group)
 		}
-		bucket := group
+	}
+	wg := core.NewWorkGroup(max(0, limit))
+	for _, group := range nonEmpty {
 		wg.Queue(func() {
-			for _, item := range bucket {
+			for _, item := range group {
 				if ctx != nil && ctx.Err() != nil {
 					return
 				}
@@ -1102,9 +1113,11 @@ func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 // ShrinkToAnchor retains only anchor's checker slot when shrinking is enabled,
 // retiring global diagnostics from dropped checkers so non-anchor checkers and
 // fileAssociations become immediately GC-eligible before JS plugin execution.
-func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
+// It returns the number of checker slots dropped and the number of already-
+// materialized checker instances actually released.
+func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) (slotsDropped int, materializedDropped int) {
 	if !p.allowShrink {
-		return
+		return 0, 0
 	}
 	p.initMu.Lock()
 	defer p.initMu.Unlock()
@@ -1112,13 +1125,14 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 	v := p.view.Load()
 	if v == nil {
 		if p.configuredCount > 1 {
+			slotsDropped = p.configuredCount - 1
 			p.configuredCount = 1
 		}
 		p.targetPaths = nil
-		return
+		return slotsDropped, 0
 	}
 	if len(v.slots) <= 1 {
-		return
+		return 0, 0
 	}
 
 	for _, slot := range v.slots {
@@ -1132,6 +1146,7 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 	}
 	retired := slices.Clone(v.retiredGlobals)
 	hasGlobalBaseline := v.hasGlobalBaseline
+	slotsDropped = len(v.slots) - 1
 	for i, slot := range v.slots {
 		if i != anchorIdx {
 			if slot.retired || len(slot.retiredGlobals) > 0 {
@@ -1141,6 +1156,7 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 				retired = append(retired, slot.retiredGlobals...)
 			}
 			if slot.checker != nil {
+				materializedDropped++
 				hasGlobalBaseline = true
 				retired = append(retired, slot.checker.GetGlobalDiagnostics()...)
 			}
@@ -1159,6 +1175,7 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 	for i := len(v.slots) - 1; i >= 0; i-- {
 		v.slots[i].mu.Unlock()
 	}
+	return slotsDropped, materializedDropped
 }
 
 func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {

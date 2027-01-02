@@ -154,12 +154,12 @@ type typeBackend interface {
 	CompilerQueries
 	typeCheckerForFile(ctx context.Context, file *ast.SourceFile) (*checker.Checker, func())
 	typeCheckerForFileExclusive(ctx context.Context, file *ast.SourceFile) (*checker.Checker, func())
-	noEmitDiagnostics(ctx context.Context) []*ast.Diagnostic
+	noEmitDiagnostics(ctx context.Context, maxWorkers int) []*ast.Diagnostic
 	hasReclaimableCheckerPool() bool
 	configuredCheckerCount() int
 	checkerSlotForFile(file *ast.SourceFile) (int, bool)
 	configureReclaimableTargets(targetCount int, targetPaths []string)
-	shrinkCheckersAfterNative(anchor *ast.SourceFile)
+	shrinkCheckersAfterNative(anchor *ast.SourceFile) (int, int)
 	enableNativeShardReclamation()
 	reclaimNativeShardChecker(file *ast.SourceFile) bool
 }
@@ -578,11 +578,14 @@ func (p *Program) CheckerSlotForFile(file *ast.SourceFile) (int, bool) {
 
 // ShrinkCheckersAfterNative retains only anchor's checker when p uses a
 // reclaimable one-shot checker pool, releasing extra checker instances for GC
-// before single-anchor plugin type-service sessions execute.
-func (p *Program) ShrinkCheckersAfterNative(anchor *ast.SourceFile) {
+// before single-anchor plugin type-service sessions execute. It returns the
+// number of checker slots dropped and the number of materialized checker
+// instances actually released.
+func (p *Program) ShrinkCheckersAfterNative(anchor *ast.SourceFile) (slotsDropped int, materializedDropped int) {
 	if p.IsValid() && p.types != nil {
-		p.types.shrinkCheckersAfterNative(anchor)
+		return p.types.shrinkCheckersAfterNative(anchor)
 	}
+	return 0, 0
 }
 
 // EnableNativeShardReclamation opts a reclaimable one-shot checker pool into
@@ -610,6 +613,13 @@ func (p *Program) ReclaimNativeShardChecker(file *ast.SourceFile) bool {
 // generation so repeated runs reusing the same Program or LintPlan return
 // stable diagnostics even after lint rules query the shared checker.
 func (p *Program) NoEmitDiagnostics(ctx context.Context) []*ast.Diagnostic {
+	return p.NoEmitDiagnosticsWithWorkers(ctx, 0)
+}
+
+// NoEmitDiagnosticsWithWorkers behaves like NoEmitDiagnostics while capping
+// parallel checker prewarming and grouped file diagnostic workers to maxWorkers
+// when maxWorkers > 0 (0 leaves worker concurrency unbounded).
+func (p *Program) NoEmitDiagnosticsWithWorkers(ctx context.Context, maxWorkers int) []*ast.Diagnostic {
 	p.noteExternalFSRead()
 	if !p.IsValid() || p.types == nil {
 		return nil
@@ -653,7 +663,7 @@ func (p *Program) NoEmitDiagnostics(ctx context.Context) []*ast.Diagnostic {
 				p.cache.noEmitMu.Unlock()
 			}()
 
-			diags = p.types.noEmitDiagnostics(ctx)
+			diags = p.types.noEmitDiagnostics(ctx, maxWorkers)
 			if ctx != nil && ctx.Err() != nil {
 				return nil
 			}
@@ -1231,8 +1241,8 @@ func (b *compilerBackend) typeCheckerForFileExclusive(ctx context.Context, file 
 		return b.raw.GetTypeCheckerForFileExclusive(ctx, file)
 	})
 }
-func (b *compilerBackend) noEmitDiagnostics(ctx context.Context) []*ast.Diagnostic {
-	return collectNoEmitDiagnostics(ctx, b)
+func (b *compilerBackend) noEmitDiagnostics(ctx context.Context, maxWorkers int) []*ast.Diagnostic {
+	return collectNoEmitDiagnostics(ctx, b, maxWorkers)
 }
 func (b *compilerBackend) hasReclaimableCheckerPool() bool {
 	_, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool)
@@ -1261,10 +1271,11 @@ func (b *compilerBackend) checkerSlotForFile(file *ast.SourceFile) (int, bool) {
 	}
 	return 0, false
 }
-func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) {
+func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) (int, int) {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
-		pool.ShrinkToAnchor(anchor)
+		return pool.ShrinkToAnchor(anchor)
 	}
+	return 0, 0
 }
 func (b *compilerBackend) enableNativeShardReclamation() {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
