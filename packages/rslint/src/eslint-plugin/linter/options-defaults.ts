@@ -42,18 +42,6 @@ const dvBuf = intrinsic<(this: DataView) => ArrayBufferLike>(
   'buffer',
   'get',
 );
-const dvLen = intrinsic<(this: DataView) => number>(
-  DataView.prototype,
-  'byteLength',
-  'get',
-);
-const abDetachedDesc = Object.getOwnPropertyDescriptor(
-  ArrayBuffer.prototype,
-  'detached',
-);
-const abDetached = (
-  abDetachedDesc ? Reflect.get(abDetachedDesc, 'get') : undefined
-) as ((this: ArrayBuffer) => boolean) | undefined;
 const taProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
 const taBuf = intrinsic<(this: ArrayBufferView) => ArrayBufferLike>(
   taProto,
@@ -65,14 +53,6 @@ const taLen = intrinsic<(this: ArrayBufferView) => number>(
   'length',
   'get',
 );
-const taCopyWithin = intrinsic<
-  (
-    this: ArrayBufferView,
-    target: number,
-    start: number,
-    end: number,
-  ) => ArrayBufferView
->(taProto, 'copyWithin', 'value');
 
 export type RuleSchema =
   readonly RuleSchemaEntry[] | RuleSchemaEntry | undefined | null;
@@ -530,7 +510,7 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
       if (proto !== ArrayBuffer.prototype) {
         return { cloneable: false, hasSideEffect: true, nodes };
       }
-      if (names.length !== 0 || abDetached?.call(n)) cloneable = false;
+      if (names.length !== 0) cloneable = false;
     } else if (types.isSharedArrayBuffer(n)) {
       if (proto !== SharedArrayBuffer.prototype) {
         return { cloneable: false, hasSideEffect: true, nodes };
@@ -559,14 +539,9 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
         return { cloneable: false, hasSideEffect: true, nodes };
       }
       if (names.length !== 0) cloneable = false;
-      try {
-        const b = dvBuf.call(n);
-        enqueue(b, false);
-        if (!types.isArrayBuffer(b)) cloneable = false;
-        dvLen.call(n);
-      } catch {
-        cloneable = false;
-      }
+      const b = dvBuf.call(n);
+      enqueue(b, false);
+      if (!types.isArrayBuffer(b)) cloneable = false;
     } else if (types.isTypedArray(n)) {
       const isStdTa =
         proto !== null && Object.getPrototypeOf(proto) === taProto;
@@ -574,17 +549,12 @@ function inspectDefaultSlot(root: unknown): SlotInspection {
       if (!isStdTa && !isNodeBuf) {
         return { cloneable: false, hasSideEffect: true, nodes };
       }
-      try {
-        const b = taBuf.call(n);
-        enqueue(b, false);
-        if (!types.isArrayBuffer(b)) cloneable = false;
-        taCopyWithin.call(n, 0, 0, 0);
-        const len = taLen.call(n);
-        nameStart = len;
-        if (!isStdTa || names.length !== len) cloneable = false;
-      } catch {
-        cloneable = false;
-      }
+      const b = taBuf.call(n);
+      enqueue(b, false);
+      if (!types.isArrayBuffer(b)) cloneable = false;
+      const len = taLen.call(n);
+      nameStart = len;
+      if (!isStdTa || names.length !== len) cloneable = false;
     } else if (proto !== Object.prototype) {
       if (proto !== null) {
         return { cloneable: false, hasSideEffect: true, nodes };
@@ -676,8 +646,9 @@ function cloneCleanDefaultSlots(
     for (let j = 0; j < indices.length; j++) arr[indices[j]] = cloned[j];
     return;
   } catch {
-    // Probe each clean slot (e.g. 5,000-level stack overflow), taint any slot
-    // that cannot be cloned, and re-propagate so slots sharing references stay aligned.
+    // Probe each clean slot (e.g. detached/OOB binary views or deep stack
+    // overflow), taint any slot that cannot be cloned, and re-propagate so
+    // slots sharing references stay aligned.
     for (let j = 0; j < indices.length; j++) {
       const idx = indices[j];
       try {
