@@ -15,7 +15,7 @@ runs:
       run: echo "commit=$(git rev-parse HEAD:typescript-go)" >> "$GITHUB_OUTPUT"
 
     - name: Checkout typescript-go
-      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
         repository: microsoft/TypeScript
         ref: ${{ steps.pin.outputs.commit }}
