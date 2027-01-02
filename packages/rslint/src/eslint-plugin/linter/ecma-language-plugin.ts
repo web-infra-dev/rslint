@@ -701,7 +701,8 @@ function lintFileBody(
         userOptions: config.options ?? [],
         sharedJsonOptions: prepared,
         plainUserOptions: slot.plainUserOptions,
-        schema: ruleAny.meta?.schema as never,
+        schema: () => ruleAny.meta?.schema as never,
+        schemaCacheOwner: ruleAny,
         defaultOptions: ruleAny.meta?.defaultOptions,
         settings: fileInput.settings ?? {},
         // Forward `languageOptions` as-is. The wire shape mirrors

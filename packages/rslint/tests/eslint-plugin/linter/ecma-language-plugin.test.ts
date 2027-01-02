@@ -1006,12 +1006,10 @@ describe('Global bindings and prepared rule isolation', () => {
   });
 
   test('preserves shared/repeated object references inside meta.defaultOptions via structuredClone fallback', () => {
-    const shared = Object.freeze({ value: 123 });
+    const shared = { value: 123 };
     const rule = Object.freeze({
       meta: Object.freeze({
-        defaultOptions: Object.freeze([
-          Object.freeze({ left: shared, right: shared }),
-        ]),
+        defaultOptions: [{ left: shared, right: shared }],
       }),
       create(ctx: {
         options: Array<{ left: { value: number }; right: { value: number } }>;
@@ -1056,6 +1054,404 @@ describe('Global bindings and prepared rule isolation', () => {
     );
     expect(r1.diagnostics[0]?.message).toBe('true|true|123|true');
     expect(r2.diagnostics[0]?.message).toBe('true|true|123|true');
+
+    // Disjoint mutable slot stays isolated across files even when an unrelated
+    // second slot is frozen (and the frozen slot preserves WeakMap identity).
+    const parent: Record<string, unknown> = {};
+    const frozenSecond = Object.freeze({ name: 'strict' });
+    const frozenWm = new WeakMap<object, string>([[frozenSecond, 'hit']]);
+    const mixedRule = {
+      meta: {
+        defaultOptions: [parent, frozenSecond],
+        schema: [
+          {
+            type: 'object',
+            properties: { tags: { type: 'array', default: [] } },
+          },
+          { type: 'object', properties: {} },
+        ],
+      },
+      create(ctx: {
+        options: [{ tags: string[] }, object];
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+        }) => void;
+      }) {
+        const [opts, second] = ctx.options;
+        const initLen = opts.tags.length;
+        const leakedToParent = opts.tags === parent.tags;
+        opts.tags.push('file');
+        ctx.report({
+          loc: { line: 1, column: 0 },
+          message: `${initLen}|${leakedToParent}|${frozenWm.get(second)}`,
+        });
+        return {};
+      },
+    };
+    const mixedPrepared = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/mixed-default': { options: [] } } },
+      { plugins: [], rules: new Map([['test/mixed-default', mixedRule]]) },
+    );
+    const m1 = lintFileWithContext(
+      { filePath: 'a.js', frame, collectFixes: false, suggestionsMode: 'off' },
+      mixedPrepared,
+    );
+    const m2 = lintFileWithContext(
+      { filePath: 'b.js', frame, collectFixes: false, suggestionsMode: 'off' },
+      mixedPrepared,
+    );
+    expect(m1.diagnostics[0]?.message).toBe('0|false|hit');
+    expect(m2.diagnostics[0]?.message).toBe('0|false|hit');
+    expect(parent).toEqual({});
+
+    // Schema default snapshots are scoped per rule and captured on first validation
+    // even when file A passes empty options (matching ESLint Config._getRuleValidator).
+    let dynamicMode = 'strict';
+    const sharedField = {
+      type: 'object',
+      default: {
+        toJSON() {
+          return { mode: dynamicMode };
+        },
+      },
+    };
+    const sharedSchema = [
+      { type: 'object', properties: { preset: sharedField } },
+    ];
+    const makeModeRule = () => {
+      const seenPresets: unknown[] = [];
+      const rule = {
+        meta: { schema: sharedSchema },
+        create(ctx: {
+          options: Array<{ preset?: { mode: string } }>;
+          report: (d: {
+            loc: { line: number; column: number };
+            message: string;
+          }) => void;
+        }) {
+          const preset = ctx.options[0]?.preset;
+          seenPresets.push(preset);
+          ctx.report({
+            loc: { line: 1, column: 0 },
+            message: preset ? preset.mode : 'empty',
+          });
+          return {};
+        },
+      };
+      return { rule, seenPresets };
+    };
+
+    const ruleA = makeModeRule();
+    const ruleB = makeModeRule();
+    const ruleEmptyFirst = makeModeRule();
+    const prepA = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/a': { options: [{}] } } },
+      { plugins: [], rules: new Map([['test/a', ruleA.rule]]) },
+    );
+    const prepEmptyA = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/e': { options: [] } } },
+      { plugins: [], rules: new Map([['test/e', ruleEmptyFirst.rule]]) },
+    );
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'a.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepA,
+      ).diagnostics[0]?.message,
+    ).toBe('strict');
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'a.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepEmptyA,
+      ).diagnostics[0]?.message,
+    ).toBe('empty');
+
+    dynamicMode = 'loose';
+
+    const prepB = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/b': { options: [{}] } } },
+      { plugins: [], rules: new Map([['test/b', ruleB.rule]]) },
+    );
+    const prepEmptyB = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/e': { options: [{}] } } },
+      { plugins: [], rules: new Map([['test/e', ruleEmptyFirst.rule]]) },
+    );
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'b.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepA,
+      ).diagnostics[0]?.message,
+    ).toBe('strict');
+    expect(ruleA.seenPresets[0]).not.toBe(ruleA.seenPresets[1]);
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'b.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepB,
+      ).diagnostics[0]?.message,
+    ).toBe('loose');
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'b.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepEmptyB,
+      ).diagnostics[0]?.message,
+    ).toBe('strict');
+
+    // Nested schema property getter returning a fresh field object runs once at
+    // rule compilation and does not change defaults or retain field objects across files.
+    let nestedCurrent = 'strict';
+    let nestedGetterCalls = 0;
+    const nestedGetterRule = {
+      meta: {
+        schema: [
+          {
+            type: 'object',
+            properties: {
+              get mode() {
+                nestedGetterCalls++;
+                return { type: 'string', default: nestedCurrent };
+              },
+            },
+          },
+        ],
+      },
+      create(ctx: {
+        options: Array<{ mode?: string }>;
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+        }) => void;
+      }) {
+        ctx.report({
+          loc: { line: 1, column: 0 },
+          message: String(ctx.options[0]?.mode),
+        });
+        return {};
+      },
+    };
+    const prepNested = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/nested-getter': { options: [{}] } } },
+      {
+        plugins: [],
+        rules: new Map([['test/nested-getter', nestedGetterRule]]),
+      },
+    );
+    const seenModes: Array<string | undefined> = [];
+    for (const file of ['a.js', 'b.js', 'c.js', 'd.js']) {
+      seenModes.push(
+        lintFileWithContext(
+          {
+            filePath: file,
+            frame,
+            collectFixes: false,
+            suggestionsMode: 'off',
+          },
+          prepNested,
+        ).diagnostics[0]?.message,
+      );
+      nestedCurrent = 'loose';
+    }
+    expect(seenModes).toEqual(['strict', 'strict', 'strict', 'strict']);
+    expect(nestedGetterCalls).toBe(1);
+
+    // Schema compilation runs AFTER merging defaultOptions so a getter in
+    // defaultOptions that mutates a schema field takes effect for the rule's lifetime.
+    const mergeOrderField = { type: 'string', default: 'loose' };
+    const mergeOrderRule = {
+      meta: {
+        schema: [{ type: 'object', properties: { mode: mergeOrderField } }],
+        defaultOptions: [
+          {
+            get enabled() {
+              mergeOrderField.default = 'strict';
+              return true;
+            },
+          },
+        ],
+      },
+      create(ctx: {
+        options: Array<{ enabled?: boolean; mode?: string }>;
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+        }) => void;
+      }) {
+        ctx.report({
+          loc: { line: 1, column: 0 },
+          message: `${ctx.options[0]?.enabled}|${ctx.options[0]?.mode}`,
+        });
+        return {};
+      },
+    };
+    const prepMergeOrder = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/merge-order': { options: [{}] } } },
+      { plugins: [], rules: new Map([['test/merge-order', mergeOrderRule]]) },
+    );
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'a.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepMergeOrder,
+      ).diagnostics[0]?.message,
+    ).toBe('true|strict');
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'b.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepMergeOrder,
+      ).diagnostics[0]?.message,
+    ).toBe('true|strict');
+
+    // Top-level `meta.schema` getter runs lazily AFTER merging defaultOptions
+    // and only ONCE per rule across files (matching ESLint Config._getRuleValidator).
+    const makeLazySchemaRule = () => {
+      let lazyMode = 'loose';
+      let schemaReads = 0;
+      const order: string[] = [];
+      const rule = {
+        meta: {
+          get schema() {
+            schemaReads++;
+            order.push('schema');
+            return [
+              {
+                type: 'object',
+                properties: {
+                  mode: { type: 'string', default: lazyMode },
+                },
+              },
+            ];
+          },
+          defaultOptions: [
+            {
+              get enabled() {
+                order.push('enabled');
+                lazyMode = 'strict';
+                return true;
+              },
+            },
+          ],
+        },
+        create(ctx: {
+          options: Array<{ enabled?: boolean; mode?: string }>;
+          report: (d: {
+            loc: { line: number; column: number };
+            message: string;
+          }) => void;
+        }) {
+          ctx.report({
+            loc: { line: 1, column: 0 },
+            message: `${ctx.options[0]?.enabled}|${ctx.options[0]?.mode}`,
+          });
+          return {};
+        },
+      };
+      return {
+        rule,
+        getSchemaReads: () => schemaReads,
+        order,
+      };
+    };
+
+    const lazyViaContext = makeLazySchemaRule();
+    const prepLazySchema = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/lazy-schema': { options: [{}] } } },
+      {
+        plugins: [],
+        rules: new Map([['test/lazy-schema', lazyViaContext.rule]]),
+      },
+    );
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'a.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepLazySchema,
+      ).diagnostics[0]?.message,
+    ).toBe('true|strict');
+    expect(
+      lintFileWithContext(
+        {
+          filePath: 'b.js',
+          frame,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        prepLazySchema,
+      ).diagnostics[0]?.message,
+    ).toBe('true|strict');
+    expect(lazyViaContext.getSchemaReads()).toBe(1);
+    expect(lazyViaContext.order.slice(0, 2)).toEqual(['enabled', 'schema']);
+
+    const lazyViaLintFile = makeLazySchemaRule();
+    const lazyPlugin = {
+      plugins: [],
+      rules: new Map([['test/lazy-schema', lazyViaLintFile.rule]]),
+    };
+    const lazyRules = { 'test/lazy-schema': { options: [{}] } };
+    expect(
+      lintFile(
+        {
+          filePath: 'a.js',
+          cwd: '/workspace',
+          frame,
+          rules: lazyRules,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        lazyPlugin,
+      ).diagnostics[0]?.message,
+    ).toBe('true|strict');
+    expect(
+      lintFile(
+        {
+          filePath: 'b.js',
+          cwd: '/workspace',
+          frame,
+          rules: lazyRules,
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        lazyPlugin,
+      ).diagnostics[0]?.message,
+    ).toBe('true|strict');
+    expect(lazyViaLintFile.getSchemaReads()).toBe(1);
+    expect(lazyViaLintFile.order.slice(0, 2)).toEqual(['enabled', 'schema']);
   });
 
   test('short-file cancellation inside Program listener discards diagnostics and fixes and sets cancelled: true', () => {

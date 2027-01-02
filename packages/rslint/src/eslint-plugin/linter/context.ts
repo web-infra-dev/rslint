@@ -28,7 +28,10 @@
  */
 
 import { SHARED_FIXER } from './fixer.js';
-import { applyOptionDefaults, type RuleSchema } from './options-defaults.js';
+import {
+  applyOptionDefaults,
+  type RuleSchemaSource,
+} from './options-defaults.js';
 import type { SourceCode } from '../source-code/source-code.js';
 import type { ESTreeNode, GlobalsConfig } from '../../languages/js/types.js';
 import {
@@ -104,8 +107,10 @@ export interface CreateContextOptions {
   sharedJsonOptions?: boolean;
   /** True when `userOptions` was already verified pure plain JSON at prepare time. */
   plainUserOptions?: boolean;
-  /** rule.meta.schema for default-filling user options. */
-  schema?: RuleSchema;
+  /** rule.meta.schema (or lazy getter) for default-filling user options. */
+  schema?: RuleSchemaSource;
+  /** Owning rule object used to scope cached compiled schema defaults (ESLint parity). */
+  schemaCacheOwner?: object;
   /**
    * `rule.meta.defaultOptions` (ESLint v10): per-slot default objects
    * that get deep-merged with the user's values before invocation. Many
@@ -228,6 +233,7 @@ export function createRuleContext(opts: CreateContextOptions): RuleContext {
     opts.defaultOptions,
     opts.sharedJsonOptions,
     opts.plainUserOptions,
+    opts.schemaCacheOwner,
   );
 
   // lintFile builds one SourceCode per file (carrying the Go-projected token/comment
