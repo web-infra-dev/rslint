@@ -434,6 +434,10 @@ type effectiveLanguageOptionsKey struct {
 }
 
 type memoizedLanguageOptions struct {
+	// raw strongly pins the source LanguageOptions map for the cache lifetime
+	// so GC cannot recycle its address and cause a uintptr ABA hit in
+	// effectiveLangCache.
+	raw      map[string]any
 	value    map[string]any
 	firstIdx int
 	lazyID   *lazyJSONMapID
@@ -547,6 +551,7 @@ func buildEslintPluginFileInputs(
 					effectiveLangCache = make(map[effectiveLanguageOptionsKey]*memoizedLanguageOptions, 4)
 				}
 				effectiveLangCache[langKey] = &memoizedLanguageOptions{
+					raw:      fileConfig.LanguageOptions,
 					value:    effectiveLangOpts,
 					firstIdx: len(inputs),
 				}

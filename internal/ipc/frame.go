@@ -466,25 +466,6 @@ func appendMemoryBatchesJSON(dst []byte, batches []MemoryBatch) []byte {
 	return dst
 }
 
-func writeEncodedFrame(w io.Writer, body []byte) error {
-	if len(body) > MaxFrameSize {
-		return fmt.Errorf("ipc: frame body %d does not fit uint32 length", len(body))
-	}
-	bp := frameBufPool.Get().(*[]byte) //nolint:forcetypeassert // Private pool stores only *[]byte.
-	b := slices.Grow((*bp)[:0], FrameHeaderSize+len(body))
-	b = binary.LittleEndian.AppendUint32(b, uint32(len(body)))
-	b = append(b, body...)
-	err := writeExact(w, b)
-	if cap(b) <= maxPooledFrameCap {
-		*bp = b[:0]
-		frameBufPool.Put(bp)
-	}
-	if err != nil {
-		return fmt.Errorf("ipc: write frame: %w", err)
-	}
-	return nil
-}
-
 // writeExact treats any short write as terminal, even when a broken Writer
 // returns a nil error. Retrying would be unsafe for framing: the peer has
 // already received a prefix, and a Writer returning (0, nil) could otherwise

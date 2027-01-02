@@ -97,6 +97,7 @@ type targetedProjectBuildQueue struct {
 	parallel  bool
 	workersN  int
 	jobs      chan int
+	closed    bool
 	workers   sync.WaitGroup
 	mu        sync.Mutex
 	enqueued  []bool
@@ -116,40 +117,52 @@ func newTargetedProjectBuildQueue(execution *targetedProjectExecution) *targeted
 }
 
 func (queue *targetedProjectBuildQueue) enqueue(index int) error {
-	queue.mu.Lock()
-	if queue.enqueued[index] {
-		queue.mu.Unlock()
-		return nil
-	}
-	queue.enqueued[index] = true
-	if queue.parallel && queue.jobs == nil {
-		queue.execution.session.context.enableConcurrentProgramQueries()
-		queue.jobs = make(chan int, len(queue.execution.plan.specs))
-		queue.workers.Add(queue.workersN)
-		for range queue.workersN {
-			go func() {
-				defer queue.workers.Done()
-				for index := range queue.jobs {
-					queue.errs[index] = queue.execution.build(index)
-				}
-			}()
+	shouldBuildSerial := func() bool {
+		queue.mu.Lock()
+		defer queue.mu.Unlock()
+		if queue.closed || queue.enqueued[index] {
+			return false
 		}
-	}
-	jobs := queue.jobs
-	queue.mu.Unlock()
-	if !queue.parallel {
+		queue.enqueued[index] = true
+		if !queue.parallel {
+			return true
+		}
+		if queue.jobs == nil {
+			queue.execution.session.context.enableConcurrentProgramQueries()
+			jobs := make(chan int, len(queue.enqueued))
+			queue.jobs = jobs
+			queue.workers.Add(queue.workersN)
+			for range queue.workersN {
+				go func() {
+					defer queue.workers.Done()
+					for jobIndex := range jobs {
+						queue.errs[jobIndex] = queue.execution.build(jobIndex)
+					}
+				}()
+			}
+		}
+		// jobs is buffered to len(queue.enqueued) and each index is enqueued
+		// at most once, so sending under queue.mu never blocks and cannot race
+		// with wait() closing the channel.
+		queue.jobs <- index
+		return false
+	}()
+	if shouldBuildSerial {
 		queue.errs[index] = queue.execution.build(index)
-		return nil
 	}
-	jobs <- index
 	return nil
 }
 
 func (queue *targetedProjectBuildQueue) wait() {
-	if queue.parallel && queue.jobs != nil {
-		close(queue.jobs)
-		queue.workers.Wait()
+	queue.mu.Lock()
+	jobs := queue.jobs
+	queue.jobs = nil
+	queue.closed = true
+	queue.mu.Unlock()
+	if jobs != nil {
+		close(jobs)
 	}
+	queue.workers.Wait()
 }
 
 func newTargetedProjectExecution(
@@ -504,13 +517,13 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 	}
 
 	directBuilds := newTargetedProjectBuildQueue(execution)
+	defer directBuilds.wait()
 	enqueueDirect := directBuilds.enqueue
 
 	if hasCachedOwners {
 		for _, projectIndex := range directProjectByTarget {
 			if projectIndex >= 0 {
 				if err := enqueueDirect(projectIndex); err != nil {
-					directBuilds.wait()
 					return ProjectSet{}, err
 				}
 			}
@@ -568,6 +581,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 		// Only matched-but-rejected roots retain ordered source compatibility.
 		// Unmatched targets do not expand this construction range.
 		fallbackBuilds := newTargetedProjectBuildQueue(execution)
+		defer fallbackBuilds.wait()
 		for _, group := range groups {
 			for _, targetIndex := range group.targetIndexes {
 				if !rejectedRoots[targetIndex] {
@@ -575,7 +589,6 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 				}
 				for _, projectIndex := range group.projectIndexes {
 					if err := fallbackBuilds.enqueue(projectIndex); err != nil {
-						fallbackBuilds.wait()
 						return ProjectSet{}, err
 					}
 				}

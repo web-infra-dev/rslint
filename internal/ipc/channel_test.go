@@ -444,9 +444,10 @@ func TestReadFrameRejectsMalformedAttachmentEnvelopes(t *testing.T) {
 	} {
 		t.Run(body, func(t *testing.T) {
 			var wire bytes.Buffer
-			if err := writeEncodedFrame(&wire, []byte(body)); err != nil {
-				t.Fatal(err)
-			}
+			var hdr [FrameHeaderSize]byte
+			binary.LittleEndian.PutUint32(hdr[:], uint32(len(body)))
+			wire.Write(hdr[:])
+			wire.WriteString(body)
 			if _, err := ReadFrame(bufio.NewReader(&wire)); err == nil {
 				t.Fatal("malformed attachment envelope was accepted")
 			}

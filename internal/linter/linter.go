@@ -454,6 +454,7 @@ func runLintRulesInProgramWithAutofix(
 	// cost of acquiring a TypeChecker (which forces program binding and is
 	// non-trivial when the checker hasn't been created yet).
 	if result.lintedFileCount == 0 {
+		opts.reservation.ready(0)
 		return result
 	}
 

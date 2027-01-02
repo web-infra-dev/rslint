@@ -4223,3 +4223,74 @@ func TestRebuildEslintPluginFixPreservesBOMRemovalSentinel(t *testing.T) {
 		t.Fatalf("ApplyRuleFixes on BOM file = (%q, applied=%v), want (%q, true)", fixed, applied, code)
 	}
 }
+
+func TestBuildEslintPluginFileInputsPinsTransientLanguageOptions(t *testing.T) {
+	const fileCount = 128
+	sourceFiles := make(map[string]string, fileCount)
+	for i := range fileCount {
+		sourceFiles[fmt.Sprintf("f_%03d.ts", i)] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+	}
+	compilerProgram, paths := createTestProgramWithFilesAndCompilerOptions(t, sourceFiles, `{}`)
+	prog := lintprogram.NewFromCompiler(compilerProgram)
+	targetPaths := make([]string, 0, fileCount)
+	for i := range fileCount {
+		targetPaths = append(targetPaths, paths[fmt.Sprintf("f_%03d.ts", i)])
+	}
+	rules := []rule.ConfiguredRule{pluginRule("external/rule", nil, rule.SeverityError)}
+	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{prog},
+		TargetsByProgram: [][]string{targetPaths},
+		GetRulesForFile:  func(*ast.SourceFile) []rule.ConfiguredRule { return rules },
+	})
+
+	// Allocate a distinct transient LanguageOptions map per file and force GC
+	// repeatedly inside resolveConfig. memoizedLanguageOptions must strongly pin
+	// the raw map for the loop lifetime so GC cannot recycle addresses into a
+	// uintptr ABA collision in effectiveLangCache.
+	resolved := 0
+	inputs := BuildEslintPluginFileInputs(plan, func(filePath string) EslintPluginFileConfig {
+		resolved++
+		if resolved%8 == 0 {
+			runtime.GC()
+		}
+		return EslintPluginFileConfig{
+			ConfigKey:       "/repo",
+			LanguageOptions: map[string]any{"file": filePath},
+		}
+	})
+	if len(inputs) != fileCount {
+		t.Fatalf("inputs len = %d, want %d", len(inputs), fileCount)
+	}
+	for i, input := range inputs {
+		if got := input.LanguageOptions["file"]; got != input.Path {
+			t.Fatalf("input[%d] (%s) LanguageOptions[file] = %v, want %q (uintptr ABA collision)", i, input.Path, got, input.Path)
+		}
+		if input.languageOptionsID != nil {
+			t.Fatalf("input[%d] (%s) unexpectedly shared languageOptionsID with another transient map", i, input.Path)
+		}
+	}
+
+	// Shared LanguageOptions maps still hit the memoization cache.
+	sharedLang := map[string]any{"globals": map[string]any{"console": "readonly"}}
+	sharedInputs := BuildEslintPluginFileInputs(plan, func(string) EslintPluginFileConfig {
+		return EslintPluginFileConfig{
+			ConfigKey:       "/repo",
+			LanguageOptions: sharedLang,
+		}
+	})
+	if len(sharedInputs) != fileCount {
+		t.Fatalf("sharedInputs len = %d, want %d", len(sharedInputs), fileCount)
+	}
+	firstPtr := reflect.ValueOf(sharedInputs[0].LanguageOptions).Pointer()
+	if sharedInputs[0].languageOptionsID == nil {
+		t.Fatal("expected sharedInputs[0] to populate shared languageOptionsID")
+	}
+	for i := 1; i < len(sharedInputs); i++ {
+		if reflect.ValueOf(sharedInputs[i].LanguageOptions).Pointer() != firstPtr {
+			t.Fatalf("sharedInputs[%d] did not reuse memoized effective LanguageOptions map", i)
+		}
+		if sharedInputs[i].languageOptionsID != sharedInputs[0].languageOptionsID {
+			t.Fatalf("sharedInputs[%d] did not share languageOptionsID", i)
+		}
+	}
+}

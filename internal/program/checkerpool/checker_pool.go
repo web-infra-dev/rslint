@@ -2,6 +2,7 @@ package checkerpool
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"slices"
 	"sync"
@@ -250,54 +251,6 @@ func PlannedCheckerCountForResourcesWithConcurrency(
 		options,
 		gomaxprocs,
 		concurrentPrograms,
-		func() sysmem.MemoryLimit { return memLimit },
-	)
-}
-
-func plannedCheckerCount(
-	singleThreaded bool,
-	targetCount int,
-	targetWeight int64,
-	fileCount int,
-	graphWeight int64,
-	options *core.CompilerOptions,
-	gomaxprocs int,
-	memLimit sysmem.MemoryLimit,
-) int {
-	return plannedCheckerCountWithSkew(
-		singleThreaded,
-		targetCount,
-		targetWeight,
-		topFileWeights{},
-		fileCount,
-		graphWeight,
-		options,
-		gomaxprocs,
-		memLimit,
-	)
-}
-
-func plannedCheckerCountWithSkew(
-	singleThreaded bool,
-	targetCount int,
-	targetWeight int64,
-	targetStats topFileWeights,
-	fileCount int,
-	graphWeight int64,
-	options *core.CompilerOptions,
-	gomaxprocs int,
-	memLimit sysmem.MemoryLimit,
-) int {
-	return plannedCheckerCountLazy(
-		singleThreaded,
-		targetCount,
-		targetWeight,
-		targetStats,
-		fileCount,
-		graphWeight,
-		options,
-		gomaxprocs,
-		1,
 		func() sysmem.MemoryLimit { return memLimit },
 	)
 }
@@ -593,6 +546,43 @@ type reclaimableCheckerPool struct {
 	view               atomic.Pointer[checkerPoolView]
 }
 
+// poolWorkerPanic captures the first abnormal exit from a parallel checker-pool
+// worker so sibling workers join cleanly before the panic is re-raised on the
+// caller goroutine.
+type poolWorkerPanic struct {
+	once    sync.Once
+	aborted atomic.Bool
+	value   any
+}
+
+func (p *poolWorkerPanic) run(fn func()) {
+	if p.aborted.Load() {
+		return
+	}
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		v := recover()
+		if v == nil {
+			v = errors.New("checkerpool: worker exited without completing")
+		}
+		p.once.Do(func() {
+			p.value = v
+			p.aborted.Store(true)
+		})
+	}()
+	fn()
+	completed = true
+}
+
+func (p *poolWorkerPanic) rethrow() {
+	if p.aborted.Load() {
+		panic(p.value)
+	}
+}
+
 var (
 	_ compiler.CheckerPool           = (*reclaimableCheckerPool)(nil)
 	_ program.ReclaimableCheckerPool = (*reclaimableCheckerPool)(nil)
@@ -732,6 +722,23 @@ func (p *reclaimableCheckerPool) CheckerSlotForFile(file *ast.SourceFile) int {
 	return 0
 }
 
+func (p *reclaimableCheckerPool) materializeSlotCheckerLocked(slot *checkerSlot) (*checker.Checker, func()) {
+	ok := false
+	defer func() {
+		if !ok {
+			slot.mu.Unlock()
+		}
+	}()
+	if slot.checker == nil {
+		// Ignore checker.NewChecker's returned internal mutex: EmitResolver
+		// locks &c.mu internally during GetDeclarationDiagnostics while
+		// newEmitHost holds the pool lease, so slot locks must be distinct.
+		slot.checker, _ = checker.NewChecker(p.program, nil)
+	}
+	ok = true
+	return slot.checker, slot.unlock
+}
+
 func (p *reclaimableCheckerPool) GetChecker(_ context.Context, file *ast.SourceFile) (*checker.Checker, func()) {
 	for {
 		v := p.view.Load()
@@ -747,13 +754,7 @@ func (p *reclaimableCheckerPool) GetChecker(_ context.Context, file *ast.SourceF
 		slot := v.slots[idx]
 		slot.mu.Lock()
 		if p.view.Load() == v {
-			if slot.checker == nil {
-				// Ignore checker.NewChecker's returned internal mutex: EmitResolver
-				// locks &c.mu internally during GetDeclarationDiagnostics while
-				// newEmitHost holds the pool lease, so slot locks must be distinct.
-				slot.checker, _ = checker.NewChecker(p.program, nil)
-			}
-			return slot.checker, slot.unlock
+			return p.materializeSlotCheckerLocked(slot)
 		}
 		slot.mu.Unlock()
 	}
@@ -792,6 +793,7 @@ func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) bool 
 		slot := v.slots[idx]
 		slot.mu.Lock()
 		if p.view.Load() == v {
+			defer slot.mu.Unlock()
 			reclaimed := false
 			if slot.checker != nil {
 				if globals := slot.checker.GetGlobalDiagnostics(); len(globals) > 0 {
@@ -803,7 +805,6 @@ func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) bool 
 				slot.retired = true
 				reclaimed = true
 			}
-			slot.mu.Unlock()
 			return reclaimed
 		}
 		slot.mu.Unlock()
@@ -825,37 +826,42 @@ func (p *reclaimableCheckerPool) GetGlobalDiagnostics() []*ast.Diagnostic {
 			}
 			continue
 		}
-		hasGlobalSource := v.hasGlobalBaseline || len(v.retiredGlobals) > 0
-		if !hasGlobalSource {
+		perChecker := func() [][]*ast.Diagnostic {
+			defer func() {
+				for i := len(v.slots) - 1; i >= 0; i-- {
+					v.slots[i].mu.Unlock()
+				}
+			}()
+			hasGlobalSource := v.hasGlobalBaseline || len(v.retiredGlobals) > 0
+			if !hasGlobalSource {
+				for _, slot := range v.slots {
+					if slot.checker != nil || slot.retired || len(slot.retiredGlobals) > 0 {
+						hasGlobalSource = true
+						break
+					}
+				}
+			}
+			if !hasGlobalSource && len(v.slots) > 0 {
+				// Lazily materialize a single slot to obtain program-wide initial
+				// global diagnostics without instantiating unused sibling slots.
+				v.slots[0].checker, _ = checker.NewChecker(p.program, nil)
+			}
+			perChecker := make([][]*ast.Diagnostic, 0, len(v.slots)*2+1)
+			if len(v.retiredGlobals) > 0 {
+				perChecker = append(perChecker, v.retiredGlobals)
+			}
 			for _, slot := range v.slots {
-				if slot.checker != nil || slot.retired || len(slot.retiredGlobals) > 0 {
-					hasGlobalSource = true
-					break
+				if len(slot.retiredGlobals) > 0 {
+					perChecker = append(perChecker, slot.retiredGlobals)
+				}
+				if slot.checker != nil {
+					if globals := slot.checker.GetGlobalDiagnostics(); len(globals) > 0 {
+						perChecker = append(perChecker, globals)
+					}
 				}
 			}
-		}
-		if !hasGlobalSource && len(v.slots) > 0 {
-			// Lazily materialize a single slot to obtain program-wide initial
-			// global diagnostics without instantiating unused sibling slots.
-			v.slots[0].checker, _ = checker.NewChecker(p.program, nil)
-		}
-		perChecker := make([][]*ast.Diagnostic, 0, len(v.slots)*2+1)
-		if len(v.retiredGlobals) > 0 {
-			perChecker = append(perChecker, v.retiredGlobals)
-		}
-		for _, slot := range v.slots {
-			if len(slot.retiredGlobals) > 0 {
-				perChecker = append(perChecker, slot.retiredGlobals)
-			}
-			if slot.checker != nil {
-				if globals := slot.checker.GetGlobalDiagnostics(); len(globals) > 0 {
-					perChecker = append(perChecker, globals)
-				}
-			}
-		}
-		for i := len(v.slots) - 1; i >= 0; i-- {
-			v.slots[i].mu.Unlock()
-		}
+			return perChecker
+		}()
 		return compiler.SortAndDeduplicateDiagnostics(slices.Concat(perChecker...))
 	}
 }
@@ -924,19 +930,23 @@ func (p *reclaimableCheckerPool) PrewarmNoEmitCheckers(ctx context.Context, maxW
 		return
 	}
 	wg := core.NewWorkGroup(max(0, limit))
+	var panics poolWorkerPanic
 	for _, slot := range coldSlots {
 		wg.Queue(func() {
-			if ctx != nil && ctx.Err() != nil {
-				return
-			}
-			slot.mu.Lock()
-			if p.view.Load() == v && slot.checker == nil {
-				slot.checker, _ = checker.NewChecker(p.program, nil)
-			}
-			slot.mu.Unlock()
+			panics.run(func() {
+				if ctx != nil && ctx.Err() != nil {
+					return
+				}
+				slot.mu.Lock()
+				defer slot.mu.Unlock()
+				if p.view.Load() == v && slot.checker == nil {
+					slot.checker, _ = checker.NewChecker(p.program, nil)
+				}
+			})
 		})
 	}
 	wg.RunAndWait()
+	panics.rethrow()
 }
 
 func (p *reclaimableCheckerPool) CollectGroupedFileDiagnostics(
@@ -1008,17 +1018,21 @@ func (p *reclaimableCheckerPool) CollectGroupedFileDiagnostics(
 		}
 	}
 	wg := core.NewWorkGroup(max(0, limit))
+	var panics poolWorkerPanic
 	for _, group := range nonEmpty {
 		wg.Queue(func() {
-			for _, item := range group {
-				if ctx != nil && ctx.Err() != nil {
-					return
+			panics.run(func() {
+				for _, item := range group {
+					if (ctx != nil && ctx.Err() != nil) || panics.aborted.Load() {
+						return
+					}
+					perFile[item.index] = collect(ctx, item.file)
 				}
-				perFile[item.index] = collect(ctx, item.file)
-			}
+			})
 		})
 	}
 	wg.RunAndWait()
+	panics.rethrow()
 	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}
@@ -1053,6 +1067,11 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) (slotsDr
 	for _, slot := range v.slots {
 		slot.mu.Lock()
 	}
+	defer func() {
+		for i := len(v.slots) - 1; i >= 0; i-- {
+			v.slots[i].mu.Unlock()
+		}
+	}()
 	anchorIdx := 0
 	if anchor != nil && v.fileAssociations != nil {
 		if mapped, ok := v.fileAssociations[anchor]; ok && mapped >= 0 && mapped < len(v.slots) {
@@ -1087,9 +1106,6 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) (slotsDr
 		retiredGlobals:    retired,
 		hasGlobalBaseline: hasGlobalBaseline,
 	})
-	for i := len(v.slots) - 1; i >= 0; i-- {
-		v.slots[i].mu.Unlock()
-	}
 	return slotsDropped, materializedDropped
 }
 
