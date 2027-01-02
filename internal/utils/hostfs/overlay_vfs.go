@@ -13,7 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 )
 
 type overlayDirEntries struct {
@@ -94,18 +94,18 @@ func (vfs *OverlayVFS) HasVirtualFile(path string) bool {
 
 func (vfs *OverlayVFS) ReadFile(path tspath.RootedFilePath) (contents string, ok bool) {
 	if src, ok := vfs.virtualFile(path.AsString()); ok {
-		return strings.TrimPrefix(src, utils.BOM), ok
+		return strings.TrimPrefix(src, sourcebom.BOM), ok
 	}
 	return vfs.fs.ReadFile(path)
 }
 
 // ReadSourceBOM answers for content this overlay supplies; anything else is the
-// underlying file system's to answer. See [BOMSource].
+// underlying file system's to answer. See [sourcebom.BOMSource].
 func (vfs *OverlayVFS) ReadSourceBOM(path string) (bool, error) {
 	if src, ok := vfs.virtualFile(path); ok {
-		return strings.HasPrefix(src, utils.BOM), nil
+		return strings.HasPrefix(src, sourcebom.BOM), nil
 	}
-	return utils.ReadSourceBOM(vfs.fs, path)
+	return sourcebom.ReadSourceBOM(vfs.fs, path)
 }
 
 func (vfs *OverlayVFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
@@ -377,7 +377,9 @@ func buildOverlaySnapshotIndex(virtualFiles map[string]string) *overlaySnapshotI
 }
 
 const (
-	maxOverlayUnwrapDepth = 32
+	// MaxOverlayUnwrapDepth bounds VFS wrapper traversal depth for overlay
+	// probing, completeness checks, and cached directory-entry unwrapping.
+	MaxOverlayUnwrapDepth = 32
 	maxOverlayUnwrapSteps = 128
 )
 
@@ -482,7 +484,7 @@ func HasVirtualOverlayEntries(fsys vfs.FS) bool {
 
 func probeOverlay(fsys vfs.FS, depth int, state *overlayProbeState) bool {
 	for ; !IsNilFS(fsys); depth++ {
-		if depth >= maxOverlayUnwrapDepth {
+		if depth >= MaxOverlayUnwrapDepth {
 			if state != nil {
 				state.hitDepthLimit = true
 			}
@@ -530,7 +532,7 @@ func (f *OverlayVFS) hasDirectOverlayPackageJSON() bool {
 }
 
 func (f *OverlayVFS) probeOverlay(depth int, state *overlayProbeState) bool {
-	if f == nil || depth >= maxOverlayUnwrapDepth {
+	if f == nil || depth >= MaxOverlayUnwrapDepth {
 		return false
 	}
 	if state != nil && state.mode == overlayProbeVirtualEntries {
@@ -798,11 +800,11 @@ func (fi *overlayVFSFileInfo) Type() fs.FileMode {
 }
 
 // NewVirtualFileInfo constructs a vfs.FileInfo for a resolved virtual file
-// whose raw contents (including any leading UTF-8 utils.BOM) are already known.
+// whose raw contents (including any leading UTF-8 sourcebom.BOM) are already known.
 func NewVirtualFileInfo(path string, rawContent string) vfs.FileInfo {
 	return &overlayVFSFileInfo{
 		name: path,
-		size: int64(len(strings.TrimPrefix(rawContent, utils.BOM))),
+		size: int64(len(strings.TrimPrefix(rawContent, sourcebom.BOM))),
 	}
 }
 

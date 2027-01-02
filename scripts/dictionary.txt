@@ -182,7 +182,9 @@ eszett
 Ethi
 eventemitter
 exclam
+exactcase
 execdir
+extendedconfig
 extensionless
 extglob
 extname
@@ -499,7 +501,9 @@ predeclare
 preresolved
 Prettier
 prioritises
+programresolver
 progressbar
+projectfs
 promiseutil
 promisify
 promisifying
@@ -609,6 +613,7 @@ smajobber
 somethingelse
 SOML
 sonarjs
+sourcebom
 sourcegraph
 spinbutton
 splitwords

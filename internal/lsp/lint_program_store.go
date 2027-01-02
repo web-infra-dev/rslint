@@ -22,6 +22,9 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/extendedconfig"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
@@ -124,7 +127,7 @@ type lintProgramStore struct {
 	maxProjectMetadata  int
 	memoryBudget        int
 	documentPrograms    map[lsproto.DocumentUri]lintProgramKey
-	parseCache          *hostfs.ParseCache
+	parseCache          *projectfs.ParseCache
 	coverage            *lintProgramCoverage
 	programs            map[lintProgramKey]*lintProgramState
 	detachedBorrowed    map[*lintProgramState]struct{}
@@ -175,7 +178,7 @@ type pendingBorrowedUpdate struct {
 type lintProgramState struct {
 	program       *compiler.Program
 	tracker       *lintTrackingFS
-	sources       *hostfs.ProgramSourceLookup
+	sources       *projectfs.ProgramSourceLookup
 	overlayFS     *frozenLintTargetOverlayFS
 	dirtyFiles    map[tspath.PathKey]struct{}
 	bomDirtyFiles map[tspath.PathKey]struct{}
@@ -238,7 +241,7 @@ type lintProgramRequest struct {
 	previousOwner     lintProgramKey
 	projectMetadata   map[string]*lintProjectMetadata
 	transientMetadata map[string]struct{}
-	extendedConfigs   hostfs.ExtendedConfigCache
+	extendedConfigs   extendedconfig.ExtendedConfigCache
 }
 
 func newLintProgramStore(server *Server) *lintProgramStore {
@@ -248,7 +251,7 @@ func newLintProgramStore(server *Server) *lintProgramStore {
 		maxProjectMetadata:  defaultMaxProjectMetadata,
 		memoryBudget:        defaultLSPResidentMemoryBudget(),
 		documentPrograms:    make(map[lsproto.DocumentUri]lintProgramKey),
-		parseCache:          hostfs.NewParseCache(),
+		parseCache:          projectfs.NewParseCache(),
 		coverage:            newLintProgramCoverage(server),
 		programs:            make(map[lintProgramKey]*lintProgramState),
 		detachedBorrowed:    make(map[*lintProgramState]struct{}),
@@ -306,13 +309,13 @@ func (r *lintProgramRequest) key(configPath string) lintProgramKey {
 
 func (r *lintProgramRequest) createProgram(metadata *lintProjectMetadata, fsys vfs.FS) (*compiler.Program, error) {
 	commandLine := singleCheckerLintCommandLine(metadata.commandLine)
-	host := hostfs.WithASTCache(hostfs.CreateCompilerHost(tspath.GetDirectoryPath(metadata.configPath), fsys), r.store.parseCache)
-	return hostfs.CreateProgramFromParsedConfigLenientWithFactories(
+	host := projectfs.WithASTCache(hostfs.CreateCompilerHost(tspath.GetDirectoryPath(metadata.configPath), fsys), r.store.parseCache)
+	return projectfs.CreateProgramFromParsedConfigLenientWithFactories(
 		false,
 		commandLine,
 		newLintProjectReferenceHost(host, r.projectMetadata),
 		true,
-		compiler.ProgramFactories{CreateModuleResolver: hostfs.NewProgramModuleResolver},
+		compiler.ProgramFactories{CreateModuleResolver: programresolver.NewProgramModuleResolver},
 	)
 }
 
@@ -504,7 +507,7 @@ func (r *lintProgramRequest) load(
 			return r.rebuild(configFileName, state.metadata)
 		}
 		updated, newSourceFile, graphReused, err :=
-			program.UpdateProgram(r.ctx, dirtyPath, program.Host(), nil, hostfs.NewProgramModuleResolver)
+			program.UpdateProgram(r.ctx, dirtyPath, program.Host(), nil, programresolver.NewProgramModuleResolver)
 		if err != nil {
 			if r.ctx.Err() != nil {
 				return nil, nil, err
@@ -541,7 +544,7 @@ func (r *lintProgramRequest) load(
 		state.sources.UpdateProgramForReusedGraph(program, r.overlayFS)
 	} else {
 		state.memoryWeight = lspProgramMemoryWeight(program)
-		state.sources = hostfs.NewProgramSourceLookup(program, r.overlayFS)
+		state.sources = projectfs.NewProgramSourceLookup(program, r.overlayFS)
 		state.recordAliasedSources(state.tracker.Inner, r.store.server.fs)
 		state.recordProjectReferences(state.tracker.Inner, r.store.server.fs)
 	}
@@ -730,7 +733,7 @@ func (r *lintProgramRequest) rebuild(
 		state := &lintProgramState{
 			program:                  program,
 			tracker:                  tracker,
-			sources:                  hostfs.NewProgramSourceLookup(program, r.overlayFS),
+			sources:                  projectfs.NewProgramSourceLookup(program, r.overlayFS),
 			overlayFS:                r.overlayFS,
 			dirtyFiles:               make(map[tspath.PathKey]struct{}),
 			bomDirtyFiles:            make(map[tspath.PathKey]struct{}),
@@ -1436,7 +1439,7 @@ func (s *lintProgramStore) didChangeWatchedFiles(
 	var batchFS vfs.FS
 	getBatchFS := func() vfs.FS {
 		if batchFS == nil && s.server.fs != nil {
-			batchFS = hostfs.CachedFS(s.server.fs)
+			batchFS = projectfs.CachedFS(s.server.fs)
 		}
 		return batchFS
 	}
@@ -1880,7 +1883,7 @@ func (s *lintProgramStore) applyContentUpdate(
 	}
 	getDisk := func() vfs.FS {
 		if disk == nil && s.server.fs != nil {
-			disk = hostfs.CachedFS(s.server.fs)
+			disk = projectfs.CachedFS(s.server.fs)
 		}
 		return disk
 	}

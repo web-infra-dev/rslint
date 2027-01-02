@@ -1,4 +1,4 @@
-package hostfs_test
+package projectfs_test
 
 import (
 	"context"
@@ -24,6 +24,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 type selectionObservation struct {
@@ -89,7 +90,7 @@ func (h *recordingHost) host() recordingProjectHost {
 		},
 		CreateProgram: func(configPath string, parsed *tsoptions.ParsedCommandLine) (*compiler.Program, error) {
 			h.built[configPath]++
-			return hostfs.CreateProgramFromParsedConfigLenientWithProjectReferences(true, parsed, h.compilerHost(configPath))
+			return projectfs.CreateProgramFromParsedConfigLenientWithProjectReferences(true, parsed, h.compilerHost(configPath))
 		},
 	}
 }
@@ -121,7 +122,7 @@ func TestServiceProgramKeepsParsedConfigModesIsolated(t *testing.T) {
 	if service.GetSourceFile(tspath.RootedFilePathFromAbsolute(file)) == nil {
 		t.Fatal("service must retain the listed JavaScript source")
 	}
-	legacy, err := hostfs.CreateProgramFromParsedConfigLenient(true, parsed, host.compilerHost(configPath))
+	legacy, err := projectfs.CreateProgramFromParsedConfigLenient(true, parsed, host.compilerHost(configPath))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +175,7 @@ func TestTypeScriptProjectDiscoveryObservations(t *testing.T) {
 				}
 			}
 			host := newRecordingHost(bundled.WrapFS(cachedvfs.From(osvfs.FS())))
-			discovery := hostfs.NewTypeScriptProjectDiscovery(host.fs, host.host().ParseConfig)
+			discovery := projectfs.NewTypeScriptProjectDiscovery(host.fs, host.host().ParseConfig)
 			// Upstream Program IDs identify configured projects. Discovery only owns
 			// parsed metadata; loader integration tests verify actual Program reuse.
 			projects := make(map[int]*tsoptions.ParsedCommandLine)
@@ -289,7 +290,7 @@ func TestTypeScriptProjectDiscoveryReadsOnlyMetadata(t *testing.T) {
 			root := tspath.NormalizePath(archive.Materialize(t, test.name))
 			fsys := &discoveryReadTrackingFS{FS: bundled.WrapFS(cachedvfs.From(osvfs.FS()))}
 			host := newRecordingHost(fsys)
-			selected, err := hostfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig).Find(tspath.ResolvePath(root, test.target), root)
+			selected, err := projectfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig).Find(tspath.ResolvePath(root, test.target), root)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -319,7 +320,7 @@ func TestTypeScriptProjectDiscoveryPropagatesParseFailure(t *testing.T) {
 			}
 			return nil, want
 		}
-		_, err := hostfs.NewTypeScriptProjectDiscovery(host.FS, parse).Find(tspath.ResolvePath(root, "src/file.ts"), root)
+		_, err := projectfs.NewTypeScriptProjectDiscovery(host.FS, parse).Find(tspath.ResolvePath(root, "src/file.ts"), root)
 		if err == nil || !malformedHost && !errors.Is(err, want) {
 			t.Fatalf("error = %v, want parser failure", err)
 		}
@@ -349,7 +350,7 @@ func TestSelectionKeepsLexicalConfigIdentity(t *testing.T) {
 		}
 		for _, paths := range [][2]string{{alias, pkg}, {pkg, alias}} {
 			host := newRecordingHost(bundled.WrapFS(osvfs.FS()))
-			selected, err := hostfs.NewTypeScriptProjectDiscovery(host.fs, host.host().ParseConfig).Find(paths[0]+"/src/file.ts", paths[1])
+			selected, err := projectfs.NewTypeScriptProjectDiscovery(host.fs, host.host().ParseConfig).Find(paths[0]+"/src/file.ts", paths[1])
 			if err != nil || selected != nil || host.parsed[root+"/tsconfig.json"] != 0 {
 				t.Fatalf("directory alias escaped its boundary: selected=%s parsed=%v error=%v", selected.ConfigName(), host.parsed, err)
 			}
@@ -375,7 +376,7 @@ func TestSelectionKeepsLexicalConfigIdentity(t *testing.T) {
 			}
 		}
 		host := newRecordingHost(bundled.WrapFS(osvfs.FS()))
-		selected, err := hostfs.NewTypeScriptProjectDiscovery(host.fs, host.host().ParseConfig).Find(alias+"/group/link/file.ts", realDir)
+		selected, err := projectfs.NewTypeScriptProjectDiscovery(host.fs, host.host().ParseConfig).Find(alias+"/group/link/file.ts", realDir)
 		if err != nil || selected == nil || selected.ConfigName().AsString() != alias+"/tsconfig.json" {
 			t.Fatalf("nested directory alias lost its project: selected=%s parsed=%v error=%v", selected.ConfigName(), host.parsed, err)
 		}
@@ -387,7 +388,7 @@ func TestSelectionKeepsLexicalConfigIdentity(t *testing.T) {
 			t.Skipf("directory symlink unavailable: %v", err)
 		}
 		host := newRecordingHost(bundled.WrapFS(osvfs.FS()))
-		selected, err := hostfs.NewTypeScriptProjectDiscovery(host.fs, host.host().ParseConfig).Find(alias+"/file.ts", pkg)
+		selected, err := projectfs.NewTypeScriptProjectDiscovery(host.fs, host.host().ParseConfig).Find(alias+"/file.ts", pkg)
 		if err != nil || selected != nil || host.parsed[root+"/tsconfig.json"] != 0 {
 			t.Fatalf("directory alias escaped its boundary: selected=%s parsed=%v error=%v", selected.ConfigName(), host.parsed, err)
 		}
@@ -406,7 +407,7 @@ func TestSelectionKeepsLexicalConfigIdentity(t *testing.T) {
 		for _, caseSensitive := range []bool{false, true} {
 			fsys := &caseSensitivityFS{FS: bundled.WrapFS(osvfs.FS()), caseSensitive: caseSensitive}
 			host := newRecordingHost(fsys)
-			selected, err := hostfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig).Find(pkg+"/src/file.ts", alias)
+			selected, err := projectfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig).Find(pkg+"/src/file.ts", alias)
 			if err != nil || selected != nil || host.parsed[root+"/tsconfig.json"] != 0 {
 				t.Fatalf("caseSensitive=%v: native alias escaped its boundary: selected=%s parsed=%v error=%v", caseSensitive, selected.ConfigName(), host.parsed, err)
 			}
@@ -421,7 +422,7 @@ func TestSelectionKeepsLexicalConfigIdentity(t *testing.T) {
 			root := tspath.NormalizePath(archive.Materialize(t, "node-modules-case-boundary"))
 			fsys := &caseSensitivityFS{FS: bundled.WrapFS(cachedvfs.From(osvfs.FS())), caseSensitive: caseSensitive}
 			host := newRecordingHost(fsys)
-			selected, err := hostfs.NewTypeScriptProjectDiscovery(host.fs, host.host().ParseConfig).Find(tspath.ResolvePath(root, "NODE_MODULES/pkg/file.ts"), root)
+			selected, err := projectfs.NewTypeScriptProjectDiscovery(host.fs, host.host().ParseConfig).Find(tspath.ResolvePath(root, "NODE_MODULES/pkg/file.ts"), root)
 			if !caseSensitive {
 				if err != nil || selected != nil {
 					t.Fatalf("node_modules boundary was crossed: selected %s, built %v", selected.ConfigName(), host.built)
@@ -440,7 +441,7 @@ func TestSelectionKeepsLexicalConfigIdentity(t *testing.T) {
 			t.Skip("case aliases unavailable on this filesystem")
 		}
 		host := newRecordingHost(bundled.WrapFS(cachedvfs.From(osvfs.FS())))
-		discovery := hostfs.NewTypeScriptProjectDiscovery(host.fs, host.host().ParseConfig)
+		discovery := projectfs.NewTypeScriptProjectDiscovery(host.fs, host.host().ParseConfig)
 		selected, err := discovery.Find(upper, root)
 		if err != nil {
 			t.Fatal(err)
@@ -486,7 +487,7 @@ func writeDiscoveryFiles(t testing.TB, root string, files map[string]string) {
 	}
 }
 
-func assertSelectedConfig(t *testing.T, discovery *hostfs.TypeScriptProjectDiscovery, fileName, rootDir, want string) {
+func assertSelectedConfig(t *testing.T, discovery *projectfs.TypeScriptProjectDiscovery, fileName, rootDir, want string) {
 	t.Helper()
 	selected, err := discovery.Find(fileName, rootDir)
 	if err != nil {
@@ -516,7 +517,7 @@ func TestTypeScriptProjectDiscoverySiblingAncestorCaching(t *testing.T) {
 
 	counted := &countingDiscoveryFS{FS: bundled.WrapFS(cachedvfs.From(osvfs.FS()))}
 	host := newRecordingHost(counted)
-	discovery := hostfs.NewTypeScriptProjectDiscovery(counted, host.host().ParseConfig)
+	discovery := projectfs.NewTypeScriptProjectDiscovery(counted, host.host().ParseConfig)
 
 	abTsconfig := tspath.ResolvePath(root, "a/b/tsconfig.json")
 	abJsconfig := tspath.ResolvePath(root, "a/b/jsconfig.json")
@@ -580,7 +581,7 @@ func TestTypeScriptProjectDiscoverySiblingAncestorCaching(t *testing.T) {
 
 		aliasCounted := &countingDiscoveryFS{FS: bundled.WrapFS(osvfs.FS())}
 		aliasHost := newRecordingHost(aliasCounted)
-		aliasDiscovery := hostfs.NewTypeScriptProjectDiscovery(aliasCounted, aliasHost.host().ParseConfig)
+		aliasDiscovery := projectfs.NewTypeScriptProjectDiscovery(aliasCounted, aliasHost.host().ParseConfig)
 
 		aliasTsconfig := tspath.ResolvePath(aliasDir, "tsconfig.json")
 		assertSelectedConfig(t, aliasDiscovery, tspath.ResolvePath(aliasDir, "src/f1.ts"), pkgDir, aliasTsconfig)
@@ -620,7 +621,7 @@ func TestTypeScriptProjectDiscoveryCachingPreservesErrors(t *testing.T) {
 		wantErr := errors.New("parse boom")
 		fsys := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 		calls := 0
-		discovery := hostfs.NewTypeScriptProjectDiscovery(fsys, func(string) (*tsoptions.ParsedCommandLine, error) {
+		discovery := projectfs.NewTypeScriptProjectDiscovery(fsys, func(string) (*tsoptions.ParsedCommandLine, error) {
 			calls++
 			return nil, wantErr
 		})
@@ -651,7 +652,7 @@ func TestTypeScriptProjectDiscoveryCachingPreservesErrors(t *testing.T) {
 		goodPath := tspath.ResolvePath(root, "good.json")
 		wantErr := errors.New("broken ref")
 		brokenCalls := 0
-		discovery := hostfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
+		discovery := projectfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
 			if name == brokenPath {
 				brokenCalls++
 				return nil, wantErr
@@ -696,7 +697,7 @@ func TestTypeScriptProjectDiscoveryCachingPreservesErrors(t *testing.T) {
 		brokenPath := tspath.ResolvePath(root, "broken.json")
 		wantErr := errors.New("nested broken ref")
 		brokenCalls := 0
-		discovery := hostfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
+		discovery := projectfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
 			if name == brokenPath {
 				brokenCalls++
 				return nil, wantErr
@@ -745,7 +746,7 @@ func TestTypeScriptProjectDiscoveryCyclicReferences(t *testing.T) {
 		})
 		fsys := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 		host := newRecordingHost(fsys)
-		discovery := hostfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig)
+		discovery := projectfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig)
 
 		aCfg := tspath.ResolvePath(root, "tsconfig.json")
 		bCfg := tspath.ResolvePath(root, "b/tsconfig.app.json")
@@ -770,7 +771,7 @@ func TestTypeScriptProjectDiscoveryCyclicReferences(t *testing.T) {
 		})
 		fsys := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 		host := newRecordingHost(fsys)
-		discovery := hostfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig)
+		discovery := projectfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig)
 
 		aCfg := tspath.ResolvePath(root, "tsconfig.json")
 		cCfg := tspath.ResolvePath(root, "c.json")
@@ -800,7 +801,7 @@ func TestTypeScriptProjectDiscoveryCyclicReferences(t *testing.T) {
 		lexicalPkgCfg := tspath.ResolvePath(root, "pkg/tsconfig.json")
 		realPkgCfg := tspath.ResolvePath(root, "real/tsconfig.json")
 		bCfg := tspath.ResolvePath(root, "pkg/b.json")
-		discovery := hostfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
+		discovery := projectfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
 			if name == lexicalPkgCfg {
 				return baseParse(realPkgCfg)
 			}
@@ -830,7 +831,7 @@ func TestTypeScriptProjectDiscoveryCaseInsensitiveCache(t *testing.T) {
 
 	fsys := &caseSensitivityFS{FS: bundled.WrapFS(cachedvfs.From(osvfs.FS())), caseSensitive: false}
 	host := newRecordingHost(fsys)
-	discovery := hostfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig)
+	discovery := projectfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig)
 
 	rootCfg := tspath.ResolvePath(root, "tsconfig.json")
 	pkgCfg := tspath.ResolvePath(root, "pkg/tsconfig.json")
@@ -908,12 +909,12 @@ func TestTypeScriptProjectDiscoveryLazyRefsAndBoundedRedirects(t *testing.T) {
 		target := tspath.ResolvePath(root, "P000/index.ts")
 		wantCfg := tspath.ResolvePath(root, "P000/tsconfig.app.json")
 		// Warm cachedvfs so FileExists/Realpath make no first-touch allocations.
-		assertSelectedConfig(t, hostfs.NewTypeScriptProjectDiscovery(fsys, parseCached), target, root, wantCfg)
+		assertSelectedConfig(t, projectfs.NewTypeScriptProjectDiscovery(fsys, parseCached), target, root, wantCfg)
 
 		// Eagerly converting all 512 references would perform >512 allocations;
 		// lazy refAt initializes only ref 0.
 		allocs := testing.AllocsPerRun(20, func() {
-			discovery := hostfs.NewTypeScriptProjectDiscovery(fsys, parseCached)
+			discovery := projectfs.NewTypeScriptProjectDiscovery(fsys, parseCached)
 			selected, err := discovery.Find(target, root)
 			if err != nil || selected == nil || selected.ConfigName().AsString() != wantCfg {
 				t.Fatalf("Find = (%v, %v), want %q", selected, err, wantCfg)
@@ -1003,8 +1004,8 @@ func TestTypeScriptProjectDiscoveryLazyRefsAndBoundedRedirects(t *testing.T) {
 		brokenPath := preParse("tail-broken.json")
 		wantErr := errors.New("tail broken ref")
 
-		newFilledDiscovery := func(failBroken bool) *hostfs.TypeScriptProjectDiscovery {
-			d := hostfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
+		newFilledDiscovery := func(failBroken bool) *projectfs.TypeScriptProjectDiscovery {
+			d := projectfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
 				if name == brokenPath && failBroken {
 					return nil, wantErr
 				}
@@ -1050,7 +1051,7 @@ func TestTypeScriptProjectDiscoveryLazyRefsAndBoundedRedirects(t *testing.T) {
 		// Subtest C: broken ref error encountered during drainRedirectSearch after cap overflow,
 		// and repeated cleanly on subsequent queries once redirectDisabled is set.
 		brokenCalls := 0
-		dC := hostfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
+		dC := projectfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
 			if name == brokenPath {
 				brokenCalls++
 				return nil, wantErr
@@ -1095,7 +1096,7 @@ func TestTypeScriptProjectDiscoveryLazyRefsAndBoundedRedirects(t *testing.T) {
 		brokenCfg := tspath.ResolvePath(root, "pkg/broken.json")
 		wantErr := errors.New("transitive broken ref")
 
-		discovery := hostfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
+		discovery := projectfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
 			if name == brokenCfg {
 				return nil, wantErr
 			}
@@ -1155,7 +1156,7 @@ func TestTypeScriptProjectDiscoveryLazyRefsAndBoundedRedirects(t *testing.T) {
 
 				// Verify the non-copying fixed-size chunk invariant directly as refAt grows
 				// across boundaries: 0 -> 1 -> 32 -> 33 -> 511.
-				d := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+				d := projectfs.NewTypeScriptProjectDiscovery(fsys, parse)
 				cs := tspath.CaseInsensitive
 				if caseSensitive {
 					cs = tspath.CaseSensitive
@@ -1261,7 +1262,7 @@ func TestTypeScriptProjectDiscoveryLazyRefsAndBoundedRedirects(t *testing.T) {
 				}
 
 				firstAllocs := testing.AllocsPerRun(20, func() {
-					fresh := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+					fresh := projectfs.NewTypeScriptProjectDiscovery(fsys, parse)
 					selected, err := fresh.Find(firstFile, root)
 					if err != nil || selected == nil || selected.ConfigName().AsString() != firstCfg {
 						t.Fatalf("Find(first) = (%v, %v), want %q", selected, err, firstCfg)
@@ -1285,7 +1286,7 @@ func TestTypeScriptProjectDiscoveryLazyRefsAndBoundedRedirects(t *testing.T) {
 			globalMissingKeys int
 		}
 		const redirectBudget = 4096
-		inspectRetainedMaps := func(t *testing.T, d *hostfs.TypeScriptProjectDiscovery) retainedRedirectStats {
+		inspectRetainedMaps := func(t *testing.T, d *projectfs.TypeScriptProjectDiscovery) retainedRedirectStats {
 			t.Helper()
 			var stats retainedRedirectStats
 			dv := reflect.ValueOf(d).Elem()
@@ -1399,7 +1400,7 @@ func TestTypeScriptProjectDiscoveryLazyRefsAndBoundedRedirects(t *testing.T) {
 					return baseParse(path)
 				}
 
-				d := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+				d := projectfs.NewTypeScriptProjectDiscovery(fsys, parse)
 				for _, f := range targetFiles {
 					assertSelectedConfig(t, d, f, root, root+"/owner.json")
 				}
@@ -1480,7 +1481,7 @@ func TestTypeScriptProjectDiscoveryLazyRefsAndBoundedRedirects(t *testing.T) {
 				}
 				return baseParse(path)
 			}
-			d := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+			d := projectfs.NewTypeScriptProjectDiscovery(fsys, parse)
 			for _, f := range targetFiles {
 				assertSelectedConfig(t, d, f, root, root+"/owner.json")
 			}
@@ -1520,7 +1521,7 @@ func TestTypeScriptProjectDiscoveryLazyRefsAndBoundedRedirects(t *testing.T) {
 				root + "/leaf.json":       `{"compilerOptions":{"composite":true},"files":["a/leaf.ts"]}`,
 			}
 			fsys, parse := inMemoryDiscoveryHost(t, files, true)
-			d := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+			d := projectfs.NewTypeScriptProjectDiscovery(fsys, parse)
 			assertSelectedConfig(t, d, root+"/a/one.ts", root, root+"/a/tsconfig.json")
 			assertSelectedConfig(t, d, root+"/a/two.ts", root, root+"/a/tsconfig.json")
 			assertSelectedConfig(t, d, root+"/a/leaf.ts", root, root+"/leaf.json")
@@ -1587,7 +1588,7 @@ func TestTypeScriptProjectDiscoveryLazyRefsAndBoundedRedirects(t *testing.T) {
 			fsys := bundled.WrapFS(cachedvfs.From(iovfs.From(input, tspath.CaseSensitive)))
 			parse := newRecordingHost(fsys).host().ParseConfig
 
-			d := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+			d := projectfs.NewTypeScriptProjectDiscovery(fsys, parse)
 			assertSelectedConfig(t, d, root+"/first.ts", root, root+"/owner.json")
 			assertSelectedConfig(t, d, root+"/second.ts", root, root+"/owner.json")
 
@@ -1695,13 +1696,13 @@ func TestTypeScriptProjectDiscoveryIndexedSolutionReferences(t *testing.T) {
 		)
 
 		fsys, parse := inMemoryDiscoveryHost(t, files, true)
-		indexed := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+		indexed := projectfs.NewTypeScriptProjectDiscovery(fsys, parse)
 
 		// Compare every target against a fresh non-indexed discovery oracle across two passes.
 		for pass := range 2 {
 			for _, target := range targets {
 				got, gotErr := indexed.Find(target, root)
-				want, wantErr := hostfs.NewTypeScriptProjectDiscovery(fsys, parse).Find(target, root)
+				want, wantErr := projectfs.NewTypeScriptProjectDiscovery(fsys, parse).Find(target, root)
 				if (gotErr != nil) != (wantErr != nil) {
 					t.Fatalf("pass %d Find(%q): err=%v, want err=%v", pass, target, gotErr, wantErr)
 				}
@@ -1794,12 +1795,12 @@ func TestTypeScriptProjectDiscoveryIndexedSolutionReferences(t *testing.T) {
 		)
 
 		fsys, parse := inMemoryDiscoveryHost(t, files, true)
-		indexed := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+		indexed := projectfs.NewTypeScriptProjectDiscovery(fsys, parse)
 
 		for pass := range 3 {
 			for _, target := range targets {
 				got, gotErr := indexed.Find(target, root)
-				want, wantErr := hostfs.NewTypeScriptProjectDiscovery(fsys, parse).Find(target, root)
+				want, wantErr := projectfs.NewTypeScriptProjectDiscovery(fsys, parse).Find(target, root)
 				if (gotErr != nil) != (wantErr != nil) {
 					t.Fatalf("pass %d Find(%q): err=%v, want err=%v", pass, target, gotErr, wantErr)
 				}
@@ -1836,7 +1837,7 @@ func TestTypeScriptProjectDiscoveryIndexedSolutionReferences(t *testing.T) {
 		brokenPath := fmt.Sprintf("%s/p%03d/tsconfig.app.json", root, brokenIdx)
 		wantErr := errors.New("broken wide ref")
 		brokenCalls := 0
-		d := hostfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
+		d := projectfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
 			if name == brokenPath {
 				brokenCalls++
 				return nil, wantErr
@@ -1906,7 +1907,7 @@ func TestTypeScriptProjectDiscoveryIndexedSolutionReferences(t *testing.T) {
 		)
 
 		fsys, parse := inMemoryDiscoveryHost(t, files, true)
-		d := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+		d := projectfs.NewTypeScriptProjectDiscovery(fsys, parse)
 		for _, target := range targets {
 			want := root + "/tsconfig.json"
 			if strings.Contains(target, "/pkg") {
@@ -1938,7 +1939,7 @@ func TestTypeScriptProjectDiscoveryIndexedSolutionReferences(t *testing.T) {
 		})
 		counted := &countingDiscoveryFS{FS: bundled.WrapFS(osvfs.FS())}
 		host := newRecordingHost(counted)
-		d := hostfs.NewTypeScriptProjectDiscovery(counted, host.host().ParseConfig)
+		d := projectfs.NewTypeScriptProjectDiscovery(counted, host.host().ParseConfig)
 		prober := d.NewConfigProber(nil)
 
 		cursor := prober.Start(tspath.ResolvePath(root, "pkg/src/a.ts"), root)
@@ -1978,7 +1979,7 @@ func TestTypeScriptProjectDiscoveryIndexedSolutionReferences(t *testing.T) {
 			root + "/PKG/tsconfig.json": `{"compilerOptions":{"noLib":true,"rootDir":"..","composite":true,"strict":true},"files":["../a/a.ts","../pkg/b.ts"]}`,
 		})
 		host := newRecordingHost(overlayFS)
-		d := hostfs.NewTypeScriptProjectDiscovery(overlayFS, host.host().ParseConfig)
+		d := projectfs.NewTypeScriptProjectDiscovery(overlayFS, host.host().ParseConfig)
 
 		// Speculatively probe pkg/b.ts first; pkg/tsconfig.json misses in the
 		// exact-key overlay while PKG/tsconfig.json exists. The probe must not
@@ -2058,7 +2059,7 @@ func TestTypeScriptProjectDiscoveryIndexedSolutionReferences(t *testing.T) {
 				return nil, fmt.Errorf("unexpected parse %q", path)
 			}
 
-			d := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+			d := projectfs.NewTypeScriptProjectDiscovery(fsys, parse)
 			leaf3Cfg := root + "/leaf3/tsconfig.json"
 			// Each solXX indexes 10,000 entries across leaf0..leaf3. After 52
 			// solutions (520,000 entries), sol52 indexes leaf0 (522,500) then
@@ -2099,11 +2100,11 @@ func TestTypeScriptProjectDiscoveryIndexedSolutionReferences(t *testing.T) {
 					target := fmt.Sprintf("%s/sol%02d/t%d.ts", root, si, li)
 					want := fmt.Sprintf("%s/leaf%d/tsconfig.json", root, li)
 					assertSelectedConfig(t, d, target, root, want)
-					assertSelectedConfig(t, hostfs.NewTypeScriptProjectDiscovery(fsys, parse), target, root, want)
+					assertSelectedConfig(t, projectfs.NewTypeScriptProjectDiscovery(fsys, parse), target, root, want)
 				}
 				miss := fmt.Sprintf("%s/sol%02d/unowned.ts", root, si)
 				assertSelectedConfig(t, d, miss, root, "")
-				assertSelectedConfig(t, hostfs.NewTypeScriptProjectDiscovery(fsys, parse), miss, root, "")
+				assertSelectedConfig(t, projectfs.NewTypeScriptProjectDiscovery(fsys, parse), miss, root, "")
 			}
 		})
 
@@ -2171,7 +2172,7 @@ func TestTypeScriptProjectDiscoveryIndexedSolutionReferences(t *testing.T) {
 				return nil, fmt.Errorf("unexpected parse %q", path)
 			}
 
-			d := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+			d := projectfs.NewTypeScriptProjectDiscovery(fsys, parse)
 			// Each pXX visits 5 configs (4 empty + bigLeaf with 5,000 files).
 			// After 1,000 linear checks (5 checks per own.ts query), pXX crosses
 			// visitedChecks >= visitedFilesTotal and attempts to build visitedFiles.
@@ -2211,8 +2212,8 @@ func TestTypeScriptProjectDiscoveryIndexedSolutionReferences(t *testing.T) {
 				wantParent := fmt.Sprintf("%s/p%02d/tsconfig.json", root, pi)
 				assertSelectedConfig(t, d, own, root, wantParent)
 				assertSelectedConfig(t, d, hit, root, bigLeafCfg)
-				assertSelectedConfig(t, hostfs.NewTypeScriptProjectDiscovery(fsys, parse), own, root, wantParent)
-				assertSelectedConfig(t, hostfs.NewTypeScriptProjectDiscovery(fsys, parse), hit, root, bigLeafCfg)
+				assertSelectedConfig(t, projectfs.NewTypeScriptProjectDiscovery(fsys, parse), own, root, wantParent)
+				assertSelectedConfig(t, projectfs.NewTypeScriptProjectDiscovery(fsys, parse), hit, root, bigLeafCfg)
 			}
 		})
 	})
@@ -2307,7 +2308,7 @@ func BenchmarkTypeScriptProjectDiscoverySingleFileWideRefs(b *testing.B) {
 		} {
 			b.Run(fmt.Sprintf("caseSensitive=%t/%s", caseSensitive, tc.name), func(b *testing.B) {
 				run := func() {
-					d := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+					d := projectfs.NewTypeScriptProjectDiscovery(fsys, parse)
 					cfg, err := d.Find(tc.file, root)
 					if err != nil || cfg == nil || cfg.ConfigName().AsString() != tc.want {
 						b.Fatalf("Find(%q) = (%v, %v), want %q", tc.file, cfg, err, tc.want)
@@ -2385,7 +2386,7 @@ func BenchmarkTypeScriptProjectDiscoveryFind(b *testing.B) {
 				return parsed, nil
 			}
 			// Pre-parse configs and warm cachedvfs once so the benchmark isolates single-pass discovery.
-			warmup := hostfs.NewTypeScriptProjectDiscovery(fsys, parseConfig)
+			warmup := projectfs.NewTypeScriptProjectDiscovery(fsys, parseConfig)
 			for _, f := range targetFiles {
 				if _, err := warmup.Find(f, root); err != nil {
 					b.Fatal(err)
@@ -2395,7 +2396,7 @@ func BenchmarkTypeScriptProjectDiscoveryFind(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				discovery := hostfs.NewTypeScriptProjectDiscovery(fsys, parseConfig)
+				discovery := projectfs.NewTypeScriptProjectDiscovery(fsys, parseConfig)
 				for _, f := range targetFiles {
 					if _, err := discovery.Find(f, root); err != nil {
 						b.Fatal(err)
@@ -2467,13 +2468,13 @@ func TestConfigProberUsesCachedDirectoryEntriesSafely(t *testing.T) {
 		}
 		writeDiscoveryFiles(t, root, files)
 
-		baseCached := hostfs.NewCachedDiskFS()
+		baseCached := projectfs.NewCachedDiskFS()
 		// Simulate target discovery warming directory listings prior to service discovery.
 		warmDirectoryEntriesTree(baseCached, root)
 
 		counter := &entriesProbeCountingFS{FS: baseCached}
 		host := newRecordingHost(counter)
-		d := hostfs.NewTypeScriptProjectDiscovery(counter, host.host().ParseConfig)
+		d := projectfs.NewTypeScriptProjectDiscovery(counter, host.host().ParseConfig)
 		prober := d.NewConfigProber(counter)
 
 		rootCfg := tspath.ResolvePath(root, "tsconfig.json")
@@ -2519,9 +2520,9 @@ func TestConfigProberUsesCachedDirectoryEntriesSafely(t *testing.T) {
 		writeDiscoveryFiles(t, root, files)
 
 		diskCounter := &entriesProbeCountingFS{FS: osvfs.FS()}
-		cached := hostfs.CachedFS(diskCounter)
+		cached := projectfs.CachedFS(diskCounter)
 		host := newRecordingHost(cached)
-		d := hostfs.NewTypeScriptProjectDiscovery(cached, host.host().ParseConfig)
+		d := projectfs.NewTypeScriptProjectDiscovery(cached, host.host().ParseConfig)
 		prober := d.NewConfigProber(cached)
 
 		rootCfg := tspath.ResolvePath(root, "tsconfig.json")
@@ -2547,7 +2548,7 @@ func TestConfigProberUsesCachedDirectoryEntriesSafely(t *testing.T) {
 		renamedVirtualCfg := root + "/configs/tsconfig.app.json"
 
 		makeOverlay := func() *hostfs.OverlayVFS {
-			baseFS := hostfs.CachedFS(iovfs.From(baseMap, tspath.CaseSensitive))
+			baseFS := projectfs.CachedFS(iovfs.From(baseMap, tspath.CaseSensitive))
 			aliasedBase := &realpathOverrideFS{
 				FS: baseFS,
 				realPaths: map[string]string{
@@ -2570,7 +2571,7 @@ func TestConfigProberUsesCachedDirectoryEntriesSafely(t *testing.T) {
 			{
 				name: "warm BundledFS(CachedFS(overlay))",
 				makeFS: func() vfs.FS {
-					fsys := hostfs.BundledFS(hostfs.CachedFS(makeOverlay()))
+					fsys := projectfs.BundledFS(projectfs.CachedFS(makeOverlay()))
 					// Warm pkg/ listing (which has sibling.txt and src/ but NOT tsconfig.json).
 					_ = hostfs.VFSGetAccessibleEntries(fsys, root+"/pkg")
 					return fsys
@@ -2580,7 +2581,7 @@ func TestConfigProberUsesCachedDirectoryEntriesSafely(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				fsys := tc.makeFS()
 				host := newRecordingHost(fsys)
-				d := hostfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig)
+				d := projectfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig)
 				prober := d.NewConfigProber(fsys)
 
 				cursor := prober.Start(root+"/pkg/src/app.ts", root)

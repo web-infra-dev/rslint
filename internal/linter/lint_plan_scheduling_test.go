@@ -27,6 +27,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
@@ -2895,7 +2896,7 @@ func TestRunTypeCheckAcrossProgramsEnforcesCheckerMemoryBudget(t *testing.T) {
 		g.active.Add(-1)
 	}
 
-	buildProject := func(pkg string, parseCache *hostfs.ParseCache, memCache *program.MemoryLimitCache, gate *symmetricTypeCheckGate) (*program.Program, string) {
+	buildProject := func(pkg string, parseCache *projectfs.ParseCache, memCache *program.MemoryLimitCache, gate *symmetricTypeCheckGate) (*program.Program, string) {
 		entryPath := tspath.ResolvePath(sharedRoot, pkg+"/index.ts")
 		files := make(map[string]string, len(baseFiles)+2)
 		for k, v := range baseFiles {
@@ -2916,13 +2917,13 @@ func TestRunTypeCheckAcrossProgramsEnforcesCheckerMemoryBudget(t *testing.T) {
 				onExit:  func() { onExit(gate) },
 			}
 		}
-		host := hostfs.WithParseCache(hostfs.CreateCompilerHost(tspath.ResolvePath(sharedRoot, pkg), fsys), parseCache)
+		host := projectfs.WithParseCache(hostfs.CreateCompilerHost(tspath.ResolvePath(sharedRoot, pkg), fsys), parseCache)
 		cfg := testLinterParsedCommandLine(&core.CompilerOptions{
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
 			ModuleResolution: core.ModuleResolutionKindBundler,
 		}, []string{entryPath}, host)
-		cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -2970,7 +2971,7 @@ func TestRunTypeCheckAcrossProgramsEnforcesCheckerMemoryBudget(t *testing.T) {
 	}
 
 	t.Run("type-check-only serializes concurrent type-check execution within 256 MiB budget", func(t *testing.T) {
-		parseCache := hostfs.NewWeakParseCache()
+		parseCache := projectfs.NewWeakParseCache()
 		var memCache program.MemoryLimitCache
 		memCache.SetConcurrentPrograms(2)
 		gate := newGate()
@@ -3021,7 +3022,7 @@ func TestRunTypeCheckAcrossProgramsEnforcesCheckerMemoryBudget(t *testing.T) {
 	// that concurrent type-check execution and checker-pool initialization stay
 	// serialized within the 256 MiB checker budget.
 	t.Run("autofix phased type-check serializes Phase-1 checker initialization within 256 MiB budget", func(t *testing.T) {
-		parseCache := hostfs.NewWeakParseCache()
+		parseCache := projectfs.NewWeakParseCache()
 		var memCache program.MemoryLimitCache
 		memCache.SetConcurrentPrograms(2)
 		gate := newGate()
@@ -4358,7 +4359,7 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 						host := hostfs.CreateCompilerHost(root, fsys)
 						oneChecker := 1
 						cfg := testLinterParsedCommandLine(&core.CompilerOptions{SkipLibCheck: core.TSTrue, Checkers: &oneChecker}, []string{entry}, host)
-						cp, err := hostfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
+						cp, err := projectfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
 						if err != nil {
 							t.Fatalf("CreateProgram %s: %v", name, err)
 						}
@@ -4618,7 +4619,7 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 				host := hostfs.CreateCompilerHost(root, fsys)
 				one := 1
 				cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &one}, names, host)
-				cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, program.NewRightSizedCheckerPoolFactory(1, names, true))
+				cp, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, program.NewRightSizedCheckerPoolFactory(1, names, true))
 				if err != nil {
 					return Generation{}, nil, err
 				}
@@ -4828,7 +4829,7 @@ func TestRunLinterLazyCheckerSlotGroupingAndConcurrentInit(t *testing.T) {
 
 	buildProgram := func(t *testing.T) *program.Program {
 		t.Helper()
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -5062,7 +5063,7 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 
 	buildReclaimableProg := func(t *testing.T) *program.Program {
 		t.Helper()
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -5171,7 +5172,7 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 	}
 
 	// Non-reclaimable default compiler pool conservatively falls back to maxCount.
-	defaultRaw, err := hostfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
+	defaultRaw, err := projectfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
 	if err != nil {
 		t.Fatalf("default CreateProgram: %v", err)
 	}
@@ -5250,7 +5251,7 @@ func TestPlanActiveCheckerSlotCountAndLazyReservationAccounting(t *testing.T) {
 
 	// planActiveTypedFileUpperBound must bound eligible typed files without
 	// initializing or partitioning a cold reclaimable checker pool.
-	coldRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	coldRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
 		cfg,
 		host,
@@ -5341,7 +5342,7 @@ func TestMultiProgramPreAdmissionDefersQueuedCheckerPartitioning(t *testing.T) {
 			NoLib:    core.TSTrue,
 			Checkers: &four,
 		}, names, host)
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -5441,7 +5442,7 @@ func TestDefaultCompilerPoolPreAdmissionSerializesSingleFileProjectsUnderChecker
 			NoLib:    core.TSTrue,
 			Checkers: &four,
 		}, names, host)
-		raw, err := hostfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
+		raw, err := projectfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
 		if err != nil {
 			t.Fatalf("CreateProgram %s: %v", pkg, err)
 		}
@@ -5721,7 +5722,7 @@ func TestMultiProgramGenerationLoadWithOuterReservation(t *testing.T) {
 			NoLib:    core.TSTrue,
 			Checkers: &four,
 		}, names, host)
-		rawMulti, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		rawMulti, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -5958,7 +5959,7 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 			NoLib:    core.TSTrue,
 			Checkers: &four,
 		}, names, host)
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -6227,7 +6228,7 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 				NoLib:    core.TSTrue,
 				Checkers: &four,
 			}, names, host)
-			raw, err := hostfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
+			raw, err := projectfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
 			if err != nil {
 				t.Fatalf("CreateProgram(%s): %v", root, err)
 			}
@@ -6601,7 +6602,7 @@ func TestPostNativeTypedPluginShrinkPerProgramByteAccounting(t *testing.T) {
 				NoLib:    core.TSTrue,
 				Checkers: &four,
 			}, names, host)
-			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 				false,
 				cfg,
 				host,
@@ -6786,7 +6787,7 @@ func TestMultiProgramGenerationLoadRespectsBudgetsInRunPipeline(t *testing.T) {
 				NoLib:    core.TSTrue,
 				Checkers: &one,
 			}, []string{p}, host)
-			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
+			raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
 			if err != nil {
 				t.Fatalf("CreateProgram %s: %v", root, err)
 			}
@@ -6881,7 +6882,7 @@ func TestMultiProgramGenerationLoadRespectsBudgetsInRunPipeline(t *testing.T) {
 				Module: core.ModuleKindESNext,
 				NoLib:  core.TSTrue,
 			}, []string{p}, host)
-			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
+			raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
 			if err != nil {
 				t.Fatalf("CreateProgram %s: %v", root, err)
 			}
@@ -7051,7 +7052,7 @@ func TestMultiProgramGenerationLoadRespectsBudgetsInRunPipeline(t *testing.T) {
 				NoLib:    core.TSTrue,
 				Checkers: &one,
 			}, []string{p}, host)
-			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
+			raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
 			if err != nil {
 				t.Fatalf("CreateProgram %s: %v", root, err)
 			}
@@ -7143,7 +7144,7 @@ func TestMultiProgramGenerationLoadRespectsBudgetsInRunPipeline(t *testing.T) {
 				Module: core.ModuleKindESNext,
 				NoLib:  core.TSTrue,
 			}, names, host)
-			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
+			raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
 			if err != nil {
 				t.Fatalf("CreateProgram %s: %v", root, err)
 			}
@@ -7317,7 +7318,7 @@ func TestMultiProgramGenerationLoadRespectsBudgetsInRunPipeline(t *testing.T) {
 				NoLib:    core.TSTrue,
 				Checkers: &one,
 			}, []string{p}, host)
-			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
+			raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
 			if err != nil {
 				t.Fatalf("CreateProgram %s: %v", p, err)
 			}
@@ -8060,7 +8061,7 @@ func makeColdReclaimableTypedProgram(
 		NoLib:    core.TSTrue,
 		Checkers: &checkerCount,
 	}, paths, host)
-	raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
 		cfg,
 		host,

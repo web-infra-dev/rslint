@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	programLoader "github.com/web-infra-dev/rslint/internal/program/loader"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 func TestReleaseSnapshotsWhenComplete(t *testing.T) {
@@ -107,7 +108,7 @@ func TestReleaseSnapshotsWhenCompletePreservesPublishedProgramPaths(t *testing.T
 		verifyOneShotCompletionKeepsPublishedPaths(t, bundled.WrapFS(osvfs.FS()))
 	})
 	t.Run("default-cached-disk", func(t *testing.T) {
-		verifyOneShotCompletionKeepsPublishedPaths(t, hostfs.NewCachedDiskFS())
+		verifyOneShotCompletionKeepsPublishedPaths(t, projectfs.NewCachedDiskFS())
 	})
 }
 

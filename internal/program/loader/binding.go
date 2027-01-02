@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 // LoadResult is the complete Program input for one lint generation. It carries
@@ -133,7 +134,7 @@ func exactProgramSourceFile(program *compiler.Program, targetPath string) *ast.S
 	// Keep canonical fallback in the target-aware batch index below. This
 	// shared lookup accepts only the exact lexical source, including when the
 	// compiler itself indexes sources case-insensitively.
-	return hostfs.NewProgramSourceLookup(program, nil).SourceFileForCandidate(targetPath, "")
+	return projectfs.NewProgramSourceLookup(program, nil).SourceFileForCandidate(targetPath, "")
 }
 
 // programFileIndex joins lint targets to Program sources by exact physical
@@ -940,18 +941,18 @@ func (s *Session) rootBatchCompilerHost(
 ) (*sourceGeneration, compiler.CompilerHost, batchResolverVersion, bool) {
 	g := s.refreshSnapshots()
 	host := s.context.compilerHostForGeneration(g, cwd)
-	var local *hostfs.ParseCache
+	var local *projectfs.ParseCache
 	if cacheASTs {
 		local = s.context.parseCache
 	}
 	shared := s.context.sharedParseCache
 	switch snapshotMode {
 	case unboundSnapshotsReadWrite:
-		host = hostfs.WithReadThroughCompilerCaches(host, shared, local, g.sources)
+		host = projectfs.WithReadThroughCompilerCaches(host, shared, local, g.sources)
 	case unboundSnapshotsReadOnly:
-		host = hostfs.WithReadOnlyReadThroughCompilerCaches(host, shared, local, g.sources)
+		host = projectfs.WithReadOnlyReadThroughCompilerCaches(host, shared, local, g.sources)
 	default:
-		host = hostfs.WithReadThroughASTCache(host, shared, local)
+		host = projectfs.WithReadThroughASTCache(host, shared, local)
 	}
 	return g, host, g.resolverVersion(), g.tracksWrites()
 }

@@ -20,6 +20,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -135,14 +136,14 @@ func TestExportSyntaxRebindsSharedSourceFiles(t *testing.T) {
 	root := fixtures.GetRootDir()
 	entry := tspath.ResolvePath(root.Dir, "syntax-entry.ts")
 	barrel := tspath.ResolvePath(root.Dir, "syntax-barrel.ts")
-	cache := hostfs.NewParseCache()
+	cache := projectfs.NewParseCache()
 	build := func(name, barrelText string) (*compiler.Program, rule.RuleContext) {
 		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
 			entry:  `import * as all from "./syntax-barrel";`,
 			barrel: barrelText,
 			tspath.ResolvePath(root.Dir, "syntax-target.ts"): "export const " + name + " = 1;",
 		})
-		host := hostfs.WithParseCache(hostfs.CreateCompilerHost(root.Dir, fs), cache)
+		host := projectfs.WithParseCache(hostfs.CreateCompilerHost(root.Dir, fs), cache)
 		raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{NoLib: core.TSTrue}, []string{entry}, host)
 		if err != nil {
 			t.Fatal(err)

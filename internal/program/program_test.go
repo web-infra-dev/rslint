@@ -30,6 +30,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
@@ -1634,7 +1635,7 @@ func TestRightSizedCheckerPoolWeightScalingExternalLibsAndNoShrink(t *testing.T)
 		opts := &core.CompilerOptions{Module: core.ModuleKindESNext, NoLib: core.TSTrue}
 
 		cfgAll := testParsedCommandLine(opts, names, host)
-		rawAll, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		rawAll, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false, cfgAll, host, false,
 			lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
 		)
@@ -1647,7 +1648,7 @@ func TestRightSizedCheckerPoolWeightScalingExternalLibsAndNoShrink(t *testing.T)
 		}
 
 		cfgOne := testParsedCommandLine(opts, names, host)
-		rawOne, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		rawOne, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false, cfgOne, host, false,
 			lintprogram.NewReclaimableCheckerPoolFactory(1, names[:1]),
 		)
@@ -1685,7 +1686,7 @@ func TestRightSizedCheckerPoolWeightScalingExternalLibsAndNoShrink(t *testing.T)
 				opts.SkipLibCheck = core.TSTrue
 			}
 			cfg := testParsedCommandLine(opts, []string{entryPath}, host)
-			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 				false, cfg, host, false,
 				lintprogram.NewFullProgramReclaimableCheckerPoolFactory(1),
 			)
@@ -1716,7 +1717,7 @@ func TestRightSizedCheckerPoolWeightScalingExternalLibsAndNoShrink(t *testing.T)
 		host := hostfs.CreateCompilerHost(root, fsys)
 		opts := &core.CompilerOptions{Module: core.ModuleKindESNext, NoLib: core.TSTrue}
 		cfg := testParsedCommandLine(opts, names, host)
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false, cfg, host, false,
 			lintprogram.NewRightSizedCheckerPoolFactory(len(names), names, false),
 		)
@@ -1775,7 +1776,7 @@ func TestReclaimableCheckerPoolZeroAllocDeclarationDiagnosticsAndShrink(t *testi
 			opts.IsolatedDeclarations = core.TSTrue
 		}
 		cfg := testParsedCommandLine(opts, names, host)
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -1916,7 +1917,7 @@ func TestReclaimableCheckerPoolTargetPartitioningAndBoundedWholeProgramDiagnosti
 		targetSlice := names[:selectedTargets]
 		fourCheckers := 4
 		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &fourCheckers}, names, host)
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -1956,7 +1957,7 @@ func TestReclaimableCheckerPoolTargetPartitioningAndBoundedWholeProgramDiagnosti
 
 	t.Run("whole-program SemanticDiagnostics with 1 held checker bounds waiters to caller", func(t *testing.T) {
 		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -2011,7 +2012,7 @@ func TestReclaimableCheckerPoolConcurrentQueriesDuringShrink(t *testing.T) {
 	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
 	host := hostfs.CreateCompilerHost(root, fsys)
 	cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
-	raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
 		cfg,
 		host,
@@ -2076,7 +2077,7 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 		host := hostfs.CreateCompilerHost(cwd, fsys)
 		fourCheckers := 4
 		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &fourCheckers}, rootNames, host)
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -2127,7 +2128,7 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 				NoLib:   core.TSTrue,
 				NoCheck: core.TSTrue,
 			}, names, host)
-			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 				false,
 				cfg,
 				host,
@@ -2179,7 +2180,7 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 			heapTarget = ""
 			_ = heapTarget
 
-			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, factory)
+			raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, factory)
 			if err != nil {
 				t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
 			}
@@ -2429,7 +2430,7 @@ func TestReclaimableCheckerPoolReplacesCanceledCheckerOnRelease(t *testing.T) {
 		hostfs.HostCurrentDirectory(host),
 		host.FS().CaseSensitivity(),
 	)
-	raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
 		cfg,
 		host,
@@ -3770,7 +3771,7 @@ func TestProgramUnversionedCompilerHasNoProjectKeyAcrossSubpathRemap(t *testing.
 	pkgPath := tspath.ResolvePath(dir, "package.json")
 	tsconfigPath := tspath.ResolvePath(dir, "tsconfig.json")
 
-	parseCache := hostfs.NewParseCache()
+	parseCache := projectfs.NewParseCache()
 	buildWithTarget := func(subpathTarget string) *lintprogram.Program {
 		ov := hostfs.NewTypedOverlayVFS(baseFS, map[string]string{
 			pkgPath:      fmt.Sprintf(`{"name":"remap-test","imports":{"#value":%q}}`, subpathTarget),
@@ -3779,7 +3780,7 @@ func TestProgramUnversionedCompilerHasNoProjectKeyAcrossSubpathRemap(t *testing.
 			strPath:      "export const v = 'ok';\n",
 			numPath:      "export const v = 42;\n",
 		})
-		host := hostfs.WithCompilerCaches(hostfs.CreateCompilerHost(dir, ov), parseCache, parseCache.OverlaySources(ov))
+		host := projectfs.WithCompilerCaches(hostfs.CreateCompilerHost(dir, ov), parseCache, parseCache.OverlaySources(ov))
 		cp, err := hostfs.CreateProgram(true, ov, dir, "tsconfig.json", host)
 		if err != nil {
 			t.Fatal(err)
@@ -4276,14 +4277,14 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 	}
 
 	baseCfg := testParsedCommandLine(opts, names, host)
-	baseRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
+	baseRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
 	if err != nil {
 		t.Fatalf("baseline CreateProgram: %v", err)
 	}
 	baseProg := lintprogram.NewFromCompiler(baseRaw)
 
 	recCfg := testParsedCommandLine(opts, names, host)
-	recRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	recRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
 		recCfg,
 		host,
@@ -4305,7 +4306,7 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 		t.Fatalf("full-program pool downgraded ConfiguredCheckerCount to %d on 1 bound target, want 4", got)
 	}
 	thinCfg := testParsedCommandLine(opts, names[:2], host)
-	thinRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	thinRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
 		thinCfg,
 		host,
@@ -4355,7 +4356,7 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 
 	// Verify 1-checker reclaimable pool bounds DeclarationDiagnostics(nil) goroutines to caller.
 	singleCfg := testParsedCommandLine(opts, names, host)
-	singleRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	singleRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
 		singleCfg,
 		host,
@@ -4446,7 +4447,7 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 			SkipDefaultLibCheck: core.TSTrue,
 		}
 		mixedCfg := testParsedCommandLine(mixedOpts, mixedNames, mixedHost)
-		mixedRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		mixedRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			mixedCfg,
 			mixedHost,
@@ -4522,7 +4523,7 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 		thinDeclFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), thinDeclFiles)
 		thinDeclHost := hostfs.CreateCompilerHost(thinDeclRoot, thinDeclFS)
 		thinDeclCfg := testParsedCommandLine(mixedOpts, []string{thinEntry}, thinDeclHost)
-		thinDeclRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		thinDeclRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			thinDeclCfg,
 			thinDeclHost,
@@ -4566,7 +4567,7 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 			Module: core.ModuleKindESNext,
 			Lib:    []string{"lib.es2022.d.ts"},
 		}, []string{tinyEntry}, tinyHost)
-		tinyRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		tinyRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			tinyCfg,
 			tinyHost,
@@ -4632,14 +4633,14 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 				}
 
 				baseTargetCfg := testParsedCommandLine(targetOpts, targetNames, targetHost)
-				baseTargetRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseTargetCfg, targetHost, false, nil)
+				baseTargetRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseTargetCfg, targetHost, false, nil)
 				if err != nil {
 					t.Fatalf("baseline CreateProgram: %v", err)
 				}
 				baseTargetProg := lintprogram.NewFromCompiler(baseTargetRaw)
 
 				fullTargetCfg := testParsedCommandLine(targetOpts, targetNames, targetHost)
-				fullTargetRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				fullTargetRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 					false,
 					fullTargetCfg,
 					targetHost,
@@ -4746,14 +4747,14 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 		}
 
 		baseDtsCfg := testParsedCommandLine(dtsOpts, dtsNames, dtsHost)
-		baseDtsRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseDtsCfg, dtsHost, false, nil)
+		baseDtsRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseDtsCfg, dtsHost, false, nil)
 		if err != nil {
 			t.Fatalf("baseline CreateProgram: %v", err)
 		}
 		baseDtsProg := lintprogram.NewFromCompiler(baseDtsRaw)
 
 		fullDtsCfg := testParsedCommandLine(dtsOpts, dtsNames, dtsHost)
-		fullDtsRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		fullDtsRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			fullDtsCfg,
 			dtsHost,
@@ -4828,7 +4829,7 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 		thinFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), thinEntries)
 		thinHost := hostfs.CreateCompilerHost(thinDtsRoot, thinFS)
 		thinDtsCfg := testParsedCommandLine(dtsOpts, []string{thinEntry}, thinHost)
-		thinDtsRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		thinDtsRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			thinDtsCfg,
 			thinHost,
@@ -4900,14 +4901,14 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 				}
 
 				baseCfg := testParsedCommandLine(opts, roots, host)
-				baseRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
+				baseRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
 				if err != nil {
 					t.Fatalf("baseline CreateProgram: %v", err)
 				}
 				baseProg := lintprogram.NewFromCompiler(baseRaw)
 
 				fullCfg := testParsedCommandLine(opts, roots, host)
-				fullRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				fullRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 					false,
 					fullCfg,
 					host,
@@ -5015,14 +5016,14 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 				}
 
 				baseCfg := testParsedCommandLine(opts, roots, host)
-				baseRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
+				baseRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
 				if err != nil {
 					t.Fatalf("baseline CreateProgram: %v", err)
 				}
 				baseProg := lintprogram.NewFromCompiler(baseRaw)
 
 				fullCfg := testParsedCommandLine(opts, roots, host)
-				fullRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				fullRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 					false,
 					fullCfg,
 					host,
@@ -5148,14 +5149,14 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 				}
 
 				baseCfg := testParsedCommandLine(opts, roots, host)
-				baseRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
+				baseRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
 				if err != nil {
 					t.Fatalf("baseline CreateProgram: %v", err)
 				}
 				baseProg := lintprogram.NewFromCompiler(baseRaw)
 
 				fullCfg := testParsedCommandLine(opts, roots, host)
-				fullRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				fullRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 					false,
 					fullCfg,
 					host,
@@ -5280,7 +5281,7 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 					} else {
 						factory = lintprogram.NewReclaimableCheckerPoolFactory(len(roots), roots)
 					}
-					skewRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, skewCfg, skewHost, false, factory)
+					skewRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, skewCfg, skewHost, false, factory)
 					if err != nil {
 						t.Fatalf("CreateProgram: %v", err)
 					}
@@ -5366,7 +5367,7 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 					} else {
 						factory = lintprogram.NewReclaimableCheckerPoolFactory(len(roots), roots)
 					}
-					skewRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, skewCfg, skewHost, false, factory)
+					skewRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, skewCfg, skewHost, false, factory)
 					if err != nil {
 						t.Fatalf("CreateProgram: %v", err)
 					}
@@ -5412,7 +5413,7 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 			SkipLibCheck: core.TSTrue,
 			Checkers:     &four,
 		}, roots, skewHost)
-		explicitRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		explicitRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			explicitCfg,
 			skewHost,
@@ -5465,7 +5466,7 @@ func TestReclaimableCheckerPoolLazySlotMaterialization(t *testing.T) {
 	ctx := t.Context()
 
 	t.Run("borrowing one file materializes only one of four slots", func(t *testing.T) {
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false, cfg, host, false,
 			lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
 		)
@@ -5517,7 +5518,7 @@ func TestReclaimableCheckerPoolLazySlotMaterialization(t *testing.T) {
 	})
 
 	t.Run("cold GlobalDiagnostics materializes only one slot and stays zero after reclamation", func(t *testing.T) {
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false, cfg, host, false,
 			lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
 		)
@@ -5574,7 +5575,7 @@ func TestReclaimableCheckerPoolLazySlotMaterialization(t *testing.T) {
 	})
 
 	t.Run("ShrinkCheckersAfterNative on partially materialized pool retires live globals and stays lazy", func(t *testing.T) {
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false, cfg, host, false,
 			lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
 		)
@@ -5632,7 +5633,7 @@ func TestReclaimableCheckerPoolLazySlotMaterialization(t *testing.T) {
 	})
 
 	t.Run("ShrinkCheckersAfterNative on uninitialized pool reports dropped slots and zero materialized", func(t *testing.T) {
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false, cfg, host, false,
 			lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
 		)
@@ -5650,7 +5651,7 @@ func TestReclaimableCheckerPoolLazySlotMaterialization(t *testing.T) {
 	})
 
 	t.Run("CheckerSlotForFile resolves all four slots without materializing checkers", func(t *testing.T) {
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false, cfg, host, false,
 			lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
 		)
@@ -5676,7 +5677,7 @@ func TestReclaimableCheckerPoolLazySlotMaterialization(t *testing.T) {
 		}
 
 		// Default compiler pools and source-only Programs report ok == false.
-		defaultRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
+		defaultRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, nil)
 		if err != nil {
 			t.Fatalf("default CreateProgram: %v", err)
 		}
@@ -5724,7 +5725,7 @@ func TestFullProgramSkewCapSkipsWhenDefaultLibsChecked(t *testing.T) {
 		Module: core.ModuleKindESNext,
 		Lib:    []string{"lib.es2022.d.ts"},
 	}, roots, host)
-	checkedLibRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	checkedLibRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
 		checkedLibCfg,
 		host,
@@ -5747,7 +5748,7 @@ func TestFullProgramSkewCapSkipsWhenDefaultLibsChecked(t *testing.T) {
 		Lib:          []string{"lib.es2022.d.ts"},
 		SkipLibCheck: core.TSTrue,
 	}, roots, host)
-	skippedLibRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	skippedLibRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
 		skippedLibCfg,
 		host,
@@ -5817,7 +5818,7 @@ func TestReclaimableCheckerPoolFENNELLocalityParity(t *testing.T) {
 	ctx := t.Context()
 
 	baseCfg := testParsedCommandLine(opts, roots, host)
-	baseRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
+	baseRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
 	if err != nil {
 		t.Fatalf("baseline CreateProgram: %v", err)
 	}
@@ -5836,7 +5837,7 @@ func TestReclaimableCheckerPoolFENNELLocalityParity(t *testing.T) {
 			} else {
 				factory = lintprogram.NewReclaimableCheckerPoolFactory(len(roots), roots)
 			}
-			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, factory)
+			raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, factory)
 			if err != nil {
 				t.Fatalf("CreateProgram(%s): %v", mode, err)
 			}
@@ -5958,7 +5959,7 @@ func TestReclaimableCheckerPoolNativeShardReclamationAndConcurrentRecovery(t *te
 	cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}, names, host)
 
 	// allowShrink=false keeps ReclaimNativeShardChecker a strict no-op.
-	noShrinkRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	noShrinkRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false, cfg, host, false,
 		lintprogram.NewRightSizedCheckerPoolFactory(len(names), names, false),
 	)
@@ -5981,7 +5982,7 @@ func TestReclaimableCheckerPoolNativeShardReclamationAndConcurrentRecovery(t *te
 	// allowShrink=true with EnableNativeShardReclamation reclaims only the
 	// finished shard's checker while sibling shards remain live, and any
 	// subsequent borrow transparently recreates a checker under -race.
-	shrinkRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	shrinkRaw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false, cfg, host, false,
 		lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
 	)
@@ -6078,7 +6079,7 @@ func TestGlobalDiagnosticsPreservedAcrossNativeShardReclamation(t *testing.T) {
 	cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}, names, host)
 	ctx := t.Context()
 
-	raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false, cfg, host, false,
 		lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
 	)
@@ -6565,7 +6566,7 @@ func TestEstimatedCheckerMemoryBytesMemoization(t *testing.T) {
 	four := 4
 	cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}, names, host)
 
-	raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false, cfg, host, false,
 		lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
 	)

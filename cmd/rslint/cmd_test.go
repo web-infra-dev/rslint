@@ -40,6 +40,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 type commandReadCountingFS struct {
@@ -2986,7 +2987,7 @@ func TestCLIFixReusesDiskReadsAcrossMultiRoundMultiProjectFix(t *testing.T) {
 	}}
 
 	countingFS := &commandReadCountingFS{
-		FS:    hostfs.NewCachedDiskFS(),
+		FS:    projectfs.NewCachedDiskFS(),
 		reads: make(map[string]int),
 	}
 	code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
@@ -3123,7 +3124,7 @@ func BenchmarkCLIMultiRoundAutofix(b *testing.B) {
 			b.Fatal(err)
 		}
 		args := baseArgs
-		args.FS = hostfs.NewCachedDiskFS()
+		args.FS = projectfs.NewCachedDiskFS()
 		b.StartTimer()
 
 		if code := handleLintCommand(args, context.Background(), nil); code != 0 {
@@ -3166,7 +3167,7 @@ func BenchmarkCLISinglePassNoFix(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		args := baseArgs
-		args.FS = hostfs.NewCachedDiskFS()
+		args.FS = projectfs.NewCachedDiskFS()
 		if code := handleLintCommand(args, context.Background(), nil); code != 0 {
 			b.Fatalf("handleLintCommand exit code = %d, want 0", code)
 		}
@@ -3361,7 +3362,7 @@ func TestCLIFixTypeCheckRetriesFailedMetadata(t *testing.T) {
 	} {
 		t.Run(tc.path+"/"+tc.operation, func(t *testing.T) {
 			root := autofixFixture(t, "recovery")
-			fs := &failFirstMetadataFS{FS: hostfs.NewCachedDiskFS(), path: tspath.ResolvePath(root, tc.path), existence: tc.operation == "FileExists"}
+			fs := &failFirstMetadataFS{FS: projectfs.NewCachedDiskFS(), path: tspath.ResolvePath(root, tc.path), existence: tc.operation == "FileExists"}
 			run := func(fix bool) (int, string) {
 				code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
 					ConfigCatalog: explicitConfigCatalogForTest(root, rslintconfig.RslintConfig{{
@@ -4225,7 +4226,7 @@ func TestCLILazyModuleResolutionZeroProbesAndImportParity(t *testing.T) {
 	} {
 		t.Run("zero_probes/"+tc.name, func(t *testing.T) {
 			root, paths := setupRepo(t, tc.fileCount)
-			probeFS := &commandProbeCountingFS{FS: hostfs.NewCachedDiskFS()}
+			probeFS := &commandProbeCountingFS{FS: projectfs.NewCachedDiskFS()}
 			entries := rslintconfig.RslintConfig{{
 				Files:   []string{"src/**/*.ts"},
 				Plugins: tc.plugins,

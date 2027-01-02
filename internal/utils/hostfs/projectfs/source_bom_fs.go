@@ -1,4 +1,4 @@
-package hostfs
+package projectfs
 
 import (
 	"encoding/binary"
@@ -21,7 +21,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 	"github.com/zeebo/xxh3"
 	"golang.org/x/sys/cpu"
 )
@@ -32,43 +33,12 @@ import (
 var diskReadSemaphore = make(chan struct{}, 128)
 
 // NewDiskFSWithBOM returns a fresh OS-backed [vfs.FS] that captures each file's
-// byte order mark during ReadFile and implements [BOMSource]. Recorded BOM
+// byte order mark during ReadFile and implements [sourcebom.BOMSource]. Recorded BOM
 // observations live only for the returned instance's lifetime; create a fresh
 // instance per lint run or request so state stays bounded and never leaks
 // across unrelated disk generations.
 func NewDiskFSWithBOM() vfs.FS {
 	return newBOMTrackingDiskFS(osvfs.FS(), nil)
-}
-
-// SourceView owns request-local observations or projects a view that does.
-// Advancing a view preserves earlier readers. Writes also notify the active
-// view when it differs from the one used by the writer.
-type SourceView interface {
-	vfs.FS
-	NextSourceFS() vfs.FS
-	InvalidateSourceFS(timestampsOnly bool)
-}
-
-// NextSourceFS preserves the lifetime and semantics of custom filesystems.
-func NextSourceFS(fsys vfs.FS) vfs.FS {
-	if view, ok := fsys.(SourceView); ok {
-		return view.NextSourceFS()
-	}
-	return fsys
-}
-
-// InvalidateSourceFS marks a write made through a different view.
-func InvalidateSourceFS(fsys vfs.FS, timestampsOnly bool) {
-	if view, ok := fsys.(SourceView); ok {
-		view.InvalidateSourceFS(timestampsOnly)
-	}
-}
-
-// HasCachedMetadata reports whether file and directory metadata are already
-// cached for this view. A content overlay supplies its own observations.
-func HasCachedMetadata(fsys vfs.FS) bool {
-	view, ok := fsys.(interface{ HasCachedMetadata() bool })
-	return ok && view.HasCachedMetadata()
 }
 
 // CachedFS caches a request's filesystem observations while preserving BOMs.
@@ -131,7 +101,7 @@ func ReadDiskFileWithBOM(path string) (string, bool) {
 	}
 	contents, hasBOM := decodeSourceBytes(b)
 	if hasBOM {
-		return utils.BOM + contents, true
+		return sourcebom.BOM + contents, true
 	}
 	return contents, true
 }
@@ -207,10 +177,11 @@ type bomTrackingDiskFS struct {
 }
 
 var (
-	_ vfs.FS                       = (*bomTrackingDiskFS)(nil)
-	_ utils.BOMSource              = (*bomTrackingDiskFS)(nil)
-	_ AccessibleDirectoryEntriesFS = (*bomTrackingDiskFS)(nil)
-	_ overlayProbeFS               = (*bomTrackingDiskFS)(nil)
+	_ vfs.FS                                      = (*bomTrackingDiskFS)(nil)
+	_ sourcebom.BOMSource                         = (*bomTrackingDiskFS)(nil)
+	_ hostfs.AccessibleDirectoryEntriesFS         = (*bomTrackingDiskFS)(nil)
+	_ hostfs.DirectoryEntriesCompletenessProvider = (*bomTrackingDiskFS)(nil)
+	_ hostfs.OverlayProbeFS                       = (*bomTrackingDiskFS)(nil)
 )
 
 func newBOMTrackingDiskFS(
@@ -262,21 +233,28 @@ func (f *bomTrackingDiskFS) ReadSourceBOM(path string) (bool, error) {
 			return hasBOM, nil
 		}
 	}
-	return utils.ReadSourceBOM(f.FS, path)
+	return sourcebom.ReadSourceBOM(f.FS, path)
 }
 
-func (f *bomTrackingDiskFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+func (f *bomTrackingDiskFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
 	if f == nil {
-		return AccessibleDirectoryEntries{}
+		return hostfs.AccessibleDirectoryEntries{}
 	}
-	return getAccessibleEntriesComplete(f.FS, path)
+	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, path)
 }
 
-func (f *bomTrackingDiskFS) probeOverlay(depth int, state *overlayProbeState) bool {
+func (f *bomTrackingDiskFS) DirectoryEntriesCompletenessBase(_ tspath.RootedDirectoryPath) (vfs.FS, bool) {
+	if f == nil {
+		return f, true
+	}
+	return f.FS, true
+}
+
+func (f *bomTrackingDiskFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	if f == nil {
 		return false
 	}
-	return probeOverlay(f.FS, depth+1, state)
+	return probe.Has(f.FS)
 }
 
 // Writes and removals invalidate the tracked generation both before and after
@@ -320,7 +298,7 @@ func splitDiskPath(path string) (normalized string, rootName string, rest string
 }
 
 func normalizedPathKey(normalized string, rootLen int) string {
-	p := NormalizeAbsoluteDrive(normalized)
+	p := hostfs.NormalizeAbsoluteDrive(normalized)
 	if len(p) > rootLen {
 		p = tspath.RemoveTrailingDirectorySeparator(p)
 	}
@@ -340,7 +318,7 @@ func readDiskFileBytes(rootName string, rest string) ([]byte, error) {
 // other's cached BOM; alternate-case queries on case-insensitive volumes safely
 // miss the cache and fall back to ReadSourceBOM(f.FS, path).
 func (f *bomTrackingDiskFS) pathKey(path string) string {
-	p := ExactPathID(path)
+	p := hostfs.ExactPathID(path)
 	if len(p) > tspath.GetRootLength(p) {
 		p = tspath.RemoveTrailingDirectorySeparator(p)
 	}
@@ -412,67 +390,8 @@ func decodeUTF16(b []byte, order binary.ByteOrder) string {
 	return string(utf16.Decode(ints))
 }
 
-type singleFlightPending struct {
-	wg sync.WaitGroup
-}
-
-// SingleFlightQuery coalesces concurrent lookups for the same key in cache.
-// In-flight entries are stored as an unexported pending flight marker so
-// concurrent callers wait until the owner publishes the final value without
-// colliding with any caller result type (including *sync.WaitGroup), and a
-// panicking query cleans up its flight so waiting callers retry instead of
-// hanging. When cloneKey is non-nil, keys are cloned before storing to avoid
-// pinning caller buffers.
-func SingleFlightQuery[K comparable, V any](cache *sync.Map, key K, cloneKey func(K) K, query func(K) V) V {
-	for {
-		if entry, ok := cache.Load(key); ok {
-			if pending, ok := entry.(*singleFlightPending); ok {
-				pending.wg.Wait()
-				continue
-			}
-			if entry == nil {
-				var zero V
-				return zero
-			}
-			return entry.(V) //nolint:forcetypeassert // Each private map holds only pending flights and its query result type.
-		}
-		clonedKey := key
-		if cloneKey != nil {
-			clonedKey = cloneKey(key)
-		}
-		pending := &singleFlightPending{}
-		pending.wg.Add(1)
-		if _, loaded := cache.LoadOrStore(clonedKey, pending); loaded {
-			continue
-		}
-		completed := false
-		defer func() {
-			if !completed {
-				cache.CompareAndDelete(clonedKey, pending)
-			}
-			pending.wg.Done()
-		}()
-		value := query(clonedKey)
-		cache.CompareAndSwap(clonedKey, pending, value)
-		completed = true
-		return value
-	}
-}
-
-// CloneRootedPath returns an independently allocated copy of p so map keys
-// never pin larger caller string buffers.
-func CloneRootedPath(p tspath.RootedPath) tspath.RootedPath {
-	return tspath.RootedPath(strings.Clone(p.AsString()))
-}
-
-// CloneRootedDirectoryPath returns an independently allocated copy of p so map
-// keys never pin larger caller string buffers.
-func CloneRootedDirectoryPath(p tspath.RootedDirectoryPath) tspath.RootedDirectoryPath {
-	return tspath.RootedDirectoryPath(strings.Clone(p.AsString()))
-}
-
 type cachedPathGeneration struct {
-	cache sync.Map // tspath.RootedPath -> tspath.RootedPath or *singleFlightPending
+	cache sync.Map // tspath.RootedPath -> tspath.RootedPath or pending single-flight entry
 }
 
 func (g *cachedPathGeneration) loadCompleted(path tspath.RootedPath) (tspath.RootedPath, bool) {
@@ -485,13 +404,13 @@ func (g *cachedPathGeneration) loadCompleted(path tspath.RootedPath) (tspath.Roo
 }
 
 func (g *cachedPathGeneration) query(path tspath.RootedPath, fn func(tspath.RootedPath) tspath.RootedPath) tspath.RootedPath {
-	return SingleFlightQuery(&g.cache, path, CloneRootedPath, fn)
+	return hostfs.SingleFlightQuery(&g.cache, path, hostfs.CloneRootedPath, fn)
 }
 
 type cachedMetadataGeneration struct {
 	vfs     *cachedvfs.FS
 	stats   collections.SyncMap[tspath.RootedPath, vfs.FileInfo]
-	entries sync.Map // tspath.RootedDirectoryPath -> AccessibleDirectoryEntries or *singleFlightPending
+	entries sync.Map // tspath.RootedDirectoryPath -> hostfs.AccessibleDirectoryEntries or pending single-flight entry
 }
 
 func (g *cachedMetadataGeneration) stat(base vfs.FS, path tspath.RootedPath) vfs.FileInfo {
@@ -499,17 +418,17 @@ func (g *cachedMetadataGeneration) stat(base vfs.FS, path tspath.RootedPath) vfs
 		return info
 	}
 	info := base.Stat(path)
-	actual, _ := g.stats.LoadOrStore(CloneRootedPath(path), info)
+	actual, _ := g.stats.LoadOrStore(hostfs.CloneRootedPath(path), info)
 	return actual
 }
 
-func (g *cachedMetadataGeneration) loadCompletedEntries(path tspath.RootedDirectoryPath) (AccessibleDirectoryEntries, bool) {
+func (g *cachedMetadataGeneration) loadCompletedEntries(path tspath.RootedDirectoryPath) (hostfs.AccessibleDirectoryEntries, bool) {
 	if entry, ok := g.entries.Load(path); ok {
-		if cached, ok := entry.(AccessibleDirectoryEntries); ok {
+		if cached, ok := entry.(hostfs.AccessibleDirectoryEntries); ok {
 			return cached, true
 		}
 	}
-	return AccessibleDirectoryEntries{}, false
+	return hostfs.AccessibleDirectoryEntries{}, false
 }
 
 // Keep path and metadata entries separate. Chtimes can then release the old
@@ -529,29 +448,37 @@ type cachedBOMSourceFS struct {
 }
 
 var (
-	_ vfs.FS                             = (*cachedBOMSourceFS)(nil)
-	_ utils.BOMSource                    = (*cachedBOMSourceFS)(nil)
-	_ AccessibleDirectoryEntriesFS       = (*cachedBOMSourceFS)(nil)
-	_ CachedAccessibleDirectoryEntriesFS = (*cachedBOMSourceFS)(nil)
-	_ overlayProbeFS                     = (*cachedBOMSourceFS)(nil)
+	_ vfs.FS                                      = (*cachedBOMSourceFS)(nil)
+	_ sourcebom.BOMSource                         = (*cachedBOMSourceFS)(nil)
+	_ hostfs.AccessibleDirectoryEntriesFS         = (*cachedBOMSourceFS)(nil)
+	_ hostfs.CachedAccessibleDirectoryEntriesFS   = (*cachedBOMSourceFS)(nil)
+	_ hostfs.DirectoryEntriesCompletenessProvider = (*cachedBOMSourceFS)(nil)
+	_ hostfs.OverlayProbeFS                       = (*cachedBOMSourceFS)(nil)
 )
 
 func (f *cachedBOMSourceFS) NextSourceFS() vfs.FS {
-	return CachedFS(NextSourceFS(f.FS))
+	return CachedFS(hostfs.NextSourceFS(f.FS))
 }
 
 func (f *cachedBOMSourceFS) InvalidateSourceFS(timestampsOnly bool) {
-	InvalidateSourceFS(f.FS, timestampsOnly)
+	hostfs.InvalidateSourceFS(f.FS, timestampsOnly)
 	f.reset(timestampsOnly)
 }
 
 func (f *cachedBOMSourceFS) HasCachedMetadata() bool { return true }
 
-func (f *cachedBOMSourceFS) probeOverlay(depth int, state *overlayProbeState) bool {
+func (f *cachedBOMSourceFS) DirectoryEntriesCompletenessBase(_ tspath.RootedDirectoryPath) (vfs.FS, bool) {
+	if f == nil {
+		return f, true
+	}
+	return f.FS, true
+}
+
+func (f *cachedBOMSourceFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	if f == nil {
 		return false
 	}
-	return probeOverlay(f.FS, depth+1, state)
+	return probe.Has(f.FS)
 }
 
 func (f *cachedBOMSourceFS) reset(timestampsOnly bool) {
@@ -569,7 +496,7 @@ func (f *cachedBOMSourceFS) reset(timestampsOnly bool) {
 }
 
 func (f *cachedBOMSourceFS) ReadSourceBOM(path string) (bool, error) {
-	return utils.ReadSourceBOM(f.FS, path)
+	return sourcebom.ReadSourceBOM(f.FS, path)
 }
 
 func (f *cachedBOMSourceFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
@@ -610,7 +537,7 @@ func (f *cachedBOMSourceFS) resolveHierarchicalRealpath(
 	// Lock-free in-memory fast path when dir's realpath is already cached.
 	if realDir, dirOK := paths.loadCompleted(dir); dirOK {
 		if realDir == dir {
-			cloned := CloneRootedPath(path)
+			cloned := hostfs.CloneRootedPath(path)
 			paths.cache.LoadOrStore(cloned, cloned)
 			return cloned
 		}
@@ -644,7 +571,7 @@ func (f *cachedBOMSourceFS) resolveCanonicalDir(
 		if realParent == parent {
 			if parentEntries, hasParent := meta.loadCompletedEntries(tspath.RootedDirectoryPathFromPath(parent)); hasParent {
 				if parentEntries.Complete && isExactNonSymlinkEntry(base, parentEntries) {
-					cloned := CloneRootedPath(dir)
+					cloned := hostfs.CloneRootedPath(dir)
 					paths.cache.LoadOrStore(cloned, cloned)
 					return cloned
 				}
@@ -721,7 +648,7 @@ func splitHierarchicalRealpath(raw string) (dir tspath.RootedPath, base string, 
 	return dir, base, true
 }
 
-func isExactNonSymlinkEntry(base string, entries AccessibleDirectoryEntries) bool {
+func isExactNonSymlinkEntry(base string, entries hostfs.AccessibleDirectoryEntries) bool {
 	if entries.Symlinks == nil {
 		return false
 	}
@@ -765,27 +692,27 @@ func (f *cachedBOMSourceFS) GetAccessibleEntries(path tspath.RootedDirectoryPath
 	return f.GetAccessibleEntriesWithCompleteness(path).Entries
 }
 
-func (f *cachedBOMSourceFS) getEntriesInGen(gen *cachedMetadataGeneration, path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
-	return SingleFlightQuery(
+func (f *cachedBOMSourceFS) getEntriesInGen(gen *cachedMetadataGeneration, path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	return hostfs.SingleFlightQuery(
 		&gen.entries,
 		path,
-		CloneRootedDirectoryPath,
-		func(p tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
-			return getAccessibleEntriesComplete(f.FS, p)
+		hostfs.CloneRootedDirectoryPath,
+		func(p tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+			return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, p)
 		},
 	)
 }
 
-func (f *cachedBOMSourceFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+func (f *cachedBOMSourceFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
 	if f == nil {
-		return AccessibleDirectoryEntries{}
+		return hostfs.AccessibleDirectoryEntries{}
 	}
 	return f.getEntriesInGen(f.metadata.Load(), path)
 }
 
-func (f *cachedBOMSourceFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, _ CachedDirectoryEntriesProbe) (AccessibleDirectoryEntries, bool) {
+func (f *cachedBOMSourceFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, _ hostfs.CachedDirectoryEntriesProbe) (hostfs.AccessibleDirectoryEntries, bool) {
 	if f == nil {
-		return AccessibleDirectoryEntries{}, false
+		return hostfs.AccessibleDirectoryEntries{}, false
 	}
 	return f.metadata.Load().loadCompletedEntries(path)
 }
@@ -816,56 +743,75 @@ type bundledBOMSourceFS struct {
 }
 
 var (
-	_ vfs.FS                             = (*bundledBOMSourceFS)(nil)
-	_ utils.BOMSource                    = (*bundledBOMSourceFS)(nil)
-	_ AccessibleDirectoryEntriesFS       = (*bundledBOMSourceFS)(nil)
-	_ CachedAccessibleDirectoryEntriesFS = (*bundledBOMSourceFS)(nil)
-	_ overlayProbeFS                     = (*bundledBOMSourceFS)(nil)
+	_ vfs.FS                                      = (*bundledBOMSourceFS)(nil)
+	_ sourcebom.BOMSource                         = (*bundledBOMSourceFS)(nil)
+	_ hostfs.AccessibleDirectoryEntriesFS         = (*bundledBOMSourceFS)(nil)
+	_ hostfs.CachedAccessibleDirectoryEntriesFS   = (*bundledBOMSourceFS)(nil)
+	_ hostfs.CachedDirectoryEntriesForwarder      = (*bundledBOMSourceFS)(nil)
+	_ hostfs.DirectoryEntriesCompletenessProvider = (*bundledBOMSourceFS)(nil)
+	_ hostfs.OverlayProbeFS                       = (*bundledBOMSourceFS)(nil)
 )
 
 func (f *bundledBOMSourceFS) NextSourceFS() vfs.FS {
-	return BundledFS(NextSourceFS(f.base))
+	return BundledFS(hostfs.NextSourceFS(f.base))
 }
 
 func (f *bundledBOMSourceFS) InvalidateSourceFS(timestampsOnly bool) {
-	InvalidateSourceFS(f.base, timestampsOnly)
+	hostfs.InvalidateSourceFS(f.base, timestampsOnly)
 }
 
 func (f *bundledBOMSourceFS) HasCachedMetadata() bool {
-	return HasCachedMetadata(f.base)
+	return hostfs.HasCachedMetadata(f.base)
 }
 
-func (f *bundledBOMSourceFS) probeOverlay(depth int, state *overlayProbeState) bool {
+func (f *bundledBOMSourceFS) CachedDirectoryEntriesTarget() vfs.FS {
+	if f == nil {
+		return nil
+	}
+	return f.base
+}
+
+func (f *bundledBOMSourceFS) DirectoryEntriesCompletenessBase(path tspath.RootedDirectoryPath) (vfs.FS, bool) {
+	if f == nil {
+		return f, true
+	}
+	if bundled.IsBundled(path.AsString()) {
+		return nil, false
+	}
+	return f.base, true
+}
+
+func (f *bundledBOMSourceFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	if f == nil {
 		return false
 	}
-	return probeOverlay(f.base, depth+1, state)
+	return probe.Has(f.base)
 }
 
 func (f *bundledBOMSourceFS) ReadSourceBOM(path string) (bool, error) {
 	if bundled.IsBundled(path) {
 		return false, nil
 	}
-	return utils.ReadSourceBOM(f.base, path)
+	return sourcebom.ReadSourceBOM(f.base, path)
 }
 
-func (f *bundledBOMSourceFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+func (f *bundledBOMSourceFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
 	if f == nil {
-		return AccessibleDirectoryEntries{}
+		return hostfs.AccessibleDirectoryEntries{}
 	}
 	if bundled.IsBundled(path.AsString()) {
 		entries := f.GetAccessibleEntries(path)
-		return AccessibleDirectoryEntries{
+		return hostfs.AccessibleDirectoryEntries{
 			Entries:  entries,
-			Complete: hasDirectoryEntries(entries),
+			Complete: len(entries.Files) > 0 || len(entries.Directories) > 0,
 		}
 	}
-	return getAccessibleEntriesComplete(f.base, path)
+	return hostfs.GetAccessibleEntriesWithCompleteness(f.base, path)
 }
 
-func (f *bundledBOMSourceFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, probe CachedDirectoryEntriesProbe) (AccessibleDirectoryEntries, bool) {
+func (f *bundledBOMSourceFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, probe hostfs.CachedDirectoryEntriesProbe) (hostfs.AccessibleDirectoryEntries, bool) {
 	if f == nil || bundled.IsBundled(path.AsString()) {
-		return AccessibleDirectoryEntries{}, false
+		return hostfs.AccessibleDirectoryEntries{}, false
 	}
 	return probe.Lookup(f.base, path)
 }

@@ -50,20 +50,21 @@ runs:
           go_test_fixtures:
             - 'packages/rslint/fixtures/**'
           # `test-rust` builds/tests `crates/rslint-native`, `crates/tsgo-client`,
-          # and `cmd/tsgo` (`@rslint/tsgo-server`), which also imports
-          # `internal/utils/hostfs` (and transitively `internal/utils`,
-          # `internal/utils/singleflight`, `internal/utils/ecmascript`,
-          # `internal/rule`, plus root Go workspace files). Keep each positive
-          # matcher in its own single-pattern filter because
+          # and `cmd/tsgo` (`@rslint/tsgo-server`), which imports only the root
+          # `internal/utils/hostfs` package and transitively
+          # `internal/utils/sourcebom`, plus root Go workspace files. Keep each
+          # positive matcher in its own single-pattern filter because
           # predicate-quantifier is 'every'.
           rust_sources:
-            - '{crates,cmd/tsgo,packages/tsgo,shim,internal/utils/hostfs,internal/utils/singleflight,internal/utils/ecmascript,internal/rule}/**'
+            - '{crates,cmd/tsgo,packages/tsgo,shim,internal/utils/sourcebom}/**'
             - '!**/*.md'
             - '!**/*.mdx'
             - '!**/_meta.json'
             - '!**/dictionary.txt'
-          rust_utils_root:
-            - 'internal/utils/*.go'
+            - '!internal/utils/sourcebom/*_test.go'
+          rust_hostfs_root:
+            - 'internal/utils/hostfs/*.go'
+            - '!internal/utils/hostfs/*_test.go'
           rust_go_workspace:
             - 'go.{mod,sum,work,work.sum}'
           rust_workspace:
@@ -83,7 +84,7 @@ runs:
         UNSUPPORTED_FILE_COUNT: ${{ steps.filter.outputs.unsupported_count }}
         PUSH_BEFORE: ${{ github.event.before }}
         GO_EXTERNAL_INPUTS_CHANGED: ${{ steps.filter.outputs.go_test_protocol == 'true' || steps.filter.outputs.go_test_fixtures == 'true' }}
-        RUST_CHANGED: ${{ steps.filter.outputs.rust_sources == 'true' || steps.filter.outputs.rust_utils_root == 'true' || steps.filter.outputs.rust_go_workspace == 'true' || steps.filter.outputs.rust_workspace == 'true' || steps.filter.outputs.rust_setup == 'true' || steps.filter.outputs.rust_typescript_go == 'true' }}
+        RUST_CHANGED: ${{ steps.filter.outputs.rust_sources == 'true' || steps.filter.outputs.rust_hostfs_root == 'true' || steps.filter.outputs.rust_go_workspace == 'true' || steps.filter.outputs.rust_workspace == 'true' || steps.filter.outputs.rust_setup == 'true' || steps.filter.outputs.rust_typescript_go == 'true' }}
       run: |
         # paths-filter emits one JSON line; the quoted block preserves file names
         # without putting a potentially large list in the process environment.

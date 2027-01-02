@@ -15,7 +15,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 // documentProgressiveDiagnostics implements the presentation and asynchronous
@@ -337,7 +337,7 @@ func (s *Server) prepareDiagnostics(ctx context.Context, uri lsproto.DocumentUri
 		// Freeze dependency identities before returning to the message loop.
 		// Missing files and parents can later be opened from either side of an
 		// alias, and a moved alias must not reinterpret an earlier observation.
-		identities := hostfs.CachedFS(provider.sourceOnlyInputs.Inner)
+		identities := projectfs.CachedFS(provider.sourceOnlyInputs.Inner)
 		for _, path := range lookups.seenFiles {
 			identity := config.FreezeFileIdentity(path, identities)
 			physical := identity.CanonicalPath

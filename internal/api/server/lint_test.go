@@ -31,6 +31,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 type canonicalPathBaseFS struct {
@@ -109,7 +110,7 @@ func TestCanonicalPathVFS_UsesRequestHintBeforeBaseFilesystem(t *testing.T) {
 	if hostfs.HasCachedMetadata(fsys) {
 		t.Fatal("canonical hints do not cache file metadata")
 	}
-	fsys.FS = hostfs.CachedFS(base)
+	fsys.FS = projectfs.CachedFS(base)
 	if !hostfs.HasCachedMetadata(fsys) {
 		t.Fatal("canonical hints must preserve the underlying metadata cache")
 	}
@@ -126,7 +127,7 @@ func TestCanonicalPathVFSRefreshesMetadataAndPreservesHints(t *testing.T) {
 	path := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "a.ts"))
 	physical := tspath.ResolvePath(root, "physical.ts")
 	original := &canonicalPathVFS{
-		FS:             hostfs.NewCachedDiskFS(),
+		FS:             projectfs.NewCachedDiskFS(),
 		canonicalPaths: map[string]string{rslintconfig.ExactPathID(path.AsString()): physical},
 	}
 	if original.FileExists(path) {
@@ -3874,7 +3875,7 @@ func TestHandleLintListOnlyDirInaccessibleGitMarkerKeepsParentGitignore(t *testi
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
 	_, statErr := os.Stat(marker)
-	fs := hostfs.NewOverlayVFS(hostfs.NewCachedDiskFS(), map[string]string{input: "debugger;\n"})
+	fs := hostfs.NewOverlayVFS(projectfs.NewCachedDiskFS(), map[string]string{input: "debugger;\n"})
 	listing := hostfs.VFSGetAccessibleEntriesWithCompleteness(fs, dir)
 	if !slices.Contains(listing.Directories, ".git") || !os.IsPermission(statErr) {
 		t.Skip("requires directory listing without search permission")
@@ -4052,7 +4053,7 @@ func TestOverlayManifestFSPropagation(t *testing.T) {
 		if !hostfs.HasOverlayPackageJSON(&canonicalPathVFS{FS: pkgOverlay}) {
 			t.Fatal("canonicalPathVFS wrapping overlay package.json must report true")
 		}
-		if !hostfs.HasOverlayPackageJSON(&canonicalPathVFS{FS: hostfs.BundledFS(hostfs.CachedFS(pkgOverlay.Snapshot()))}) {
+		if !hostfs.HasOverlayPackageJSON(&canonicalPathVFS{FS: projectfs.BundledFS(projectfs.CachedFS(pkgOverlay.Snapshot()))}) {
 			t.Fatal("canonicalPathVFS wrapping bundled cached overlay package.json must report true")
 		}
 		if hostfs.HasVirtualOverlayEntries(&canonicalPathVFS{FS: osvfs.FS()}) {
@@ -4067,7 +4068,7 @@ func TestOverlayManifestFSPropagation(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected rooted directory path for %q", dir)
 		}
-		cachedDisk := hostfs.NewCachedDiskFS()
+		cachedDisk := projectfs.NewCachedDiskFS()
 		canonical := &canonicalPathVFS{FS: cachedDisk}
 		if _, hit := hostfs.CachedAccessibleEntriesWithCompleteness(canonical, rootedDir); hit {
 			t.Fatal("cold canonicalPathVFS must report cache miss")

@@ -14,6 +14,8 @@ import (
 	api "github.com/web-infra-dev/rslint/internal/api"
 	"github.com/web-infra-dev/rslint/internal/inspector"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 // programCache holds a cached Program instance for AST info requests
@@ -164,7 +166,7 @@ func createAndCacheProgram(fileName, fileContent, compilerOptionsJSON string, co
 		fileName:     fileContent,
 		tsconfigPath: tsconfigContent,
 	}
-	fs := hostfs.NewOverlayVFS(hostfs.NewCachedDiskFS(), fileContents)
+	fs := hostfs.NewOverlayVFS(projectfs.NewCachedDiskFS(), fileContents)
 
 	// Create compiler host and program
 	host := hostfs.CreateCompilerHost("/", fs)
@@ -174,7 +176,7 @@ func createAndCacheProgram(fileName, fileContent, compilerOptionsJSON string, co
 		"/",
 		tsconfigPath,
 		host,
-		compiler.ProgramFactories{CreateModuleResolver: hostfs.NewProgramModuleResolver},
+		compiler.ProgramFactories{CreateModuleResolver: programresolver.NewProgramModuleResolver},
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create program: %w", err)

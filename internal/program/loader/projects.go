@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
@@ -602,7 +603,7 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 }
 
 func validateProjectSource(program *compiler.Program, fsys vfs.FS, file target.File) error {
-	if hostfs.NewProgramSourceLookup(program, fsys).SourceFileForTarget(file.Path, file.CanonicalPath) == nil {
+	if projectfs.NewProgramSourceLookup(program, fsys).SourceFileForTarget(file.Path, file.CanonicalPath) == nil {
 		return fmt.Errorf("project root %q from %q was absent from its TypeScript Program", file.Path, program.CommandLine().ConfigName())
 	}
 	return nil

@@ -28,6 +28,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/term"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 func isBroadProjectLoadScope(
@@ -199,7 +200,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 
 	fs := args.FS
 	if fs == nil {
-		fs = hostfs.NewCachedDiskFS()
+		fs = projectfs.NewCachedDiskFS()
 	}
 	eslintPlugins := configCatalog.EslintPlugins
 	ruleCatalog, shadowedPluginRules := rules.All().ForESLintPlugins(eslintPlugins)

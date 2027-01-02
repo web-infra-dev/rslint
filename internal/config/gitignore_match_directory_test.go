@@ -17,6 +17,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/config/gitignore"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 type gitignoreReadSpyFS struct {
@@ -677,7 +678,7 @@ func TestCollectGitPolicyPartialOverlayOverExecuteOnlyDirectory(t *testing.T) {
 	normPkg := tspath.NormalizePath(pkgDir)
 	virtual := tspath.CombinePaths(normPkg, "virtual.ts")
 	outer := tspath.CombinePaths(normPkg, "outer.ts")
-	fsys := hostfs.NewOverlayVFS(hostfs.NewCachedDiskFS(), map[string]string{
+	fsys := hostfs.NewOverlayVFS(projectfs.NewCachedDiskFS(), map[string]string{
 		virtual: "export {};",
 	})
 	dirs := ResolveDirectoryIdentities([]string{normRoot}, fsys)

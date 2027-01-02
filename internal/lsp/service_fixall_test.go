@@ -23,6 +23,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 // fixGroup represents an atomic set of text edits from a single diagnostic.
@@ -962,7 +963,7 @@ func TestHandleFixAllCodeActionReusesParseCacheAndReuseProgramSafely(t *testing.
 		probeFS := hostfs.NewOverlayVFS(server.fs, map[string]string{
 			filePath: speculativeText,
 		})
-		probeHost := hostfs.WithReadThroughASTCache(
+		probeHost := projectfs.WithReadThroughASTCache(
 			hostfs.CreateCompilerHost(tspath.GetDirectoryPath(fixture.configPath), probeFS),
 			fixture.store.parseCache,
 			nil,
@@ -1135,7 +1136,7 @@ func TestHandleFixAllCodeActionReusesParseCacheAndReuseProgramSafely(t *testing.
 		probeFS := hostfs.NewOverlayVFS(srv.fs, map[string]string{
 			closedDepPath: depUnknown,
 		})
-		probeHost := hostfs.WithReadThroughASTCache(
+		probeHost := projectfs.WithReadThroughASTCache(
 			hostfs.CreateCompilerHost(tspath.GetDirectoryPath(depFixture.configPath), probeFS),
 			depFixture.store.parseCache,
 			nil,

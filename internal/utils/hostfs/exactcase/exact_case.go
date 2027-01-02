@@ -1,4 +1,4 @@
-package hostfs
+package exactcase
 
 import (
 	"slices"
@@ -81,7 +81,7 @@ func (v *ExactCaseVerifier) HasExactCase(fsys vfs.FS, path, cwd string, strict b
 	if fsys == nil {
 		return false
 	}
-	rootedDir, ok := RootedDirectoryPath(directory)
+	rootedDir, ok := rootedDirectoryPath(directory)
 	if !ok {
 		return false
 	}
@@ -150,7 +150,7 @@ func (v *ExactCaseVerifier) hasExactCaseDir(fsys vfs.FS, dir, cacheCwd string, s
 }
 
 func (v *ExactCaseVerifier) computeExactCaseDir(fsys vfs.FS, dir, parent, cacheCwd string, strict, detachedDir, detachedCwd bool) bool {
-	rootedParent, ok := RootedDirectoryPath(parent)
+	rootedParent, ok := rootedDirectoryPath(parent)
 	if !ok {
 		return false
 	}
@@ -164,4 +164,11 @@ func (v *ExactCaseVerifier) computeExactCaseDir(fsys vfs.FS, dir, parent, cacheC
 		return false
 	}
 	return v.hasExactCaseDir(fsys, parent, cacheCwd, strict, detachedDir, detachedCwd)
+}
+
+func rootedDirectoryPath(dir string) (tspath.RootedDirectoryPath, bool) {
+	if rooted, ok := tspath.TryRootedPathFromAbsolute(dir); ok {
+		return tspath.RootedDirectoryPathFromPath(rooted), true
+	}
+	return "", false
 }

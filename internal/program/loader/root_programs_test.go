@@ -45,6 +45,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
@@ -1075,7 +1076,7 @@ func TestPlanLoadsCrossFileStreamingReclaimsBatchASTsAndMatchesLoadCLI(t *testin
 	}
 	writeProgramTestFiles(t, dir, diskFiles)
 
-	fsys := hostfs.NewCachedDiskFS()
+	fsys := projectfs.NewCachedDiskFS()
 	targets := make([]target.File, len(paths))
 	policies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
 	for i, p := range paths {
@@ -1959,7 +1960,7 @@ func TestPlanLoadsCrossFileUnicodeEquivalentSpellingsAcrossBatchThreshold(t *tes
 				}
 				writeProgramTestFiles(t, dir, diskFiles)
 
-				fsys := hostfs.NewCachedDiskFS()
+				fsys := projectfs.NewCachedDiskFS()
 				targets := make([]target.File, len(paths))
 				policies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
 				for i, p := range paths {
@@ -2061,7 +2062,7 @@ func TestPlanLoadsCrossFileUnicodeAtomicSaveAfterSiblingAlias(t *testing.T) {
 	paths = append(paths, tspath.ResolvePath(dir, "z.js"))
 	writeProgramTestFiles(t, dir, diskFiles)
 
-	fsys := hostfs.NewCachedDiskFS()
+	fsys := projectfs.NewCachedDiskFS()
 	targets := make([]target.File, len(paths))
 	policies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
 	for i, p := range paths {
@@ -2440,7 +2441,7 @@ func TestPlanLoadsStreamedNonUniverseSharedResolverAndGCReclamation(t *testing.T
 
 				var mutFS vfs.FS
 				if tc.useSourceViewFS {
-					mutFS = hostfs.NewCachedDiskFS()
+					mutFS = projectfs.NewCachedDiskFS()
 				} else {
 					mutFS = bundled.WrapFS(osvfs.FS())
 				}
@@ -2704,7 +2705,7 @@ func TestStreamedBatchDuringWrite(t *testing.T) {
 				return base.WriteFile(path, data)
 			},
 		}
-		session := NewSession(hostfs.CachedFS(disk))
+		session := NewSession(projectfs.CachedFS(disk))
 		loads, err := session.PlanLoads(ProjectBuildRequest{
 			Scope: ActiveOwners, Targets: plan, Policies: policies, OneShot: true, SingleThreaded: true,
 		}, dir, false)
@@ -2751,7 +2752,7 @@ func TestStreamedBatchDuringWrite(t *testing.T) {
 	t.Run("write_starts_mid_batch0_and_evicts_shared_resolver", func(t *testing.T) {
 		t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "")
 		dir, plan, policies, probeNames := makeFixture(t, 2, false)
-		base := hostfs.NewCachedDiskFS()
+		base := projectfs.NewCachedDiskFS()
 		depTSPath := tspath.ResolvePath(dir, "dep.ts")
 		depJSPath := tspath.ResolvePath(dir, "dep.js")
 		depTS := tspath.RootedFilePathFromAbsolute(depTSPath)
@@ -2899,7 +2900,7 @@ func TestStreamedBatchDuringWrite(t *testing.T) {
 				t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
 				session = NewSession(disk)
 			} else {
-				session = NewSession(hostfs.CachedFS(disk))
+				session = NewSession(projectfs.CachedFS(disk))
 			}
 			loads, err := session.PlanLoads(ProjectBuildRequest{
 				Scope: ActiveOwners, Targets: plan, Policies: policies, OneShot: true, SingleThreaded: tc.singleThreaded,
@@ -2973,7 +2974,7 @@ func TestStreamedBatchDuringWrite(t *testing.T) {
 				return base.ReadFile(path)
 			},
 		}
-		session = NewSession(hostfs.CachedFS(disk))
+		session = NewSession(projectfs.CachedFS(disk))
 		loads, err := session.PlanLoads(ProjectBuildRequest{
 			Scope: ActiveOwners, Targets: plan, Policies: policies, OneShot: true, SingleThreaded: true,
 		}, dir, false)
@@ -3042,11 +3043,11 @@ func TestLoadAPIMatchesLoadCLIForLocallyDeclaredAmbientModuleAndConsistentLookup
 			},
 		}}
 
-		cliBinding, err := NewSession(hostfs.NewCachedDiskFS()).LoadCLI(ProjectSet{}, plan, dir, true)
+		cliBinding, err := NewSession(projectfs.NewCachedDiskFS()).LoadCLI(ProjectSet{}, plan, dir, true)
 		if err != nil {
 			t.Fatalf("LoadCLI: %v", err)
 		}
-		apiBinding, err := NewSession(hostfs.NewCachedDiskFS()).LoadAPI(ProjectSet{}, plan, dir, true)
+		apiBinding, err := NewSession(projectfs.NewCachedDiskFS()).LoadAPI(ProjectSet{}, plan, dir, true)
 		if err != nil {
 			t.Fatalf("LoadAPI: %v", err)
 		}
@@ -3067,7 +3068,7 @@ func TestLoadAPIMatchesLoadCLIForLocallyDeclaredAmbientModuleAndConsistentLookup
 			"other.ts": "import './dep?raw';\n",
 			"dep.js":   "export const v = 1;\n",
 		})
-		session := NewSession(hostfs.NewCachedDiskFS())
+		session := NewSession(projectfs.NewCachedDiskFS())
 		plan := rootProgramTestPlan(dir, "main.ts", "other.ts")
 		binding, err := session.LoadAPI(ProjectSet{}, plan, dir, true)
 		if err != nil || len(binding.Programs) != 1 {
@@ -3364,10 +3365,10 @@ func TestPlanLoadsCaseInsensitiveOverlayDistinctImportedPackageDirs(t *testing.T
 		includeUpper         bool
 	}
 	modes := []sessionMode{
-		{name: "cached_overlay", includeUpper: true, wrap: hostfs.CachedFS},
-		{name: "bundled_overlay", includeUpper: true, wrap: hostfs.BundledFS},
-		{name: "bundled_cached_overlay", includeUpper: true, wrap: func(fs vfs.FS) vfs.FS { return hostfs.BundledFS(hostfs.CachedFS(fs)) }},
-		{name: "bundled_cached_overlay_plain_session", includeUpper: true, useNewSession: true, wrap: func(fs vfs.FS) vfs.FS { return hostfs.BundledFS(hostfs.CachedFS(fs)) }},
+		{name: "cached_overlay", includeUpper: true, wrap: projectfs.CachedFS},
+		{name: "bundled_overlay", includeUpper: true, wrap: projectfs.BundledFS},
+		{name: "bundled_cached_overlay", includeUpper: true, wrap: func(fs vfs.FS) vfs.FS { return projectfs.BundledFS(projectfs.CachedFS(fs)) }},
+		{name: "bundled_cached_overlay_plain_session", includeUpper: true, useNewSession: true, wrap: func(fs vfs.FS) vfs.FS { return projectfs.BundledFS(projectfs.CachedFS(fs)) }},
 		{name: "overlay_session_distinct_manifests", includeUpper: true},
 		{name: "plain_session_distinct_manifests", useNewSession: true, includeUpper: true},
 		{name: "overlay_session_metadata_cache_disabled", disableMetadataCache: true, includeUpper: true},
@@ -3571,7 +3572,7 @@ func TestPlanLoadsOverlayManifestCheckCachedPerGeneration(t *testing.T) {
 		var checks atomic.Int32
 		overlay := hostfs.NewOverlayVFS(base, files)
 		counter := &manifestCheckCountingFS{FS: overlay, checks: &checks}
-		wrapped := hostfs.BundledFS(hostfs.CachedFS(counter))
+		wrapped := projectfs.BundledFS(projectfs.CachedFS(counter))
 		session := NewSession(wrapped)
 
 		loads, err := session.PlanLoads(ProjectBuildRequest{
@@ -3627,7 +3628,7 @@ func TestPlanLoadsOverlayManifestCheckCachedPerGeneration(t *testing.T) {
 		overlay := hostfs.NewOverlayVFS(base, map[string]string{
 			root + "/src/Pkg/package.json": `{"name":"upper"}`,
 		})
-		wrapped := hostfs.BundledFS(hostfs.CachedFS(overlay))
+		wrapped := projectfs.BundledFS(projectfs.CachedFS(overlay))
 		session := NewSession(wrapped)
 		session.context.enableConcurrentProgramQueries()
 		g := session.refreshSnapshots()
@@ -3638,7 +3639,7 @@ func TestPlanLoadsOverlayManifestCheckCachedPerGeneration(t *testing.T) {
 		}{
 			{"frozenIdentityFS", &frozenIdentityFS{FS: wrapped}},
 			{"frozenFileSystem", &frozenFileSystem{FS: wrapped}},
-			{"cached_over_frozenFileSystem", hostfs.CachedFS(&frozenFileSystem{FS: overlay})},
+			{"cached_over_frozenFileSystem", projectfs.CachedFS(&frozenFileSystem{FS: overlay})},
 			{"programSourceFS", g.programSourceFS},
 			{"programMetadataFS", g.metadata},
 			{"parallelProgramFS", g.compilerFS()},
@@ -3678,7 +3679,7 @@ func TestPlanLoadsOverlayManifestCheckCachedPerGeneration(t *testing.T) {
 		var checks atomic.Int32
 		overlay := hostfs.NewOverlayVFS(base, files)
 		counter := &manifestCheckCountingFS{FS: overlay, checks: &checks}
-		session := NewSession(hostfs.BundledFS(hostfs.CachedFS(counter)))
+		session := NewSession(projectfs.BundledFS(projectfs.CachedFS(counter)))
 
 		loads, err := session.PlanLoads(ProjectBuildRequest{
 			Scope:          ActiveOwners,
@@ -4074,7 +4075,7 @@ func TestPlanLoadsLazyModuleResolutionOptInVsDefaultImmutability(t *testing.T) {
 	for _, oneShot := range []bool{false, true} {
 		t.Run(fmt.Sprintf("default_immutability/oneShot=%t", oneShot), func(t *testing.T) {
 			dir, plan, policies, paths := makeFixture(t, false)
-			session := NewSession(hostfs.NewCachedDiskFS())
+			session := NewSession(projectfs.NewCachedDiskFS())
 			loads, err := session.PlanLoads(ProjectBuildRequest{
 				Scope:          ActiveOwners,
 				Targets:        plan,
@@ -4473,7 +4474,7 @@ func TestSharedFSCachePlanLoadsAndLoadCLISharingAndSoundness(t *testing.T) {
 				})
 				var fsys vfs.FS
 				if tc.useSourceViewFS {
-					fsys = hostfs.NewCachedDiskFS()
+					fsys = projectfs.NewCachedDiskFS()
 				} else {
 					fsys = bundled.WrapFS(osvfs.FS())
 				}
@@ -4733,7 +4734,7 @@ func TestOneShotMixedPlanSharedTargetCoherenceAndUniverseFSIsolation(t *testing.
 			names = append(names, name)
 		}
 		writeProgramTestFiles(t, dir, files)
-		fs := hostfs.NewCachedDiskFS()
+		fs := projectfs.NewCachedDiskFS()
 		plan := target.Plan{}
 		policies := make(map[target.File]rslintconfig.ProjectPolicy)
 		for _, name := range names {
@@ -4937,7 +4938,7 @@ func TestOneShotMixedPlanSharedTargetCoherenceAndUniverseFSIsolation(t *testing.
 			writeProgramTestFiles(t, dir, diskFiles)
 		}()
 
-		fs := hostfs.NewCachedDiskFS()
+		fs := projectfs.NewCachedDiskFS()
 		typedPath := tspath.ResolvePath(dir, "typed.ts")
 		typedTarget := testLintTarget(fs, dir, typedPath)
 		plan := target.Plan{Files: make([]target.File, 0, 1+batchCount*unboundRootBatchSize)}

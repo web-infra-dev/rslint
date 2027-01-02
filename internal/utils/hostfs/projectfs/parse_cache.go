@@ -1,8 +1,7 @@
-package hostfs
+package projectfs
 
 import (
 	"os"
-	"reflect"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -17,6 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/project"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/zeebo/xxh3"
 )
 
@@ -76,15 +76,8 @@ type ParseCache struct {
 	sourceFS         vfs.FS
 }
 
-// SourceSnapshotFSProvider unwraps pure query-coalescing VFS views (such as
-// parallel Realpath wrappers) whose ReadFile behavior delegates unchanged to
-// an underlying request-scoped VFS instance.
-type SourceSnapshotFSProvider interface {
-	SourceSnapshotFS() vfs.FS
-}
-
 type sourceSnapshotGeneration struct {
-	overlay      *OverlayVFS
+	overlay      *hostfs.OverlayVFS
 	base         *sourceSnapshotGeneration
 	entries      sync.Map // exact opts.FileName -> sourceSnapshot
 	inflight     sync.Map // exact opts.FileName -> *sourceSnapshotFlight
@@ -455,30 +448,9 @@ func (c *ParseCache) currentSourceGeneration() *sourceSnapshotGeneration {
 	}
 }
 
-// SourceSnapshotIdentity unwraps transparent views to the innermost
-// pointer that owns the bytes. A wrapper over a value filesystem can keep
-// its own snapshots but cannot identify other wrappers as the same view.
-func SourceSnapshotIdentity(fs vfs.FS) vfs.FS {
-	var owner vfs.FS
-	for fs != nil {
-		if reflect.TypeOf(fs).Kind() == reflect.Pointer {
-			if reflect.ValueOf(fs).IsNil() {
-				return nil
-			}
-			owner = fs
-		}
-		provider, ok := fs.(SourceSnapshotFSProvider)
-		if !ok {
-			return owner
-		}
-		fs = provider.SourceSnapshotFS()
-	}
-	return nil
-}
-
 // Bind once per compiler host, never on the GetSourceFile hot path.
 func (c *ParseCache) bindSourceSnapshotFS(fs vfs.FS) bool {
-	fs = SourceSnapshotIdentity(fs)
+	fs = hostfs.SourceSnapshotIdentity(fs)
 	if fs == nil {
 		return false
 	}
@@ -502,7 +474,7 @@ type cachingCompilerHost struct {
 }
 
 func (h *cachingCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
-	return HostCurrentDirectory(h.CompilerHost)
+	return hostfs.HostCurrentDirectory(h.CompilerHost)
 }
 
 // ReadSourceText reads raw source text for path through the host's bound
@@ -652,7 +624,7 @@ func (c *ParseCache) SnapshotReader(fsys vfs.FS) func(string) (string, bool) {
 
 // OverlaySources binds to the same immutable overlay as the reader and
 // compiler host. Only unchanged files share the captured base generation.
-func (c *ParseCache) OverlaySources(overlay *OverlayVFS) *ParseCache {
+func (c *ParseCache) OverlaySources(overlay *hostfs.OverlayVFS) *ParseCache {
 	if c == nil || overlay == nil {
 		return c
 	}

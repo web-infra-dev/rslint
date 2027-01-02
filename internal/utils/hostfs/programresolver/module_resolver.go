@@ -1,6 +1,7 @@
-package hostfs
+package programresolver
 
 import (
+	"reflect"
 	"strings"
 	"sync"
 
@@ -48,7 +49,7 @@ type localModuleResResult struct {
 // private packagejson.InfoCache and resolution state, so sibling Programs never
 // share mutable caches or manifest entries.
 func NewProgramModuleResolverWithScope(opts module.ResolverOptions) ProgramModuleResolver {
-	if isNilInterface(opts.Host) || IsNilFS(opts.Host.FS()) {
+	if isNilInterface(opts.Host) || isNilInterface(opts.Host.FS()) {
 		return nil
 	}
 	inner := module.NewResolver(opts)
@@ -73,7 +74,7 @@ func WrapProgramModuleResolver(
 	if inner == nil {
 		return nil
 	}
-	if IsNilFS(fs) {
+	if isNilInterface(fs) {
 		return inner
 	}
 	if options != nil && options.TraceResolution.IsTrue() {
@@ -178,12 +179,12 @@ func (c *effectiveDirCache) resolve(
 		return cached.(tspath.RootedDirectoryPath) //nolint:forcetypeassert // Private map stores only tspath.RootedDirectoryPath.
 	}
 	if isEffectiveDirBoundary(fs, dir, typingsLocation) {
-		cloned := CloneRootedDirectoryPath(dir)
+		cloned := cloneRootedDirectoryPath(dir)
 		c.entries.Store(cloned, cloned)
 		return cloned
 	}
 	result := c.resolve(fs, dir.AsPath().Directory(), typingsLocation)
-	clonedDir := CloneRootedDirectoryPath(dir)
+	clonedDir := cloneRootedDirectoryPath(dir)
 	c.entries.Store(clonedDir, result)
 	return result
 }
@@ -248,4 +249,21 @@ func isCanonicalNonRelativeModuleName(moduleName string) bool {
 		!tspath.PathIsRelative(moduleName) &&
 		!tspath.IsRootedDiskPath(moduleName) &&
 		!tspath.PathIsAbsolute(moduleName)
+}
+
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	value := reflect.ValueOf(v)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
+	}
+}
+
+func cloneRootedDirectoryPath(p tspath.RootedDirectoryPath) tspath.RootedDirectoryPath {
+	return tspath.RootedDirectoryPath(strings.Clone(p.AsString()))
 }

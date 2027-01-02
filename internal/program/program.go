@@ -16,7 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
 )
 
 // Program is rslint's immutable facade over one complete source generation.
@@ -170,7 +170,7 @@ type compilerBackend struct {
 	resolutionFSOnce sync.Once
 	resFS            vfs.FS
 	resolverOnce     sync.Once
-	resolver         hostfs.ProgramModuleResolver
+	resolver         programresolver.ProgramModuleResolver
 }
 
 func tryToRootedPath(rawPath string, cwd tspath.RootedDirectoryPath) (tspath.RootedPath, bool) {
@@ -293,7 +293,7 @@ func NewOwnedFromProjectPlanWithSharedFSCache(
 			fsCache = &sharedFSCache.values
 		} else if fsCaches != nil {
 			if host := raw.Host(); !isNilInterface(host) {
-				if fsys := host.FS(); !hostfs.IsNilFS(fsys) && hostfs.IsComparableFS(fsys) {
+				if fsys := host.FS(); !isNilInterface(fsys) && isComparableInterfaceValue(fsys) {
 					fsCache = fsCaches[fsys]
 					if fsCache == nil {
 						fsCache = &derivedValueCache{}
@@ -907,10 +907,10 @@ func (p *Program) PackageNames() (map[tspath.PathKey][]string, []PackageNameEntr
 	return byFile, ordered
 }
 
-func (b *compilerBackend) getResolver() hostfs.ProgramModuleResolver {
+func (b *compilerBackend) getResolver() programresolver.ProgramModuleResolver {
 	b.resolverOnce.Do(func() {
 		inner := compiler.Program_newResolver(b.raw)
-		b.resolver = hostfs.WrapProgramModuleResolver(inner, b.resolutionFS(), b.raw.Options(), "")
+		b.resolver = programresolver.WrapProgramModuleResolver(inner, b.resolutionFS(), b.raw.Options(), "")
 	})
 	return b.resolver
 }

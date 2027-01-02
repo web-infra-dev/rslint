@@ -1,4 +1,4 @@
-package utils
+package sourcebom
 
 // cspell:ignore synctest
 

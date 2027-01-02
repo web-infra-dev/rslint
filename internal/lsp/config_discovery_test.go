@@ -27,7 +27,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 type configRefreshTestResult struct {
@@ -2568,7 +2568,7 @@ func TestHandleConfigRefreshDoesNotPinDiscoverySnapshotFS(t *testing.T) {
 		s.fs = liveFS
 
 		build := func() (*lspDiscoveredConfigSnapshot, weak.Pointer[configSnapshotFS]) {
-			snapshotFS := newConfigSnapshotFS(hostfs.BundledFS(hostfs.CachedFS(liveFS)))
+			snapshotFS := newConfigSnapshotFS(projectfs.BundledFS(projectfs.CachedFS(liveFS)))
 			catalog := &discovery.ConfigCatalog{
 				TransactionID: "gc-check",
 				Configs: map[string]config.RslintConfig{

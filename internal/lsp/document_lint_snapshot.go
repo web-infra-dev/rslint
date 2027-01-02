@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 // documentLintSnapshot freezes every config-sensitive fact for one editor
@@ -172,7 +173,7 @@ func (s *Server) selectDocumentConfig(lintFile target.File) documentConfigSelect
 		// owner selection, Git collection, and authored path bases cannot observe
 		// different config-directory aliases within one document operation.
 		if s.fs != nil {
-			evaluationFS = newConfigSnapshotFS(hostfs.BundledFS(hostfs.CachedFS(s.fs)))
+			evaluationFS = newConfigSnapshotFS(projectfs.BundledFS(projectfs.CachedFS(s.fs)))
 		}
 		if len(s.jsConfigs) > 0 {
 			jsOwnerIndex = target.NewOwnerIndex(s.jsConfigs, evaluationFS)
@@ -344,7 +345,7 @@ func (s *Server) documentWorkspaceDirectory(file target.File, pathSpaces *config
 	// Share directory observations across candidates for this operation only.
 	fs := s.fs
 	if fs != nil {
-		fs = hostfs.CachedFS(fs)
+		fs = projectfs.CachedFS(fs)
 	}
 	directory := hostfs.DirectoryIdentity{LexicalPath: tspath.GetDirectoryPath(file.Path), CanonicalPath: file.CanonicalParentPath}
 	selected, depth := "", 0

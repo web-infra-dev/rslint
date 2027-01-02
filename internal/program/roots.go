@@ -25,7 +25,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/programresolver"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
@@ -1064,14 +1064,14 @@ type RootUniverse struct {
 	fs               vfs.FS
 	currentDirectory tspath.RootedDirectoryPath
 	options          *core.CompilerOptions
-	resolver         hostfs.ProgramModuleResolver
+	resolver         programresolver.ProgramModuleResolver
 	files            []ModuleFileIdentity
 	fileByPath       map[tspath.PathKey]tspath.RootedFilePath
 	cache            *derivedCache
 }
 
-func newProgramResolver(opts module.ResolverOptions) hostfs.ProgramModuleResolver {
-	return hostfs.NewProgramModuleResolverWithScope(opts)
+func newProgramResolver(opts module.ResolverOptions) programresolver.ProgramModuleResolver {
+	return programresolver.NewProgramModuleResolverWithScope(opts)
 }
 
 // NewRootUniverse validates, normalizes, and captures one immutable raw UTF-8
@@ -1087,7 +1087,7 @@ func NewRootUniverse(opts RootUniverseOptions) (*RootUniverse, error) {
 		return nil, errors.New("program: root universe requires compiler options")
 	}
 	fs := opts.Host.FS()
-	if hostfs.IsNilFS(fs) {
+	if isNilInterface(fs) {
 		return nil, errors.New("program: root universe requires a filesystem")
 	}
 	currentDirectory := resolveRootCurrentDirectory(opts.CurrentDirectory, opts.Host, opts.RootFileNames)
@@ -1253,7 +1253,7 @@ type SharedResolver struct {
 	fs               vfs.FS
 	currentDirectory tspath.RootedDirectoryPath
 	options          *core.CompilerOptions
-	resolver         hostfs.ProgramModuleResolver
+	resolver         programresolver.ProgramModuleResolver
 }
 
 // EqualCompilerOptions reports whether r was constructed with compiler options
@@ -1266,10 +1266,10 @@ func (r *SharedResolver) EqualCompilerOptions(options *core.CompilerOptions) boo
 // reused across sibling non-universe NewFromRoots batches sharing the same
 // filesystem, rooted current directory, and compiler options.
 func NewSharedResolver(opts SharedResolverOptions) (*SharedResolver, error) {
-	if hostfs.IsNilFS(opts.FS) {
+	if isNilInterface(opts.FS) {
 		return nil, errors.New("program: shared resolver requires a filesystem")
 	}
-	if !hostfs.IsComparableFS(opts.FS) {
+	if !isComparableInterfaceValue(opts.FS) {
 		return nil, errors.New("program: shared resolver requires a comparable filesystem")
 	}
 	if opts.CompilerOptions == nil {
@@ -1420,7 +1420,7 @@ type parsedBackend struct {
 	currentDirectory              tspath.RootedDirectoryPath
 	options                       *core.CompilerOptions
 	contentMappers                *module.ContentMapperResolution
-	resolver                      hostfs.ProgramModuleResolver
+	resolver                      programresolver.ProgramModuleResolver
 	sharedResolver                bool
 	lazyModuleResolution          bool
 	universe                      *RootUniverse
@@ -1460,7 +1460,7 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 	}
 	if opts.Universe != nil {
 		if opts.Universe.resolver == nil || opts.Universe.cache == nil ||
-			hostfs.IsNilFS(opts.Universe.fs) || isNilInterface(opts.Universe.callerHost) ||
+			isNilInterface(opts.Universe.fs) || isNilInterface(opts.Universe.callerHost) ||
 			isNilInterface(opts.Universe.snapshotHost) || opts.Universe.options == nil {
 			return nil, errors.New("program: root universe must be created with NewRootUniverse")
 		}
@@ -1485,7 +1485,7 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		return nil, errors.New("program: root construction requires compiler options")
 	}
 	fs := opts.Host.FS()
-	if hostfs.IsNilFS(fs) {
+	if isNilInterface(fs) {
 		return nil, errors.New("program: root construction requires a filesystem")
 	}
 	currentDirectory := resolveRootCurrentDirectory(opts.CurrentDirectory, opts.Host, opts.RootFileNames)
@@ -1494,7 +1494,7 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		return nil, err
 	}
 
-	var resolver hostfs.ProgramModuleResolver
+	var resolver programresolver.ProgramModuleResolver
 	var sharedResolver bool
 	var universeCache *derivedCache
 	var resolvedOptions *core.CompilerOptions
@@ -1533,10 +1533,10 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		universeCache = opts.Universe.cache
 		resolvedOptions = opts.Universe.options
 	} else if opts.SharedResolver != nil {
-		if opts.SharedResolver.resolver == nil || hostfs.IsNilFS(opts.SharedResolver.fs) || opts.SharedResolver.options == nil {
+		if opts.SharedResolver.resolver == nil || isNilInterface(opts.SharedResolver.fs) || opts.SharedResolver.options == nil {
 			return nil, errors.New("program: shared resolver must be created with NewSharedResolver")
 		}
-		if !hostfs.SameComparableFS(fs, opts.SharedResolver.fs) {
+		if !sameInterfaceValue(fs, opts.SharedResolver.fs) {
 			return nil, errors.New("program: batch filesystem does not match shared resolver")
 		}
 		if currentDirectory != opts.SharedResolver.currentDirectory {
@@ -1682,6 +1682,13 @@ func isNilInterface(value any) bool {
 	}
 }
 
+func isComparableInterfaceValue(value any) bool {
+	if value == nil {
+		return false
+	}
+	return reflect.ValueOf(value).Comparable()
+}
+
 func sameInterfaceValue(left, right any) bool {
 	if left == nil || right == nil {
 		return left == right
@@ -1749,7 +1756,7 @@ func NewFromBoundSources(
 		return nil, errors.New("program: bound-source construction requires a compiler host")
 	}
 	fs := host.FS()
-	if hostfs.IsNilFS(fs) {
+	if isNilInterface(fs) {
 		return nil, errors.New("program: bound-source construction requires a filesystem")
 	}
 	currentDirectory := typeScript.GetCurrentDirectory()
@@ -1880,7 +1887,7 @@ func (p *parsedBackend) sourceFileMetaData(fileName tspath.RootedFilePath) ast.S
 	return sourceFileMetaDataFor(p.resolver, p.options, fileName)
 }
 
-func sourceFileMetaDataFor(resolver hostfs.ProgramModuleResolver, options *core.CompilerOptions, fileName tspath.RootedFilePath) ast.SourceFileMetaData {
+func sourceFileMetaDataFor(resolver programresolver.ProgramModuleResolver, options *core.CompilerOptions, fileName tspath.RootedFilePath) ast.SourceFileMetaData {
 	packageJSONScope := resolver.GetPackageScopeForPath(fileName.Directory())
 	moduleResolutionKind := options.GetModuleResolutionKind()
 

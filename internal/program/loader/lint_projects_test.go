@@ -18,6 +18,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 func assertServicePlanParity(t *testing.T, seqPlan, parPlan projectPlan, files []target.File) {
@@ -102,7 +103,7 @@ func TestPreParseServiceConfigsDeepSolutionBFSAndEnvDTS(t *testing.T) {
 		// Verify preParseServiceConfigs expands all the way down to depth-3 leaf
 		// configs through level1 (even though level1 includes env.d.ts).
 		preSession := NewSession(disk)
-		discovery := hostfs.NewTypeScriptProjectDiscovery(disk, func(path string) (*tsoptions.ParsedCommandLine, error) {
+		discovery := projectfs.NewTypeScriptProjectDiscovery(disk, func(path string) (*tsoptions.ParsedCommandLine, error) {
 			return preSession.context.parsePlanConfig(tspath.GetDirectoryPath(path), path, nil)
 		})
 		preParsed := preSession.preParseServiceConfigs(discovery, nil, serviceTargets, cs)
@@ -193,7 +194,7 @@ func TestPreParseServiceConfigsDeepSolutionBFSAndEnvDTS(t *testing.T) {
 		// Depth 10 exceeds maxSpeculativeRefDepth (8), so preParseServiceConfigs
 		// must stop at depth 8 rather than walking unboundedly.
 		preSession := NewSession(disk)
-		discovery := hostfs.NewTypeScriptProjectDiscovery(disk, func(path string) (*tsoptions.ParsedCommandLine, error) {
+		discovery := projectfs.NewTypeScriptProjectDiscovery(disk, func(path string) (*tsoptions.ParsedCommandLine, error) {
 			return preSession.context.parsePlanConfig(tspath.GetDirectoryPath(path), path, nil)
 		})
 		preParsed := preSession.preParseServiceConfigs(discovery, nil, serviceTargets, cs)
@@ -402,7 +403,7 @@ func TestPreParseServiceConfigsPhase1UsesCachedAccessibleEntries(t *testing.T) {
 		}
 		writeProgramBuildFixture(t, root, fixture)
 
-		baseCached := hostfs.NewCachedDiskFS()
+		baseCached := projectfs.NewCachedDiskFS()
 		// Simulate target discovery warming directory listings prior to service discovery.
 		warmLoaderDirTree(baseCached, root)
 
@@ -421,7 +422,7 @@ func TestPreParseServiceConfigsPhase1UsesCachedAccessibleEntries(t *testing.T) {
 		}
 
 		session := NewSession(counter)
-		discovery := hostfs.NewTypeScriptProjectDiscovery(counter, func(path string) (*tsoptions.ParsedCommandLine, error) {
+		discovery := projectfs.NewTypeScriptProjectDiscovery(counter, func(path string) (*tsoptions.ParsedCommandLine, error) {
 			return session.context.parsePlanConfig(tspath.GetDirectoryPath(path), path, nil)
 		})
 		counter.fileExistsCalls.Store(0)
@@ -472,7 +473,7 @@ func TestPreParseServiceConfigsPhase1UsesCachedAccessibleEntries(t *testing.T) {
 
 		run := func(singleThreaded bool) (projectPlan, int32) {
 			diskCounter := &phase1EntriesCountingFS{FS: baseDisk}
-			coldCached := hostfs.BundledFS(hostfs.CachedFS(diskCounter))
+			coldCached := projectfs.BundledFS(projectfs.CachedFS(diskCounter))
 			plan, err := NewSession(coldCached).prepareProjectPlan(ProjectBuildRequest{
 				Targets: target.Plan{Files: files}, Policies: policies,
 				Scope: ActiveOwners, SingleThreaded: singleThreaded,
@@ -530,7 +531,7 @@ func TestPreParseServiceConfigsRealpathRemappedVirtualConfigNoShadowedDep(t *tes
 	renamedVirtualCfg := root + "/configs/tsconfig.app.json"
 
 	makeOverlay := func() *hostfs.OverlayVFS {
-		baseFS := hostfs.BundledFS(hostfs.CachedFS(iovfs.From(baseMap, tspath.CaseSensitive)))
+		baseFS := projectfs.BundledFS(projectfs.CachedFS(iovfs.From(baseMap, tspath.CaseSensitive)))
 		aliased := &realpathRemapFS{
 			FS: baseFS,
 			realPaths: map[string]string{
@@ -556,7 +557,7 @@ func TestPreParseServiceConfigsRealpathRemappedVirtualConfigNoShadowedDep(t *tes
 		{
 			name: "warm BundledFS(CachedFS(overlay))",
 			makeFS: func() (*Session, vfs.FS) {
-				fsys := hostfs.BundledFS(hostfs.CachedFS(makeOverlay()))
+				fsys := projectfs.BundledFS(projectfs.CachedFS(makeOverlay()))
 				// Pre-warm pkg/ directory listing so cached entries exist without tsconfig.json.
 				_ = hostfs.VFSGetAccessibleEntries(fsys, root+"/pkg")
 				_ = hostfs.VFSGetAccessibleEntries(fsys, root+"/pkg/src")
@@ -678,7 +679,7 @@ func TestPreParseServiceConfigsSharedProjectReferencesCoverage(t *testing.T) {
 				}
 
 				preSession := NewSession(disk)
-				discovery := hostfs.NewTypeScriptProjectDiscovery(disk, func(path string) (*tsoptions.ParsedCommandLine, error) {
+				discovery := projectfs.NewTypeScriptProjectDiscovery(disk, func(path string) (*tsoptions.ParsedCommandLine, error) {
 					return preSession.context.parsePlanConfig(tspath.GetDirectoryPath(path), path, nil)
 				})
 				preParsed := preSession.preParseServiceConfigs(discovery, nil, serviceTargets, cs)
@@ -764,7 +765,7 @@ func TestPreParseServiceConfigsSharedProjectReferencesCoverage(t *testing.T) {
 		}
 
 		preSession := NewSession(disk)
-		discovery := hostfs.NewTypeScriptProjectDiscovery(disk, func(path string) (*tsoptions.ParsedCommandLine, error) {
+		discovery := projectfs.NewTypeScriptProjectDiscovery(disk, func(path string) (*tsoptions.ParsedCommandLine, error) {
 			return preSession.context.parsePlanConfig(tspath.GetDirectoryPath(path), path, nil)
 		})
 		preParsed := preSession.preParseServiceConfigs(discovery, nil, serviceTargets, cs)

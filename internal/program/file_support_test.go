@@ -19,6 +19,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
@@ -736,7 +737,7 @@ func TestPrewarmNoEmitCheckers(t *testing.T) {
 		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
 		host := hostfs.CreateCompilerHost(root, fsys)
 		cfg := newParsedConfig(opts, names, host)
-		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			singleThreaded,
 			cfg,
 			host,
@@ -845,7 +846,7 @@ func TestPrewarmNoEmitCheckers(t *testing.T) {
 		declOkFsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), declOkFiles)
 		declOkHost := hostfs.CreateCompilerHost(declOkRoot, declOkFsys)
 		declOkCfg := newParsedConfig(declOpts, declOkNames, declOkHost)
-		declOkDefault, err := hostfs.CreateProgramFromParsedConfigLenient(false, declOkCfg, declOkHost)
+		declOkDefault, err := projectfs.CreateProgramFromParsedConfigLenient(false, declOkCfg, declOkHost)
 		if err != nil {
 			t.Fatalf("default decl CreateProgram: %v", err)
 		}
@@ -938,7 +939,7 @@ func TestPrewarmNoEmitCheckers(t *testing.T) {
 		host := hostfs.CreateCompilerHost(root, fsys)
 		cfg := newParsedConfig(opts, names, host)
 
-		defaultRaw, err := hostfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
+		defaultRaw, err := projectfs.CreateProgramFromParsedConfigLenient(false, cfg, host)
 		if err != nil {
 			t.Fatalf("default CreateProgram: %v", err)
 		}

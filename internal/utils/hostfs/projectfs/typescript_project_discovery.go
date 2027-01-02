@@ -1,4 +1,4 @@
-package hostfs
+package projectfs
 
 import (
 	"fmt"
@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 var typeScriptConfigFileNames = [2]string{"tsconfig.json", "jsconfig.json"}
@@ -192,7 +193,7 @@ func NewTypeScriptProjectDiscovery(
 }
 
 func (d *TypeScriptProjectDiscovery) path(name string) tspath.PathKey {
-	return PathKey(name, "", d.caseSensitivity)
+	return hostfs.PathKey(name, "", d.caseSensitivity)
 }
 
 func (d *TypeScriptProjectDiscovery) configByPath(name string, key tspath.PathKey) (*configEntry, error) {
@@ -273,7 +274,7 @@ func (d *TypeScriptProjectDiscovery) dirEntry(dir string) *dirEntry {
 	parentDir := tspath.GetDirectoryPath(dir)
 	entry := &dirEntry{
 		dir:           dir,
-		exactID:       ExactPathID(dir),
+		exactID:       hostfs.ExactPathID(dir),
 		parentDir:     parentDir,
 		isNodeModules: tspath.GetBaseFileName(string(d.path(dir))) == "node_modules",
 		atRoot:        parentDir == dir,
@@ -357,39 +358,9 @@ func (d *TypeScriptProjectDiscovery) NewConfigProber(probeFS vfs.FS) *ConfigProb
 	return &ConfigProber{
 		discovery:        d,
 		fs:               probeFS,
-		useCachedEntries: !HasVirtualOverlayEntries(probeFS) && supportsCachedDirectoryEntries(probeFS),
+		useCachedEntries: !hostfs.HasVirtualOverlayEntries(probeFS) && hostfs.SupportsCachedDirectoryEntries(probeFS),
 		slots:            make(map[*dirEntry][2]probeSlotState),
 	}
-}
-
-func supportsCachedDirectoryEntries(fsys vfs.FS) bool {
-	for depth := 0; !IsNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
-		switch current := fsys.(type) {
-		case *bundledBOMSourceFS:
-			if current == nil {
-				return false
-			}
-			fsys = current.base
-			continue
-		case *OverlayVFS:
-			if current == nil || len(current.VirtualFiles) > 0 {
-				return false
-			}
-			fsys = current.fs
-			continue
-		}
-		if _, ok := fsys.(CachedAccessibleDirectoryEntriesFS); ok {
-			return true
-		}
-		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
-			if next := provider.SourceSnapshotFS(); !IsNilFS(next) && !SameComparableFS(next, fsys) {
-				fsys = next
-				continue
-			}
-		}
-		return false
-	}
-	return false
 }
 
 func hasConfigEntryName(files []string, symlinks map[string]struct{}, target string, useCaseSensitive bool) bool {
@@ -438,9 +409,9 @@ func (p *ConfigProber) dirSlotExists(dir *dirEntry, index int) (string, bool) {
 		return tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index]), true
 	}
 	if p.useCachedEntries && states[0] == probeSlotUnknown && states[1] == probeSlotUnknown {
-		if rootedDir, ok := RootedDirectoryPath(dir.dir); ok {
-			if entries, hit := CachedAccessibleEntriesWithCompleteness(p.fs, rootedDir); hit && entries.IsComplete() {
-				useCaseSensitive := VFSCaseSensitive(p.fs)
+		if rootedDir, ok := hostfs.RootedDirectoryPath(dir.dir); ok {
+			if entries, hit := hostfs.CachedAccessibleEntriesWithCompleteness(p.fs, rootedDir); hit && entries.IsComplete() {
+				useCaseSensitive := hostfs.VFSCaseSensitive(p.fs)
 				for i, cfgName := range typeScriptConfigFileNames {
 					if !hasConfigEntryName(entries.Files, entries.Symlinks, cfgName, useCaseSensitive) {
 						states[i] = probeSlotMissing
@@ -500,16 +471,16 @@ func (d *TypeScriptProjectDiscovery) searchBoundary(directory, rootDirectory str
 		d.lastBoundary = boundary
 		return boundary
 	}
-	boundary, contains := DirectorySearchBoundary(
-		DirectoryIdentity{LexicalPath: directory},
-		DirectoryIdentity{LexicalPath: tspath.GetNormalizedAbsolutePath(rootDirectory, "")},
+	boundary, contains := hostfs.DirectorySearchBoundary(
+		hostfs.DirectoryIdentity{LexicalPath: directory},
+		hostfs.DirectoryIdentity{LexicalPath: tspath.GetNormalizedAbsolutePath(rootDirectory, "")},
 		d.fs,
 	)
 	if !contains {
 		// External targets retain TypeScript's own-ancestor search behavior.
 		boundary = tspath.GetPathComponents(directory)[0]
 	}
-	exactBoundary := ExactPathID(boundary)
+	exactBoundary := hostfs.ExactPathID(boundary)
 	if d.hasLastBoundary {
 		if d.boundaries == nil {
 			d.boundaries = make(map[searchBoundaryKey]string, 4)
