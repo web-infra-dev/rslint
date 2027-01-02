@@ -903,6 +903,7 @@ const ecosystemTests = {
     './tests/eslint-plugin-unicorn/rules/no-invalid-fetch-options.test.ts',
     './tests/eslint-plugin-unicorn/rules/no-invalid-file-input-accept.test.ts',
     './tests/eslint-plugin-unicorn/rules/no-invalid-remove-event-listener.test.ts',
+    './tests/eslint-plugin-unicorn/rules/no-invalid-url-protocol-comparison.test.ts',
     './tests/eslint-plugin-unicorn/rules/no-late-event-control.test.ts',
     './tests/eslint-plugin-unicorn/rules/no-leading-empty-lines.test.ts',
     './tests/eslint-plugin-unicorn/rules/no-lonely-if.test.ts',
