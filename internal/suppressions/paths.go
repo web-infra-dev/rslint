@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/microsoft/TypeScript/tsc/shim/nativepath"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -139,7 +140,7 @@ func relativeToBase(base, path string) string {
 }
 
 func (f *File) fileMissing(key string) bool {
-	if strings.HasPrefix(key, "//") {
+	if nativepath.IsNetworkPath(key) || nativepath.IsNetworkPath(tspath.NormalizePath(key)) {
 		return false // Do not contact a network share to prune an unchecked file.
 	}
 	path := filepath.FromSlash(key)

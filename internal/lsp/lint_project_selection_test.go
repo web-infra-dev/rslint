@@ -2096,3 +2096,201 @@ func TestLintProjectSnapshotsEqualComparesContentMappers(t *testing.T) {
 		t.Fatal("changed contentMappers include scope reported equal")
 	}
 }
+
+func TestStandaloneLintProjectRequestProgramReusesExtendedConfigCache(t *testing.T) {
+	rawRoot := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(rawRoot); err == nil {
+		rawRoot = resolved
+	}
+	root := tspath.NormalizePath(rawRoot)
+	for rel, content := range map[string]string{
+		"tsconfig.base.json": `{"compilerOptions":{"noLib":true,"strict":true}}`,
+		"tsconfig.json":      `{"extends":"./tsconfig.base.json","include":["src/**/*.ts"],"references":[{"path":"./ref"}]}`,
+		"src/index.ts":       "import { dep } from '../ref/dep';\nexport const out = dep;\n",
+		"ref/tsconfig.json":  `{"extends":"../tsconfig.base.json","compilerOptions":{"composite":true},"include":["**/*.ts"]}`,
+		"ref/dep.ts":         "export const dep = 1;\n",
+	} {
+		full := filepath.Join(rawRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseConfigPath := tspath.ResolvePath(root, "tsconfig.base.json")
+	rootConfigPath := tspath.ResolvePath(root, "tsconfig.json")
+	indexPath := tspath.ResolvePath(root, "src/index.ts")
+	countingFS := &configReadCountingFS{
+		FS:     bundled.WrapFS(osvfs.FS()),
+		target: baseConfigPath,
+	}
+	tgt := lspConfigTarget(indexPath, root, countingFS)
+	request := newStandaloneLintProjectRequestWithFS(tgt, countingFS)
+	metadata, err := request.metadata(rootConfigPath)
+	if err != nil {
+		t.Fatalf("request.metadata: %v", err)
+	}
+	prog, sf, err := request.program(metadata)
+	if err != nil || prog == nil || sf == nil {
+		t.Fatalf("request.program: prog=%v sf=%v err=%v", prog, sf, err)
+	}
+	if countingFS.reads != 1 {
+		t.Fatalf("tsconfig.base.json read count = %d, want 1 (shared via request.extendedConfigs)", countingFS.reads)
+	}
+}
+
+func TestLSPSingleObservationCachedOverlaysKeepResidentOverlayUncached(t *testing.T) {
+	rawRoot := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(rawRoot); err == nil {
+		rawRoot = resolved
+	}
+	root := tspath.NormalizePath(rawRoot)
+	srcPath := tspath.ResolvePath(root, "src/index.ts")
+	if err := os.MkdirAll(filepath.Join(rawRoot, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rawRoot, "src/index.ts"), []byte("export const a = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := newTestServer()
+	server.cwd = root
+	server.fs = bundled.WrapFS(osvfs.FS())
+	server.lintPrograms = newLintProgramStore(server)
+	uri := documentURIFromPath(srcPath)
+	server.documents[uri] = "export const a = 1;\n"
+	tgt := lspConfigTarget(srcPath, root, server.fs)
+
+	if editorFS := server.currentEditorOverlayFSForTarget(uri, tgt); !hostfs.HasCachedMetadata(editorFS) {
+		t.Fatal("currentEditorOverlayFSForTarget must return a single-observation cached overlay")
+	}
+
+	req := server.lintPrograms.request(context.Background(), uri, tgt)
+	req.prepareOverlay()
+	if hostfs.HasCachedMetadata(req.overlayFS) {
+		t.Fatal("resident request.overlayFS must remain uncached so resident state never retains stale Realpath")
+	}
+	if req.discoveryFS != nil {
+		t.Fatal("prepareOverlay must not eagerly construct request.discoveryFS")
+	}
+	discoveryFS := req.discoveryFilesystem()
+	if discoveryFS == nil || !hostfs.HasCachedMetadata(discoveryFS.Inner) {
+		t.Fatal("lazy request.discoveryFilesystem() must wrap a cached overlay")
+	}
+	if req.discoveryFilesystem() != discoveryFS {
+		t.Fatal("repeated request.discoveryFilesystem() calls must reuse the same tracker")
+	}
+}
+
+func TestLSPExplicitProjectDefersUnusedDiscoveryAndFallbackSnapshots(t *testing.T) {
+	rawRoot := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(rawRoot); err == nil {
+		rawRoot = resolved
+	}
+	root := tspath.NormalizePath(rawRoot)
+	for rel, content := range map[string]string{
+		"tsconfig.json":  `{"compilerOptions":{"noLib":true,"strict":true},"include":["src/**/*.ts"]}`,
+		"src/index.ts":   "export const a = 1;\n",
+		"outside/raw.ts": "export const b = 2;\n",
+	} {
+		full := filepath.Join(rawRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	server := newTestServer()
+	server.cwd = root
+	server.fs = bundled.WrapFS(osvfs.FS())
+	server.lintPrograms = newLintProgramStore(server)
+	server.lintPrograms.coverage.watchFiles = func(context.Context, project.WatcherID, []*lsproto.FileSystemWatcher) error {
+		return nil
+	}
+
+	indexPath := tspath.ResolvePath(root, "src/index.ts")
+	indexURI := documentURIFromPath(indexPath)
+	server.documents[indexURI] = "export const a = 1;\n"
+
+	outsidePath := tspath.ResolvePath(root, "outside/raw.ts")
+	outsideURI := documentURIFromPath(outsidePath)
+	server.documents[outsideURI] = "export const b = 2;\n"
+
+	acquire := func(uri lsproto.DocumentUri, entries config.RslintConfig) (*documentGenerationProvider, linter.Generation) {
+		t.Helper()
+		snapshot := documentLintSnapshotForTest(server, uri, entries, root, false, nil)
+		provider := &documentGenerationProvider{server: server, uri: uri, snapshot: snapshot}
+		gen, release, err := provider.AcquireGeneration(context.Background(), linter.SourceSnapshot{})
+		if err != nil {
+			t.Fatalf("AcquireGeneration(%s): %v", uri, err)
+		}
+		if release != nil {
+			release()
+		}
+		return provider, gen
+	}
+
+	// 1. Explicit tsconfig: resident metadata + program loading leaves
+	// discoveryFS nil and AcquireGeneration leaves sourceOnlyInputs nil.
+	explicitReq := server.lintPrograms.request(
+		context.Background(),
+		indexURI,
+		lspConfigTarget(indexPath, root, server.fs),
+	)
+	meta, ok, err := explicitReq.loadMetadata(tspath.ResolvePath(root, "tsconfig.json"))
+	if err != nil || !ok {
+		t.Fatalf("explicit loadMetadata: ok=%v err=%v", ok, err)
+	}
+	if _, sf, err := explicitReq.load(meta); err != nil || sf == nil {
+		t.Fatalf("explicit load: sf=%v err=%v", sf, err)
+	}
+	if explicitReq.discoveryFS != nil {
+		t.Fatal("explicit-tsconfig resident request must not allocate discoveryFS")
+	}
+	explicitReq.finalize()
+
+	explicitEntries := config.RslintConfig{{
+		LanguageOptions: &config.LanguageOptions{
+			ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./tsconfig.json"}},
+		},
+	}}
+	explicitProvider, gen := acquire(indexURI, explicitEntries)
+	if len(gen.Native.Programs) != 1 || !gen.Native.Programs[0].CanProvideProgramDiagnostics() {
+		t.Fatalf("explicit tsconfig expected typed resident program, got %+v", gen.Native.Programs)
+	}
+	if explicitProvider.sourceOnlyInputs != nil {
+		t.Fatal("explicit tsconfig AcquireGeneration must not construct source-only fallback tracker")
+	}
+
+	// 2. Source-only fallback (no project / ProjectDisabled): constructs the
+	// fallback cached overlay lazily when fallback runs.
+	sourceOnlyEntries := config.RslintConfig{{
+		Rules: config.Rules{"no-debugger": "error"},
+	}}
+	fallbackProvider, fallbackGen := acquire(outsideURI, sourceOnlyEntries)
+	if len(fallbackGen.Native.Programs) != 1 || fallbackGen.Native.Programs[0].CanProvideProgramDiagnostics() {
+		t.Fatalf("source-only fallback expected untyped program, got %+v", fallbackGen.Native.Programs)
+	}
+	if fallbackProvider.sourceOnlyInputs == nil || !hostfs.HasCachedMetadata(fallbackProvider.sourceOnlyInputs.Inner) {
+		t.Fatal("source-only fallback must wrap a cached single-observation overlay")
+	}
+
+	// 3. Project service: matches configured project cleanly without running
+	// fallback while discoveryFilesystem() lazily supplies a cached tracker.
+	serviceEntries := config.RslintConfig{{
+		LanguageOptions: &config.LanguageOptions{
+			ParserOptions: &config.ParserOptions{ProjectService: config.BoolPtr(true)},
+		},
+	}}
+	serviceProvider, serviceGen := acquire(indexURI, serviceEntries)
+	if len(serviceGen.Native.Programs) != 1 || !serviceGen.Native.Programs[0].CanProvideProgramDiagnostics() {
+		t.Fatalf("projectService expected typed resident program, got %+v", serviceGen.Native.Programs)
+	}
+	if serviceProvider.sourceOnlyInputs != nil {
+		t.Fatal("projectService AcquireGeneration must not construct source-only fallback tracker")
+	}
+}

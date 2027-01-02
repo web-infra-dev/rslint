@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/nativepath"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 )
@@ -55,11 +56,18 @@ func sourceFileHasBOM(fileSystem vfs.FS, file *ast.SourceFile, openFile func(str
 		has, err := source.ReadSourceBOM(path)
 		return err == nil && has
 	}
+	if isNetworkPath(path) {
+		return false
+	}
 	if canSkipDiskBOMRead(fileSystem, name.AsPath(), path, file.Text()) {
 		return false
 	}
 	has, err := readDiskBOM(path, openFile)
 	return err == nil && has
+}
+
+func isNetworkPath(path string) bool {
+	return nativepath.IsNetworkPath(path) || nativepath.IsNetworkPath(tspath.NormalizePath(path))
 }
 
 func canSkipDiskBOMRead(fileSystem vfs.FS, rootedPath tspath.RootedPath, path string, text string) bool {
@@ -100,6 +108,9 @@ func ReadSourceBOM(fileSystem vfs.FS, path string) (bool, error) {
 }
 
 func readDiskBOM(path string, openFile func(string) (*os.File, error)) (bool, error) {
+	if isNetworkPath(path) {
+		return false, nil
+	}
 	file, err := openFile(path)
 	if isFileDescriptorLimit(err) {
 		// Allow concurrent reads to release descriptors, without depending on

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
@@ -878,8 +879,62 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 		if SupportsCachedDirectoryEntries(selfForwarder) {
 			t.Fatal("self-cyclic forwarder must return false")
 		}
+
+		// Non-pointer typed-nil SourceSnapshotFSProvider must return nil from
+		// SourceSnapshotIdentity without panicking or invoking SourceSnapshotFS.
+		var nilSliceFS sliceSnapshotTestFS
+		if got := SourceSnapshotIdentity(nilSliceFS); got != nil {
+			t.Fatalf("SourceSnapshotIdentity(nil slice) = %T, want nil", got)
+		}
+		if got := SourceSnapshotIdentity(&snapshotProviderFS{FS: osvfs.FS(), inner: nilSliceFS}); got != nil {
+			t.Fatalf("SourceSnapshotIdentity(wrapper over nil slice) = %T, want nil", got)
+		}
+
+		// SourceSnapshotFSProvider returning nil, typed-nil, or self fails closed
+		// for DirectoryEntriesComplete and mayHavePartialDirectoryEntries.
+		for _, tc := range []struct {
+			name string
+			fsys vfs.FS
+		}{
+			{"untyped nil inner", &snapshotProviderFS{FS: osvfs.FS(), inner: nil}},
+			{"typed-nil pointer inner", &snapshotProviderFS{FS: osvfs.FS(), inner: nilOverlay}},
+			{"typed-nil slice inner", &snapshotProviderFS{FS: osvfs.FS(), inner: nilSliceFS}},
+			{"self-cyclic snapshot provider", selfSnap},
+		} {
+			if DirectoryEntriesComplete(tc.fsys, rootedDir, sampleEntries) {
+				t.Fatalf("%s: DirectoryEntriesComplete = true, want false (fail closed)", tc.name)
+			}
+			if !mayHavePartialDirectoryEntries(tc.fsys, rootedDir) {
+				t.Fatalf("%s: mayHavePartialDirectoryEntries = false, want true (fail closed)", tc.name)
+			}
+		}
 	})
 }
+
+type sliceSnapshotTestFS []vfs.FS
+
+var (
+	_ vfs.FS                   = sliceSnapshotTestFS(nil)
+	_ SourceSnapshotFSProvider = sliceSnapshotTestFS(nil)
+)
+
+func (s sliceSnapshotTestFS) SourceSnapshotFS() vfs.FS {
+	panic("SourceSnapshotFS must not be called on typed-nil slice")
+}
+func (s sliceSnapshotTestFS) CaseSensitivity() tspath.CaseSensitivity         { return tspath.CaseSensitive }
+func (s sliceSnapshotTestFS) FileExists(tspath.RootedFilePath) bool           { return false }
+func (s sliceSnapshotTestFS) ReadFile(tspath.RootedFilePath) (string, bool)   { return "", false }
+func (s sliceSnapshotTestFS) DirectoryExists(tspath.RootedDirectoryPath) bool { return false }
+func (s sliceSnapshotTestFS) GetAccessibleEntries(tspath.RootedDirectoryPath) vfs.Entries {
+	return vfs.Entries{}
+}
+func (s sliceSnapshotTestFS) Stat(tspath.RootedPath) vfs.FileInfo                       { return nil }
+func (s sliceSnapshotTestFS) WalkDir(tspath.RootedDirectoryPath, vfs.WalkDirFunc) error { return nil }
+func (s sliceSnapshotTestFS) Realpath(p tspath.RootedPath) tspath.RootedPath            { return p }
+func (s sliceSnapshotTestFS) WriteFile(tspath.RootedFilePath, string) error             { return nil }
+func (s sliceSnapshotTestFS) AppendFile(tspath.RootedFilePath, string) error            { return nil }
+func (s sliceSnapshotTestFS) Remove(tspath.RootedPath) error                            { return nil }
+func (s sliceSnapshotTestFS) Chtimes(tspath.RootedPath, time.Time, time.Time) error     { return nil }
 
 type completenessProviderTestFS struct {
 	vfs.FS
@@ -1439,5 +1494,77 @@ func TestOverlayVFS_EmptyOverlaySkipsRealpath(t *testing.T) {
 	files[diskPath] = "export const x = 2;\n"
 	if got, ok := overlay.ReadFile(rootedFile); !ok || got != "export const x = 2;\n" {
 		t.Fatalf("ReadFile(%q) after live insert = (%q, %v), want virtual content", diskPath, got, ok)
+	}
+}
+
+func TestOverlayVFSFileExistsPositiveDiskFastPathAndRealpathFallback(t *testing.T) {
+	t.Parallel()
+
+	base := &stubOverlayBaseFS{
+		sensitivity: tspath.CaseSensitive,
+		files: map[string]string{
+			"/repo/disk.ts":         "export const disk = 1;",
+			"/repo/link/on-disk.ts": "export const diskOld = 1;",
+		},
+		realPaths: map[string]string{
+			"/repo/disk.ts":         "/repo/disk.ts",
+			"/repo/link/unsaved.ts": "/repo/real/unsaved.ts",
+			"/repo/link/on-disk.ts": "/repo/real/on-disk.ts",
+		},
+	}
+	overlay := NewTypedOverlayVFS(base, map[string]string{
+		"/repo/direct.ts":       "export const direct = 1;",
+		"/repo/real/unsaved.ts": "export const unsaved = 1;",
+		"/repo/real/on-disk.ts": "export const virtualOverride = 2;",
+	})
+
+	// 1. Direct virtual file hits without calling Realpath.
+	if !overlay.FileExists("/repo/direct.ts") {
+		t.Fatal("FileExists(direct virtual) = false, want true")
+	}
+	if base.realpathN != 0 {
+		t.Fatalf("direct virtual FileExists called Realpath %d times, want 0", base.realpathN)
+	}
+
+	// 2. Existing disk file takes positive fast path without calling Realpath.
+	if !overlay.FileExists("/repo/disk.ts") {
+		t.Fatal("FileExists(disk) = false, want true")
+	}
+	if base.realpathN != 0 {
+		t.Fatalf("existing disk FileExists called Realpath %d times, want 0", base.realpathN)
+	}
+
+	// 3. Symlinked virtual file over missing disk path falls back to Realpath.
+	if !overlay.FileExists("/repo/link/unsaved.ts") {
+		t.Fatal("FileExists(symlinked virtual over missing disk) = false, want true")
+	}
+	if base.realpathN != 1 {
+		t.Fatalf("disk-miss FileExists called Realpath %d times, want 1", base.realpathN)
+	}
+
+	// 4. Missing non-virtual file returns false after Realpath check.
+	if overlay.FileExists("/repo/missing.ts") {
+		t.Fatal("FileExists(missing) = true, want false")
+	}
+	if base.realpathN != 2 {
+		t.Fatalf("missing FileExists called Realpath %d times, want 2", base.realpathN)
+	}
+
+	// 5. Empty overlay skips Realpath even on disk miss.
+	empty := NewTypedOverlayVFS(base, nil)
+	if empty.FileExists("/repo/missing.ts") {
+		t.Fatal("empty overlay FileExists(missing) = true, want false")
+	}
+	if base.realpathN != 2 {
+		t.Fatalf("empty overlay FileExists called Realpath %d times, want 2", base.realpathN)
+	}
+
+	// 6. ReadFile and Stat MUST still resolve Realpath before disk even when a
+	// disk file exists at the symlinked path.
+	if text, ok := overlay.ReadFile("/repo/link/on-disk.ts"); !ok || text != "export const virtualOverride = 2;" {
+		t.Fatalf("ReadFile(symlinked override over disk) = (%q, %v), want virtual override", text, ok)
+	}
+	if info := overlay.Stat("/repo/link/on-disk.ts"); info == nil || info.Size() != int64(len("export const virtualOverride = 2;")) {
+		t.Fatalf("Stat(symlinked override over disk) = %v, want virtual size", info)
 	}
 }

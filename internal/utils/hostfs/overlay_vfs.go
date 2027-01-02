@@ -8,11 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sourcebom"
 )
 
@@ -79,10 +77,18 @@ func (vfs *OverlayVFS) BaseFS() vfs.FS {
 }
 
 func (vfs *OverlayVFS) FileExists(path tspath.RootedFilePath) bool {
-	if _, ok := vfs.virtualFile(path.AsString()); ok {
+	pathStr := path.AsString()
+	if _, _, ok := vfs.ResolveDirectVirtualFile(pathStr); ok {
 		return true
 	}
-	return vfs.fs.FileExists(path)
+	if vfs.fs.FileExists(path) {
+		return true
+	}
+	if len(vfs.VirtualFiles) == 0 {
+		return false
+	}
+	_, _, ok := vfs.resolveRealpathVirtualFile(pathStr)
+	return ok
 }
 
 // HasVirtualFile reports whether path resolves to an overlaid virtual file
@@ -856,6 +862,10 @@ func (vfs *OverlayVFS) ResolveVirtualFile(path string) (string, string, bool) {
 	if key, src, ok := vfs.ResolveDirectVirtualFile(path); ok {
 		return key, src, true
 	}
+	return vfs.resolveRealpathVirtualFile(path)
+}
+
+func (vfs *OverlayVFS) resolveRealpathVirtualFile(path string) (string, string, bool) {
 	rooted, ok := tspath.TryRootedPathFromAbsolute(path)
 	if !ok {
 		return "", "", false
@@ -916,14 +926,6 @@ func NewOverlayVFS(baseFS vfs.FS, virtualFiles map[string]string) vfs.FS {
 func NewTypedOverlayVFS(baseFS vfs.FS, virtualFiles map[string]string) *OverlayVFS {
 	return &OverlayVFS{
 		fs:           baseFS,
-		VirtualFiles: virtualFiles,
-	}
-}
-func NewOverlayVFSForFile(filePath string, source string) vfs.FS {
-	virtualFiles := make(map[string]string, 1)
-	virtualFiles[filePath] = source
-	return &OverlayVFS{
-		fs:           bundled.WrapFS(osvfs.FS()),
 		VirtualFiles: virtualFiles,
 	}
 }

@@ -4296,3 +4296,181 @@ func TestHandleLint_FrozenSourceMappingsAndTakeDiagnosticsPreserveOutput(t *test
 		}
 	})
 }
+
+type scopedOverrideStubFS struct {
+	vfs.FS
+	files     map[string]string
+	realPaths map[string]string
+	realpathN int
+}
+
+func (f *scopedOverrideStubFS) CaseSensitivity() tspath.CaseSensitivity { return tspath.CaseSensitive }
+
+func (f *scopedOverrideStubFS) FileExists(path tspath.RootedFilePath) bool {
+	_, ok := f.files[path.AsString()]
+	return ok
+}
+
+func (f *scopedOverrideStubFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	src, ok := f.files[path.AsString()]
+	return src, ok
+}
+
+func (f *scopedOverrideStubFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	f.realpathN++
+	if rp, ok := f.realPaths[path.AsString()]; ok {
+		return tspath.RootedPathFromAbsolute(rp)
+	}
+	return path
+}
+
+func TestScopedOverrideVFSFileExistsPositiveDiskFastPathAndRealpathFallback(t *testing.T) {
+	t.Parallel()
+
+	raw := &scopedOverrideStubFS{
+		FS: osvfs.FS(),
+		files: map[string]string{
+			"/repo/disk.ts":         "export const disk = 1;",
+			"/repo/link/on-disk.ts": "export const diskOld = 1;",
+		},
+		realPaths: map[string]string{
+			"/repo/disk.ts":                  "/repo/disk.ts",
+			"/repo/link/unsaved-override.ts": "/repo/real/unsaved-override.ts",
+			"/repo/link/unsaved-base.ts":     "/repo/real/unsaved-base.ts",
+			"/repo/link/on-disk.ts":          "/repo/real/on-disk.ts",
+		},
+	}
+	baseOverlay := hostfs.NewTypedOverlayVFS(raw, map[string]string{
+		"/repo/base-direct.ts":       "export const baseDirect = 1;",
+		"/repo/real/unsaved-base.ts": "export const unsavedBase = 1;",
+	})
+	scoped := &scopedOverrideVFS{
+		FS:          raw,
+		baseOverlay: baseOverlay,
+		overrideView: hostfs.OverlayVFS{
+			VirtualFiles: map[string]string{
+				"/repo/override-direct.ts":       "export const overrideDirect = 1;",
+				"/repo/real/unsaved-override.ts": "export const unsavedOverride = 1;",
+				"/repo/real/on-disk.ts":          "export const virtualOverride = 2;",
+			},
+		},
+	}
+
+	// Direct virtual hits (override & base) skip Realpath.
+	if !scoped.FileExists("/repo/override-direct.ts") || !scoped.FileExists("/repo/base-direct.ts") {
+		t.Fatal("FileExists(direct virtual) = false, want true")
+	}
+	if raw.realpathN != 0 {
+		t.Fatalf("direct virtual FileExists called Realpath %d times, want 0", raw.realpathN)
+	}
+
+	// Existing disk file skips Realpath.
+	if !scoped.FileExists("/repo/disk.ts") {
+		t.Fatal("FileExists(disk) = false, want true")
+	}
+	if raw.realpathN != 0 {
+		t.Fatalf("existing disk FileExists called Realpath %d times, want 0", raw.realpathN)
+	}
+
+	// Symlinked virtual files over missing disk paths fall back to Realpath.
+	if !scoped.FileExists("/repo/link/unsaved-override.ts") {
+		t.Fatal("FileExists(symlinked override virtual over missing disk) = false, want true")
+	}
+	if !scoped.FileExists("/repo/link/unsaved-base.ts") {
+		t.Fatal("FileExists(symlinked base virtual over missing disk) = false, want true")
+	}
+	if raw.realpathN != 2 {
+		t.Fatalf("disk-miss FileExists called Realpath %d times, want 2", raw.realpathN)
+	}
+
+	// Missing non-virtual file returns false after Realpath check.
+	if scoped.FileExists("/repo/missing.ts") {
+		t.Fatal("FileExists(missing) = true, want false")
+	}
+	if raw.realpathN != 3 {
+		t.Fatalf("missing FileExists called Realpath %d times, want 3", raw.realpathN)
+	}
+
+	// Empty override and empty base skip Realpath even on disk miss.
+	emptyScoped := &scopedOverrideVFS{FS: raw}
+	if emptyScoped.FileExists("/repo/missing.ts") {
+		t.Fatal("empty scopedOverrideVFS FileExists(missing) = true, want false")
+	}
+	if raw.realpathN != 3 {
+		t.Fatalf("empty scopedOverrideVFS called Realpath %d times, want 3", raw.realpathN)
+	}
+
+	// ReadFile and Stat still resolve Realpath before disk when disk file exists.
+	if text, ok := scoped.ReadFile("/repo/link/on-disk.ts"); !ok || text != "export const virtualOverride = 2;" {
+		t.Fatalf("ReadFile(symlinked override over disk) = (%q, %v), want virtual override", text, ok)
+	}
+	if info := scoped.Stat("/repo/link/on-disk.ts"); info == nil || info.Size() != int64(len("export const virtualOverride = 2;")) {
+		t.Fatalf("Stat(symlinked override over disk) = %v, want virtual size", info)
+	}
+}
+
+func TestHandleLintSnapshotsInitialOverlayVFS(t *testing.T) {
+	t.Parallel()
+
+	for _, fix := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fix=%v", fix), func(t *testing.T) {
+			t.Parallel()
+			rawRoot := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(rawRoot); err == nil {
+				rawRoot = resolved
+			}
+			root := tspath.NormalizePath(rawRoot)
+			filePath := tspath.ResolvePath(root, "src/index.ts")
+			cfg := json.RawMessage(`[{"files":["src/**/*.ts"],"rules":{"no-var":"error"}}]`)
+
+			var sawOverlay *hostfs.OverlayVFS
+			var indexedSnapshot bool
+			handler := &Handler{
+				wrapSourceFS: func(fsys vfs.FS) vfs.FS {
+					switch v := fsys.(type) {
+					case *hostfs.OverlayVFS:
+						sawOverlay = v
+					case *trackingOverlayVFS:
+						sawOverlay = v.OverlayVFS
+					}
+					if sawOverlay != nil {
+						// A snapshotted OverlayVFS serves DirectoryExists from
+						// its immutable snapshot index rather than rescanning
+						// live map insertions.
+						probeFile := tspath.ResolvePath(root, "__live_map_probe__/x.ts")
+						probeDir := tspath.RootedDirectoryPathFromAbsolute(tspath.ResolvePath(root, "__live_map_probe__"))
+						sawOverlay.VirtualFiles[probeFile] = "export {};"
+						indexedSnapshot = !sawOverlay.DirectoryExists(probeDir)
+						delete(sawOverlay.VirtualFiles, probeFile)
+					}
+					return fsys
+				},
+			}
+
+			resp, err := handler.handleLint(context.Background(), api.LintRequest{
+				Files:            []string{filePath},
+				FileContents:     map[string]string{filePath: "var x = 1;\n"},
+				Config:           cfg,
+				ConfigDirectory:  root,
+				WorkingDirectory: root,
+				Fix:              fix,
+			}, nil, nil)
+			if err != nil {
+				t.Fatalf("handleLint(fix=%v) failed: %v", fix, err)
+			}
+			if sawOverlay == nil {
+				t.Fatalf("expected *hostfs.OverlayVFS for fix=%v", fix)
+			}
+			if !indexedSnapshot {
+				t.Fatalf("initialOverlayFS for fix=%v was not snapshotted/indexed before wrapping", fix)
+			}
+			if fix {
+				if got := resp.Output["src/index.ts"]; got != "let x = 1;\n" {
+					t.Fatalf("fix output = %q, want %q", got, "let x = 1;\n")
+				}
+			} else if resp.ErrorCount != 1 {
+				t.Fatalf("lint ErrorCount = %d, want 1", resp.ErrorCount)
+			}
+		})
+	}
+}

@@ -74,7 +74,7 @@ func TestClosedFirstBorrowFinalizerDoesNotInvalidateOrWatch(t *testing.T) {
 	// Record a missing-config probe on discoveryFS so finalize() would register a watcher
 	// and invalidate the store if updateOwner did not check document openness.
 	uncoveredProbe := tspath.ResolvePath(fixture.server.cwd, "uncovered-tsconfig.json")
-	request.discoveryFS.FileExists(tspath.RootedFilePathFromAbsolute(uncoveredProbe))
+	request.discoveryFilesystem().FileExists(tspath.RootedFilePathFromAbsolute(uncoveredProbe))
 
 	watchCallsBefore := fixture.watchCalls
 	generationBefore := fixture.store.generation
@@ -112,7 +112,7 @@ func TestStaleGenerationFinalizerDoesNotClaimOwner(t *testing.T) {
 		lspConfigTarget(fixture.sourcePath, fixture.server.cwd, fixture.server.fs),
 	)
 	r1.prepareOverlay()
-	r1.discoveryFS.FileExists(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(fixture.server.cwd, "stale-probe.json")))
+	r1.discoveryFilesystem().FileExists(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(fixture.server.cwd, "stale-probe.json")))
 
 	fixture.store.Invalidate()
 	replacement := fixture.load(t)
@@ -526,7 +526,7 @@ func TestLintProgramStoreVirtualTargetDirectoryAliasReusesHost(t *testing.T) {
 
 func selectLintProgramRequestForTest(request *lintProgramRequest, rootDirectory string) (selectedLintProject, error) {
 	request.prepareOverlay()
-	selected, _, err := selectConfiguredLintProject(nil, rootDirectory, request.target, request.discoveryFS, lintProjectLoaders{
+	selected, _, err := selectConfiguredLintProject(nil, rootDirectory, request.target, request.discoveryFilesystem(), lintProjectLoaders{
 		program: request.load, metadata: request.loadMetadata,
 	})
 	return selected, err
@@ -1595,7 +1595,7 @@ func TestLintProgramStoreCancellationKeepsCacheRecoverable(t *testing.T) {
 			if strings.HasSuffix(phase, "finalization") {
 				probe := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(tspath.NormalizePath(t.TempDir()), "missing.ts"))
 				if phase == "discovery finalization" {
-					request.discoveryFS.FileExists(probe)
+					request.discoveryFilesystem().FileExists(probe)
 				} else {
 					if request.usedState == nil {
 						t.Fatal("request did not acquire a resident Program")

@@ -95,7 +95,13 @@ func NewCachedDiskFS() vfs.FS {
 // encoding byte order mark in the returned string without allocating a tracking
 // filesystem.
 func ReadDiskFileWithBOM(path string) (string, bool) {
-	_, rootName, rest, _ := splitDiskPath(path)
+	if nativepath.IsNetworkPath(path) {
+		return "", false
+	}
+	normalized, rootName, rest, _ := splitDiskPath(path)
+	if nativepath.IsNetworkPath(normalized) {
+		return "", false
+	}
 	b, err := readDiskFileBytes(rootName, rest)
 	if err != nil {
 		return "", false
@@ -196,7 +202,14 @@ func newBOMTrackingDiskFS(
 }
 
 func (f *bomTrackingDiskFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
-	normalized, rootName, rest, rootLen := splitDiskPath(path.AsString())
+	raw := path.AsString()
+	if nativepath.IsNetworkPath(raw) {
+		return "", false
+	}
+	normalized, rootName, rest, rootLen := splitDiskPath(raw)
+	if nativepath.IsNetworkPath(normalized) {
+		return "", false
+	}
 
 	gen := f.ensureGen()
 	b, err := f.readBytes(rootName, rest)
