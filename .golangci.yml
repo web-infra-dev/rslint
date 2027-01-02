@@ -151,6 +151,10 @@ linters:
               desc: 'Rules read RuleContext.Settings/LanguageOptions/Globals, not internal/config.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
               desc: 'Rules consume ctx.Program(), not program loading.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/checkerpool'
+              desc: 'Rules consume ctx.Program(), not checker-pool orchestration.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/budget'
+              desc: 'Rules consume ctx.Program(), not scheduler memory budgets.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/api'
               desc: 'Rules must not depend on API transport.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
@@ -193,6 +197,12 @@ linters:
               desc: 'internal/rule must not import internal/lsp.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/output'
               desc: 'internal/rule must not import internal/output.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
+              desc: 'internal/rule must not import program loader.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/checkerpool'
+              desc: 'internal/rule must not import program checkerpool.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/budget'
+              desc: 'internal/rule must not import program budget.'
         rule-root-boundary:
           # Root internal/rule is imported by every native rule. Keep heavy
           # runtime stores, schema compilation, program/scope/regexp engines,
@@ -243,6 +253,44 @@ linters:
               desc: 'internal/program facade must not import internal/program/loader.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs'
               desc: 'internal/program facade may only import internal/utils/hostfs/programresolver from hostfs.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/checkerpool'
+              desc: 'internal/program facade interacts with checkerpool through ReclaimableCheckerPool, not a concrete import.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/budget'
+              desc: 'internal/program facade must not import scheduler memory budgets.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/sysmem'
+              desc: 'internal/program facade must not probe host memory directly; checker-pool sizing belongs in internal/program/checkerpool and internal/program/budget.'
+        program-checkerpool-boundary:
+          list-mode: lax
+          files:
+            - '**/internal/program/checkerpool/**'
+            - '!**/internal/program/checkerpool/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/linter'
+              desc: 'internal/program/checkerpool must not import internal/linter.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/config'
+              desc: 'internal/program/checkerpool must not import internal/config.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
+              desc: 'internal/program/checkerpool must not import concrete rules.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/plugins'
+              desc: 'internal/program/checkerpool must not import concrete plugins.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/api'
+              desc: 'internal/program/checkerpool must not import internal/api.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
+              desc: 'internal/program/checkerpool must not import internal/lsp.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/output'
+              desc: 'internal/program/checkerpool must not import internal/output.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
+              desc: 'internal/program/checkerpool must not import internal/program/loader.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs'
+              desc: 'internal/program/checkerpool must not import internal/utils/hostfs.'
+        program-budget-boundary:
+          list-mode: strict
+          files:
+            - '**/internal/program/budget/**'
+            - '!**/internal/program/budget/**_test.go'
+          allow:
+            - $gostd
+            - 'github.com/web-infra-dev/rslint/internal/utils/sysmem$'
         utils-layer-boundary:
           list-mode: lax
           files:
@@ -259,6 +307,10 @@ linters:
               desc: 'Shared internal/utils must not import internal/linter.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
               desc: 'Shared internal/utils must not import program loader.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/checkerpool'
+              desc: 'Shared internal/utils must not import program checkerpool.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/budget'
+              desc: 'Shared internal/utils must not import program budget.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/ipc'
               desc: 'Shared internal/utils must not import IPC transport.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/lsp'
@@ -420,6 +472,10 @@ linters:
               desc: 'internal/api defines wire types/protocol; concrete config handling belongs in internal/api/server.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/program/loader'
               desc: 'internal/api must not import program loader.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/checkerpool'
+              desc: 'internal/api must not import program checkerpool.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program/budget'
+              desc: 'internal/api must not import program budget.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/rules'
               desc: 'internal/api must not import rules.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/plugins'

@@ -75,7 +75,7 @@ func (b *compilerBackend) diagnosticsWithWorkers(ctx context.Context, kind Diagn
 			defer unlock()
 		}
 		pool := b.raw.GetCheckerPool()
-		if reclaimable, ok := pool.(*reclaimableCheckerPool); ok {
+		if reclaimable, ok := pool.(ReclaimableCheckerPool); ok {
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -110,8 +110,8 @@ func (b *compilerBackend) diagnosticsWithWorkers(ctx context.Context, kind Diagn
 			// across goroutines so project.CheckerPool cannot alias one checker
 			// onto concurrent workers sharing the same RequestID.
 			ctx = core.WithRequestID(ctx, "")
-			if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
-				return pool.collectGroupedFileDiagnostics(
+			if pool, ok := b.raw.GetCheckerPool().(ReclaimableCheckerPool); ok {
+				return pool.CollectGroupedFileDiagnostics(
 					ctx,
 					b.raw.SourceFiles(),
 					func(sf *ast.SourceFile) bool { return b.raw.SkipTypeChecking(sf, false) },
@@ -151,8 +151,8 @@ func (b *compilerBackend) diagnosticsWithWorkers(ctx context.Context, kind Diagn
 		}
 		if file == nil {
 			ctx = core.WithRequestID(ctx, "")
-			if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
-				return pool.collectGroupedFileDiagnostics(
+			if pool, ok := b.raw.GetCheckerPool().(ReclaimableCheckerPool); ok {
+				return pool.CollectGroupedFileDiagnostics(
 					ctx,
 					b.raw.SourceFiles(),
 					func(sf *ast.SourceFile) bool { return sf == nil || sf.IsDeclarationFile },

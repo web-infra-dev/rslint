@@ -13,6 +13,8 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/program/budget"
+	"github.com/web-infra-dev/rslint/internal/program/checkerpool"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
@@ -25,7 +27,7 @@ const (
 	maxOuterProjectProgramBuilds = 4
 )
 
-func maxConcurrentProjectProgramBuilds(singleThreaded bool, projectCount int, memCache *lintprogram.MemoryLimitCache) int {
+func maxConcurrentProjectProgramBuilds(singleThreaded bool, projectCount int, memCache *checkerpool.MemoryLimitCache) int {
 	if singleThreaded || projectCount <= 1 {
 		return 1
 	}
@@ -40,7 +42,7 @@ func maxConcurrentProjectProgramBuildsForResources(singleThreaded bool, projectC
 	if singleThreaded || projectCount <= 1 || gomaxprocs <= 1 {
 		return 1
 	}
-	return min(projectCount, maxOuterProjectProgramBuilds, lintprogram.MaxConcurrentProgramsForResources(limit, gomaxprocs))
+	return min(projectCount, maxOuterProjectProgramBuilds, budget.MaxConcurrentProgramsForResources(limit, gomaxprocs))
 }
 
 type configOrders map[string]int
@@ -377,7 +379,7 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		parsedConfigs = make([]*tsoptions.ParsedCommandLine, len(plan.specs))
 	}
 	errs := make([]error, len(plan.specs))
-	var memCache lintprogram.MemoryLimitCache
+	var memCache checkerpool.MemoryLimitCache
 	workerCount := maxConcurrentProjectProgramBuilds(singleThreaded, len(plan.specs), &memCache)
 	parallel := !singleThreaded && workerCount > 1
 	if parallel {
@@ -394,7 +396,7 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		if parsed != nil {
 			rootCount = len(parsed.FileNames())
 		}
-		return lintprogram.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(rootCount, allowShrink, &memCache)
+		return checkerpool.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(rootCount, allowShrink, &memCache)
 	}
 	build := func(index int) {
 		spec := plan.specs[index]

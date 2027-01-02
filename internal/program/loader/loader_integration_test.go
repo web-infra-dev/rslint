@@ -30,6 +30,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/program/checkerpool"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
@@ -7026,7 +7027,7 @@ func TestOneShotOverlappingProjectsRightSizeBoundCheckerCount(t *testing.T) {
 	if len(set.Programs()) != 2 {
 		t.Fatalf("len(set.Programs()) = %d, want 2", len(set.Programs()))
 	}
-	wantA := lintprogram.PlannedCheckerCount(false, 64, len(set.Programs()[0].SourceFiles()), nil)
+	wantA := checkerpool.PlannedCheckerCount(false, 64, len(set.Programs()[0].SourceFiles()), nil)
 	if got := set.Programs()[0].ConfiguredCheckerCount(); got != wantA {
 		t.Fatalf("a.json ConfiguredCheckerCount = %d, want %d for 64 bound targets", got, wantA)
 	}
@@ -7359,9 +7360,9 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
 
-	wantLarge := lintprogram.PlannedCheckerCount(false, 64, 64, nil)
+	wantLarge := checkerpool.PlannedCheckerCount(false, 64, 64, nil)
 	wantProgCheckers := func(prog *lintprogram.Program, demand int) int {
-		return lintprogram.PlannedCheckerCount(false, demand, len(prog.SourceFiles()), nil)
+		return checkerpool.PlannedCheckerCount(false, demand, len(prog.SourceFiles()), nil)
 	}
 
 	dir := tspath.NormalizePath(t.TempDir())

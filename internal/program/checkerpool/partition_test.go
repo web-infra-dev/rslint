@@ -1,4 +1,4 @@
-package program
+package checkerpool
 
 import (
 	"fmt"
