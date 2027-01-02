@@ -38,6 +38,11 @@ type RootUniverseOptions struct {
 	CurrentDirectory string
 	CompilerOptions  *core.CompilerOptions
 	SingleThreaded   bool
+	// GetAccessibleEntriesWithCompleteness, when non-nil, reads a directory's
+	// entries along with whether the listing is complete enough to prove that
+	// unlisted names are absent (for example, partial overlay listings over an
+	// unreadable directory report complete == false).
+	GetAccessibleEntriesWithCompleteness func(vfs.FS, tspath.RootedDirectoryPath) (vfs.Entries, bool)
 }
 
 type snapshotDirEntries struct {
@@ -192,6 +197,7 @@ func newRootUniverseSnapshotFS(
 	bomByPath map[tspath.PathKey]struct{},
 	bomErrByPath map[tspath.PathKey]error,
 	singleThreaded bool,
+	getAccessibleEntriesWithCompleteness func(vfs.FS, tspath.RootedDirectoryPath) (vfs.Entries, bool),
 ) *rootUniverseSnapshotFS {
 	cs := base.CaseSensitivity()
 	ceilings := computeSnapshotCeilings(rootFileNames, currentDirectory, cs)
@@ -234,9 +240,23 @@ func newRootUniverseSnapshotFS(
 		}
 	}
 
-	rawListings := make([]vfs.Entries, len(snapshottedDirPaths))
+	type rawDirListing struct {
+		entries  vfs.Entries
+		complete bool
+	}
+	rawListings := make([]rawDirListing, len(snapshottedDirPaths))
 	readDir := func(index int) {
-		rawListings[index] = base.GetAccessibleEntries(snapshottedDirPaths[index])
+		dir := snapshottedDirPaths[index]
+		if getAccessibleEntriesWithCompleteness != nil {
+			entries, complete := getAccessibleEntriesWithCompleteness(base, dir)
+			rawListings[index] = rawDirListing{entries: entries, complete: complete}
+			return
+		}
+		entries := base.GetAccessibleEntries(dir)
+		rawListings[index] = rawDirListing{
+			entries:  entries,
+			complete: len(entries.Files) > 0 || len(entries.Directories) > 0,
+		}
 	}
 	workerCount := min(runtime.GOMAXPROCS(0), len(rawListings))
 	if singleThreaded || workerCount < 2 {
@@ -263,8 +283,9 @@ func newRootUniverseSnapshotFS(
 	dirListings := make(map[tspath.PathKey]*snapshotDirListing, len(snapshottedDirPaths))
 	for i, dir := range snapshottedDirPaths {
 		dirKey := cs.PathKey(dir.AsPath())
-		baseEntries := rawListings[i]
-		authoritative := len(baseEntries.Files) > 0 || len(baseEntries.Directories) > 0
+		baseListing := rawListings[i]
+		baseEntries := baseListing.entries
+		authoritative := baseListing.complete && (len(baseEntries.Files) > 0 || len(baseEntries.Directories) > 0)
 		merged := mergeDirectoryEntries(baseEntries, dirEntries[dirKey], cs)
 		listing := &snapshotDirListing{
 			dir:           dir,
@@ -1178,7 +1199,16 @@ func NewRootUniverse(opts RootUniverseOptions) (*RootUniverse, error) {
 		}
 	}
 
-	snapshotFS := newRootUniverseSnapshotFS(fs, currentDirectory, rootFileNames, sourceByPath, bomByPath, bomErrByPath, opts.SingleThreaded)
+	snapshotFS := newRootUniverseSnapshotFS(
+		fs,
+		currentDirectory,
+		rootFileNames,
+		sourceByPath,
+		bomByPath,
+		bomErrByPath,
+		opts.SingleThreaded,
+		opts.GetAccessibleEntriesWithCompleteness,
+	)
 	snapshotHost := &rootUniverseSnapshotHost{
 		CompilerHost:     opts.Host,
 		fs:               snapshotFS,

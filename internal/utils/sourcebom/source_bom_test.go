@@ -359,3 +359,77 @@ func TestSourceFileHasBOMPrecedenceAndFastPath(t *testing.T) {
 		}
 	})
 }
+
+type statSpyOnlyFS struct {
+	vfs.FS
+	statCalls atomic.Int64
+}
+
+func (f *statSpyOnlyFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	f.statCalls.Add(1)
+	return f.FS.Stat(path)
+}
+
+func TestNetworkPathsNeverTouchDiskAndPreserveBOMSource(t *testing.T) {
+	t.Parallel()
+
+	networkPaths := []string{
+		"//server/share/file.ts",
+		`\\server\share\file.ts`,
+		`\/server/share/file.ts`,
+		`/\server/share/file.ts`,
+		"/??/UNC/server/share/file.ts",
+		"/foo/../??/UNC/server/share/file.ts",
+	}
+
+	for _, p := range networkPaths {
+		t.Run("disk_blocked/"+p, func(t *testing.T) {
+			t.Parallel()
+			var opens atomic.Int64
+			failOpen := func(path string) (*os.File, error) {
+				opens.Add(1)
+				t.Errorf("readDiskBOM attempted to open network path %q", path)
+				return nil, os.ErrPermission
+			}
+			if has, err := readDiskBOM(p, failOpen); has || err != nil {
+				t.Fatalf("readDiskBOM(%q) = (%v, %v), want (false, nil)", p, has, err)
+			}
+			if opens.Load() != 0 {
+				t.Fatalf("readDiskBOM(%q) called open %d times, want 0", p, opens.Load())
+			}
+
+			statSpy := &statSpyOnlyFS{FS: osvfs.FS()}
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: tspath.RootedFilePath(p),
+				PathKey:  tspath.PathKey(p),
+			}, "export const x = 1;\n", core.ScriptKindTS)
+			if got := sourceFileHasBOM(statSpy, sf, failOpen); got {
+				t.Fatalf("sourceFileHasBOM(%q) = true, want false", p)
+			}
+			if statSpy.statCalls.Load() != 0 {
+				t.Fatalf("canSkipDiskBOMRead(%q) called Stat %d times, want 0", p, statSpy.statCalls.Load())
+			}
+			if opens.Load() != 0 {
+				t.Fatalf("sourceFileHasBOM(%q) called open %d times, want 0", p, opens.Load())
+			}
+		})
+
+		t.Run("bom_source_preserved/"+p, func(t *testing.T) {
+			t.Parallel()
+			bomFS := &testBOMSourceFS{FS: osvfs.FS(), hasBOM: true}
+			if has, err := ReadSourceBOM(bomFS, p); !has || err != nil {
+				t.Fatalf("ReadSourceBOM(BOMSource, %q) = (%v, %v), want (true, nil)", p, has, err)
+			}
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: tspath.RootedFilePath(p),
+				PathKey:  tspath.PathKey(p),
+			}, "export const x = 1;\n", core.ScriptKindTS)
+			if !SourceFileHasBOM(bomFS, sf) {
+				t.Fatalf("SourceFileHasBOM(BOMSource, %q) = false, want true", p)
+			}
+			if bomFS.bomCalls.Load() != 2 {
+				t.Fatalf("BOMSource calls = %d, want 2", bomFS.bomCalls.Load())
+			}
+		})
+	}
+}

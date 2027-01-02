@@ -318,6 +318,10 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 										CurrentDirectory: cwd,
 										CompilerOptions:  lintprogram.SourceOnlyCompilerOptions(),
 										SingleThreaded:   request.SingleThreaded,
+										GetAccessibleEntriesWithCompleteness: func(fsys vfs.FS, dir tspath.RootedDirectoryPath) (vfs.Entries, bool) {
+											res := hostfs.GetAccessibleEntriesWithCompleteness(fsys, dir)
+											return res.Entries, res.Complete
+										},
 									})
 									universePtr.Store(built)
 								})

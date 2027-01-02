@@ -2758,3 +2758,47 @@ func TestZeroValueCachedAndBundledBOMSourceFSNilSafety(t *testing.T) {
 		}
 	})
 }
+
+func TestNetworkPathGuardsInBOMDiskReadsAndVirtualOverlay(t *testing.T) {
+	t.Parallel()
+
+	networkPaths := []string{
+		"//server/share/file.ts",
+		`\\server\share\file.ts`,
+		`\/server/share/file.ts`,
+		`/\server/share/file.ts`,
+		"/??/UNC/server/share/file.ts",
+		"/foo/../??/UNC/server/share/file.ts",
+	}
+
+	for _, p := range networkPaths {
+		if text, ok := ReadDiskFileWithBOM(p); ok || text != "" {
+			t.Fatalf("ReadDiskFileWithBOM(%q) = (%q, %v), want (\"\", false)", p, text, ok)
+		}
+
+		var rawCalls atomic.Int64
+		tracker := newBOMTrackingDiskFS(osvfs.FS(), func(rootName, rest string) ([]byte, error) {
+			rawCalls.Add(1)
+			t.Errorf("bomTrackingDiskFS.ReadFile attempted raw read for %q (root=%q rest=%q)", p, rootName, rest)
+			return nil, os.ErrPermission
+		})
+		if text, ok := tracker.ReadFile(tspath.RootedFilePath(p)); ok || text != "" {
+			t.Fatalf("bomTrackingDiskFS.ReadFile(%q) = (%q, %v), want (\"\", false)", p, text, ok)
+		}
+		if rawCalls.Load() != 0 {
+			t.Fatalf("bomTrackingDiskFS.ReadFile(%q) called readRaw %d times, want 0", p, rawCalls.Load())
+		}
+	}
+
+	// Virtual UNC files supplied via OverlayVFS still answer BOM via BOMSource.
+	const uncVirtual = "//server/share/virtual.ts"
+	overlay := hostfs.NewOverlayVFS(NewDiskFSWithBOM(), map[string]string{
+		uncVirtual: sourcebom.BOM + "export const unc = 1;\n",
+	})
+	if has, err := sourcebom.ReadSourceBOM(overlay, uncVirtual); !has || err != nil {
+		t.Fatalf("ReadSourceBOM(overlay, %q) = (%v, %v), want (true, nil)", uncVirtual, has, err)
+	}
+	if has, err := sourcebom.ReadSourceBOM(overlay, "//server/share/missing.ts"); has || err != nil {
+		t.Fatalf("ReadSourceBOM(overlay, missing UNC) = (%v, %v), want (false, nil)", has, err)
+	}
+}

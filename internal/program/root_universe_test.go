@@ -1523,7 +1523,7 @@ type syntheticAliasFS struct {
 }
 
 var (
-	_ vfs.FS          = (*syntheticAliasFS)(nil)
+	_ vfs.FS              = (*syntheticAliasFS)(nil)
 	_ sourcebom.BOMSource = (*syntheticAliasFS)(nil)
 )
 
@@ -2734,6 +2734,150 @@ func TestRootUniverseSnapshotFSUnicodeAliasesScaleLinearly(t *testing.T) {
 		stats, ok = lintprogram.LookupSnapshotDirStatsForTest(snapFS, normDir)
 		if !ok || stats.LiveDirReads != 2 {
 			t.Fatalf("expected LiveDirReads == 2 after directory mutation invalidation, got %+v (ok=%v)", stats, ok)
+		}
+	})
+}
+
+type unreadableDirStubFS struct {
+	vfs.FS
+	unreadableDir string
+	files         map[string]string
+}
+
+func (f *unreadableDirStubFS) CaseSensitivity() tspath.CaseSensitivity { return tspath.CaseSensitive }
+
+func (f *unreadableDirStubFS) DirectoryExists(dir tspath.RootedDirectoryPath) bool {
+	norm := tspath.NormalizePath(dir.AsString())
+	return norm == "/" || norm == tspath.GetDirectoryPath(f.unreadableDir) || norm == f.unreadableDir
+}
+
+func (f *unreadableDirStubFS) GetAccessibleEntries(dir tspath.RootedDirectoryPath) vfs.Entries {
+	if tspath.NormalizePath(dir.AsString()) == f.unreadableDir {
+		// Simulate an execute-only (0111) directory whose ReadDir fails with EACCES.
+		return vfs.Entries{}
+	}
+	return vfs.Entries{}
+}
+
+func (f *unreadableDirStubFS) FileExists(path tspath.RootedFilePath) bool {
+	_, ok := f.files[tspath.NormalizePath(path.AsString())]
+	return ok
+}
+
+func (f *unreadableDirStubFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	src, ok := f.files[tspath.NormalizePath(path.AsString())]
+	return src, ok
+}
+
+func (f *unreadableDirStubFS) Realpath(p tspath.RootedPath) tspath.RootedPath { return p }
+
+func TestRootUniverseSnapshotFSIncompleteOverlayDir(t *testing.T) {
+	t.Parallel()
+
+	t.Run("partial overlay listing over unreadable directory stays non-authoritative", func(t *testing.T) {
+		t.Parallel()
+		const dir = "/repo/restricted"
+		rootFile := dir + "/root.ts"
+		hiddenFile := dir + "/hidden.ts"
+
+		diskBase := &unreadableDirStubFS{
+			FS:            osvfs.FS(),
+			unreadableDir: dir,
+			files: map[string]string{
+				hiddenFile: "export const hidden = 1;\n",
+			},
+		}
+		overlay := hostfs.NewTypedOverlayVFS(diskBase, map[string]string{
+			rootFile: "export const root = 1;\n",
+		})
+
+		universe, err := lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
+			RootFileNames:    []string{rootFile},
+			Host:             hostfs.CreateCompilerHost("/repo", overlay),
+			CurrentDirectory: "/repo",
+			CompilerOptions:  lintprogram.SourceOnlyCompilerOptions(),
+			SingleThreaded:   true,
+			GetAccessibleEntriesWithCompleteness: func(fsys vfs.FS, d tspath.RootedDirectoryPath) (vfs.Entries, bool) {
+				res := hostfs.GetAccessibleEntriesWithCompleteness(fsys, d)
+				return res.Entries, res.Complete
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRootUniverse: %v", err)
+		}
+		batch, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:  []string{rootFile},
+			Universe:       universe,
+			SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots: %v", err)
+		}
+		snapFS := batch.FS()
+
+		// Because overlay's listing over the existing unreadable directory is
+		// incomplete, rootUniverseSnapshotFS must NOT treat it as authoritative
+		// proof that hidden.ts is absent.
+		if !snapFS.FileExists(tspath.RootedFilePathFromAbsolute(hiddenFile)) {
+			t.Fatal("FileExists(hidden.ts) = false, want true (incomplete overlay listing must fall back to base)")
+		}
+		if text, ok := snapFS.ReadFile(tspath.RootedFilePathFromAbsolute(hiddenFile)); !ok || text != "export const hidden = 1;\n" {
+			t.Fatalf("ReadFile(hidden.ts) = (%q, %v), want disk content", text, ok)
+		}
+	})
+
+	t.Run("real 0111 directory with overlay preserves unlisted sibling access", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 0111 readability check requires non-root Unix")
+		}
+		rawRoot := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(rawRoot); err == nil {
+			rawRoot = resolved
+		}
+		normRoot := tspath.NormalizePath(rawRoot)
+		restrictedDir := filepath.Join(rawRoot, "restricted")
+		if err := os.MkdirAll(restrictedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		hiddenHost := filepath.Join(restrictedDir, "hidden.ts")
+		if err := os.WriteFile(hiddenHost, []byte("export const hidden = 42;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(restrictedDir, 0o111); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(restrictedDir, 0o755) })
+
+		rootFile := tspath.ResolvePath(normRoot, "restricted/virtual.ts")
+		hiddenFile := tspath.ResolvePath(normRoot, "restricted/hidden.ts")
+		overlay := hostfs.NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+			rootFile: "export const virtual = 1;\n",
+		})
+		universe, err := lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
+			RootFileNames:    []string{rootFile},
+			Host:             hostfs.CreateCompilerHost(normRoot, overlay),
+			CurrentDirectory: normRoot,
+			CompilerOptions:  lintprogram.SourceOnlyCompilerOptions(),
+			SingleThreaded:   true,
+			GetAccessibleEntriesWithCompleteness: func(fsys vfs.FS, d tspath.RootedDirectoryPath) (vfs.Entries, bool) {
+				res := hostfs.GetAccessibleEntriesWithCompleteness(fsys, d)
+				return res.Entries, res.Complete
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRootUniverse: %v", err)
+		}
+		batch, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:  []string{rootFile},
+			Universe:       universe,
+			SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots: %v", err)
+		}
+		if !batch.FS().FileExists(tspath.RootedFilePathFromAbsolute(hiddenFile)) {
+			t.Fatal("FileExists(hidden.ts) in 0111 dir = false, want true")
 		}
 	})
 }

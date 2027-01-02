@@ -5750,3 +5750,64 @@ func TestSkipSourceBindingLoadCLIAndPlanLoads(t *testing.T) {
 		}
 	})
 }
+
+func TestPlanLoadsRootUniversePreservesOverlayIncompleteDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0111 readability check requires non-root Unix")
+	}
+	rawRoot := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(rawRoot); err == nil {
+		rawRoot = resolved
+	}
+	normRoot := tspath.NormalizePath(rawRoot)
+	restrictedDir := filepath.Join(rawRoot, "restricted")
+	if err := os.MkdirAll(restrictedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(restrictedDir, "hidden.ts"), []byte("export const hidden = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(restrictedDir, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(restrictedDir, 0o755) })
+
+	// Create > unboundRootBatchSize (192) virtual roots inside the unreadable
+	// 0111 directory so PlanLoads constructs a shared RootUniverse across
+	// streamed batches via load_plan.go.
+	const totalFiles = 200
+	virtualFiles := make(map[string]string, totalFiles)
+	targets := make([]target.File, totalFiles)
+	policies := make(map[target.File]rslintconfig.ProjectPolicy, totalFiles)
+	for i := range totalFiles {
+		p := tspath.ResolvePath(normRoot, fmt.Sprintf("restricted/v_%03d.ts", i))
+		virtualFiles[p] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+		tf := target.File{
+			PathIdentity:    rslintconfig.PathIdentity{Path: p, CanonicalPath: p},
+			ConfigDirectory: normRoot,
+		}
+		targets[i] = tf
+		policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: i == 0}
+	}
+
+	overlay := hostfs.NewTypedOverlayVFS(bundled.WrapFS(osvfs.FS()), virtualFiles).Snapshot()
+	loads, err := NewOverlaySession(overlay).PlanLoads(ProjectBuildRequest{
+		Scope:          ActiveOwners,
+		Targets:        target.Plan{Files: targets},
+		Policies:       policies,
+		SingleThreaded: true,
+		OneShot:        true,
+	}, normRoot, false)
+	if err != nil || len(loads) != 2 {
+		t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+	}
+	res, err := loads[0].Load()
+	if err != nil || len(res.Programs) != 1 {
+		t.Fatalf("loads[0].Load: programs=%d err=%v", len(res.Programs), err)
+	}
+	snapFS := res.Programs[0].FS()
+	hiddenPath := tspath.ResolvePath(normRoot, "restricted/hidden.ts")
+	if !snapFS.FileExists(tspath.RootedFilePathFromAbsolute(hiddenPath)) {
+		t.Fatal("streamed RootUniverse batch treated incomplete overlay listing over 0111 dir as authoritative and hid hidden.ts")
+	}
+}

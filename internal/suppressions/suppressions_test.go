@@ -980,3 +980,43 @@ func TestApplyLazyAndSharedSkippedRuleSets(t *testing.T) {
 		}
 	}
 }
+
+func TestFileMissingSkipsAllNetworkPathForms(t *testing.T) {
+	cwd := tempWorkingDirectory(t)
+	networkKeys := []string{
+		"//server/share/file.ts",
+		`\\server\share\file.ts`,
+		`\/server/share/file.ts`,
+		`/\server/share/file.ts`,
+		"/??/UNC/server/share/file.ts",
+		"/foo/../??/UNC/server/share/file.ts",
+	}
+
+	f := &File{cwd: cwd}
+	for _, key := range networkKeys {
+		if f.fileMissing(key) {
+			t.Fatalf("fileMissing(%q) = true, want false", key)
+		}
+	}
+	if !f.fileMissing("gone.ts") {
+		t.Fatal("fileMissing(\"gone.ts\") = false, want true")
+	}
+
+	// Verify Prune preserves every network-path key while pruning regular missing keys.
+	baseline := make(entries, len(networkKeys)+1)
+	for _, key := range networkKeys {
+		baseline[key] = map[string]entry{"x": {Count: 1}}
+	}
+	baseline["gone.ts"] = map[string]entry{"x": {Count: 1}}
+	raw, err := json.Marshal(baseline)
+	assert.NilError(t, err)
+	assert.NilError(t, os.WriteFile(filepath.Join(cwd, DefaultFilename), raw, 0o644))
+
+	pruner, err := Open(cwd, Options{Mode: Prune})
+	assert.NilError(t, err)
+	_, _, err = pruner.Apply(t.Context(), nil, nil)
+	assert.NilError(t, err)
+
+	delete(baseline, "gone.ts")
+	assert.DeepEqual(t, pruner.entries, baseline)
+}

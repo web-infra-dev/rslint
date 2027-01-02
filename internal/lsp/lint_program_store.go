@@ -338,17 +338,28 @@ func (r *lintProgramRequest) prepareOverlay() {
 	files, aliasesConflict := server.currentEditorOverlayFilesForFrozenTarget(r.uri, r.target, content, open)
 	r.overlayFiles = files
 	r.overlayFS = newFrozenLintTargetOverlayFS(server.fs, files, r.target)
-	r.discoveryFS = newLintTrackingFS(r.overlayFS)
 	if aliasesConflict {
 		r.store.invalidateExcluding(r.uri)
 		r.freshOnly = true
 	}
 }
 
+// discoveryFilesystem lazily creates the single-observation tracking view used
+// only when project-service discovery runs. Explicit-tsconfig requests never
+// pay for an unused cached overlay snapshot.
+func (r *lintProgramRequest) discoveryFilesystem() *lintTrackingFS {
+	r.prepareOverlay()
+	if r.discoveryFS == nil {
+		r.discoveryFS = newLintTrackingFS(r.freshFS())
+	}
+	return r.discoveryFS
+}
+
 // freshFS shares repeated disk and projected-overlay queries within one
 // observation. A new view after watcher registration or an editor event keeps
 // cached misses and symlink identities out of the next observation.
 func (r *lintProgramRequest) freshFS() vfs.FS {
+	r.prepareOverlay()
 	return newCachedLintTargetOverlayFS(r.store.server.fs, r.overlayFiles, r.target)
 }
 
@@ -398,7 +409,7 @@ func (r *lintProgramRequest) parseProjectMetadata(
 	if r.freshOnly || !r.store.Usable() {
 		metadata, err := parseStandaloneLintProjectWithCache(
 			configFileName,
-			r.overlayFS,
+			r.freshFS(),
 			r.store.server.fs,
 			&r.extendedConfigs,
 		)
@@ -588,11 +599,12 @@ func (r *lintProgramRequest) matchesMetadata(state *lintProgramState, root *lint
 func (r *lintProgramRequest) loadFresh(
 	metadata *lintProjectMetadata,
 ) (*compiler.Program, *ast.SourceFile, error) {
-	program, err := r.createProgram(metadata, r.freshFS())
+	fs := r.freshFS()
+	program, err := r.createProgram(metadata, fs)
 	if err != nil {
 		return nil, nil, err
 	}
-	return program, sourceFileForTarget(program, r.target, r.overlayFS), nil
+	return program, sourceFileForTarget(program, r.target, fs), nil
 }
 
 func (s *lintProgramStore) removeResidentProgram(key lintProgramKey) {
@@ -710,11 +722,12 @@ func (r *lintProgramRequest) rebuild(
 	// can retain any successful metadata from this request, so none of those
 	// snapshots may cross the request boundary while coverage is unsettled.
 	if r.freshOnly || !r.store.Usable() || len(r.transientMetadata) != 0 {
-		program, err := r.createProgram(metadata, r.freshFS())
+		fs := r.freshFS()
+		program, err := r.createProgram(metadata, fs)
 		if err != nil {
 			return nil, nil, err
 		}
-		return program, sourceFileForTarget(program, r.target, r.overlayFS), nil
+		return program, sourceFileForTarget(program, r.target, fs), nil
 	}
 
 	r.store.coverage.prepareProgram(r.ctx, tspath.GetDirectoryPath(configFileName))

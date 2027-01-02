@@ -21,10 +21,10 @@ type SourceSnapshotFSProvider interface {
 func SourceSnapshotIdentity(fs vfs.FS) vfs.FS {
 	var owner vfs.FS
 	for depth := 0; fs != nil && depth < MaxOverlayUnwrapDepth; depth++ {
+		if IsNilFS(fs) {
+			return nil
+		}
 		if reflect.TypeOf(fs).Kind() == reflect.Pointer {
-			if reflect.ValueOf(fs).IsNil() {
-				return nil
-			}
 			owner = fs
 		}
 		provider, ok := fs.(SourceSnapshotFSProvider)
@@ -403,8 +403,8 @@ func directoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entr
 		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
 			next := provider.SourceSnapshotFS()
-			if next == nil || SameComparableFS(next, fsys) {
-				return true
+			if IsNilFS(next) || SameComparableFS(next, fsys) {
+				return false
 			}
 			fsys = next
 			continue
@@ -447,8 +447,8 @@ func mayHavePartialDirectoryEntries(fsys vfs.FS, path tspath.RootedDirectoryPath
 		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
 			next := provider.SourceSnapshotFS()
-			if next == nil || SameComparableFS(next, fsys) {
-				return false
+			if IsNilFS(next) || SameComparableFS(next, fsys) {
+				return true
 			}
 			fsys = next
 			continue

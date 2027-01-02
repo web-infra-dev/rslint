@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
@@ -289,8 +290,13 @@ func (request *standaloneLintProjectRequest) metadata(
 func (request *standaloneLintProjectRequest) program(
 	metadata *lintProjectMetadata,
 ) (*compiler.Program, *ast.SourceFile, error) {
+	fs := request.filesystem()
+	baseHost := hostfs.WithCurrentDirectory(
+		compiler.NewCompilerHost(fs, bundled.LibPath(), &request.extendedConfigs, nil, nil),
+		tspath.GetDirectoryPath(metadata.configPath),
+	)
 	host := projectfs.WithReadThroughASTCache(
-		hostfs.CreateCompilerHost(tspath.GetDirectoryPath(metadata.configPath), request.filesystem()),
+		baseHost,
 		request.sharedParseCache,
 		request.localParseCache,
 	)
@@ -304,7 +310,7 @@ func (request *standaloneLintProjectRequest) program(
 	if err != nil {
 		return nil, nil, err
 	}
-	return program, sourceFileForTarget(program, request.target, request.filesystem()), nil
+	return program, sourceFileForTarget(program, request.target, fs), nil
 }
 
 // LSP file requests use one checker even when Program loading is parallel.

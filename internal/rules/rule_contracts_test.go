@@ -679,7 +679,6 @@ func check(node *ast.Node, pkgPattern string, dynamic string) {
 		for _, sample := range []string{
 			"import \"path/filepath\"\nprog.GetSourceFile(filepath.Join(a, b))",
 			"import fp `path/filepath`\nNewOverlayVFS(fs, map[string]string{fp.Join(a, b): ``})",
-			"import \"path/filepath\"\nutils.NewOverlayVFSForFile(filepath.Join(a, b), ``)",
 			"import \"path/filepath\"\nopts := RootOptions{RootFileNames: []string{filepath.Join(a, b)}}",
 		} {
 			if !mightContainUnnormalizedVFSPath([]byte(sample)) {
@@ -1056,7 +1055,7 @@ func TestVFSAndTsgoPathsNormalized(t *testing.T) {
 					return true
 				}
 				switch fnName {
-				case "GetSourceFile", "NewOverlayVFSForFile":
+				case "GetSourceFile":
 					if len(node.Args) > 0 && isRawFilepathJoin(node.Args[0]) {
 						line := fset.Position(node.Pos()).Line
 						violations = append(violations, fmt.Sprintf("%s:%d: pass tspath.NormalizePath(filepath.Join(...)) or tspath.ResolvePath(...) to %s", relSlash, line, fnName))

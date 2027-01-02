@@ -662,10 +662,7 @@ func (f *scopedOverrideVFS) resolveDirectVirtual(path string) (string, string, b
 	return "", "", false, false
 }
 
-func (f *scopedOverrideVFS) resolveVirtual(path string) (string, string, bool, bool) {
-	if key, src, fromOverride, ok := f.resolveDirectVirtual(path); ok {
-		return key, src, fromOverride, true
-	}
+func (f *scopedOverrideVFS) resolveRealpathVirtual(path string) (string, string, bool, bool) {
 	rooted, ok := tspath.TryRootedPathFromAbsolute(path)
 	if !ok {
 		return "", "", false, false
@@ -677,11 +674,33 @@ func (f *scopedOverrideVFS) resolveVirtual(path string) (string, string, bool, b
 	return f.resolveDirectVirtual(realPath)
 }
 
+func (f *scopedOverrideVFS) hasVirtualFiles() bool {
+	return len(f.overrideView.VirtualFiles) > 0 || (f.baseOverlay != nil && len(f.baseOverlay.VirtualFiles) > 0)
+}
+
+func (f *scopedOverrideVFS) resolveVirtual(path string) (string, string, bool, bool) {
+	if key, src, fromOverride, ok := f.resolveDirectVirtual(path); ok {
+		return key, src, fromOverride, true
+	}
+	if !f.hasVirtualFiles() {
+		return "", "", false, false
+	}
+	return f.resolveRealpathVirtual(path)
+}
+
 func (f *scopedOverrideVFS) FileExists(path tspath.RootedFilePath) bool {
-	if _, _, _, ok := f.resolveVirtual(path.AsString()); ok {
+	pathStr := path.AsString()
+	if _, _, _, ok := f.resolveDirectVirtual(pathStr); ok {
 		return true
 	}
-	return f.FS.FileExists(path)
+	if f.FS.FileExists(path) {
+		return true
+	}
+	if !f.hasVirtualFiles() {
+		return false
+	}
+	_, _, _, ok := f.resolveRealpathVirtual(pathStr)
+	return ok
 }
 
 func (f *scopedOverrideVFS) ReadFile(path tspath.RootedFilePath) (string, bool) {

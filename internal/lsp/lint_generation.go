@@ -149,11 +149,10 @@ func (p *documentGenerationProvider) AcquireGeneration(
 		loaders = lintProjectLoaders{program: resident.load, metadata: resident.loadMetadata}
 		release = resident.finalize
 		resident.prepareOverlay()
-		selectionFS = resident.overlayFS
+		request.loadFS = resident.freshFS
 		if serviceEnabled {
-			selectionFS = resident.discoveryFS
+			selectionFS = resident.discoveryFilesystem()
 		}
-		request.fs = resident.overlayFS
 	}
 	loaders.fallback = request.fallback
 	// Only observations without project selection have a complete lookup set
@@ -166,7 +165,7 @@ func (p *documentGenerationProvider) AcquireGeneration(
 		}
 	}
 	releasePending = release != nil
-	if selectionFS == nil {
+	if selectionFS == nil && serviceEnabled {
 		selectionFS = request.filesystem()
 	}
 

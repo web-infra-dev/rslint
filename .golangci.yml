@@ -368,6 +368,7 @@ linters:
           allow:
             - '$gostd'
             - 'github.com/microsoft/TypeScript/tsc/shim/ast$'
+            - 'github.com/microsoft/TypeScript/tsc/shim/nativepath$'
             - 'github.com/microsoft/TypeScript/tsc/shim/tspath$'
             - 'github.com/microsoft/TypeScript/tsc/shim/vfs$'
         hostfs-root-boundary:

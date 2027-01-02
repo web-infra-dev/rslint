@@ -171,9 +171,12 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		)
 	}
 	if len(directFileContents) > 0 {
+		// Clone before addEquivalentFileContentPaths mutates the map in place so
+		// directFileContents keeps only caller-supplied keys for program overlay
+		// construction and binding reconciliation.
 		discoveryFileContents := maps.Clone(directFileContents)
 		addEquivalentFileContentPaths(discoveryFileContents, configDirectory, currentDirectory, fs, canonicalPaths)
-		fs = hostfs.NewOverlayVFS(fs, discoveryFileContents)
+		fs = hostfs.NewTypedOverlayVFS(fs, discoveryFileContents).Snapshot()
 	}
 	var inputDirectories, globRoots []string
 	scanDirectories := make(map[string][]string)
@@ -542,8 +545,10 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			initialOverlayFS = hostfs.NewTypedOverlayVFS(frozenSourceFS, initialOverlay.files)
 			if req.Fix {
 				initialOverlay.readTracker = newTrackingOverlayVFS(initialOverlayFS, frozenSourceFS)
+				initialOverlayFS = initialOverlay.readTracker.OverlayVFS
 				sourceFS = initialOverlay.readTracker
 			} else {
+				initialOverlayFS = initialOverlayFS.Snapshot()
 				sourceFS = initialOverlayFS
 			}
 		}

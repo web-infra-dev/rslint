@@ -60,7 +60,7 @@ func (s *Server) currentEditorOverlayFSForTarget(
 ) vfs.FS {
 	content, open := s.documents[uri]
 	files, _ := s.currentEditorOverlayFilesForFrozenTarget(uri, target, content, open)
-	return newFrozenLintTargetOverlayFS(s.fs, files, target)
+	return newCachedLintTargetOverlayFS(s.fs, files, target)
 }
 
 // currentEditorOverlayFilesForFrozenTarget resolves every other open document
@@ -120,11 +120,12 @@ type frozenLintTargetOverlayCache struct {
 
 type frozenLintTargetOverlayFS struct {
 	vfs.FS
-	overlayFiles    map[string]string
-	lexicalPathID   string
-	canonicalPathID string
-	canonicalPath   string
-	cache           *frozenLintTargetOverlayCache
+	overlayFiles     map[string]string
+	overlayBaseNames map[string]struct{}
+	lexicalPathID    string
+	canonicalPathID  string
+	canonicalPath    string
+	cache            *frozenLintTargetOverlayCache
 }
 
 var (
@@ -191,12 +192,22 @@ func newFrozenLintTargetOverlayFSWithBase(baseFS vfs.FS, files map[string]string
 	if cached {
 		overlay = overlay.Snapshot()
 	}
+	var overlayBaseNames map[string]struct{}
+	if len(overlay.VirtualFiles) > 0 {
+		cs := hostfs.CaseSensitivityFromBool(caseSensitive)
+		overlayBaseNames = make(map[string]struct{}, len(overlay.VirtualFiles))
+		for filePath := range overlay.VirtualFiles {
+			base := tspath.GetBaseFileName(tspath.NormalizePath(filePath))
+			overlayBaseNames[cs.Canonicalize(base)] = struct{}{}
+		}
+	}
 	fs := &frozenLintTargetOverlayFS{
-		FS:              overlay,
-		overlayFiles:    overlay.VirtualFiles,
-		lexicalPathID:   lspLexicalPathID(target.Path, caseSensitive),
-		canonicalPathID: lspLexicalPathID(canonicalPath, caseSensitive),
-		canonicalPath:   canonicalPath,
+		FS:               overlay,
+		overlayFiles:     overlay.VirtualFiles,
+		overlayBaseNames: overlayBaseNames,
+		lexicalPathID:    lspLexicalPathID(target.Path, caseSensitive),
+		canonicalPathID:  lspLexicalPathID(canonicalPath, caseSensitive),
+		canonicalPath:    canonicalPath,
 	}
 	if cached {
 		fs.cache = &frozenLintTargetOverlayCache{}
@@ -215,7 +226,21 @@ func (fs *frozenLintTargetOverlayFS) Realpath(filePath tspath.RootedPath) tspath
 			return cached.(tspath.RootedPath) //nolint:forcetypeassert // Private map stores only tspath.RootedPath.
 		}
 	}
-	resolved := lspToRootedPath(config.FreezeFileIdentity(filePath.AsString(), fs.FS).CanonicalPath)
+	var resolved tspath.RootedPath
+	// Fast-path existing disk paths via overlay.BaseFS() (never fs.FS, which
+	// synthesizes Stat entries for unsaved virtual files) so existing files do
+	// not walk parent ancestry through FreezeFileIdentity, while unsaved
+	// virtual files behind symlinked directories still resolve via ancestry.
+	if overlay, ok := fs.FS.(*hostfs.OverlayVFS); ok {
+		if base := overlay.BaseFS(); base != nil && base.Stat(filePath) != nil {
+			if canonical := base.Realpath(filePath); canonical != "" {
+				resolved = lspToRootedPath(tspath.NormalizePath(canonical.AsString()))
+			}
+		}
+	}
+	if resolved == "" {
+		resolved = lspToRootedPath(config.FreezeFileIdentity(filePath.AsString(), fs.FS).CanonicalPath)
+	}
 	if fs.cache != nil {
 		fs.cache.realpath.Store(hostfs.CloneRootedPath(filePath), resolved)
 	}
@@ -376,6 +401,22 @@ func (fs *frozenLintTargetOverlayFS) ReadSourceBOM(filePath string) (bool, error
 }
 
 func (fs *frozenLintTargetOverlayFS) overlayPath(filePath string) (string, bool) {
+	if len(fs.overlayFiles) == 0 {
+		return "", false
+	}
+	if len(fs.overlayBaseNames) > 0 {
+		caseSensitive := fs.CaseSensitivity().IsCaseSensitive()
+		pathID := lspLexicalPathID(filePath, caseSensitive)
+		if pathID != fs.lexicalPathID && pathID != fs.canonicalPathID {
+			baseName := tspath.GetBaseFileName(tspath.NormalizePath(filePath))
+			if !caseSensitive {
+				baseName = tspath.CaseInsensitive.Canonicalize(baseName)
+			}
+			if _, ok := fs.overlayBaseNames[baseName]; !ok {
+				return "", false
+			}
+		}
+	}
 	canonical := fs.Realpath(lspToRootedPath(filePath)).AsString()
 	_, overlay := fs.overlayFiles[hostfs.NormalizeAbsoluteDrive(tspath.NormalizePath(canonical))]
 	return canonical, overlay

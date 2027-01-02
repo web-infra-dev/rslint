@@ -18,6 +18,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/rules"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs/projectfs"
 )
 
 func newPluginLintResolverForTest(options configLint.ResolverOptions) *configLint.Resolver {
@@ -482,15 +483,19 @@ func TestCLISkipSourceBindingPredicateAndExecution(t *testing.T) {
 		}
 	})
 
-	t.Run("type_check_with_plugin_rules_keeps_binding_and_reports_type_errors", func(t *testing.T) {
+	t.Run("type_check_with_plugin_rules_skips_source_only_binding_and_reports_type_errors", func(t *testing.T) {
 		dir := t.TempDir()
 		writeProgramTestFiles(t, dir, map[string]string{
-			"tsconfig.json": `{"compilerOptions":{"strict":true},"files":["typed.ts"]}`,
-			"typed.ts":      "export const num: number = 'not-a-number';\n",
-			"unbound.ts":    "export const ok = 1;\n",
+			"package.json":                       `{"name":"tc-mixed","type":"module"}`,
+			"node_modules/lazy-pkg/package.json": `{"name":"lazy-pkg","main":"./index.js"}`,
+			"node_modules/lazy-pkg/index.js":     "export const v = 1;\n",
+			"tsconfig.json":                      `{"compilerOptions":{"strict":true},"files":["typed.ts"]}`,
+			"typed.ts":                           "export const num: number = 'not-a-number';\n",
+			"unbound.ts":                         "import { v } from 'lazy-pkg';\nexport const ok = v;\n",
 		})
 		typedPath := tspath.NormalizePath(filepath.Join(dir, "typed.ts"))
 		unboundPath := tspath.NormalizePath(filepath.Join(dir, "unbound.ts"))
+		probeFS := &commandProbeCountingFS{FS: projectfs.NewCachedDiskFS()}
 		entries := rslintconfig.RslintConfig{{
 			Files:           []string{"**/*.ts"},
 			Plugins:         []string{"mock"},
@@ -502,16 +507,33 @@ func TestCLISkipSourceBindingPredicateAndExecution(t *testing.T) {
 			Prefix:    "mock",
 			RuleNames: []string{"rule"},
 		}}
+		var syntaxProjected atomic.Int32
 		code, stdout, stderr := runLintCommandWithDispatcherForTest(t, dir, lintArgs{
 			ConfigCatalog: catalog,
 			AllowFiles:    []string{typedPath, unboundPath},
 			TypeCheck:     true,
 			Format:        "jsonline",
 			NoColor:       true,
-		}, linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+			FS:            probeFS,
+		}, linter.EslintPluginDispatchFunc(func(ctx context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
 			results := make([]linter.EslintPluginFileResult, len(req.Files))
 			for i, f := range req.Files {
 				results[i] = linter.EslintPluginFileResult{FilePath: f.Path}
+				if f.Path == unboundPath && f.TypeServices != nil {
+					name := f.TypeServices.Binding.SourceFileName
+					res, err := linter.QueryEslintPluginTypes(ctx, linter.EslintPluginTypeRequest{
+						Session:    f.TypeServices.Session,
+						Generation: f.TypeServices.Binding.Generation,
+						Open:       true,
+						Projection: &name,
+					})
+					if err != nil {
+						return nil, fmt.Errorf("syntax projection failed for %s: %w", f.Path, err)
+					}
+					if res != nil && res.Projection != nil && len(res.Projection.Tree) > 0 {
+						syntaxProjected.Add(1)
+					}
+				}
 			}
 			return &linter.EslintPluginLintResult{Results: results}, nil
 		}))
@@ -520,6 +542,14 @@ func TestCLISkipSourceBindingPredicateAndExecution(t *testing.T) {
 		}
 		if !strings.Contains(stdout, `"ruleName":"TypeScript(TS2322)"`) {
 			t.Fatalf("expected TS2322 diagnostic from --type-check, got: %s", stdout)
+		}
+		if syntaxProjected.Load() == 0 {
+			t.Fatal("expected syntax projection fallback on unbound source-only target under --type-check")
+		}
+		for _, probed := range probeFS.snapshot() {
+			if strings.Contains(probed, "node_modules/lazy-pkg") {
+				t.Fatalf("source-only target under --type-check eagerly probed %q", probed)
+			}
 		}
 	})
 }

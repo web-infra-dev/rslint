@@ -417,7 +417,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	}
 	projectRequest.Targets = targetPlan
 	projectRequest.Policies = projectPolicies
-	if !typeCheck && !typeCheckOnly && configResolver != nil {
+	if !typeCheckOnly && configResolver != nil {
 		projectRequest.LazyModuleResolutionForTarget = configResolver.LazyModuleResolutionPredicate()
 		projectRequest.SkipSourceBinding = configResolver.SkipSourceBindingPredicate()
 	}

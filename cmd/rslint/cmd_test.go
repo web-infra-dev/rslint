@@ -4216,11 +4216,13 @@ func TestCLILazyModuleResolutionZeroProbesAndImportParity(t *testing.T) {
 		name      string
 		fileCount int
 		fix       bool
+		typeCheck bool
 		plugins   []string
 		rules     rslintconfig.Rules
 	}{
 		{name: "single_batch_one_shot", fileCount: 3, fix: false, rules: rslintconfig.Rules{"no-debugger": "error"}},
 		{name: "single_batch_fix", fileCount: 3, fix: true, rules: rslintconfig.Rules{"no-debugger": "error"}},
+		{name: "single_batch_type_check", fileCount: 3, fix: false, typeCheck: true, rules: rslintconfig.Rules{"no-debugger": "error"}},
 		{name: "single_batch_non_resolving_import_rule", fileCount: 3, fix: false, plugins: []string{"import"}, rules: rslintconfig.Rules{"import/first": "error"}},
 		{name: "streamed_multi_batch_one_shot", fileCount: 200, fix: false, rules: rslintconfig.Rules{"no-debugger": "error"}},
 	} {
@@ -4238,6 +4240,7 @@ func TestCLILazyModuleResolutionZeroProbesAndImportParity(t *testing.T) {
 				Format:        "jsonline",
 				NoColor:       true,
 				Fix:           tc.fix,
+				TypeCheck:     tc.typeCheck,
 				FS:            probeFS,
 			})
 			if code != 0 || stderr != "" || strings.TrimSpace(stdout) != "" {
