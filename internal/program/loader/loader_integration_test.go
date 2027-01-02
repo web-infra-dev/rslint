@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -8209,4 +8210,205 @@ func TestOneShotMixedPlanReleasesSourceSnapshotsAfterConfiguredProjectsComplete(
 			t.Fatal(lErr)
 		}
 	})
+}
+
+type panicInjectingLoaderFS struct {
+	vfs.FS
+	onReadFile func(path string)
+}
+
+func (f *panicInjectingLoaderFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	if f.onReadFile != nil {
+		f.onReadFile(path.AsString())
+	}
+	return f.FS.ReadFile(path)
+}
+
+func TestTargetedProjectBuildQueueWaitIdempotentAndPanicSafe(t *testing.T) {
+	prevGOMAXPROCS := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+
+	dir := tspath.NormalizePath(t.TempDir())
+	writeProgramTestFiles(t, dir, map[string]string{
+		"a/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"a/a.ts":          "export const a = 1;\n",
+		"b/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
+		"b/b.ts":          "export const b = 2;\n",
+	})
+	fsys := bundled.WrapFS(osvfs.FS())
+	session := NewSession(fsys)
+	plan := projectPlan{
+		specs: []projectSpec{
+			{tsconfigPath: tspath.ResolvePath(dir, "a/tsconfig.json"), programCwd: tspath.ResolvePath(dir, "a")},
+			{tsconfigPath: tspath.ResolvePath(dir, "b/tsconfig.json"), programCwd: tspath.ResolvePath(dir, "b")},
+		},
+	}
+
+	t.Run("double wait and enqueue after wait are safe", func(t *testing.T) {
+		exec := newTargetedProjectExecution(session, plan, false)
+		queue := newTargetedProjectBuildQueue(exec)
+		queue.parallel = true
+		queue.workersN = 2
+
+		if err := queue.enqueue(0); err != nil {
+			t.Fatalf("enqueue(0): %v", err)
+		}
+		queue.wait()
+		// Second wait must not double-close jobs channel.
+		queue.wait()
+		// Enqueue after wait must be a clean no-op (no send on closed channel).
+		if err := queue.enqueue(1); err != nil {
+			t.Fatalf("enqueue(1) after wait: %v", err)
+		}
+		if exec.slots[0].program == nil {
+			t.Fatal("expected slot 0 to be built before wait returned")
+		}
+	})
+
+	t.Run("panic inside enqueue does not deadlock deferred wait", func(t *testing.T) {
+		exec := newTargetedProjectExecution(session, plan, false)
+		queue := newTargetedProjectBuildQueue(exec)
+		queue.parallel = true
+		queue.workersN = 2
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			defer queue.wait()
+			if err := queue.enqueue(0); err != nil {
+				t.Fatalf("enqueue(0): %v", err)
+			}
+			// Out-of-bounds index panics inside queue.mu critical section;
+			// defer queue.mu.Unlock() must release the lock before defer queue.wait().
+			_ = queue.enqueue(99)
+		}()
+		if recovered == nil {
+			t.Fatal("expected out-of-bounds enqueue panic")
+		}
+		if exec.slots[0].program == nil {
+			t.Fatal("expected already-enqueued slot 0 to finish in deferred wait")
+		}
+	})
+}
+
+func TestExecuteTargetProjectPlanPanicJoinsBackgroundBuilds(t *testing.T) {
+	prevGOMAXPROCS := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+
+	dir := tspath.NormalizePath(t.TempDir())
+	writeProgramTestFiles(t, dir, map[string]string{
+		"a/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"a/a.ts":          "export const a = 1;\n",
+		"b/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["../shared_b.ts"]}`,
+		"shared_b.ts":     "export const b = 2;\n",
+	})
+	aTs := tspath.ResolvePath(dir, "a/a.ts")
+	bTs := tspath.ResolvePath(dir, "shared_b.ts")
+	aCfg := tspath.ResolvePath(dir, "a/tsconfig.json")
+	bCfg := tspath.ResolvePath(dir, "b/tsconfig.json")
+
+	var aBuildActive, aBuildFinished atomic.Int32
+	aBuildStarted := make(chan struct{})
+	var aBuildOnce sync.Once
+	var armPanic atomic.Bool
+	var waitForABuild atomic.Bool
+
+	fsys := &panicInjectingLoaderFS{
+		FS: bundled.WrapFS(osvfs.FS()),
+		onReadFile: func(path string) {
+			if !armPanic.Load() {
+				return
+			}
+			normalized := tspath.NormalizePath(path)
+			if normalized == aTs {
+				aBuildActive.Add(1)
+				defer func() {
+					aBuildFinished.Add(1)
+					aBuildActive.Add(-1)
+				}()
+				aBuildOnce.Do(func() { close(aBuildStarted) })
+				if waitForABuild.Load() {
+					time.Sleep(25 * time.Millisecond)
+				}
+			}
+			if normalized == bCfg {
+				if waitForABuild.Load() {
+					<-aBuildStarted
+				}
+				panic("boom-loader-select-root-owners")
+			}
+		},
+	}
+
+	targetA := testLintTarget(fsys, dir, aTs)
+	targetB := testLintTarget(fsys, dir, bTs)
+	candidates := []int{0, 1}
+	plan := projectPlan{
+		specs: []projectSpec{
+			{
+				tsconfigPath: aCfg,
+				programCwd:   tspath.ResolvePath(dir, "a"),
+				configOrders: configOrders{exactPathID(dir): 0},
+			},
+			{
+				tsconfigPath: bCfg,
+				programCwd:   tspath.ResolvePath(dir, "b"),
+				configOrders: configOrders{exactPathID(dir): 1},
+			},
+		},
+		targetProjects: map[target.File][]int{
+			targetA: candidates,
+			targetB: candidates,
+		},
+	}
+
+	session := NewSession(fsys)
+	armPanic.Store(true)
+	waitForABuild.Store(false)
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _ = session.executeTargetProjectPlan(plan, ProjectBuildRequest{
+			Targets:        target.Plan{Files: []target.File{targetA, targetB}},
+			Scope:          Targeted,
+			SingleThreaded: true,
+		})
+	}()
+	if recovered != "boom-loader-select-root-owners" {
+		t.Fatalf("serial recovered panic = %v, want boom-loader-select-root-owners", recovered)
+	}
+	if aBuildActive.Load() != 0 {
+		t.Fatalf("serial build still active (%d)", aBuildActive.Load())
+	}
+
+	// Parallel build queue: targetA predicts project 0 only (targetB is outside
+	// b/), so selectRootOwners enqueues project 0 asynchronously onto
+	// directBuilds before scanning project 1 on the caller goroutine. Panicking
+	// on project 1 must trigger defer directBuilds.wait() and join project 0's
+	// background worker before unwinding.
+	aBuildActive.Store(0)
+	aBuildFinished.Store(0)
+	aBuildStarted = make(chan struct{})
+	aBuildOnce = sync.Once{}
+	waitForABuild.Store(true)
+
+	session2 := NewSession(fsys)
+	recovered = nil
+	func() {
+		defer func() { recovered = recover() }()
+		_, _ = session2.executeTargetProjectPlan(plan, ProjectBuildRequest{
+			Targets:        target.Plan{Files: []target.File{targetA, targetB}},
+			Scope:          Targeted,
+			SingleThreaded: false,
+		})
+	}()
+	if recovered != "boom-loader-select-root-owners" {
+		t.Fatalf("parallel recovered panic = %v, want boom-loader-select-root-owners", recovered)
+	}
+	if aBuildActive.Load() != 0 {
+		t.Fatalf("background directBuilds worker still active (%d) after panic unwind", aBuildActive.Load())
+	}
+	if aBuildFinished.Load() == 0 {
+		t.Fatal("expected background directBuilds worker for project 0 to run and join before unwind")
+	}
 }

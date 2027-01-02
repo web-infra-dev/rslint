@@ -477,6 +477,13 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				if err != nil {
 					return nil, err
 				}
+				admitted := false
+				defer func() {
+					if !admitted {
+						child.tightenProgramCheckerMemory(0)
+						child.finishChildReleasing(false)
+					}
+				}()
 				if !plan.reused && plan.state != nil {
 					plan.state.admitted++
 					if !resolvedOnDispatch && plan.perChecker > 0 {
@@ -495,16 +502,18 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 						}
 					}
 				}
+				admitted = true
 				return child, nil
 			}
-			outer.beginChildPrograms(len(e.programs))
+			tasks := e.programs
+			outer.beginChildPrograms(len(tasks))
 			defer outer.endChildProgramsReleasing(!anyRetainedAfterNative)
 			drainRemaining := func(start int) {
-				for idx := start; idx < len(e.programs); idx++ {
+				for idx := start; idx < len(tasks); idx++ {
 					plan := childPlans[idx]
 					childPlans[idx] = childProgramPlan{}
-					task := e.programs[idx]
-					e.programs[idx] = nil
+					task := tasks[idx]
+					tasks[idx] = nil
 					if !plan.reused && !plan.retainAfterNative && task != nil && task.program != nil &&
 						plan.state != nil && plan.state.remaining.Add(-1) == 0 {
 						outer.releaseProgramCheckerMemory(task.program)
@@ -514,21 +523,17 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			if e.options.SingleThreaded {
 				dispatched := 0
 				defer func() { drainRemaining(dispatched) }()
-				for index := range e.programs {
+				for index := range tasks {
 					if e.ctx != nil && e.ctx.Err() != nil {
 						break
 					}
 					plan := childPlans[index]
-					childPlans[index] = childProgramPlan{}
-					dispatched = index + 1
 					child, err := admitChild(index, plan)
 					if err != nil {
-						if !plan.reused && !plan.retainAfterNative && e.programs[index] != nil && e.programs[index].program != nil &&
-							plan.state != nil && plan.state.remaining.Add(-1) == 0 {
-							outer.releaseProgramCheckerMemory(e.programs[index].program)
-						}
 						break
 					}
+					childPlans[index] = childProgramPlan{}
+					dispatched = index + 1
 					func() {
 						defer func() {
 							release := !plan.reused && !plan.retainAfterNative && plan.state != nil && plan.state.remaining.Add(-1) == 0
@@ -537,26 +542,29 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 						runProgram(index, child)
 					}()
 				}
+				drainRemaining(dispatched)
+				dispatched = len(tasks)
 			} else {
 				var wg sync.WaitGroup
 				var panics workerPanic
 				dispatched := 0
-				for index := range e.programs {
+				defer func() {
+					wg.Wait()
+					drainRemaining(dispatched)
+				}()
+				for index := range tasks {
 					if (e.ctx != nil && e.ctx.Err() != nil) || panics.aborted.Load() {
 						break
 					}
 					plan := childPlans[index]
-					childPlans[index] = childProgramPlan{}
-					dispatched = index + 1
 					child, err := admitChild(index, plan)
 					if err != nil {
-						if !plan.reused && !plan.retainAfterNative && e.programs[index] != nil && e.programs[index].program != nil &&
-							plan.state != nil && plan.state.remaining.Add(-1) == 0 {
-							outer.releaseProgramCheckerMemory(e.programs[index].program)
-						}
 						break
 					}
+					childPlans[index] = childProgramPlan{}
+					dispatched = index + 1
 					if panics.aborted.Load() {
+						tasks[index] = nil
 						release := !plan.reused && !plan.retainAfterNative && plan.state != nil && plan.state.remaining.Add(-1) == 0
 						child.finishChildReleasing(release)
 						break
@@ -577,6 +585,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				}
 				wg.Wait()
 				drainRemaining(dispatched)
+				dispatched = len(tasks)
 				panics.rethrow()
 			}
 		} else {
@@ -644,7 +653,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					memBudget,
 					checkerBudget,
 				)
-				if len(e.retainedPluginPrograms) > 0 {
+				if e.retainProgramsUntilClose || len(e.retainedPluginPrograms) > 0 {
 					admission.disablePipelinedGC()
 				}
 				clear(e.retainedPluginPrograms)
@@ -2393,30 +2402,6 @@ func (r *programReservation) done() {
 		a.shards--
 	}
 	a.notify()
-}
-
-// ensureAtLeast raises the active reservation before pre-native work when a
-// streaming caller's initial hint was smaller than the work about to run,
-// without raising retained so native ready()/done() still replenish capacity.
-func (r *programReservation) ensureAtLeast(work int) {
-	if r == nil || work <= 0 {
-		return
-	}
-	a := r.admission
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if p := r.parent; p != nil {
-		if r.remaining < work {
-			p.childShards += work - r.remaining
-			r.remaining = work
-			p.reconcileChildrenLocked()
-		}
-		return
-	}
-	if r.remaining < work {
-		a.shards += work - r.remaining
-		r.remaining = work
-	}
 }
 
 // retainUntilClose preserves capacity for work following the native shards.

@@ -7,12 +7,14 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
@@ -935,4 +937,291 @@ type prewarmWorkerProbeContext struct {
 func (c *prewarmWorkerProbeContext) Err() error {
 	c.onErr()
 	return c.Context.Err()
+}
+
+func plannedCheckerCount(
+	singleThreaded bool,
+	targetCount int,
+	targetWeight int64,
+	fileCount int,
+	graphWeight int64,
+	options *core.CompilerOptions,
+	gomaxprocs int,
+	memLimit sysmem.MemoryLimit,
+) int {
+	return plannedCheckerCountWithSkew(
+		singleThreaded,
+		targetCount,
+		targetWeight,
+		topFileWeights{},
+		fileCount,
+		graphWeight,
+		options,
+		gomaxprocs,
+		memLimit,
+	)
+}
+
+func plannedCheckerCountWithSkew(
+	singleThreaded bool,
+	targetCount int,
+	targetWeight int64,
+	targetStats topFileWeights,
+	fileCount int,
+	graphWeight int64,
+	options *core.CompilerOptions,
+	gomaxprocs int,
+	memLimit sysmem.MemoryLimit,
+) int {
+	return plannedCheckerCountLazy(
+		singleThreaded,
+		targetCount,
+		targetWeight,
+		targetStats,
+		fileCount,
+		graphWeight,
+		options,
+		gomaxprocs,
+		1,
+		func() sysmem.MemoryLimit { return memLimit },
+	)
+}
+
+func TestReclaimableCheckerPoolPanicSafety(t *testing.T) {
+	newPool := func(t *testing.T, root string, checkerCount int, allowShrink bool) (*compiler.Program, *reclaimableCheckerPool, []*ast.SourceFile) {
+		t.Helper()
+		files := make(map[string]string, checkerCount)
+		names := make([]string, checkerCount)
+		for i := range checkerCount {
+			p := tspath.ResolvePath(root, fmt.Sprintf("f%d.ts", i))
+			names[i] = p
+			files[p] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+		}
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		opts := &core.CompilerOptions{NoLib: core.TSTrue, Checkers: &checkerCount}
+		cwd := hostfs.HostCurrentDirectory(host)
+		rooted := make([]tspath.RootedFilePath, len(names))
+		for i, name := range names {
+			rooted[i] = tspath.ToRootedFilePath(name, cwd)
+		}
+		cfg := tsoptions.NewParsedCommandLine(opts, rooted, nil, cwd, host.FS().CaseSensitivity())
+		raw, err := projectfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			cfg,
+			host,
+			false,
+			NewRightSizedCheckerPoolFactoryWithMemoryCache(checkerCount, names, allowShrink, &MemoryLimitCache{}),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram(%s): %v", root, err)
+		}
+		pool, ok := raw.GetCheckerPool().(*reclaimableCheckerPool)
+		if !ok {
+			t.Fatalf("expected *reclaimableCheckerPool, got %T", raw.GetCheckerPool())
+		}
+		sfs := make([]*ast.SourceFile, 0, checkerCount)
+		for _, name := range names {
+			sf := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(name))
+			if sf == nil {
+				t.Fatalf("missing source file %q", name)
+			}
+			sfs = append(sfs, sf)
+		}
+		return raw, pool, sfs
+	}
+
+	catchPanic := func(fn func()) (recovered any) {
+		defer func() { recovered = recover() }()
+		fn()
+		return nil
+	}
+
+	t.Run("GetChecker unlocks slot mutex on constructor panic", func(t *testing.T) {
+		orig, pool, sfs := newPool(t, "/panic-get-checker", 2, true)
+		pool.initOrLoadView()
+		pool.program = nil
+
+		if got := catchPanic(func() {
+			_, done := pool.GetChecker(t.Context(), sfs[0])
+			done()
+		}); got == nil {
+			t.Fatal("expected GetChecker to panic with nil program")
+		}
+
+		// Restore program; subsequent GetChecker on the same slot must not deadlock.
+		pool.program = orig
+		chk, done := pool.GetChecker(t.Context(), sfs[0])
+		if chk == nil {
+			t.Fatal("expected non-nil checker after recovery")
+		}
+		done()
+	})
+
+	assertUnlocked := func(t *testing.T, pool *reclaimableCheckerPool, view *checkerPoolView) {
+		t.Helper()
+		if !pool.initMu.TryLock() {
+			t.Fatal("initMu still locked after panic")
+		}
+		pool.initMu.Unlock()
+		for i, slot := range view.slots {
+			if !slot.mu.TryLock() {
+				t.Fatalf("slot %d still locked after panic", i)
+			}
+			slot.mu.Unlock()
+		}
+	}
+
+	t.Run("GetGlobalDiagnostics releases slots on constructor panic", func(t *testing.T) {
+		_, pool, _ := newPool(t, "/panic-global-init", 2, true)
+		view := pool.initOrLoadView()
+		pool.program = nil
+		if catchPanic(func() { pool.GetGlobalDiagnostics() }) == nil {
+			t.Fatal("expected lazy checker construction to panic")
+		}
+		assertUnlocked(t, pool, view)
+	})
+
+	for _, op := range []string{"ReclaimShardChecker", "GetGlobalDiagnostics", "ShrinkToAnchor"} {
+		t.Run(op+" releases slots on diagnostic panic", func(t *testing.T) {
+			raw, pool, files := newPool(t, "/panic-globals", 2, true)
+			view := pool.initOrLoadView()
+			idx := pool.CheckerSlotForFile(files[1])
+			if idx == pool.CheckerSlotForFile(files[0]) {
+				t.Fatal("expected separate anchor and victim slots")
+			}
+
+			// Seed a canceled checker directly. Normal lease release discards it.
+			// Its next GetGlobalDiagnostics call panics while the pool holds the locks.
+			c, _ := checker.NewChecker(raw, nil)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			c.GetSuggestionDiagnostics(ctx, files[1])
+			if !c.WasCanceled() {
+				t.Fatal("expected a canceled checker")
+			}
+			view.slots[idx].checker = c
+			pool.EnableNativeShardReclamation()
+			got := catchPanic(func() {
+				switch op {
+				case "ReclaimShardChecker":
+					pool.ReclaimShardChecker(files[1])
+				case "GetGlobalDiagnostics":
+					pool.GetGlobalDiagnostics()
+				case "ShrinkToAnchor":
+					pool.ShrinkToAnchor(files[0])
+				}
+			})
+			if got == nil {
+				t.Fatal("expected global diagnostics to panic")
+			}
+			assertUnlocked(t, pool, view)
+		})
+	}
+
+	t.Run("PrewarmNoEmitCheckers releases slots on constructor panic", func(t *testing.T) {
+		_, pool, _ := newPool(t, "/panic-prewarm-init", 2, true)
+		view := pool.initOrLoadView()
+		var calls atomic.Int32
+		// The first Err call is on entry. All workers cross the same Once
+		// before calling NewChecker under their individual slot locks.
+		invalidate := sync.OnceFunc(func() { pool.program = nil })
+		ctx := &prewarmWorkerProbeContext{
+			Context: t.Context(),
+			onErr: func() {
+				if calls.Add(1) > 1 {
+					invalidate()
+				}
+			},
+		}
+		if catchPanic(func() { pool.PrewarmNoEmitCheckers(ctx, 2) }) == nil {
+			t.Fatal("expected prewarm checker construction to panic")
+		}
+		assertUnlocked(t, pool, view)
+	})
+
+	t.Run("PrewarmNoEmitCheckers joins sibling workers and rethrows", func(t *testing.T) {
+		_, pool, sfs := newPool(t, "/panic-prewarm", 4, true)
+		siblingStarted := make(chan struct{})
+		var siblingOnce sync.Once
+		var calls, active, siblingFinished atomic.Int32
+		probeCtx := &prewarmWorkerProbeContext{
+			Context: t.Context(),
+			onErr: func() {
+				switch calls.Add(1) {
+				case 1:
+					// Entry check before WorkGroup fan-out.
+				case 2:
+					active.Add(1)
+					defer func() {
+						siblingFinished.Add(1)
+						active.Add(-1)
+					}()
+					siblingOnce.Do(func() { close(siblingStarted) })
+					time.Sleep(25 * time.Millisecond)
+				case 3:
+					<-siblingStarted
+					panic("boom-prewarm")
+				}
+			},
+		}
+
+		if got := catchPanic(func() {
+			pool.PrewarmNoEmitCheckers(probeCtx, 4)
+		}); got != "boom-prewarm" {
+			t.Fatalf("PrewarmNoEmitCheckers panic = %v, want boom-prewarm", got)
+		}
+		if gotActive := active.Load(); gotActive != 0 {
+			t.Fatalf("sibling prewarm worker still active (%d) when panic propagated", gotActive)
+		}
+		if siblingFinished.Load() != 1 {
+			t.Fatalf("expected sibling worker to finish before rethrow, got %d", siblingFinished.Load())
+		}
+
+		// Every slot mutex must be unlocked so subsequent GetChecker calls succeed.
+		for _, sf := range sfs {
+			chk, done := pool.GetChecker(t.Context(), sf)
+			if chk == nil {
+				t.Fatalf("expected checker for %s after prewarm panic", sf.FileName().AsString())
+			}
+			done()
+		}
+	})
+
+	t.Run("CollectGroupedFileDiagnostics joins sibling workers and rethrows", func(t *testing.T) {
+		_, pool, sfs := newPool(t, "/panic-collect-grouped", 4, true)
+		siblingStarted := make(chan struct{})
+		var siblingOnce sync.Once
+		var calls, active, siblingFinished atomic.Int32
+		collect := func(_ context.Context, _ *ast.SourceFile) []*ast.Diagnostic {
+			n := calls.Add(1)
+			if n == 1 {
+				active.Add(1)
+				defer func() {
+					siblingFinished.Add(1)
+					active.Add(-1)
+				}()
+				siblingOnce.Do(func() { close(siblingStarted) })
+				time.Sleep(25 * time.Millisecond)
+				return nil
+			}
+			if n == 2 {
+				<-siblingStarted
+				panic("boom-collect-grouped")
+			}
+			return nil
+		}
+
+		if got := catchPanic(func() {
+			pool.CollectGroupedFileDiagnostics(t.Context(), sfs, nil, collect, 4)
+		}); got != "boom-collect-grouped" {
+			t.Fatalf("CollectGroupedFileDiagnostics panic = %v, want boom-collect-grouped", got)
+		}
+		if gotActive := active.Load(); gotActive != 0 {
+			t.Fatalf("sibling collect worker still active (%d) when panic propagated", gotActive)
+		}
+		if siblingFinished.Load() != 1 {
+			t.Fatalf("expected sibling collect worker to finish before rethrow, got %d", siblingFinished.Load())
+		}
+	})
 }

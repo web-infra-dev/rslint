@@ -2,6 +2,7 @@ package linter
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -687,7 +688,8 @@ func TestTypeCheckFilesystemPathIDIsStableAcrossSymlinkAliases(t *testing.T) {
 	if err := os.Symlink(realPath, aliasPath); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	if typeCheckFilesystemPathID(sourceProgram, realPath) != typeCheckFilesystemPathID(sourceProgram, aliasPath) {
+	pathCache := newTypeCheckPathCache(sourceProgram)
+	if pathCache.pathID(realPath) != pathCache.pathID(aliasPath) {
 		t.Fatalf("expected real and alias paths to share a typecheck identity: real=%q alias=%q", realPath, aliasPath)
 	}
 }
@@ -723,7 +725,8 @@ func TestTypeCheckFilesystemPathIDPreservesDistinctCanonicalCase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptionsLenient: %v", err)
 	}
-	if typeCheckFilesystemPathID(lintprogram.NewFromCompiler(program), upper) == typeCheckFilesystemPathID(lintprogram.NewFromCompiler(program), lower) {
+	pathCache := newTypeCheckPathCache(lintprogram.NewFromCompiler(program))
+	if pathCache.pathID(upper) == pathCache.pathID(lower) {
 		t.Fatalf("distinct canonical paths must retain exact identity: upper=%q lower=%q", upper, lower)
 	}
 }
@@ -1920,15 +1923,37 @@ func TestFlattenDiagnosticMessagesParity(t *testing.T) {
 		{name: "diverging-path related", diag: withRelated, overrideIDPath: "/canonical/alias/a.ts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			pathCache := newTypeCheckPathCache(sourceProgram)
 			idPathFn := func(file *ast.SourceFile) string {
 				if tc.overrideIDPath != "" {
 					return tc.overrideIDPath
 				}
-				return typeCheckFilesystemPathID(sourceProgram, file.FileName().AsString())
+				return pathCache.pathID(file.FileName().AsString())
+			}
+			referenceFlatten := func(d *ast.Diagnostic, relatedPath func(*ast.SourceFile) string) string {
+				base := flattenDiagnosticBase(d)
+				var b strings.Builder
+				hasFileRelated := false
+				for _, related := range d.RelatedInformation() {
+					if related.File() != nil {
+						if !hasFileRelated {
+							hasFileRelated = true
+							b.WriteString(base)
+						}
+						line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(related.File(), related.Pos())
+						fmt.Fprintf(&b, "\n  %s:%d: %s", relatedPath(related.File()), line+1, related.String())
+					}
+				}
+				if !hasFileRelated {
+					return base
+				}
+				return b.String()
 			}
 			gotDisplay, gotIdentity := flattenDiagnosticMessages(tc.diag, idPathFn)
-			wantDisplay := flattenDiagnosticMessage(tc.diag)
-			wantIdentity := flattenDiagnosticMessageWithRelatedPath(tc.diag, idPathFn)
+			wantDisplay := referenceFlatten(tc.diag, func(file *ast.SourceFile) string {
+				return file.FileName().AsString()
+			})
+			wantIdentity := referenceFlatten(tc.diag, idPathFn)
 			if gotDisplay != wantDisplay {
 				t.Errorf("display mismatch:\ngot:  %q\nwant: %q", gotDisplay, wantDisplay)
 			}
@@ -1962,7 +1987,7 @@ func TestTypeCheckPathCacheDeduplicatesRealpathCalls(t *testing.T) {
 
 	// Reset counter after program creation so we count only typecheck path lookups.
 	countingFS.realpathCalls.Store(0)
-	collected := runTypeCheckForProgram(sourceProg, true)
+	collected := runTypeCheckForProgramWithWorkers(context.Background(), sourceProg, true, 0)
 	if len(collected) < 20 {
 		t.Fatalf("collected %d diagnostics, want >= 20", len(collected))
 	}
@@ -2015,5 +2040,20 @@ func TestRunTypeCheckAcrossPrograms_RespectsContextCancellationAndNilCtx(t *test
 	})
 	if len(collected) != 1 || len(collected[0]) == 0 {
 		t.Fatalf("nil ctx runTypeCheckAcrossPrograms returned %v, want type error diagnostics", collected)
+	}
+}
+
+func typeCheckDedupeKeyForDiagnostic(prog *lintprogram.Program, d *ast.Diagnostic) typeCheckDedupeKey {
+	pathCache := newTypeCheckPathCache(prog)
+	_, identityMessage := flattenDiagnosticMessages(d, func(file *ast.SourceFile) string {
+		return pathCache.pathID(file.FileName().AsString())
+	})
+	loc := d.Loc()
+	return typeCheckDedupeKey{
+		path:    pathCache.pathID(d.File().FileName().AsString()),
+		code:    d.Code(),
+		pos:     loc.Pos(),
+		end:     loc.End(),
+		message: identityMessage,
 	}
 }

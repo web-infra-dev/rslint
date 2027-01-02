@@ -103,45 +103,45 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 				}
 			}
 			slot := 0
+			defer func() {
+				for ; slot < len(indices); slot++ {
+					progIndex := indices[slot]
+					prog := req.Programs[progIndex]
+					req.Programs[progIndex] = nil
+					if prog != nil && !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
+						req.Reservation.releaseProgramCheckerMemory(prog)
+					}
+				}
+			}()
 			for ; slot < len(indices); slot++ {
 				if ctx.Err() != nil {
 					break
 				}
 				progIndex := indices[slot]
 				prog := req.Programs[progIndex]
-				req.Programs[progIndex] = nil
 				perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
 				cost := cappedMulUint64(count, perChecker, math.MaxUint64)
 				if cost > 0 {
 					if err := req.Reservation.acquireProgramCheckerMemory(ctx, prog, cost, perChecker); err != nil {
-						if !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
-							req.Reservation.releaseProgramCheckerMemory(prog)
-						}
-						slot++
 						break
 					}
 				}
-				tcWorkers := 1
-				if req.SingleThreaded {
-					req.Reservation.claimShards(1)
-				} else {
-					tcWorkers = req.Reservation.claimShards(max(1, programCheckerHint(prog)))
-				}
+				req.Programs[progIndex] = nil
 				func() {
+					defer func() {
+						if !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
+							req.Reservation.releaseProgramCheckerMemory(prog)
+						}
+					}()
+					tcWorkers := 1
+					if req.SingleThreaded {
+						req.Reservation.claimShards(1)
+					} else {
+						tcWorkers = req.Reservation.claimShards(max(1, programCheckerHint(prog)))
+					}
 					defer req.Reservation.releaseWorkers()
 					collected[progIndex] = runTypeCheckForProgramWithWorkers(ctx, prog, req.ProjectSources, tcWorkers)
 				}()
-				if !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
-					req.Reservation.releaseProgramCheckerMemory(prog)
-				}
-			}
-			for ; slot < len(indices); slot++ {
-				progIndex := indices[slot]
-				prog := req.Programs[progIndex]
-				req.Programs[progIndex] = nil
-				if prog != nil && !shouldRetain(progIndex) && remainingBySlot[slot] == 1 {
-					req.Reservation.releaseProgramCheckerMemory(prog)
-				}
 			}
 			return collected
 		}
@@ -162,28 +162,41 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 		}
 		outer.beginChildPrograms(len(indices))
 		defer outer.endChildProgramsReleasing(!anyRetained)
+		drainRemaining := func(start int) {
+			for slot := start; slot < len(indices); slot++ {
+				progIndex := indices[slot]
+				prog := req.Programs[progIndex]
+				req.Programs[progIndex] = nil
+				counter := counters[slot]
+				counters[slot] = nil
+				if prog != nil && counter != nil && !shouldRetain(progIndex) && counter.Add(-1) == 0 {
+					outer.releaseProgramCheckerMemory(prog)
+				}
+			}
+		}
 		var wg sync.WaitGroup
 		var panics workerPanic
 		dispatched := 0
+		defer func() {
+			wg.Wait()
+			drainRemaining(dispatched)
+		}()
 		for slot, progIndex := range indices {
 			if ctx.Err() != nil || panics.aborted.Load() {
 				break
 			}
 			prog := req.Programs[progIndex]
-			req.Programs[progIndex] = nil
 			counter := counters[slot]
-			counters[slot] = nil
-			dispatched = slot + 1
 			perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
 			cost := cappedMulUint64(count, perChecker, math.MaxUint64)
 			checkers := max(1, programCheckerHint(prog))
 			child, err := outer.acquireChildProgram(ctx, prog, checkers, cost, perChecker)
 			if err != nil {
-				if !shouldRetain(progIndex) && counter.Add(-1) == 0 {
-					outer.releaseProgramCheckerMemory(prog)
-				}
 				break
 			}
+			req.Programs[progIndex] = nil
+			counters[slot] = nil
+			dispatched = slot + 1
 			if panics.aborted.Load() {
 				child.finishChildReleasing(!shouldRetain(progIndex) && counter.Add(-1) == 0)
 				break
@@ -208,16 +221,8 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			}()
 		}
 		wg.Wait()
-		for slot := dispatched; slot < len(indices); slot++ {
-			progIndex := indices[slot]
-			prog := req.Programs[progIndex]
-			req.Programs[progIndex] = nil
-			counter := counters[slot]
-			counters[slot] = nil
-			if prog != nil && counter != nil && !shouldRetain(progIndex) && counter.Add(-1) == 0 {
-				outer.releaseProgramCheckerMemory(prog)
-			}
-		}
+		drainRemaining(dispatched)
+		dispatched = len(indices)
 		panics.rethrow()
 		return collected
 	}
@@ -340,10 +345,6 @@ type collectedTypeCheckDiagnostic struct {
 	ruleDiagnostic rule.RuleDiagnostic
 }
 
-func runTypeCheckForProgram(prog *program.Program, projectSources bool) []collectedTypeCheckDiagnostic {
-	return runTypeCheckForProgramWithWorkers(context.Background(), prog, projectSources, 0)
-}
-
 func runTypeCheckForProgramWithWorkers(ctx context.Context, prog *program.Program, projectSources bool, maxWorkers int) []collectedTypeCheckDiagnostic {
 	if ctx == nil {
 		ctx = context.Background()
@@ -437,25 +438,6 @@ func (c *typeCheckPathCache) pathID(filePath string) string {
 	return id
 }
 
-func typeCheckDedupeKeyForDiagnostic(prog *program.Program, d *ast.Diagnostic) typeCheckDedupeKey {
-	loc := d.Loc()
-	return typeCheckDedupeKey{
-		path:    typeCheckFilesystemPathID(prog, d.File().FileName().AsString()),
-		code:    d.Code(),
-		pos:     loc.Pos(),
-		end:     loc.End(),
-		message: flattenDiagnosticMessageForIdentity(prog, d),
-	}
-}
-
-func typeCheckFilesystemPathID(prog *program.Program, filePath string) string {
-	var currentDir tspath.RootedDirectoryPath
-	if prog != nil {
-		currentDir, _ = hostfs.RootedDirectoryPath(prog.CurrentDirectory())
-	}
-	return resolveTypeCheckFilesystemPathID(prog, currentDir, filePath)
-}
-
 func resolveTypeCheckFilesystemPathID(prog *program.Program, currentDir tspath.RootedDirectoryPath, filePath string) string {
 	filePath = tspath.NormalizePath(filePath)
 	if prog == nil {
@@ -466,21 +448,6 @@ func resolveTypeCheckFilesystemPathID(prog *program.Program, currentDir tspath.R
 		filePath = tspath.NormalizePath(realPath)
 	}
 	return hostfs.PathKey(filePath, "", tspath.CaseSensitive).AsString()
-}
-
-// flattenDiagnosticMessage builds a human-readable message from a
-// TypeScript diagnostic, including its MessageChain and
-// RelatedInformation. Format mirrors tsc's output.
-func flattenDiagnosticMessage(d *ast.Diagnostic) string {
-	return flattenDiagnosticMessageWithRelatedPath(d, func(file *ast.SourceFile) string {
-		return file.FileName().AsString()
-	})
-}
-
-func flattenDiagnosticMessageForIdentity(prog *program.Program, d *ast.Diagnostic) string {
-	return flattenDiagnosticMessageWithRelatedPath(d, func(file *ast.SourceFile) string {
-		return typeCheckFilesystemPathID(prog, file.FileName().AsString())
-	})
 }
 
 func flattenDiagnosticBase(d *ast.Diagnostic) string {
@@ -541,30 +508,6 @@ func flattenDiagnosticMessages(d *ast.Diagnostic, relatedIdentityPath func(*ast.
 		return display, display
 	}
 	return display, identityBuilder.String()
-}
-
-func flattenDiagnosticMessageWithRelatedPath(d *ast.Diagnostic, relatedPath func(*ast.SourceFile) string) string {
-	base := flattenDiagnosticBase(d)
-	relatedInfo := d.RelatedInformation()
-	if len(relatedInfo) == 0 {
-		return base
-	}
-	var b strings.Builder
-	hasFileRelated := false
-	for _, related := range relatedInfo {
-		if related.File() != nil {
-			if !hasFileRelated {
-				hasFileRelated = true
-				b.WriteString(base)
-			}
-			line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(related.File(), related.Pos())
-			fmt.Fprintf(&b, "\n  %s:%d: %s", relatedPath(related.File()), line+1, related.String())
-		}
-	}
-	if !hasFileRelated {
-		return base
-	}
-	return b.String()
 }
 
 func flattenMessageChain(b *strings.Builder, chain *ast.Diagnostic, level int) {
