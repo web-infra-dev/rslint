@@ -21,7 +21,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
-	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/web-infra-dev/rslint/internal/utils/pluginscope"
 )
 
 type request struct {
@@ -129,14 +129,14 @@ func main() {
 				}
 				frame, origins, projectErr := projector.BuildWithOrigins(ctx, f, options, table)
 				projector.Reset()
-				scope := scopeanalysis.ResolvePluginScope(p.Options(), f, !syntaxOnly)
+				scope := pluginscope.ResolvePluginScope(p.Options(), f, !syntaxOnly)
 				value = struct {
 					estree.OriginTables
-					Frame          []byte                     `json:"frame"`
-					Tree           []byte                     `json:"tree"`
-					SourceFileName string                     `json:"sourceFileName"`
-					Binding        typeservice.Binding        `json:"binding"`
-					Scope          *scopeanalysis.PluginScope `json:"scope,omitzero"`
+					Frame          []byte                   `json:"frame"`
+					Tree           []byte                   `json:"tree"`
+					SourceFileName string                   `json:"sourceFileName"`
+					Binding        typeservice.Binding      `json:"binding"`
+					Scope          *pluginscope.PluginScope `json:"scope,omitzero"`
 				}{origins, frame, tree, f.FileName().AsString(), binding, scope}
 				err = projectErr
 			case "source":

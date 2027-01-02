@@ -15,7 +15,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
-	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/web-infra-dev/rslint/internal/utils/identifiersafety"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
@@ -540,7 +541,7 @@ func (a *analyzer) resolveFunctionConsumption(
 	if a.values == nil {
 		a.values = rulectx.ForPrimitiveConstants(a.ctx)
 	}
-	safety := scopeanalysis.NewIdentifierSafety(&a.ctx, function.function)
+	safety := identifiersafety.NewIdentifierSafety(&a.ctx, function.function)
 	var events cfg.BlockEvents[flowEvent]
 	graph := cfg.BuildDataflow(function.function, cfg.Hooks{
 		Expression: func(builder *cfg.Builder, node *ast.Node) {
@@ -597,7 +598,7 @@ func (a *analyzer) resolveFunctionConsumption(
 			}
 		},
 	}, cfg.DataflowOptions{
-		Emit:           safety.EmitOptions(scopeanalysis.ClassicJSXRuntimeWithReactSettings(a.ctx)),
+		Emit:           safety.EmitOptions(jsxruntime.ClassicJSXRuntimeWithReactSettings(a.ctx)),
 		SafeGlobalRead: safety.SafeGlobalRead,
 		SafeCatchRead:  safety.SafeRead,
 		SafeCatchWrite: safety.SafeWrite,

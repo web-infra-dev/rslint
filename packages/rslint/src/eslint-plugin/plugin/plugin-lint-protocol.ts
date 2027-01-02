@@ -50,7 +50,7 @@ export interface EslintPluginLintRequest {
       settings?: Record<string, unknown>;
       typeServices?: PluginFileTypeServices;
       /**
-       * Pre-resolved scope options projected by Go (`scopeanalysis.ResolvePluginScope`).
+       * Pre-resolved scope options projected by Go (`pluginscope.ResolvePluginScope`).
        */
       scope?: PluginFileScope;
       /**

@@ -1,4 +1,4 @@
-package scopeanalysis
+package pluginscope
 
 import (
 	"encoding/json"

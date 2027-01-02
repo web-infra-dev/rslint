@@ -20,7 +20,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/web-infra-dev/rslint/internal/utils/pluginscope"
 	"github.com/zeebo/xxh3"
 	"golang.org/x/sync/errgroup"
 )
@@ -41,7 +41,7 @@ type EslintPluginRuleConfig struct {
 
 // EslintPluginScope carries Go's pre-resolved scope-analysis options for a
 // linted file (TS dialect, JSX runtime, and typed Program standard libraries).
-type EslintPluginScope = scopeanalysis.PluginScope
+type EslintPluginScope = pluginscope.PluginScope
 
 type EslintPluginLintFile struct {
 	Path                 string                        `json:"path"`
@@ -618,7 +618,7 @@ func buildEslintPluginFileInputs(
 			if programPlan.program != nil {
 				programOpts = programPlan.program.Options()
 			}
-			input.Scope = scopeanalysis.ResolvePluginScope(programOpts, filePlan.file, false)
+			input.Scope = pluginscope.ResolvePluginScope(programOpts, filePlan.file, false)
 			inputs = append(inputs, input)
 		}
 	}

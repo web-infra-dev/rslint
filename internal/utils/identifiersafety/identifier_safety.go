@@ -1,11 +1,13 @@
-package scopeanalysis
+package identifiersafety
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 )
 
 type safeAccessRange struct {
@@ -40,8 +42,11 @@ func NewIdentifierSafety(ctx *rule.RuleContext, root *ast.Node) *IdentifierSafet
 
 // EmitOptions supplies the runtime operations that depend on this file's
 // compiler configuration and the bindings visible at a JSX opening.
-func (c *IdentifierSafety) EmitOptions(jsx JSXRuntime) cfg.EmitOptions {
-	opts := compilerOptionsFor(*c.ctx)
+func (c *IdentifierSafety) EmitOptions(jsx jsxruntime.JSXRuntime) cfg.EmitOptions {
+	var opts *core.CompilerOptions
+	if prog := program.FromContext(c.ctx); prog != nil {
+		opts = prog.Options()
+	}
 	emit := cfg.EmitOptions{
 		AssignClassFields: opts != nil && !opts.GetUseDefineForClassFields(),
 		LegacyDecorators:  opts != nil && opts.ExperimentalDecorators.IsTrue(),
@@ -49,19 +54,19 @@ func (c *IdentifierSafety) EmitOptions(jsx JSXRuntime) cfg.EmitOptions {
 	}
 	// Automatic helpers are imports. A CommonJS getter or an uninitialized
 	// live binding in a module cycle can throw before argument evaluation.
-	if !jsx.directFactory {
+	if !jsx.DirectFactory() {
 		return emit
 	}
 	// A lint pragma can name a namespace even when its spelling is a single
 	// identifier. Only the compiler or a file pragma proves a direct call.
-	compiler := CompilerJSXRuntimeFor(*c.ctx)
-	if compiler.directFactory && compiler.Factory == jsx.Factory {
+	compiler := jsxruntime.CompilerJSXRuntimeFor(*c.ctx)
+	if compiler.DirectFactory() && compiler.Factory == jsx.Factory {
 		emit.SafeJSXLookup = func(opening *ast.Node) bool {
 			if c.hasOuterWith() || !c.safeJSXBinding(opening, jsx.Factory) {
 				return false
 			}
 			if opening.Kind == ast.KindJsxOpeningFragment {
-				return jsx.directFragment && compiler.directFragment && compiler.Fragment == jsx.Fragment &&
+				return jsx.DirectFragment() && compiler.DirectFragment() && compiler.Fragment == jsx.Fragment &&
 					c.safeJSXBinding(opening, jsx.Fragment)
 			}
 			tag := opening.TagName()
@@ -109,7 +114,7 @@ func (c *IdentifierSafety) SafeGlobalRead(node *ast.Node) bool {
 	switch node.Text() {
 	case "undefined", "Infinity", "NaN":
 		return !c.hasOuterWith() &&
-			c.ctx.Globals.Access(node.Text()) == utils.GlobalAccessReadonly &&
+			c.ctx.Globals.Access(node.Text()) == rule.GlobalAccessReadonly &&
 			c.ctx.Refs.IsGlobalReference(node)
 	}
 	return false

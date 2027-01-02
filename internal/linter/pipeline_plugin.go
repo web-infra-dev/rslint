@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/web-infra-dev/rslint/internal/utils/pluginscope"
 )
 
 // ErrDeferredPluginRunAlreadyInvoked reports an executor contract violation.
@@ -584,7 +584,7 @@ func detachPluginInputWithCache(
 		Settings:        settings,
 		Rules:           rules,
 		TypeServices:    input.TypeServices,
-		Scope:           scopeanalysis.ClonePluginScope(input.Scope),
+		Scope:           pluginscope.ClonePluginScope(input.Scope),
 	}, nil
 }
 

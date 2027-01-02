@@ -1,4 +1,4 @@
-package scopeanalysis
+package jsxruntime
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -47,6 +47,18 @@ type JSXRuntime struct {
 	// A direct identifier lookup can be safe even when a member access
 	// rooted at the same binding could invoke a getter.
 	directFactory, directFragment bool
+}
+
+// DirectFactory reports whether Factory was spelled as a bare identifier
+// rather than a member access expression rooted at the binding.
+func (r JSXRuntime) DirectFactory() bool {
+	return r.directFactory
+}
+
+// DirectFragment reports whether Fragment was spelled as a bare identifier
+// rather than a member access expression rooted at the binding.
+func (r JSXRuntime) DirectFragment() bool {
+	return r.directFragment
 }
 
 // JSXFactoryRoot parses a JSX factory or fragment-factory expression such as

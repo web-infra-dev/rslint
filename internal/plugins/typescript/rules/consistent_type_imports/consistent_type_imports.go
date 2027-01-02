@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -196,7 +197,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		listeners[ast.KindDecorator] = func(*ast.Node) { hasDecorator = true }
 	}
 	if utils.SourceFileMayHaveJSXInContext(ruleCtx) {
-		jsx := scopeanalysis.JSXRuntimeFor(ruleCtx)
+		jsx := jsxruntime.JSXRuntimeFor(ruleCtx)
 		if !jsx.Automatic {
 			listeners[ast.KindJsxElement] = func(node *ast.Node) { jsxSites = append(jsxSites, node) }
 			listeners[ast.KindJsxSelfClosingElement] = func(node *ast.Node) { jsxSites = append(jsxSites, node) }
@@ -209,7 +210,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			// JSX never needs local factory bindings and never withholds fixes.
 			// Only syntax-only files relying on `settings.react.runtime:
 			// "automatic"` still track presence booleans to guard autofixes.
-			compilerJSX := scopeanalysis.CompilerJSXRuntimeFor(ruleCtx)
+			compilerJSX := jsxruntime.CompilerJSXRuntimeFor(ruleCtx)
 			if !compilerJSX.Configured && !compilerJSX.Automatic {
 				listeners[ast.KindJsxElement] = func(*ast.Node) { hasJSX = true }
 				listeners[ast.KindJsxSelfClosingElement] = func(*ast.Node) { hasJSX = true }
@@ -306,10 +307,10 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		}
 
 		usedJSXImports := resolveImplicitJSXImportIDs(ruleCtx, orderedSources, jsxSites, jsxFragmentSites)
-		var unconfiguredCompilerJSX scopeanalysis.JSXRuntime
+		var unconfiguredCompilerJSX jsxruntime.JSXRuntime
 		guardUnconfiguredJSXFix := false
 		if hasJSX || len(jsxSites) > 0 {
-			unconfiguredCompilerJSX = scopeanalysis.CompilerJSXRuntimeFor(ruleCtx)
+			unconfiguredCompilerJSX = jsxruntime.CompilerJSXRuntimeFor(ruleCtx)
 			guardUnconfiguredJSXFix = !unconfiguredCompilerJSX.Configured && !unconfiguredCompilerJSX.Automatic
 		}
 		withholdJSXFix := func(specifiers []importSpecifier) bool {
@@ -367,7 +368,7 @@ func resolveImplicitJSXImportIDs(
 	if len(jsxSites) == 0 && len(fragmentSites) == 0 {
 		return nil
 	}
-	jsx := scopeanalysis.JSXRuntimeFor(ctx)
+	jsx := jsxruntime.JSXRuntimeFor(ctx)
 	if jsx.Automatic {
 		return nil
 	}
@@ -397,7 +398,7 @@ func resolveImplicitJSXImportIDs(
 	var used map[*ast.Node]bool
 	mark := func(sites []*ast.Node, name string) {
 		for _, site := range sites {
-			decls, _ := scopeanalysis.ResolveJSXFactoryBinding(manager, site, name, jsx.PreserveConstEnums)
+			decls, _ := jsxruntime.ResolveJSXFactoryBinding(manager, site, name, jsx.PreserveConstEnums)
 			for _, binding := range decls {
 				if binding.Kind == scope.DefImport && binding.IsValueBinding && binding.ID != nil {
 					if used == nil {

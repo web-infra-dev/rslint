@@ -1,4 +1,4 @@
-package scopeanalysis
+package pluginscope
 
 import (
 	"slices"
@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 )
 
 // PluginScope carries Go's pre-resolved scope-analysis options for third-party
@@ -95,7 +96,7 @@ func ResolvePluginScopeWithLibs(options *core.CompilerOptions, file *ast.SourceF
 	}
 	scope := &PluginScope{TypeScript: true}
 	if file != nil && file.LanguageVariant == core.LanguageVariantJSX && !ast.IsJsonSourceFile(file) {
-		jsx := ResolveJSXRuntime(options, file)
+		jsx := jsxruntime.ResolveJSXRuntime(options, file)
 		if !jsx.Automatic {
 			if jsx.Factory != "" {
 				f := strings.Clone(jsx.Factory)

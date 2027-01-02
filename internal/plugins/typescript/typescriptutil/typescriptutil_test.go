@@ -19,6 +19,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -148,7 +149,7 @@ func TestMarkClassicJSXFactoryUses(t *testing.T) {
 
 			manager := scopeanalysis.Get(ctx, scope.Options{CollectReferences: true})
 			collected := CollectBaseUnusedVariables(manager, nil)
-			jsx := scopeanalysis.JSXRuntimeFor(ctx)
+			jsx := jsxruntime.JSXRuntimeFor(ctx)
 			MarkClassicJSXFactoryUses(ctx, manager, collected, jsx, nil, nil)
 
 			reactLV := collected.Lookup(manager.Global, "React")

@@ -8,8 +8,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
-	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 type classifiedReference = typescriptutil.ClassifiedReference
@@ -28,7 +28,7 @@ type collectedVariables struct {
 	// compilerJSX caches TypeScript's own compiler JSX runtime lazily so
 	// import autofix removal never deletes a binding that tsc may still need
 	// without triggering SubtreeFacts() on files with no unused imports.
-	compilerJSX           scopeanalysis.JSXRuntime
+	compilerJSX           jsxruntime.JSXRuntime
 	compilerJSXChecked    bool
 	hasJSX                bool
 	hasJSXFragmentChecked bool
@@ -42,7 +42,7 @@ func (c *collectedVariables) mayBeCompilerJSXBinding(ctx rule.RuleContext, name 
 	}
 	if !c.compilerJSXChecked {
 		c.compilerJSXChecked = true
-		c.compilerJSX = scopeanalysis.CompilerJSXRuntimeFor(ctx)
+		c.compilerJSX = jsxruntime.CompilerJSXRuntimeFor(ctx)
 		if !c.compilerJSX.Automatic {
 			c.hasJSX = strings.IndexByte(file.Text(), '<') >= 0 && file.SubtreeFacts()&ast.SubtreeContainsJsx != 0
 		}
@@ -59,7 +59,7 @@ func (c *collectedVariables) mayBeCompilerJSXBinding(ctx rule.RuleContext, name 
 	}
 	if !c.hasJSXFragmentChecked {
 		c.hasJSXFragmentChecked = true
-		c.hasJSXFragment = scopeanalysis.ContainsJSXFragment(file)
+		c.hasJSXFragment = jsxruntime.ContainsJSXFragment(file)
 	}
 	return c.hasJSXFragment
 }
@@ -304,7 +304,7 @@ func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected 
 		return
 	}
 
-	jsx := scopeanalysis.JSXRuntimeFor(ctx)
+	jsx := jsxruntime.JSXRuntimeFor(ctx)
 	if !jsx.Automatic {
 		typescriptutil.MarkClassicJSXFactoryUses(
 			ctx,
@@ -322,7 +322,7 @@ func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected 
 			},
 		)
 	}
-	if typeNS := scopeanalysis.JSXTypeNamespaceFor(ctx); typeNS != "" {
+	if typeNS := jsxruntime.JSXTypeNamespaceFor(ctx); typeNS != "" {
 		markJSXTypeNamespaceUses(ctx, collected, typeNS)
 	}
 }
@@ -364,7 +364,7 @@ func markJSXTypeNamespaceUses(ctx rule.RuleContext, collected *collectedVariable
 		}
 		switch node.Kind {
 		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement, ast.KindJsxFragment:
-			if sym := scopeanalysis.ResolveJSXTypeNamespaceBinding(ctx.TypeChecker, node, typeNS); sym != nil {
+			if sym := jsxruntime.ResolveJSXTypeNamespaceBinding(ctx.TypeChecker, node, typeNS); sym != nil {
 				for _, decl := range sym.Declarations() {
 					if name := decl.Name(); name != nil {
 						if lv := idToVar[name]; lv != nil && !lv.EslintUsed {

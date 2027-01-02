@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/jsxruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
@@ -562,7 +563,7 @@ func isImplicitJSXFactoryBinding(ctx rule.RuleContext, scopeBlock, nameNode *ast
 		scopeBlock.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
 		return false
 	}
-	jsx := scopeanalysis.JSXRuntimeFor(ctx)
+	jsx := jsxruntime.JSXRuntimeFor(ctx)
 	if jsx.Automatic {
 		return false
 	}
@@ -598,7 +599,7 @@ func isImplicitJSXFactoryBinding(ctx rule.RuleContext, scopeBlock, nameNode *ast
 }
 
 func resolvesJSXBindingTo(manager *scope.Manager, site *ast.Node, name string, preserveConstEnums bool, targetID *ast.Node) bool {
-	decls, _ := scopeanalysis.ResolveJSXFactoryBinding(manager, site, name, preserveConstEnums)
+	decls, _ := jsxruntime.ResolveJSXFactoryBinding(manager, site, name, preserveConstEnums)
 	for _, binding := range decls {
 		if binding.ID == targetID {
 			return true
